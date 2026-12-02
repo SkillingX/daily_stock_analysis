@@ -60,9 +60,43 @@
 2. **PB**：{{ a.valuation.pb_disp if a.valuation.pb_disp is not none else '—' }}{{ '（观测 %s）' % a.valuation.pb_observed_at if a.valuation.pb_disp is not none and a.valuation.pb_observed_at else '' }}
 3. {% if a.valuation.note %}{{ a.valuation.note }}{% else %}估值仅呈现合格倍数与各自观测日，不做贵贱评级或打分。{% endif %}
 
-## 六、数据缺口
+{% set q = a.get('quarterly') %}
+{% if q %}
+## 六、最新季报对比（{{ q.label }}，累计）
 
+> 报告期：{{ q.period }}（累计）｜ 披露日：{{ q.disclosed_at or '未知' }} ｜ 口径：合并报表（调整后）{% if q.read_channel == 'http' %}（标准 API，C=3）{% elif q.read_channel == 'mcp' %}（MCP 逐字段口径证据）{% elif q.read_channel == 'http+mcp' %}（标准 API C=3 与 MCP 口径证据并存）{% endif %} ｜ 金额单位：元
+{% if q.slots %}
+{% set slot_labels = {'locked': '本期', 'prior_ytd': '上年同期', 'prior_year_end': '上年末'} %}
+{% set channel_labels = {'http': '标准 API', 'mcp': 'MCP', 'http+mcp': '标准 API+MCP'} %}
+> 取数期次：{% for s in q.slots %}{{ slot_labels[s.role] }} {{ s.period }}（{{ channel_labels[s.channel] }}，披露 {{ s.disclosed_at or '未知' }}）{% if not loop.last %}｜{% endif %}{% endfor %}{{ '' }}
+{% endif %}
+{% if q.unconfirmed_note %}> ⚠️ {{ q.unconfirmed_note }}
+{% endif %}
+
+| 指标 | 本期 | 对比期 | 变化 |
+|------|------|------|------|
+{% for row in q.rows %}
+| {{ row.item }} | {{ row.current or '—' }} | {{ row.comparison or '—' }} | {{ row.change or '—' }} |
+{% endfor %}
+
+{% if q.notes %}
+{% for note in q.notes %}- {{ note }}
+{% endfor %}
+{% endif %}
+{% if q.mcp_filled %}- MCP 补缺（同报告期、同口径、披露日已证实）：{{ q.mcp_filled|join('、') }}。
+{% endif %}
+{% if q.cross_checked %}- 同源核对一致（iFinD 标准 API 与 MCP 同供应商家族，非独立来源核验）：{{ q.cross_checked|join('、') }}。
+{% endif %}
+
+{% endif %}
+## 七、数据缺口
+
+{% if a.get('completeness') == 'complete' %}
+本报告年报与季报核心证据齐备。
 {% if a.gaps %}
+- 其他字段缺口（不影响完整性）：{{ a.gaps|join('、') }}。可恢复的取数失败可重新生成，不适用字段不补零。
+{% endif %}
+{% elif a.gaps %}
 > 部分数据未取得，评价仅覆盖已获得证据，不形成完整财务判断或行动建议。
 - 数据缺口：{{ a.gaps|join('、') }}。请按披露与适用性核对缺口；可恢复的取数失败可重新生成，不适用字段不补零。
 {% else %}
@@ -74,4 +108,4 @@
 
 ---
 
-*数据来源：{% if a.get('annual_source') == 'ifind' %}年报 iFinD 标准 API（初次披露合并口径，原值单位：元）{% elif a.get('annual_source') == 'choice' %}年报 Choice 原生接口；合并报表 / 人民币 / 调整前（原值单位：元）{% else %}各年度原始来源见年度记录{% endif %}；报表金额按亿元展示（由原值换算），各字段原值单位以年度字段证据为准；估值取自共享基本面快照（合格 PE（TTM）/PB 及各自观测日）。年度财报与最新估值使用各自时点。*
+*数据来源：{% if a.get('annual_source') == 'ifind' %}年报 iFinD 标准 API（初次披露合并口径，原值单位：元）{% elif a.get('annual_source') == 'choice' %}年报 Choice 原生接口；合并报表 / 人民币 / 调整前（原值单位：元）{% else %}各年度原始来源见年度记录{% endif %}{% if q %}{% if q.read_channel == 'mcp' %}；季报 iFinD MCP（合并报表·调整后，原值单位：元）{% elif q.read_channel == 'http+mcp' %}；季报 iFinD 标准 API 与 MCP（合并报表·调整后，原值单位：元）{% else %}；季报 iFinD 标准 API（合并报表·调整后，原值单位：元）{% if q.mcp_filled %}，缺项由合格 MCP 同口径补缺{% endif %}{% endif %}{% endif %}；年报表金额按亿元展示（由原值换算），季报表为原值（元），各字段原值单位以字段证据为准；估值取自共享基本面快照（合格 PE（TTM）/PB 及各自观测日）。年度财报、季报与最新估值使用各自时点。*

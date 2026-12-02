@@ -46,7 +46,8 @@ def financial_client(annual_transport, monkeypatch, tmp_path):
 
 
 def test_snapshot_valuation_failure_is_disclosed_through_report_and_download(financial_client, monkeypatch):
-    """issue #109：估值快照失败在估值节披露缺口，不把报告降级为 partial。"""
+    """issue #109：估值快照失败在估值节披露缺口，估值缺口不额外降级
+    （issue #110 统一完整性：Choice 路径无季报组 → 部分报告）。"""
     from data_provider.cross_source_validator import SourceReadError
     transport = ChoiceAdapter._native_request
     def unavailable(method, args, options, deadline):
@@ -57,10 +58,11 @@ def test_snapshot_valuation_failure_is_disclosed_through_report_and_download(fin
     response = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260")
     assert response.status_code == 200, response.text
     report = response.json()
-    assert report["status"] == "success"
-    assert report["analysis"]["completeness"] == "complete"
+    assert report["status"] == "partial"
+    assert report["analysis"]["completeness"] == "partial"
     assert report["analysis"]["valuation"]["score"] is None
     assert "PE 缺失或不可用于规则" in report["analysis"]["gaps"]
+    assert "最新季报未取得（标准 API 未参与）" in report["analysis"]["gaps"]
     assert report["analysis"]["health_score"] is None
     assert "持有或加仓" not in report["markdown"]
     detail = financial_client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}").json()["data"]
@@ -83,13 +85,14 @@ def test_authentication_failure_is_retried_after_recovery(financial_client, monk
     assert first["analysis"]["years"] == []
     failed = False
     second = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert second["status"] == "success"
-    assert second["analysis"]["gaps"] == []
+    # issue #110 统一完整性：年报恢复后仍因无季报组保持部分（不伪装完整）。
+    assert second["status"] == "partial"
+    assert "最新季报未取得（标准 API 未参与）" in second["analysis"]["gaps"]
     assert len(second["analysis"]["years"]) == 4
     assert second["report_id"] != first["report_id"]
     repeated = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert repeated["status"] == "already_exists"
-    assert repeated["report_id"] == second["report_id"]
+    assert repeated["status"] == "partial"
+    assert repeated["report_id"] != second["report_id"]
     assert financial_client.get(f"/api/v1/financial-analysis/reports/{first['report_id']}").status_code == 200
 
 
@@ -104,7 +107,7 @@ def test_failed_refresh_does_not_resurface_an_older_complete_report(financial_cl
     assert failed_report["status"] == "partial"
     monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(transport))
     retry = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert retry["status"] == "success"
+    assert retry["status"] == "partial"
     assert retry["report_id"] not in {original["report_id"], failed_report["report_id"]}
 
 
@@ -147,13 +150,16 @@ def test_older_core_amount_gap_stays_partial_until_recovered(financial_client, m
     assert "持有或加仓" not in first["markdown"]
     missing = False
     recovered = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert recovered["status"] == "success"
+    # issue #110 统一完整性：年报核心金额恢复后仍因无季报组保持部分。
+    assert recovered["status"] == "partial"
+    assert "年报核心金额存在缺口" not in recovered["analysis"]["gaps"]
     assert recovered["analysis"]["years"][2]["op_cash_flow"] == -3
     assert recovered["report_id"] != first["report_id"]
 
 
 def test_natural_missing_gross_margin_stays_complete_and_reused(financial_client, monkeypatch):
-    """银行式毛利率自然缺项：如实列缺口，不降级完整报告，同日复用命中。"""
+    """银行式毛利率自然缺项：如实列缺口，不额外降级年报证据；issue #110
+    统一完整性下 Choice 路径无季报组 → 部分报告且不复用。"""
     transport = ChoiceAdapter._native_request
     def native(method, args, options, deadline):
         reply = transport(method, args, options, deadline)
@@ -162,12 +168,13 @@ def test_natural_missing_gross_margin_stays_complete_and_reused(financial_client
         return reply
     monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(native))
     first = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert first["status"] == "success"
-    assert first["analysis"]["completeness"] == "complete"
+    assert first["status"] == "partial"
+    assert first["analysis"]["completeness"] == "partial"
     assert first["analysis"]["years"][2]["gross_margin"] is None
+    assert "最新季报未取得（标准 API 未参与）" in first["analysis"]["gaps"]
     repeated = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
-    assert repeated["status"] == "already_exists"
-    assert repeated["report_id"] == first["report_id"]
+    assert repeated["status"] == "partial"
+    assert repeated["report_id"] != first["report_id"]
 
 
 def test_legacy_annual_refresh_replaces_cached_financials(monkeypatch, tmp_path):

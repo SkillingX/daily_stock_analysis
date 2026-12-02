@@ -12,7 +12,8 @@ FAKE_ANALYSIS = {
     },
     "health_score": None, "gaps": [],
     "completeness": "complete", "annual_source": "choice",
-    "verification_errors": [], "analysis_version": 3, "data_contract": "legacy",
+    "verification_errors": [], "analysis_version": 4, "data_contract": "legacy",
+    "quarterly": None,
     "years": [{"year": 2025, "revenue": 1.5e10, "net_profit": 8.6e10,
                "gross_margin": 89.56, "roe": 16.8, "debt_ratio": 25.0,
                "op_cash_flow": 9.2e10, "eps": 68.5}],
@@ -47,7 +48,9 @@ class TestScoreDims:
         out = _score_dims(series, valuation_snapshot(20.0, 3.0))
         assert out["scissors"] == round((10.0 - 15.0) / 15.0 * 100 - 20.0, 2)
         assert out["scissors"] < -10
-        assert out["gaps"] == []
+        # v4 起（issue #110）：单元用例无季报证据 → 统一完整性如实列季报缺口；
+        # 年报侧（本用例关注点）无新增缺口。
+        assert out["gaps"] == ["最新季报未取得（标准 API 未参与）"]
 
     def test_loss_maker_pb_switch(self):
         from src.services.financial_analysis_service import _score_dims
@@ -67,8 +70,9 @@ class TestService:
         get_db().delete_financial_analysis_report("fa_test001")
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path)
         monkeypatch.setattr(svc, "_resolve_unique_id", lambda base: "fa_test001")
-        monkeypatch.setattr(svc, "_score_dims", lambda series, fund: FAKE_ANALYSIS)
+        monkeypatch.setattr(svc, "_score_dims", lambda series, fund, quarterly=None: FAKE_ANALYSIS)
         monkeypatch.setattr(svc, "_fetch_annual_series", lambda code: {"years": []})
+        monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code: None)
         import src.deep_research_dims.context as ctx_mod
 
         from types import SimpleNamespace

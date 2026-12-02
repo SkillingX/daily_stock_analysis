@@ -390,23 +390,79 @@ def _mount_ifind_annual(monkeypatch, *, values_by_period: dict | None = None):
     return calls
 
 
+# 季报组测试锚（issue #110）：候选期与披露门固定 2026-12-02，跨季度稳定。
+SPECIALIST_ANCHOR = date(2026, 12, 2)
+
+
+def _fixed_specialist_clock(monkeypatch):
+    """适配器时间锚定为 SPECIALIST_ANCHOR：年报/季报候选与披露门同锚。"""
+
+    class FakeDate(date):
+        @classmethod
+        def today(cls):
+            return cls(SPECIALIST_ANCHOR.year, SPECIALIST_ANCHOR.month, SPECIALIST_ANCHOR.day)
+    monkeypatch.setattr(A, "_date", FakeDate)
+
+
+def _quarterly_disclosed_for(period: str) -> str:
+    """期末后合理披露日（> 报告期、≤ 锚）：1231→次年0428，季报→期末后。"""
+    year = int(period[:4])
+    defaults = {
+        "0331": f"{year}0428", "0630": f"{year}0829",
+        "0930": f"{year}1028", "1231": f"{year + 1}0428",
+    }
+    return min(defaults[period[4:]], SPECIALIST_ANCHOR.strftime("%Y%m%d"))
+
+
+def _mount_ifind_specialist(monkeypatch, *, annual_by_period: dict | None = None,
+                            quarterly_by_period: dict | None = None):
+    """年报 + 季报共用替身（issue #110）：1231 期按年报规格、非 1231 期按
+    季报规格（C=3 语义由解析侧断言），并固定适配器时钟到测试锚。"""
+    _fixed_specialist_clock(monkeypatch)
+    calls: list[str] = []
+
+    def handler(url, headers, body, *, label):
+        payload = json.loads(body)
+        period = payload["indipara"][0]["indiparams"][0]
+        calls.append(period)
+        is_annual = period.endswith("1231")
+        specs = A._ANNUAL_FIELD_SPECS if is_annual else A._QUARTERLY_FIELD_SPECS
+        values = (annual_by_period if is_annual else quarterly_by_period) or {}
+        table = {}
+        entry = values.get(period)
+        for field, indicator, _unit, _form, _cal in specs:
+            value = 123.45 if entry is None else entry.get(field)
+            table[indicator] = [value]
+        table[A._FINANCE_DISCLOSED_AT_INDICATOR] = [_quarterly_disclosed_for(period)]
+        return 200, json.dumps(
+            {"errorcode": 0, "errmsg": "", "tables": [{"thscode": IDENTITY, "table": table}]}
+        ).encode("utf-8")
+
+    monkeypatch.setattr(A, "_http_api_curl_post", handler)
+    return calls
+
+
 class TestSpecialistRouting:
     def test_http_enabled_routes_annual_to_standard_api(self, specialist_env, monkeypatch):
-        """HTTP 启用且资格内：年报走标准 API，专项记录 ifind 来源。"""
+        """HTTP 启用且资格内：年报走标准 API，专项记录 ifind 来源；
+        季报组同源锁定（issue #110 统一完整性）。"""
         from src.services.financial_analysis_service import generate_report
-        calls = _mount_ifind_annual(monkeypatch)
+        calls = _mount_ifind_specialist(monkeypatch)
         out = generate_report("300260", "新莱应材")
         assert calls, "标准 API 年报应出站"
         assert out["status"] == "success"
         analysis = out["analysis"]
         assert analysis["annual_source"] == "ifind"
         assert analysis["completeness"] == "complete"
-        assert analysis["analysis_version"] == 3
+        assert analysis["analysis_version"] == 4
         assert len(analysis["years"]) == 4
         assert all(row["source"] == "ifind" for row in analysis["years"])
+        assert analysis["quarterly"] is not None
+        assert analysis["quarterly"]["period"] == "2026-09-30"
 
     def test_http_switch_off_zero_specialist_api_egress(self, specialist_env, monkeypatch):
-        """开关关闭：零标准 API 出站，年报走现有 Choice 整组路径。"""
+        """开关关闭（且 MCP 未启用）：零标准 API 出站，年报走现有 Choice
+        整组路径；季报缺口使报告为部分（issue #110 统一完整性）。"""
         from src.services.financial_analysis_service import generate_report
         specialist_env.enable_ifind_http_api = False
         specialist_env.ifind_http_refresh_token = None
@@ -416,17 +472,29 @@ class TestSpecialistRouting:
                             staticmethod(native))
         out = generate_report("300260", "新莱应材")
         assert calls == [], "标准 API 关闭时专项必须零出站"
-        assert out["status"] == "success"
+        assert out["status"] == "partial"
         assert out["analysis"]["annual_source"] == "choice"
         assert all(row["source"] == "choice" for row in out["analysis"]["years"])
+        assert "最新季报未取得（标准 API 未参与）" in out["analysis"]["gaps"]
 
     def test_whole_group_failure_falls_back_to_choice_with_reason(self, specialist_env, monkeypatch):
-        """iFinD 整组不可用：Choice 整组回退，保留脱敏回退原因与来源标注。"""
+        """iFinD 年报整组（C=1）不可用：Choice 整组回退，保留脱敏回退原因与
+        来源标注（季报组 C=3 独立读取不受年报整组失败影响，issue #110）。"""
         from src.services.financial_analysis_service import generate_report
+        quarterly_calls = _mount_ifind_specialist(monkeypatch)
+        quarterly_handler = A._http_api_curl_post
 
-        def failing(url, headers, body, *, label):
-            raise A.DataFetchError("ifind http finance http status 503")
-        monkeypatch.setattr(A, "_http_api_curl_post", failing)
+        def failing_annual_group_only(url, headers, body, *, label):
+            payload = json.loads(body)
+            period = payload["indipara"][0]["indiparams"][0]
+            # 年报组与季报组按报表类型枚举区分：季报比较期（上年末 C=3）不受
+            # 年报整组失败影响。
+            fl = payload["indipara"][0]["indiparams"][1] \
+                if len(payload["indipara"][0]["indiparams"]) > 1 else None
+            if period.endswith("1231") and fl != "3":
+                raise A.DataFetchError("ifind http finance http status 503")
+            return quarterly_handler(url, headers, body, label=label)
+        monkeypatch.setattr(A, "_http_api_curl_post", failing_annual_group_only)
         native, _adapter = _choice_annual_native()
         monkeypatch.setattr("data_provider.choice_adapter.ChoiceAdapter._native_request",
                             staticmethod(native))
@@ -434,11 +502,13 @@ class TestSpecialistRouting:
         assert out["status"] == "success"
         analysis = out["analysis"]
         assert analysis["annual_source"] == "choice"
+        assert analysis["quarterly"] is not None, "季报组独立于年报整组失败"
         reason = str(analysis["annual_fallback_reason"] or "")
         assert "DataFetchError" in reason, "回退原因保留实际失败语义"
         for secret in ("long-lived-refresh-token", "tok_test_access", "tok_refreshed"):
             assert secret not in reason, f"回退原因不得携带凭据 {secret}"
         assert all(row["source"] == "choice" for row in analysis["years"])
+        assert any(p.endswith("0930") for p in quarterly_calls)
 
     def test_ifind_partial_years_saved_partial(self, specialist_env, monkeypatch):
         """iFinD 部分年度（一年未披露）：partial 可读，保留已取得年份与缺口。"""
@@ -531,7 +601,7 @@ class TestValuationPresentation:
     def test_new_reports_drop_health_score_but_keep_section_scores(self, specialist_env, monkeypatch):
         """新报告无综合健康分与估值评级；盈利/成长/安全分项评价保留。"""
         from src.services.financial_analysis_service import generate_report
-        _mount_ifind_annual(monkeypatch)
+        _mount_ifind_specialist(monkeypatch)
         out = generate_report("300260", "fixture")
         analysis = out["analysis"]
         assert analysis["health_score"] is None
@@ -548,8 +618,8 @@ class TestCompleteness:
         """银行式毛利率自然缺项：如实列缺口，不阻断完整报告。"""
         from src.services.financial_analysis_service import generate_report
         values = {**CORE, "gross_margin": None}
-        _mount_ifind_annual(monkeypatch, values_by_period={
-            f"{date.today().year - 1 - i}1231": dict(values) for i in range(4)})
+        _mount_ifind_specialist(monkeypatch, annual_by_period={
+            f"{SPECIALIST_ANCHOR.year - 1 - i}1231": dict(values) for i in range(4)})
         out = generate_report("300260", "fixture")
         analysis = out["analysis"]
         assert out["status"] == "success"
@@ -650,7 +720,7 @@ class TestCompleteness:
 
 class TestReuseAndHistory:
     def test_complete_report_reused_same_day(self, specialist_env, monkeypatch):
-        calls = _mount_ifind_annual(monkeypatch)
+        calls = _mount_ifind_specialist(monkeypatch)
         from src.services.financial_analysis_service import generate_report
         first = generate_report("300260", "fixture")
         assert first["status"] == "success"
@@ -662,7 +732,8 @@ class TestReuseAndHistory:
         assert len(calls) == egress_after_first, "复用不得重新出站取数"
 
     def test_source_eligibility_switch_does_not_reuse_stale_report(self, specialist_env, monkeypatch):
-        """来源资格切换：HTTP 关闭后旧 ifind 报告不被误用，走 Choice 重新生成。"""
+        """来源资格切换：HTTP 关闭后旧 ifind 报告不被误用，走 Choice 重新生成
+        （关闭态无季报组，报告为部分，issue #110 统一完整性）。"""
         native, _adapter = _choice_annual_native()
         monkeypatch.setattr("data_provider.choice_adapter.ChoiceAdapter._native_request",
                             staticmethod(native))
@@ -673,13 +744,13 @@ class TestReuseAndHistory:
         specialist_env.enable_ifind_http_api = False
         specialist_env.ifind_http_refresh_token = None
         second = generate_report("300260", "fixture")
-        assert second["status"] == "success"
+        assert second["status"] == "partial"
         assert second["report_id"] != first["report_id"]
         assert second["analysis"]["annual_source"] == "choice"
 
     def test_force_refresh_appends_new_version(self, specialist_env, monkeypatch):
         from src.services.financial_analysis_service import generate_report
-        _mount_ifind_annual(monkeypatch)
+        _mount_ifind_specialist(monkeypatch)
         first = generate_report("300260", "fixture")
         refreshed = generate_report("300260", "fixture", force_refresh=True)
         assert refreshed["status"] == "success"
@@ -727,7 +798,7 @@ class TestReuseAndHistory:
         """AC4：生成 → 详情 → Markdown 下载同一份报告（正文/状态/证据一致）。"""
         from fastapi.testclient import TestClient
         from api.app import create_app
-        _mount_ifind_annual(monkeypatch)
+        _mount_ifind_specialist(monkeypatch)
         monkeypatch.setenv("ADMIN_AUTH_ENABLED", "false")
         app = create_app(static_dir=tmp_path / "static")
         client = TestClient(app)
@@ -817,16 +888,23 @@ class TestAcceptanceEdges:
         assert _annuals_completeness(series)["completeness"] == "partial"
 
     def test_choice_fallback_complete_reused_under_same_routing(self, specialist_env, monkeypatch):
-        """iFinD 有资格但整组失败回退 Choice 完整报告：同资格普通生成复用，
+        """iFinD 有资格但年报整组失败回退 Choice 完整报告：同资格普通生成复用，
         资格切换不复用（复用按最小路由资格而非实际采用源）。"""
         native, _adapter = _choice_annual_native()
         monkeypatch.setattr("data_provider.choice_adapter.ChoiceAdapter._native_request",
                             staticmethod(native))
-        calls = _mount_ifind_annual(monkeypatch)
+        calls = _mount_ifind_specialist(monkeypatch)
+        quarterly_handler = A._http_api_curl_post
 
-        def failing(url, headers, body, *, label):
-            raise A.DataFetchError("ifind http finance http status 503")
-        monkeypatch.setattr(A, "_http_api_curl_post", failing)
+        def failing_annual_group_only(url, headers, body, *, label):
+            payload = json.loads(body)
+            period = payload["indipara"][0]["indiparams"][0]
+            fl = payload["indipara"][0]["indiparams"][1] \
+                if len(payload["indipara"][0]["indiparams"]) > 1 else None
+            if period.endswith("1231") and fl != "3":
+                raise A.DataFetchError("ifind http finance http status 503")
+            return quarterly_handler(url, headers, body, label=label)
+        monkeypatch.setattr(A, "_http_api_curl_post", failing_annual_group_only)
         from src.services.financial_analysis_service import generate_report
         first = generate_report("300260", "fixture")
         assert first["status"] == "success"
@@ -906,25 +984,35 @@ class TestReviewRoundTwo:
         assert repeated["status"] == "partial"
 
     def test_choice_fallback_reuse_counter_counts_real_egress(self, specialist_env, monkeypatch):
-        """复用零新出站：计数器挂在实际失败替身内（先失败回退取得完整，
-        同资格复用时标准 API 零再次出站）。"""
+        """复用零新出站：计数器挂在实际失败替身内（年报首期失败即回退 Choice，
+        季报组正常取得；同资格复用时标准 API 零再次出站）。"""
         native, _adapter = _choice_annual_native()
         monkeypatch.setattr("data_provider.choice_adapter.ChoiceAdapter._native_request",
                             staticmethod(native))
         attempts: list[str] = []
+        quarterly_calls = _mount_ifind_specialist(monkeypatch)
+        quarterly_handler = A._http_api_curl_post
 
-        def failing(url, headers, body, *, label):
-            attempts.append(json.loads(body)["indipara"][0]["indiparams"][0])
-            raise A.DataFetchError("ifind http finance http status 503")
-        monkeypatch.setattr(A, "_http_api_curl_post", failing)
+        def failing_annual_group_only(url, headers, body, *, label):
+            payload = json.loads(body)
+            period = payload["indipara"][0]["indiparams"][0]
+            fl = payload["indipara"][0]["indiparams"][1] \
+                if len(payload["indipara"][0]["indiparams"]) > 1 else None
+            if period.endswith("1231") and fl != "3":
+                attempts.append(period)
+                raise A.DataFetchError("ifind http finance http status 503")
+            return quarterly_handler(url, headers, body, label=label)
+        monkeypatch.setattr(A, "_http_api_curl_post", failing_annual_group_only)
         from src.services.financial_analysis_service import generate_report
         first = generate_report("300260", "fixture")
         assert first["status"] == "success"
         assert attempts, "失败替身应被真实计入"
+        assert attempts == [f"{SPECIALIST_ANCHOR.year - 1}1231"], "年报首期硬失败即回退"
         repeated = generate_report("300260", "fixture")
         assert repeated["status"] == "already_exists"
         assert repeated["report_id"] == first["report_id"]
-        assert len(attempts) == 1, "首期硬失败即回退；同资格复用零新出站"
+        assert len(attempts) == 1 and len(quarterly_calls) > 1, \
+            "同资格复用零新出站（季报组仅首次生成出站）"
 
     def test_specialist_project_balances_does_not_pollute_shared_legacy_cache(self, monkeypatch, tmp_path):
         """专项 legacy 投影不读写共享缓存：专项先跑后，业绩分析读不到新增

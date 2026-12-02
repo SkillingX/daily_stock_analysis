@@ -75,6 +75,7 @@ import time as _time_module
 from dataclasses import dataclass
 from datetime import date as _date, datetime as _datetime
 from decimal import Decimal
+from icontract import ensure, require
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -1204,6 +1205,24 @@ _ANNUAL_FIELD_SPECS: Tuple[Tuple[str, str, str, str, str], ...] = (
 _ANNUAL_REPORT_TYPE_ENUM = "1"  # 合并报表（初次披露）：官方 C 参数 choice 值
 _ANNUAL_CORE_AMOUNT_FIELDS = ("revenue", "net_profit", "op_cash_flow", "assets", "liabilities")
 
+# ---------------------------------------------------------------------------
+# 最新已披露季报（issue #110 个股财务专项）：同一 basic_data_service 端点，
+# 复用年报的字段与传输，报表类型用 C='3'（合并报表·调整后，#108 季报口径）。
+# 核心金额五项与年报同一组；营业成本（官方模板：报告期+报表类型，研究核查
+# 文档已验证指标存在）用于按同口径营收计算可比毛利率（#108：毛利率可由同
+# 口径营收和营业成本计算）；季报不消费 d_only 指标（ROE/毛利率原始读数口
+# 径未证明，季报节不做分项评分）。
+# ---------------------------------------------------------------------------
+_QUARTERLY_FIELD_SPECS: Tuple[Tuple[str, str, str, str, str], ...] = (
+    ("revenue", "ths_revenue_stock", "currency_base", "dc", "operating_revenue"),
+    ("net_profit", "ths_np_atoopc_stock", "currency_base", "dc", "parent_net_profit"),
+    ("op_cash_flow", "ths_ncf_from_oa_stock", "currency_base", "dc", "net_operating_cash_flow"),
+    ("assets", "ths_total_assets_stock", "currency_base", "dc", "balance_sheet_total"),
+    ("liabilities", "ths_total_liab_stock", "currency_base", "dc", "balance_sheet_total"),
+    ("operating_cost", "ths_operating_cost_stock", "currency_base", "dc", "operating_cost"),
+)
+_QUARTERLY_CORE_AMOUNT_FIELDS = _ANNUAL_CORE_AMOUNT_FIELDS
+
 
 def _canonical_period(period: str) -> str:
     """期次统一规范化（第三十六轮）：整个请求、解析与业务资格的单一事实来源。
@@ -1409,6 +1428,8 @@ def _parse_finance_table(
     specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
     report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
     period_echo: bool = False,
+    allow_disclosed_empty: bool = False,
+    disclosed_at_out: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """校验 errorcode/表形状/证券归属并解析字段批 + 披露日；采纳前校验披露时点。
 
@@ -1575,6 +1596,12 @@ def _parse_finance_table(
             fetched_at=_datetime.now(_tz.utc).isoformat(),
         )
     if not readings:
+        if allow_disclosed_empty and disclosed_at_out is not None:
+            # 季报专项窄路径（issue #110 修订）：披露门已全部验证合格但金额
+            # 全空 → 返回空读数组并把已验证披露日透出（锚定披露证据、金额
+            # 缺口如实呈现）。年报/共享路径不传该参数，既有拒绝语义不变。
+            disclosed_at_out.append(disclosed_at)
+            return {}
         raise SourceReadError("ifind", "invalid_response")
     # 渠道可观测（第三十七轮）：字段级契约（AnchorReading）不承载渠道身份，
     # API/MCP 渠道区分的可验收证据在日志层（本条 + fallback 回退/补缺日志）。
@@ -1590,6 +1617,8 @@ def _ifind_http_financial_snapshot_once(
     body_specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
     report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
     period_echo: bool = False,
+    allow_disclosed_empty: bool = False,
+    disclosed_at_out: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """单期快照的实际出站体：``deadline`` 已是绝对 API 截止，不再预留。
 
@@ -1598,7 +1627,10 @@ def _ifind_http_financial_snapshot_once(
     ``_finance_api_deadline`` 会重复预留（线上 600031 事件：90 秒阶段
     预算的财务半窗 45 秒被两层预留 45→27→约 19 秒）。字段批与报表类型
     枚举随调用方语义透传（快照 C='3' / 年报 C='1'）；``period_echo`` 仅
-    专项路径开启响应 FDREPORT/FL 回显核对（共享快照默认关闭，语义不变）。"""
+    专项路径开启响应 FDREPORT/FL 回显核对（共享快照默认关闭，语义不变）。
+    ``allow_disclosed_empty``/``disclosed_at_out`` 仅季报专项窄路径使用
+    （披露门合格但金额全空时返回空读数组并透出披露日）；不传时共享路径
+    拒绝语义逐字不变。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.config import get_config
     from src.patches.eastmoney_patch import request_deadline
@@ -1626,6 +1658,8 @@ def _ifind_http_financial_snapshot_once(
             access_token=used, extra_secrets=_redaction_secrets(refresh, used),
             specs=body_specs, report_type_enum=report_type_enum,
             period_echo=period_echo,
+            allow_disclosed_empty=allow_disclosed_empty,
+            disclosed_at_out=disclosed_at_out,
         )
     finally:
         request_deadline.reset(deadline_token)
@@ -1759,6 +1793,12 @@ def ifind_http_financial_snapshot_latest(code: str, *, deadline: float) -> Dict[
         request_deadline.reset(deadline_token)
 
 
+@require(lambda base: base != 0, "百分比基数不能为零")
+@ensure(lambda amount, base, result: result == amount / base * 100, "结果为同口径金额比率的百分点")
+def _ratio_percent(amount: Decimal, base: Decimal) -> Decimal:
+    return amount / base * 100
+
+
 def _annual_record_from_readings(
     canonical_period: str, readings: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
@@ -1788,7 +1828,7 @@ def _annual_record_from_readings(
     debt_value = core_values["liabilities"]
     # 资产负债率按同口径金额 Decimal 计算（与 Choice AnnualReport 同一精度语义）。
     debt_ratio = (
-        float(Decimal(str(debt_value)) / Decimal(str(assets_value)) * Decimal("100"))
+        float(_ratio_percent(Decimal(str(debt_value)), Decimal(str(assets_value))))
         if assets_value not in (None, 0) and debt_value is not None else None
     )
     record: Dict[str, Any] = {
@@ -1974,6 +2014,484 @@ def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> D
         }
     finally:
         request_deadline.reset(deadline_token)
+
+
+def _nonannual_quarter_candidates(today: _date, count: int = 4) -> List[str]:
+    """季报锁定候选期（最新→更早，已结束的非年末报告期）。
+
+    一季报/半年报/三季报（0331/0630/0930）共 ``count`` 期；年末报告期属
+    年报序列，不进季报候选（年/季两组口径互不交叉，issue #110）。
+    """
+    candidates: List[str] = []
+    year, quarter = today.year, (today.month - 1) // 3  # 当前未完成季度不计
+    quarter_end_month_day = ("0331", "0630", "0930", "1231")
+    while len(candidates) < count:
+        quarter -= 1
+        if quarter < 0:
+            quarter = 3
+            year -= 1
+        if quarter == 3:
+            continue
+        candidates.append(f"{year}{quarter_end_month_day[quarter]}")
+    return candidates
+
+
+def _dash_period(canonical_period: str) -> str:
+    return f"{canonical_period[:4]}-{canonical_period[4:6]}-{canonical_period[6:]}"
+
+
+def _quarterly_record_from_readings(
+    canonical_period: str, readings: Dict[str, Any],
+    channels: Optional[Dict[str, str]] = None,
+    *, require_core: bool = True,
+    disclosed_at: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """季报期读数 → 报告组记录形态（issue #110，字段证据含渠道与单位）。
+
+    - 字段名映射与资产负债率同口径 Decimal 计算与年报记录一致；
+    - 毛利率由**同口径**营收与营业成本计算（#108：可比依据为字段级口径证
+      据）；缺任一项或营收为零 → None（银行等自然缺项如实缺项，不补零不
+      推算）；``gross_margin_basis`` 保留公式与口径证据；
+    - ``period_basis`` 取 D+C 读数自身期次（季报累计 YTD / 上年末 annual）；
+    - ``field_meta`` 逐字段携带 indicator/单位/披露日/口径/渠道（channels
+      未标注的字段默认标准 API 传输，MCP 补缺字段标 ``mcp``）；
+    - ``require_core=True``（比较期默认）：无任何核心金额 → None（该期不
+      可比，调用方记缺口）；``require_core=False``（锁定期）：披露证据已
+      随读数成立，核心金额暂缺也保留记录（缺项如实呈现，交补缺通道）；
+    - ``disclosed_at``：采集路径验证过的披露日（HTTP 披露合格但金额全空
+      的锚定、或已过资格门的 MCP 读数披露证据），读数未携带时兜底采用。
+    """
+    channels = channels or {}
+    core_values = {
+        field: (readings[field].value if field in readings else None)
+        for field in _QUARTERLY_CORE_AMOUNT_FIELDS
+    }
+    if require_core and all(value is None for value in core_values.values()):
+        return None
+    disclosed_at = disclosed_at or next(
+        (reading.disclosed_at for reading in readings.values() if reading.disclosed_at), None,
+    )
+    dc_reading = next((reading for reading in readings.values() if reading.statement_scope == "consolidated"), None)
+    assets_value = core_values["assets"]
+    debt_value = core_values["liabilities"]
+    debt_ratio = (
+        float(_ratio_percent(Decimal(str(debt_value)), Decimal(str(assets_value))))
+        if assets_value not in (None, 0) and debt_value is not None else None
+    )
+    revenue_value = core_values["revenue"]
+    cost_reading = readings.get("operating_cost")
+    cost_value = cost_reading.value if cost_reading is not None else None
+    gross_margin: Optional[float] = None
+    if revenue_value not in (None, 0) and cost_value is not None:
+        revenue = Decimal(str(revenue_value))
+        gross_margin = float(_ratio_percent(revenue - Decimal(str(cost_value)), revenue))
+    gross_margin_basis: Optional[Dict[str, Any]] = None
+    if gross_margin is not None:
+        gross_margin_basis = {
+            "formula": "（营收−营业成本）/营收×100（同口径）",
+            "statement_scope": dc_reading.statement_scope if dc_reading else None,
+            "adjustment": dc_reading.adjustment if dc_reading else None,
+        }
+    period_basis = next(
+        (reading.period_basis for reading in readings.values() if reading.period_basis), None,
+    )
+    record: Dict[str, Any] = {
+        "period": _dash_period(canonical_period),
+        "report_date": _dash_period(canonical_period),
+        "period_basis": period_basis,
+        "disclosure_date": disclosed_at,
+        "read_channel": "+".join(sorted(set(channels.values()))) or None,
+        "revenue": revenue_value,
+        "net_profit": core_values["net_profit"],
+        "op_cash_flow": core_values["op_cash_flow"],
+        "assets_total": assets_value,
+        "total_debt": debt_value,
+        "debt_ratio": debt_ratio,
+        "gross_margin": gross_margin,
+        "gross_margin_basis": gross_margin_basis,
+        "source": "ifind",
+        "source_family": "ths",
+        "currency": "CNY",
+        "statement_scope": dc_reading.statement_scope if dc_reading else None,
+        "adjustment": dc_reading.adjustment if dc_reading else None,
+    }
+    record["field_meta"] = {}
+    for field, indicator, unit, _form, caliber in _QUARTERLY_FIELD_SPECS:
+        record_field = {"assets": "assets_total", "liabilities": "total_debt"}.get(field, field)
+        reading = readings.get(field)
+        record["field_meta"][record_field] = {
+            "indicator": indicator,
+            "caliber": caliber,
+            # 来源/渠道只标注真实接受的读数；无读数字段不冒认来源（issue #110 二审）。
+            "source": reading.source if reading else None,
+            "source_family": reading.source_family if reading else None,
+            "channel": channels.get(field),
+            "period": _dash_period(canonical_period),
+            "period_basis": reading.period_basis if reading else period_basis,
+            "disclosed_at": reading.disclosed_at if reading else disclosed_at,
+            "currency": "CNY" if unit == "currency_base" else None,
+            "unit": unit,
+            "statement_scope": reading.statement_scope if reading else None,
+            "adjustment": reading.adjustment if reading else None,
+            # 证据取实际读数值（营业成本等无展示键的字段不再显示 null）；
+            # 供应商实际指标（MCP 原列名等）可用时保留。
+            "value": reading.value if reading else None,
+            "raw_indicator": reading.raw_label if reading else None,
+        }
+    return record
+
+
+def _quarterly_mcp_rejection(
+    candidate: Any, field: str, period: str, *, required_basis: str,
+) -> Optional[str]:
+    """季报 MCP 候选资格门（承载/补缺/同源核对共用同一资格，issue #110 修订）。
+
+    逐项核对：字段 caliber 与季报规格一致；单位 currency_base、币种 CNY、
+    无归一化错误；财期与请求精确相等（真实解析器的实际报告期，不由请求期
+    冒充）；期间基数匹配 slot 角色（非年末期要求 YTD 累计、上年末要求
+    annual，``single_quarter`` 单季列一律不接受）；报表口径 consolidated +
+    restated（与 C='3' 组一致）；披露证据独立可证实（真实解析器产出、可
+    解析、晚于报告期、不晚于今日——不接纳披露字符串的真值性）。返回拒绝
+    原因短码（日志用）或 None（合格）。
+    """
+    from data_provider.cross_source_validator import normalize_report_period
+
+    spec_caliber = {f: cal for f, _i, _u, _fo, cal in _QUARTERLY_FIELD_SPECS}.get(field)
+    if spec_caliber is None or candidate.caliber != spec_caliber:
+        return "caliber_mismatch"
+    if candidate.unit != "currency_base" or candidate.currency != "CNY":
+        return "unit_or_currency_mismatch"
+    if getattr(candidate, "normalization_error", None):
+        return "normalization_error"
+    if _normalized_period_key(candidate.period) != _normalized_period_key(period):
+        return "period_mismatch"
+    if candidate.period_basis != required_basis:
+        return "period_basis_mismatch"
+    if candidate.statement_scope != "consolidated" or candidate.adjustment != "restated":
+        return "caliber_conflict"
+    disclosed = (
+        normalize_report_period(candidate.disclosed_at)[0]
+        if getattr(candidate, "disclosed_at", None) else None
+    )
+    if not disclosed:
+        return "disclosure_evidence_missing"
+    period_day = _datetime.strptime(period, "%Y%m%d").date()
+    try:
+        disclosed_day = _date.fromisoformat(disclosed)
+    except ValueError:
+        return "disclosure_date_invalid"
+    if not (period_day < disclosed_day <= _date.today()):
+        return "disclosure_date_invalid"
+    return None
+
+
+def ifind_http_quarterly_current(
+    code: str, *, deadline: float,
+    mcp_endpoint: Optional[str] = None, mcp_token: Optional[str] = None,
+    mcp_timeout: float = 0.0,
+) -> Dict[str, Any]:
+    """最新已披露季报锁定与比较期取数（issue #110 修订：单 slot 采集路径）。
+
+    显式非年末期次（最近已完成季度末往前），年报与季报两组口径互不交叉。
+    三个 slot（本期锁定探测 / 上年同期 / 上年末）共用**一条采集路径**
+    ``_acquire_slot``：标准 API 资格内先读（披露门合格但金额全空也保留披
+    露证据）；HTTP 失败、不合格或必需字段缺失时，已启用且具备有效配置的
+    MCP 对**同一精确期**至多尝试一次，候选经统一资格门
+    （``_quarterly_mcp_rejection``：同期精确相等、YTD/annual 基数匹配、
+    合并调整口径、单位币种、无归一化错误、披露证据严格晚于报告期且不晚于
+    今日）逐字段并入缺项；HTTP 已接受字段优先不被覆盖。
+
+    - **披露证据即锁定**：首个具有合格证据（任一接受字段或已验证披露日）
+      的期即锁定为本期（读数直接复用，不重复出站）——核心金额暂缺也先锁
+      本期；无法取得任何合格证据时保存已有披露与缺口，不把较老期假装最新；
+    - **期次级响应矛盾（回显/身份/披露未知/无值且无同期合格 MCP）**：该期
+      按 ``invalid_response`` 记入 ``unconfirmed`` 并继续更早候选——本渠道
+      没有「明确未披露」业务信号，披露空白/占位一律保守标未知，不凭日历、
+      空白或响应缺失推断「确定未披露」；锁定在非最新候选时
+      ``latest_unconfirmed=True``（最新期无法确认，较早季报按实际披露日作
+      为部分结果呈现）；
+    - **传输/硬失败**：先走同期 MCP，两渠道均无合格证据时停止探测（不越
+      过该期继续选期），失败转结构化原因（脱敏日志、不外泄原文、不吞取消
+      ——``ResearchStopped`` 穿透），已锁定事实保留；
+    - **比较期失败/未知**：记 ``missing`` 缺口，本期保留为单期合格值；
+    - **预算**：标准 API 路径入口一次预留（与年报序列同模式），MCP 复用原
+      deadline，逐 slot 至多一次 MCP 出站（全槽位覆盖时不发——必需字段
+      之外的毛利率/营业成本缺口不触发出站）。
+
+    返回键为消费者契约（保持确定）：``{"locked", "prior_ytd",
+    "prior_year_end", "prior_ytd_period", "prior_year_end_period",
+    "latest_unconfirmed", "unconfirmed", "missing", "mcp_filled",
+    "cross_checked", "read_channel", "source", "as_of"}``；``read_channel``
+    按已选定 slot 的实际接受字段渠道派生（http/mcp/http+mcp/None），完整
+    性结论由 service 统一拥有；数据缺失不抛异常（调用方披露缺口并保留年
+    报），取消照常穿透。
+    """
+    import logging
+
+    from data_provider.cross_source_validator import SourceReadError
+    from data_provider.ifind_fundamental_adapter import IfindFetcher
+    from src.config import get_config
+    from src.core.research_run import ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+
+    logger = logging.getLogger(__name__)
+    identity = http_qualified_identity(code)
+    mcp_ready = (
+        identity is not None
+        and bool(getattr(get_config(), "enable_ifind_mcp", False))
+        and bool(mcp_endpoint) and bool(mcp_token)
+    )
+    use_http = ifind_http_daily_enabled() and identity is not None
+    if not use_http and not mcp_ready:
+        # 标准 API 与 MCP 均不参与：零出站，调用方披露缺口（#108 边界）。
+        logger.info("ifind http finance %s 季报零出站（标准 API 未参与且 MCP 不可用）", code)
+        return {
+            "locked": None, "prior_ytd": None, "prior_year_end": None,
+            "prior_ytd_period": None, "prior_year_end_period": None,
+            "latest_unconfirmed": False, "unconfirmed": [], "missing": [],
+            "mcp_filled": [], "cross_checked": [],
+            "errors": ["standard_api_not_participating"],
+            "read_channel": None, "source": "ifind_http",
+            "as_of": _datetime.now().isoformat(timespec="seconds"),
+        }
+
+    # 每 slot 的必需字段：本期 = 五项核心金额；上年同期 = 三项累计流量；
+    # 上年末 = 两项余额（收入/成本等比较角色外字段不触发 MCP 出站）。
+    required_fields_by_slot: Dict[str, Tuple[str, ...]] = {
+        "locked": _QUARTERLY_CORE_AMOUNT_FIELDS,
+        "prior_ytd": ("revenue", "net_profit", "op_cash_flow"),
+        "prior_year_end": ("assets", "liabilities"),
+    }
+    required_basis_by_slot: Dict[str, str] = {
+        "locked": "YTD", "prior_ytd": "YTD", "prior_year_end": "annual",
+    }
+
+    def _finite(reading: Any) -> bool:
+        return reading is not None and reading.value is not None \
+            and math.isfinite(reading.value)
+
+    api_deadline = _finance_api_deadline(float(deadline))
+    floor = api_deadline - _HTTP_PARSE_STAGE_SECONDS
+    # MCP 读取原阶段/父预算：先取外层值（HTTP 子截止 set 之前），MCP 阶段
+    # 临时恢复，避免被 API 子截止剪裁后真耗尽时回退不可用（#110 修订）。
+    outer_deadline = request_deadline.get()
+    today = _date.today()
+    candidates = _nonannual_quarter_candidates(today)
+    latest_unconfirmed = False
+    unconfirmed: List[Dict[str, str]] = []
+    missing: List[Dict[str, str]] = []
+    channels: Dict[Tuple[str, str], str] = {}
+    mcp_filled: List[str] = []
+    cross_checked: List[str] = []
+    locked_period: Optional[str] = None
+
+    def _acquire_slot(slot: str, period: str, *, allow_http: bool) -> Tuple[Dict[str, Any], Optional[str], Optional[str]]:
+        """单 slot 采集：读取→资格→同期合格补缺（一条路径，issue #110 修订）。
+
+        HTTP 失败/不合格/必需字段缺失时 MCP（若可用）同一期至多一次；返回
+        ``(readings, disclosed_at, failure_reason)``。取消穿透；硬失败转结
+        构化原因（脱敏日志），不吞预算。``allow_http=False``（HTTP 子窗口
+        耗尽）只跳过 HTTP 读取——MCP 读取原阶段/父预算（不被 API 子截止
+        剪裁），在原预算内仍可尝试。"""
+        readings: Dict[str, Any] = {}
+        disclosed_at: Optional[str] = None
+        failure: Optional[str] = None
+        if use_http and allow_http:
+            disclosed_box: List[str] = []
+            try:
+                readings = _ifind_http_financial_snapshot_once(
+                    code, period, deadline=api_deadline,
+                    body_specs=_QUARTERLY_FIELD_SPECS,
+                    report_type_enum=_FINANCE_REPORT_TYPE_ENUM,
+                    period_echo=True,
+                    allow_disclosed_empty=True, disclosed_at_out=disclosed_box,
+                )
+            except SourceReadError as exc:
+                failure = exc.reason_code
+                readings = {}
+            except ResearchStopped:
+                raise
+            except (DataFetchError, TimeoutError):
+                failure = "failed"
+                readings = {}
+            else:
+                disclosed_at = disclosed_box[0] if disclosed_box else next(
+                    (r.disclosed_at for r in readings.values() if r.disclosed_at), None)
+                for field in readings:
+                    channels[(slot, field)] = "http"
+                if disclosed_at is not None:
+                    channels[(slot, "disclosure_date")] = "http"
+        required_missing = [
+            f for f in required_fields_by_slot[slot]
+            if not _finite(readings.get(f))
+        ]
+        mcp_within_budget = monotonic() < float(deadline)
+        if mcp_ready and mcp_within_budget and (failure is not None or not use_http or required_missing):
+            # MCP 看原阶段/父预算：临时解除 HTTP 子截止（mcp_client/query 取
+            # outer min，不解除会被剪到 API 截止、真耗尽时回退不可用）。
+            restore = request_deadline.set(outer_deadline)
+            try:
+                try:
+                    mcp_readings = IfindFetcher(
+                        mcp_endpoint, mcp_token, mcp_timeout,
+                    ).quarterly_snapshot(code, period, deadline=float(deadline))
+                except SourceReadError as exc:
+                    logger.warning(
+                        "ifind http finance %s %s MCP 批次不合格（%s）", code, period, exc.reason_code)
+                    mcp_readings = {}
+                    if failure is None and not readings:
+                        failure = exc.reason_code
+                except DataFetchError as exc:
+                    logger.warning(
+                        "ifind http finance %s %s MCP 批次传输失败：%s", code, period,
+                        _redact_token(str(exc), (getattr(get_config(), "ifind_http_refresh_token", None) or "").strip()))
+                    mcp_readings = {}
+                    if failure is None and not readings:
+                        failure = "failed"
+                except ResearchStopped:
+                    raise
+                except TimeoutError:
+                    logger.warning("ifind http finance %s %s MCP 批次超时", code, period)
+                    mcp_readings = {}
+                    if failure is None and not readings:
+                        failure = "failed"
+                for field, candidate in (mcp_readings or {}).items():
+                    if not _finite(candidate):
+                        continue
+                    rejection = _quarterly_mcp_rejection(
+                        candidate, field, period,
+                        required_basis=required_basis_by_slot[slot],
+                    )
+                    if rejection:
+                        logger.warning(
+                            "ifind http finance %s %s MCP 候选 %s 资格不符（%s）",
+                            code, period, field, rejection,
+                        )
+                        continue
+                    http_reading = readings.get(field)
+                    if not _finite(http_reading):
+                        readings[field] = candidate
+                        channels[(slot, field)] = "mcp"
+                        if use_http:
+                            mcp_filled.append(f"{slot}:{field}")
+                        # 补缺读数自带已过资格门的披露证据（不由 HTTP 缺值、
+                        # 请求日期或散文代拟）；无证据时保持缺失并留缺口。
+                        if disclosed_at is None and candidate.disclosed_at:
+                            disclosed_at = candidate.disclosed_at
+                    elif math.isclose(http_reading.value, candidate.value, rel_tol=1e-6, abs_tol=1e-9):
+                        cross_checked.append(f"{slot}:{field}")
+            finally:
+                request_deadline.reset(restore)
+        return readings, disclosed_at, failure
+
+    deadline_token = request_deadline.set(api_deadline)
+    try:
+        # slot → 已转换记录（每槽位一次转换，不提前转换再重做）。
+        slot_records: Dict[str, Dict[str, Any]] = {}
+        for candidate in candidates:
+            allow_http = monotonic() < floor
+            if locked_period is None and not allow_http and not (
+                mcp_ready and monotonic() < float(deadline)
+            ):
+                # HTTP 子窗口与原预算均耗尽：剩余候选如实记缺口。
+                unconfirmed.append({"period": _dash_period(candidate), "reason": "budget_exhausted"})
+                break
+            readings, disclosed_at, failure = _acquire_slot("locked", candidate, allow_http=allow_http)
+            # 锁定证据 = 任一接受字段（HTTP 字段随披露门、MCP 字段随资格门）
+            # 或已验证披露日（HTTP 披露合格但金额全空的锚定）。
+            has_evidence = bool(readings) or (use_http and disclosed_at is not None)
+            if not has_evidence:
+                unconfirmed.append({
+                    "period": _dash_period(candidate),
+                    "reason": failure or "no_eligible_reading",
+                })
+                if failure is not None and failure != "invalid_response":
+                    # 传输/硬失败：同期 MCP 已尝试，不越过该期继续选期。
+                    break
+                continue
+            locked_period = candidate
+            slot_records["locked"] = _quarterly_record_from_readings(
+                candidate, readings,
+                {f: ch for (s, f), ch in channels.items() if s == "locked"},
+                require_core=False,
+                disclosed_at=disclosed_at,
+            )
+            latest_unconfirmed = candidate != candidates[0]
+            break
+        if locked_period is not None:
+            year = int(locked_period[:4])
+            prior_periods = {
+                "prior_ytd": f"{year - 1}{locked_period[4:]}",
+                "prior_year_end": f"{year - 1}1231",
+            }
+            for slot, period in prior_periods.items():
+                allow_http = monotonic() < floor
+                if not allow_http and not (
+                    mcp_ready and monotonic() < float(deadline)
+                ):
+                    # HTTP 子窗口与原预算均耗尽：该比较期如实记缺口。
+                    missing.append({"period": _dash_period(period), "reason": "budget_exhausted"})
+                    continue
+                readings, disclosed_at, failure = _acquire_slot(slot, period, allow_http=allow_http)
+                slot_record = _quarterly_record_from_readings(
+                    period, readings,
+                    {f: ch for (s, f), ch in channels.items() if s == slot},
+                    require_core=True,
+                    disclosed_at=disclosed_at,
+                )
+                if slot_record is None:
+                    missing.append({
+                        "period": _dash_period(period),
+                        "reason": failure or "no_core_amount",
+                    })
+                    continue
+                slot_records[slot] = slot_record
+    finally:
+        request_deadline.reset(deadline_token)
+
+    locked_record = slot_records.get("locked")
+    if locked_period is not None:
+        # 比较期由锁定期派生（slot 采集失败也保留期次，供缺口标注）。
+        prior_ytd_period = f"{int(locked_period[:4]) - 1}{locked_period[4:]}"
+        prior_ye_period = f"{int(locked_period[:4]) - 1}1231"
+    else:
+        prior_ytd_period = None
+        prior_ye_period = None
+    prior_ytd_record = slot_records.get("prior_ytd")
+    prior_ye_record = slot_records.get("prior_year_end")
+    if locked_record is not None:
+        logger.info(
+            "ifind http finance %s 季报 %s 采纳（最新期确认=%s，比较期缺口 %d，MCP 补缺 %d）",
+            code, locked_period, not latest_unconfirmed,
+            len(missing), len(mcp_filled),
+        )
+    else:
+        logger.warning(
+            "ifind http finance %s 季报未取得: %s", code,
+            "; ".join(f"{u['period']}:{u['reason']}" for u in unconfirmed) or "无候选",
+        )
+    chosen_channels = {
+        channel
+        for record in slot_records.values()
+        for channel in (record.get("read_channel") or "").split("+")
+        if channel
+    }
+    read_channel = "+".join(sorted(chosen_channels)) or None
+    return {
+        "locked": locked_record,
+        "prior_ytd": prior_ytd_record,
+        "prior_year_end": prior_ye_record,
+        "prior_ytd_period": _dash_period(prior_ytd_period) if prior_ytd_period else None,
+        "prior_year_end_period": _dash_period(prior_ye_period) if prior_ye_period else None,
+        "latest_unconfirmed": latest_unconfirmed,
+        "unconfirmed": unconfirmed,
+        "missing": missing,
+        "mcp_filled": mcp_filled,
+        "cross_checked": cross_checked,
+        "read_channel": read_channel,
+        "source": "ifind_http",
+        "as_of": _datetime.now().isoformat(timespec="seconds"),
+    }
 
 
 def _company_profile_indiparams(today: str) -> List[Dict[str, object]]:

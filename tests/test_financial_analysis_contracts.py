@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 from icontract import ViolationError
 
@@ -33,10 +35,8 @@ class TestScoreDimsContracts:
         required = {"dims", "health_score", "gaps", "years", "valuation"}
         assert required.issubset(result.keys())
 
-    def test_health_score_in_range(self, minimal_series):
-        result = svc._score_dims(minimal_series, {})
-        if result["health_score"] is not None:
-            assert 0.0 <= result["health_score"] <= 100.0
+    def test_composite_health_score_not_emitted(self, minimal_series):
+        assert svc._score_dims(minimal_series, {})["health_score"] is None
 
     def test_empty_input_still_returns_contract(self):
         result = svc._score_dims({"years": []}, {})
@@ -55,13 +55,6 @@ class TestScoreDimsContracts:
 # generate_report 契约
 
 class TestGenerateReportContracts:
-    def test_valid_code_returns_required_keys(self):
-        """issue #109：v3 起无综合健康分（_DIM_WEIGHTS 已退役），模块级契约
-        由 completeness 枚举承载；status 白名单由 generate_report ensure 保证。"""
-        from src.services.financial_analysis_service import _CORE_ANNUAL_FIELDS
-        assert set(_CORE_ANNUAL_FIELDS) == {
-            "revenue", "net_profit", "op_cash_flow", "assets_total", "total_debt"}
-
     def test_empty_code_rejected(self):
         with pytest.raises(ViolationError):
             svc.generate_report("", None)
@@ -95,3 +88,113 @@ class TestCompletenessContract:
         from src.services.financial_analysis_service import _annuals_completeness
         quiet_stop = {"years": [self._year(2025), self._year(2024)], "status": "partial"}
         assert _annuals_completeness(quiet_stop)["completeness"] == "partial"
+
+
+    def test_report_completeness_needs_annual_and_quarterly_core_evidence(self):
+        envelope = {"years": [self._year(y) for y in (2025, 2024, 2023, 2022)], "status": "ok"}
+        amounts = self._year(2025)
+        quarterly = {
+            "locked": {**amounts, "period": "2026-09-30", "read_channel": "http"},
+            "prior_ytd": {**amounts, "period": "2025-09-30", "read_channel": "http"},
+            "prior_year_end": {**amounts, "read_channel": "http"},
+        }
+        assert svc._score_dims(envelope, {}, quarterly)["completeness"] == "complete"
+        incomplete_quarterly = {**quarterly, "prior_ytd": {**quarterly["prior_ytd"], "op_cash_flow": None}}
+        assert svc._score_dims(envelope, {}, incomplete_quarterly)["completeness"] == "partial"
+        assert svc._score_dims({"years": []}, {}, quarterly)["completeness"] == "partial"
+
+    def test_decimal_financial_calculations(self):
+        from data_provider.ifind_http_daily_adapter import _ratio_percent
+        assert _ratio_percent(Decimal("0.3"), Decimal("0.8")) == Decimal("37.5")
+        with pytest.raises(ViolationError):
+            _ratio_percent(Decimal("1"), Decimal("0"))
+        assert svc._percentage_change(-0.1, 0.2) == Decimal("-150.00")
+        assert svc._percentage_change(1.0, 0.0) is None
+
+
+# 季报视图契约（issue #110：公开响应持久字段的最小严格 Pydantic 模型，Layer 3）
+
+class TestQuarterlyViewContract:
+    @staticmethod
+    def _quarterly() -> dict:
+        return {
+            "period": "2026-09-30",
+            "label": "2026年三季报",
+            "disclosed_at": "2026-10-28",
+            "period_basis": "YTD",
+            "statement_scope": "consolidated",
+            "adjustment": "restated",
+            "unconfirmed_note": None,
+            "rows": [
+                {"item": "营业收入（累计）", "current": "2,518,289,775.59 元",
+                 "comparison": "2,081,356,943.72 元", "change": "+21.00%"},
+                {"item": "毛利率（同口径：营收−营业成本）",
+                 "current": None, "comparison": None, "change": None},
+            ],
+            "notes": ["毛利率缺项：营业成本缺值或不适用（不补零不推算）。"],
+            "mcp_filled": ["locked:net_profit"],
+            "cross_checked": ["locked:revenue"],
+        }
+
+    @staticmethod
+    def _analysis_payload(quarterly) -> dict:
+        return {
+            "data_contract": "choice-v1",
+            "financial_snapshot": {},
+            "verification_errors": [],
+            "analysis_version": 4,
+            "dims": {
+                "profitability": {"score": 60.0, "label": "盈利质量"},
+                "growth": {"score": None, "label": "增速数据不足"},
+                "safety": {"score": 50.0, "label": "财务安全"},
+                "valuation": {"score": None, "label": "PE 缺口"},
+            },
+            "health_score": None,
+            "completeness": "partial",
+            "annual_source": "ifind",
+            "annual_routing": "ifind",
+            "annual_fallback_reason": None,
+            "quarterly": quarterly,
+            "gaps": ["最新季报未取得（标准 API 未参与）"],
+            "years": [],
+            "rev_yoy": None, "np_yoy": None, "scissors": None,
+            "cash_quality": None, "gm_trend_note": None,
+            "ocf": None, "np": None,
+            "rev_yoy_fmt": None, "np_yoy_fmt": None, "scissors_fmt": None,
+            "valuation": {"pe_ttm": None, "pe_disp": None, "pb": None,
+                          "pb_disp": None, "summary": "估值数据缺失",
+                          "score": None, "observed_at": None,
+                          "pb_observed_at": None, "note": None},
+        }
+
+    def test_quarterly_view_validates_with_channel_evidence(self):
+        from src.schemas.financial_analysis import FinancialQuarterly
+        view = FinancialQuarterly.model_validate(self._quarterly())
+        assert view.period == "2026-09-30"
+        assert view.rows[0].current == "2,518,289,775.59 元"
+        assert view.rows[1].current is None, "缺项行为 None（模板渲染破折号）"
+        assert view.cross_checked == ["locked:revenue"]
+
+    def test_quarterly_view_rejects_bad_period_shape_and_extra_keys(self):
+        from pydantic import ValidationError
+        from src.schemas.financial_analysis import FinancialQuarterly
+        with pytest.raises(ValidationError):
+            FinancialQuarterly.model_validate({**self._quarterly(), "period": "2026Q3"})
+        with pytest.raises(ValidationError):
+            FinancialQuarterly.model_validate({**self._quarterly(), "surprise": 1})
+
+    def test_v4_analysis_with_quarterly_validates(self):
+        from src.schemas.financial_analysis import FinancialAnalysis
+        model = FinancialAnalysis.model_validate(self._analysis_payload(self._quarterly()))
+        assert model.quarterly is not None
+        assert model.quarterly.mcp_filled == ["locked:net_profit"]
+
+    def test_v3_style_analysis_without_quarterly_still_validates(self):
+        """旧报告（无 quarterly 键）经 v4 模型校验保持可读（历史兼容）。"""
+        from src.schemas.financial_analysis import FinancialAnalysis
+        payload = self._analysis_payload(None)
+        payload.pop("quarterly")
+        payload["analysis_version"] = 3
+        payload["data_contract"] = "choice-v1"
+        model = FinancialAnalysis.model_validate(payload)
+        assert model.quarterly is None

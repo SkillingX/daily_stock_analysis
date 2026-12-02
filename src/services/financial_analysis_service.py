@@ -25,9 +25,14 @@ logger = logging.getLogger(__name__)
 _REPORT_DIR = Path(__file__).parent.parent.parent / "reports" / "financial_analysis"
 _ID_PATTERN = "fa_{ts:%Y%m%d%H%M%S}"   # Fix 12: 精确到秒，避免并发冲突
 
-_ANALYSIS_VERSION = 3  # v3: annual iFinD routing + no health score/valuation rating (issue #109).
+_ANALYSIS_VERSION = 4  # v4: annual iFinD routing (v3) + latest disclosed quarterly comparison (issue #110).
 _CORE_ANNUAL_FIELDS = ("revenue", "net_profit", "op_cash_flow", "assets_total", "total_debt")
 _EXPECTED_ANNUAL_COUNT = 4  # Full coverage without verified listing evidence of fewer expected.
+_CORE_FIELD_LABELS = {
+    "revenue": "营收", "net_profit": "归母净利润", "op_cash_flow": "经营现金流净额",
+    "assets_total": "总资产", "total_debt": "总负债",
+}
+_QUARTERLY_PERIOD_LABELS = {"03-31": "一季报", "06-30": "半年报", "09-30": "三季报"}
 
 
 def get_report_dir() -> Path:
@@ -167,20 +172,25 @@ def _fetch_gross_margin_akshare(code: str, years: list[int]) -> dict[int, float]
     "v3 reports no longer emit a composite health score (issue #109)",
 )
 @ensure(
-    lambda result: (
-        result["health_score"] is None
-        or 0.0 <= result["health_score"] <= 100.0
+    lambda series, quarterly, result: result["completeness"] != "complete" or (
+        _annuals_completeness(series)["completeness"] == "complete"
+        and _quarterly_core_complete(quarterly)
     ),
-    "health_score must be None or in [0, 100]",
+    "完整报告必须同时具备年报覆盖和季报核心比较证据",
 )
-def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
-    """四维度分档打分（多年序列优先，AkShare 兜底毛利率）。"""
+def _score_dims(series: Dict[str, Any], fund: Dict[str, Any],
+                quarterly: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """四维度分档打分（多年序列优先，AkShare 兜底毛利率；季报仅做变化解读）。
+
+    季报核心证据纳入统一完整性判定（#110）：年报判定完整 **且** 季报核心
+    证据完整（本期五项核心金额 + 上年同期累计流量可比 + 上年末余额可比 +
+    最新期已确认）才输出完整报告；季报缺口与年报缺口同一呈现纪律。
+    """
     years_data: list[Dict[str, Any]] = series.get("years") or []
     latest = years_data[0] if years_data else {}
     prev = years_data[1] if len(years_data) > 1 else {}
     gaps: list[str] = list(series.get("errors") or [])
     evidence = _annuals_completeness(series)
-    completeness = evidence["completeness"]
     if not evidence["covered"]:
         gaps.append("年度财报覆盖不完整")
     elif not evidence["core_ok"]:
@@ -190,6 +200,13 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
     for m in _annual_missing_from_series(series):
         year_label = str(m.get("period") or "")[:4]
         gaps.append(f"{year_label} 年报未取得（{m.get('reason')}）")
+    # 季报缺口与统一完整性（issue #110）：与年报同一判定家族，一个结论。
+    gaps.extend(_quarterly_gap_lines(quarterly))
+    completeness = (
+        "complete"
+        if evidence["completeness"] == "complete" and _quarterly_core_complete(quarterly)
+        else "partial"
+    )
     from src.config import get_config
     if get_config().data_source_profile == "choice":
         from data_provider.choice_adapter import AnnualReport
@@ -238,12 +255,9 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
     np_yoy = None
     adjacent = not years_data or not prev or int(latest.get("year", 0))-int(prev.get("year", 0)) == 1
     compatible = all(latest.get(key) == prev.get(key) for key in ("currency", "statement_scope", "adjustment"))
-    if adjacent and compatible and latest.get("revenue") is not None and prev.get("revenue") not in (None, 0):
-        current, previous = Decimal(str(latest["revenue"])), Decimal(str(prev["revenue"]))
-        rev_yoy = float(round((current-previous)/abs(previous)*100, 2))
-    if adjacent and compatible and latest.get("net_profit") is not None and prev.get("net_profit") not in (None, 0):
-        current, previous = Decimal(str(latest["net_profit"])), Decimal(str(prev["net_profit"]))
-        np_yoy = float(round((current-previous)/abs(previous)*100, 2))
+    if adjacent and compatible:
+        rev_yoy = _percentage_change(latest.get("revenue"), prev.get("revenue"))
+        np_yoy = _percentage_change(latest.get("net_profit"), prev.get("net_profit"))
     scissors = round(np_yoy - rev_yoy, 2) if rev_yoy is not None and np_yoy is not None else None
 
     growth_score = None
@@ -438,6 +452,8 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
         # 报告原文与原有分数不动。
         "health_score": None,
         "gaps": list(dict.fromkeys(gaps))[:20],
+        # issue #110：最新已披露季报对比视图（模板与 API 消费；无锁定为 None）。
+        "quarterly": _quarterly_view(quarterly),
         "financial_snapshot": snapshot,
         "verification_errors": verification_errors,
         "analysis_version": _ANALYSIS_VERSION,
@@ -447,11 +463,11 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
         "annual_routing": series.get("annual_routing"),
         "annual_fallback_reason": series.get("annual_fallback_reason"),
         "years": years_data,
-        "rev_yoy": rev_yoy,
+        "rev_yoy": float(rev_yoy) if rev_yoy is not None else None,
         "rev_yoy_fmt": rev_yoy_fmt,
-        "np_yoy": np_yoy,
+        "np_yoy": float(np_yoy) if np_yoy is not None else None,
         "np_yoy_fmt": np_yoy_fmt,
-        "scissors": scissors,
+        "scissors": float(scissors) if scissors is not None else None,
         "scissors_fmt": scissors_fmt,
         "cash_quality": cash_quality,
         "gm_trend_note": gm_trend_note,
@@ -532,12 +548,9 @@ def _fetch_annual_series(code: str, limit: int = 4) -> Dict[str, Any]:
         try:
             try:
                 series = ifind_http_annual_series(code, limit, deadline=deadline)
-            except Exception as exc:  # noqa: BLE001 - 整组不可用按 #108 回退 Choice
-                # 取消/用户停止是 TimeoutError 子类：穿透，不回退、不伪装失败。
-                if isinstance(exc, (KeyboardInterrupt, SystemExit, ResearchStopped)):
-                    raise
-                if not isinstance(exc, (SourceReadError, DataFetchError, TimeoutError)):
-                    raise
+            except ResearchStopped:
+                raise
+            except (SourceReadError, DataFetchError, TimeoutError) as exc:
                 from src.services.run_diagnostics import sanitize_diagnostic_text
                 reason = (
                     sanitize_diagnostic_text(f"{type(exc).__name__}: {exc}", max_length=200)
@@ -563,6 +576,272 @@ def _choice_annual_series(code: str, limit: int) -> Dict[str, Any]:
     series["annual_source"] = "choice"
     series["annual_routing"] = "choice"
     return series
+
+
+def _fetch_quarterly_current(code: str) -> Optional[Dict[str, Any]]:
+    """专项季报路由（#110）：iFinD 标准 API 优先锁定，MCP 合格补缺/承载。
+
+    - 仅 choice profile 出站；通道选择（标准 API 是否参与、MCP 是否可用）
+      由 ``ifind_http_quarterly_current`` 单一判定——标准 API 不参与或整体
+      不可用时，已启用且有资格的 MCP 对同一候选期仍可证实披露并补数
+      （#108/#110 边界），两渠道均不可用返回零出站缺口；
+    - 数据缺失/供应商失败返回结构化缺口（年报保留、报告可保存），资格/凭
+      据类硬失败按脱敏原因入缺口，取消（``ResearchStopped``）穿透；
+    - 与年报序列共用同一预算模式（阶段预算 + 外层 min），不另开配置。
+    """
+    from src.config import get_config
+    config = get_config()
+    if config.data_source_profile != "choice":
+        return None
+    from data_provider.base import DataFetchError
+    from data_provider.cross_source_validator import SourceReadError
+    from data_provider.ifind_http_daily_adapter import ifind_http_quarterly_current
+    from src.core.research_run import ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+    deadline = monotonic() + config.fundamental_stage_timeout_seconds
+    outer = request_deadline.get()
+    if outer is not None:
+        deadline = min(deadline, outer)
+    try:
+        return ifind_http_quarterly_current(
+            code, deadline=deadline,
+            mcp_endpoint=config.ifind_mcp_endpoint, mcp_token=config.ifind_mcp_token,
+            mcp_timeout=float(getattr(config, "ifind_mcp_timeout_seconds", 0.0) or 0.0),
+        )
+    except ResearchStopped:
+        raise
+    except (SourceReadError, DataFetchError, TimeoutError) as exc:
+        from src.services.run_diagnostics import sanitize_diagnostic_text
+        reason = (
+            sanitize_diagnostic_text(f"{type(exc).__name__}: {exc}", max_length=200)
+            or type(exc).__name__
+        )
+        logger.warning("[FinAnalysis] 季报取数不可用：%s", reason)
+        return {
+            "locked": None, "prior_ytd": None, "prior_year_end": None,
+            "prior_ytd_period": None, "prior_year_end_period": None,
+            "latest_unconfirmed": False, "unconfirmed": [], "missing": [],
+            "mcp_filled": [], "cross_checked": [], "errors": [reason],
+            "read_channel": None, "status": "absent", "source": "ifind_http",
+            "as_of": datetime.now().isoformat(timespec="seconds"),
+        }
+
+
+def _quarterly_core_complete(quarterly: Optional[Dict[str, Any]]) -> bool:
+    """完整季报必须覆盖已确认最新期和同口径的两个比较期。"""
+    if quarterly is None or quarterly.get("latest_unconfirmed"):
+        return False
+    locked = quarterly.get("locked") or {}
+    prior = quarterly.get("prior_ytd") or {}
+    year_end = quarterly.get("prior_year_end") or {}
+    return (
+        all(locked.get(field) is not None for field in _CORE_ANNUAL_FIELDS)
+        and all(prior.get(field) is not None for field in ("revenue", "net_profit", "op_cash_flow"))
+        and all(year_end.get(field) is not None for field in ("assets_total", "total_debt"))
+    )
+
+
+def _quarterly_gap_lines(quarterly: Optional[Dict[str, Any]]) -> List[str]:
+    """季报缺口的统一证据文案（与年报未取得期同一呈现纪律：实际失败语义）。"""
+    if quarterly is None:
+        return ["最新季报未取得（标准 API 未参与）"]
+    lines: List[str] = []
+    locked = quarterly.get("locked")
+    if locked is None:
+        if "standard_api_not_participating" in (quarterly.get("errors") or []):
+            return ["最新季报未取得（标准 API 未参与）"]
+        errors = quarterly.get("errors") or []
+        reasons = [
+            f"{entry.get('period')} {entry.get('reason')}"
+            for entry in (quarterly.get("unconfirmed") or [])[:2]
+        ] or [str(errors[0])[:80] if errors else "unknown"]
+        lines.append(f"最新季报未取得（{reasons[0]}）")
+        return lines
+    if not all(locked.get(field) is not None for field in _CORE_ANNUAL_FIELDS):
+        missing = [
+            _CORE_FIELD_LABELS[field] for field in _CORE_ANNUAL_FIELDS
+            if locked.get(field) is None
+        ]
+        lines.append(f"季报核心金额存在缺口（{'、'.join(missing)}）")
+    if quarterly.get("latest_unconfirmed"):
+        first = (quarterly.get("unconfirmed") or [{}])[0]
+        lines.append(
+            f"最新期无法确认（{first.get('period')} {first.get('reason')}）"
+        )
+    prior_ytd_period = quarterly.get("prior_ytd_period")
+    prior_ye_period = quarterly.get("prior_year_end_period")
+    for entry in quarterly.get("missing") or []:
+        # HTTP 失败但比较期已由合格候选（MCP 补缺）补回：失败为渠道历史，
+        # 不再作缺口呈现（渠道证据见 mcp_filled）；记录仍缺失才如实列缺口。
+        if entry.get("period") == prior_ytd_period and quarterly.get("prior_ytd") is not None:
+            continue
+        if entry.get("period") == prior_ye_period and quarterly.get("prior_year_end") is not None:
+            continue
+        label = (
+            "上年同期" if entry.get("period") == prior_ytd_period else "上年末"
+        )
+        lines.append(f"{label}（{entry.get('period')}）未取得（{entry.get('reason')}）")
+    prior = quarterly.get("prior_ytd") or {}
+    if quarterly.get("prior_ytd") is not None and any(
+        prior.get(field) is None for field in ("revenue", "net_profit", "op_cash_flow")
+    ):
+        lines.append("上年同期累计金额缺值，同比不可比（保留本期合格数值）")
+    year_end = quarterly.get("prior_year_end") or {}
+    if quarterly.get("prior_year_end") is not None and (
+        year_end.get("assets_total") is None or year_end.get("total_debt") is None
+    ):
+        lines.append("上年末余额缺值，期末比较不可比（保留本期合格数值）")
+    return lines
+
+
+def _fmt_amount(value: Optional[float]) -> Optional[str]:
+    """原值金额展示（元，千分位）：季报表逐分呈现公告口径。"""
+    if value is None:
+        return None
+    return f"{float(value):,.2f} 元"
+
+
+@ensure(
+    lambda current, previous, result: (result is None) == (current is None or previous in (None, 0))
+)
+def _percentage_change(current: Optional[float], previous: Optional[float]) -> Optional[Decimal]:
+    if current is None or previous in (None, 0):
+        return None
+    prior = Decimal(str(previous))
+    return round((Decimal(str(current)) - prior) / abs(prior) * 100, 2)
+
+
+def _quarterly_view(quarterly: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """季报对比视图（service 预计算，模板行内直出；#110 验收呈现）。"""
+    locked = (quarterly or {}).get("locked")
+    if locked is None:
+        return None
+    prior = quarterly.get("prior_ytd") or {}
+    year_end = quarterly.get("prior_year_end") or {}
+    label = _QUARTERLY_PERIOD_LABELS.get(locked.get("period", "")[5:], "季报")
+    notes: List[str] = []
+
+    def flow_row(item: str, current: Optional[float], previous: Optional[float],
+                 *, direction: bool) -> Dict[str, Any]:
+        change: Optional[str] = None
+        if current is not None and previous is not None:
+            if previous == 0:
+                change = "上年同期为零，同比不适用"
+            elif direction and (current < 0 < previous or previous < 0 < current):
+                change = "由盈转亏" if previous > 0 else "由亏转盈"
+            else:
+                yoy = _percentage_change(current, previous)
+                change = f"{yoy:+.2f}%"
+        return {"item": item, "current": _fmt_amount(current),
+                "comparison": _fmt_amount(previous), "change": change}
+
+    rows = [
+        flow_row("营业收入（累计）", locked.get("revenue"), prior.get("revenue"), direction=False),
+        flow_row("归母净利润（累计）", locked.get("net_profit"), prior.get("net_profit"), direction=True),
+        flow_row("经营活动现金流净额（累计）", locked.get("op_cash_flow"),
+                 prior.get("op_cash_flow"), direction=False),
+    ]
+    if quarterly.get("prior_ytd") is None or any(
+        prior.get(field) is None for field in ("revenue", "net_profit", "op_cash_flow")
+    ):
+        notes.append("上年同期数据未取得，相关同比不可比，保留本期合格数值。")
+    # 毛利率：本期与上年同期均按同口径（营收−营业成本）计算才比较；
+    # 任一侧缺值/口径证据缺失 → 展示已有单期或破折号，不合成。
+    cur_gm = locked.get("gross_margin")
+    prev_gm = prior.get("gross_margin")
+    cur_basis = locked.get("gross_margin_basis") or {}
+    prev_basis = prior.get("gross_margin_basis") or {}
+    gm_comparable = bool(
+        cur_basis and prev_basis
+        and cur_basis.get("statement_scope") == prev_basis.get("statement_scope")
+        and cur_basis.get("adjustment") == prev_basis.get("adjustment")
+    )
+    gm_change: Optional[str] = None
+    if cur_gm is not None and prev_gm is not None and gm_comparable:
+        gm_change = f"{float(round(Decimal(str(cur_gm)) - Decimal(str(prev_gm)), 2)):+.2f} 个百分点"
+    rows.append({
+        "item": "毛利率（同口径：营收−营业成本）",
+        "current": f"{float(cur_gm):.2f}%" if cur_gm is not None else None,
+        "comparison": f"{float(prev_gm):.2f}%" if prev_gm is not None else None,
+        "change": gm_change,
+    })
+    if cur_gm is None:
+        notes.append("毛利率缺项：营业成本缺值或不适用（不补零不推算）。")
+    for item, field in (
+        ("总资产（期末 vs 上年末）", "assets_total"),
+        ("总负债（期末 vs 上年末）", "total_debt"),
+    ):
+        current, previous = locked.get(field), year_end.get(field)
+        pct = _percentage_change(current, previous)
+        change = f"{pct:+.2f}%" if pct is not None else None
+        rows.append({"item": item, "current": _fmt_amount(current),
+                     "comparison": _fmt_amount(previous), "change": change})
+    cur_ratio = locked.get("debt_ratio")
+    prev_ratio = year_end.get("debt_ratio")
+    ratio_change: Optional[str] = None
+    if cur_ratio is not None and prev_ratio is not None:
+        ratio_change = f"{float(round(Decimal(str(cur_ratio)) - Decimal(str(prev_ratio)), 2)):+.2f} 个百分点"
+    rows.append({
+        "item": "资产负债率（期末 vs 上年末，同口径）",
+        "current": f"{float(cur_ratio):.2f}%" if cur_ratio is not None else None,
+        "comparison": f"{float(prev_ratio):.2f}%" if prev_ratio is not None else None,
+        "change": ratio_change,
+    })
+    if quarterly.get("prior_year_end") is None or (
+        year_end.get("assets_total") is None or year_end.get("total_debt") is None
+    ):
+        notes.append("上年末数据未取得，期末比较不可比，保留本期合格数值。")
+    unconfirmed_note: Optional[str] = None
+    if quarterly.get("latest_unconfirmed"):
+        first = (quarterly.get("unconfirmed") or [{}])[0]
+        unconfirmed_note = (
+            f"最新期无法确认（{first.get('period')} {first.get('reason')}），"
+            "以下为已证实披露的较早季报。"
+        )
+    # 期次与字段级证据（issue #110 修订）：从合格 slot 记录的字段元数据
+    # 派生真实渠道与披露日；比较值仅来自合格 slot 数据。
+    slot_evidence: List[Dict[str, Any]] = []
+    filled_fields: List[Dict[str, Any]] = []
+    for role, record in (
+        ("locked", locked), ("prior_ytd", quarterly.get("prior_ytd")),
+        ("prior_year_end", quarterly.get("prior_year_end")),
+    ):
+        if record is None:
+            continue
+        metas = record.get("field_meta") or {}
+        slot_evidence.append({
+            "role": role,
+            "period": record.get("period"),
+            "channel": record["read_channel"],
+            "disclosed_at": record.get("disclosure_date"),
+        })
+        for field, meta in metas.items():
+            if isinstance(meta, dict) and meta.get("channel") == "mcp":
+                filled_fields.append({
+                    "slot": role, "field": field, "channel": "mcp",
+                    "period": meta.get("period"), "unit": meta.get("unit"),
+                    "value": meta.get("value"),
+                    "statement_scope": meta.get("statement_scope"),
+                    "adjustment": meta.get("adjustment"),
+                    "disclosed_at": meta.get("disclosed_at"),
+                    "raw_indicator": meta.get("raw_indicator"),
+                })
+    return {
+        "period": locked.get("period"),
+        "label": f"{str(locked.get('period', ''))[:4]}年{label}",
+        "disclosed_at": locked.get("disclosure_date"),
+        "period_basis": locked.get("period_basis"),
+        "statement_scope": locked.get("statement_scope"),
+        "adjustment": locked.get("adjustment"),
+        "read_channel": quarterly.get("read_channel"),
+        "unconfirmed_note": unconfirmed_note,
+        "rows": rows,
+        "slots": slot_evidence,
+        "filled_fields": filled_fields,
+        "notes": notes,
+        "mcp_filled": list(quarterly.get("mcp_filled") or []),
+        "cross_checked": list(quarterly.get("cross_checked") or []),
+    }
 
 
 def _annual_missing_from_series(series: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -651,9 +930,14 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
     # 000001.SH 是上证指数，剥后缀后会被误查为平安银行 000001.SZ 甚至复用其
     # 同日报告；显式后缀/前缀输入若与既有沪深普通股资格段矛盾（指数/ETF/
     # 交叉后缀），直接拒绝该请求，不剥壳降级。裸码输入不受影响。
-    if raw != code:
+    # 保留 normalize_code 已验证的 BJ 身份及后缀前空格。
+    identity = raw.upper()
+    base, dot, suffix = identity.rpartition(".")
+    if dot:
+        identity = f"{base.rstrip()}.{suffix}"
+    if identity not in {code, f"{code}.BJ", f"BJ{code}"}:
         from data_provider.ifind_daily_adapter import qualified_daily_identity
-        if qualified_daily_identity(raw) is None:
+        if qualified_daily_identity(identity) is None:
             raise ValueError(f"证券身份与显式交易所不符或不支持：{raw_code}")
     name = (raw_name or "").strip()
     if name and code in name:
@@ -731,8 +1015,10 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
         # 把 code 注入 series years，方便 AkShare fallback 查毛利率
         for y in series.get("years") or []:
             y["code"] = code
+        # issue #110：最新已披露季报（标准 API 锁定优先、MCP 合格补缺/承载）。
+        quarterly = _fetch_quarterly_current(code)
 
-        analysis = _score_dims(series, ctx.fundamental)
+        analysis = _score_dims(series, ctx.fundamental, quarterly)
 
         as_of = datetime.now().isoformat(timespec="seconds")
         rid = _resolve_unique_id(_ID_PATTERN.format(ts=datetime.now()))

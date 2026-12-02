@@ -80,6 +80,80 @@ class FinancialValuation(_StrictBase):
     """PE/PB 不适用或缺口原因（估值节说明；无缺口时 None）。"""
 
 
+class FinancialQuarterlyRow(_StrictBase):
+    """季报对比行（service 预计算展示串；缺项为 None 由模板渲染破折号）。"""
+
+    item: Annotated[str, Field(min_length=1, max_length=64)]
+    current: Optional[Annotated[str, Field(min_length=1, max_length=64)]] = None
+    comparison: Optional[Annotated[str, Field(min_length=1, max_length=64)]] = None
+    change: Optional[Annotated[str, Field(min_length=1, max_length=96)]] = None
+
+
+class FinancialQuarterlySlot(_StrictBase):
+    """季报期次采集证据（真实渠道与已验证披露日；#110 修订）。"""
+
+    role: Literal["locked", "prior_ytd", "prior_year_end"]
+    period: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    channel: Literal["http", "mcp", "http+mcp"]
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """该期已验证的实际披露日（无合格披露证据时 None，不代拟）。"""
+
+
+class FinancialQuarterlyField(_StrictBase):
+    """MCP 渠道字段的逐值证据（经统一资格门；#110 修订）。"""
+
+    slot: Literal["locked", "prior_ytd", "prior_year_end"]
+    field: Annotated[str, Field(min_length=1, max_length=32)]
+    channel: Literal["http", "mcp"]
+    period: Optional[Annotated[str, Field(max_length=32)]] = None
+    unit: Optional[Annotated[str, Field(max_length=32)]] = None
+    value: Optional[float] = None
+    """实际读数值（含营业成本等无展示键字段；None=无读数）。"""
+    statement_scope: Optional[Literal["consolidated", "parent"]] = None
+    adjustment: Optional[Literal["restated", "unadjusted"]] = None
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    raw_indicator: Optional[Annotated[str, Field(max_length=128)]] = None
+    """供应商实际指标标识（MCP 原列名；HTTP 用请求指标名，无读数为 None）。"""
+
+
+class FinancialQuarterly(_StrictBase):
+    """最新已披露季报对比视图（v4 起；issue #110）。
+
+    展示串为 service 以 Decimal 预计算的最终形态（原值元/同比百分比/口径差）；
+    渠道与补缺证据以列表承载（``slot:field`` 形态）。无锁定季报时整个视图为
+    None（历史报告原样）。
+    """
+
+    period: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    """锁定季报期（YYYY-MM-DD，已证实披露）。"""
+    label: Annotated[str, Field(min_length=1, max_length=32)]
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    period_basis: Optional[Literal["annual", "YTD"]] = None
+    statement_scope: Optional[Literal["consolidated", "parent"]] = None
+    adjustment: Optional[Literal["restated", "unadjusted"]] = None
+    read_channel: Optional[Literal["http", "mcp", "http+mcp"]] = None
+    """季报组实际读取渠道（按已选定 slot 的实际接受字段渠道派生；
+    http/mcp/http+mcp，无合格 slot 为 None）。"""
+    unconfirmed_note: Optional[Annotated[str, Field(max_length=200)]] = None
+    """最新期无法确认说明（锁定较早期时必填语义；确认最新时 None）。"""
+    rows: List[FinancialQuarterlyRow] = Field(default_factory=list, max_length=16)
+    slots: List[FinancialQuarterlySlot] = Field(default_factory=list, max_length=8)
+    """各期次采集证据（本期/上年同期/上年末的真实渠道与披露日）。"""
+    filled_fields: List[FinancialQuarterlyField] = Field(default_factory=list, max_length=48)
+    """MCP 渠道字段的逐值证据（资格门通过；同源核对不在此列）。"""
+    notes: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default_factory=list, max_length=10,
+    )
+    mcp_filled: List[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=24,
+    )
+    """MCP 补缺字段（``slot:field``；同报告期、同口径、披露日已证实）。"""
+    cross_checked: List[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=24,
+    )
+    """与标准 API 一致的重合字段（同源核对，同一资格门通过；非独立核验）。"""
+
+
 class FinancialAnalysis(_StrictBase):
     """_score_dims 返回字典的 Pydantic 契约。
 
@@ -104,6 +178,8 @@ class FinancialAnalysis(_StrictBase):
     """最小路由资格（ifind / choice / legacy；同日复用隔离依据）。"""
     annual_fallback_reason: Optional[Annotated[str, Field(max_length=300)]] = None
     """iFinD 整组回退 Choice 的脱敏原因（未回退时 None）。"""
+    quarterly: Optional[FinancialQuarterly] = None
+    """最新已披露季报对比视图（v4 起；无锁定季报时 None，历史报告保持原样）。"""
     gaps: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
         default_factory=list,
         max_length=20,
