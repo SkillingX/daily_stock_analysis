@@ -2,7 +2,7 @@
 
 # 【{{ stock_name }}】（{{ stock_code }}）个股财务分析报告
 
-> 报告日期：{{ as_of }} ｜ 数据完整性：{{ '完整' if a.get('completeness') == 'complete' else '部分（存在缺口）' }} ｜ AI 生成，不构成投资建议
+> 报告日期：{{ as_of }} ｜ AI 生成，不构成投资建议
 > 本报告链接：查看 /api/v1/financial-analysis/reports/{{ report_id }} ｜ 下载加 ?download=1
 
 ---
@@ -26,6 +26,8 @@
 {% for y in a.years %}
 | {{ y.year }} | {{ '%.1f'|format(y.revenue/1e8) if y.revenue is not none else '—' }} | {{ '%.1f'|format(y.net_profit/1e8) if y.net_profit is not none else '—' }} | {{ '%.1f'|format(y.op_cash_flow/1e8) if y.op_cash_flow is not none else '—' }} | {{ '%.1f'|format(y.gross_margin) if y.gross_margin is not none else '—' }}% | {{ '%.2f'|format(y.roe) if y.roe is not none else '—' }}% | {{ y.disclosure_date or '未知' }} |
 {% endfor %}
+{% elif a.get('no_expected_years') %}
+上市以来暂无应取得的年度定期报告。
 {% else %}
 （多年序列缺失）
 {% endif %}
@@ -62,15 +64,13 @@
 
 {% set q = a.get('quarterly') %}
 {% if q %}
-## 六、最新季报对比（{{ q.label }}，累计）
+## 六、最新可核实季报对比（{{ q.label }}，累计）
 
-> 报告期：{{ q.period }}（累计）｜ 披露日：{{ q.disclosed_at or '未知' }} ｜ 口径：合并报表（调整后）{% if q.read_channel == 'http' %}（标准 API，C=3）{% elif q.read_channel == 'mcp' %}（MCP 逐字段口径证据）{% elif q.read_channel == 'http+mcp' %}（标准 API C=3 与 MCP 口径证据并存）{% endif %} ｜ 金额单位：元
+> 报告期：{{ q.period }}（累计）｜ 披露日：{{ q.disclosed_at or '未知' }} ｜ 口径：{{ '合并报表（调整后）' if q.statement_scope == 'consolidated' else '本期金额未取得' }} ｜ 金额单位：元
 {% if q.slots %}
 {% set slot_labels = {'locked': '本期', 'prior_ytd': '上年同期', 'prior_year_end': '上年末'} %}
 {% set channel_labels = {'http': '标准 API', 'mcp': 'MCP', 'http+mcp': '标准 API+MCP'} %}
 > 取数期次：{% for s in q.slots %}{{ slot_labels[s.role] }} {{ s.period }}（{{ channel_labels[s.channel] }}，披露 {{ s.disclosed_at or '未知' }}）{% if not loop.last %}｜{% endif %}{% endfor %}{{ '' }}
-{% endif %}
-{% if q.unconfirmed_note %}> ⚠️ {{ q.unconfirmed_note }}
 {% endif %}
 
 | 指标 | 本期 | 对比期 | 变化 |
@@ -83,27 +83,27 @@
 {% for note in q.notes %}- {{ note }}
 {% endfor %}
 {% endif %}
+{% for s in q.slots if s.fallback_reason %}- {{ slot_labels[s.role] }}采用 MCP，标准 API {{ s.fallback_reason }}。
+{% endfor %}
 {% if q.mcp_filled %}- MCP 补缺（同报告期、同口径、披露日已证实）：{{ q.mcp_filled|join('、') }}。
 {% endif %}
 {% if q.cross_checked %}- 同源核对一致（iFinD 标准 API 与 MCP 同供应商家族，非独立来源核验）：{{ q.cross_checked|join('、') }}。
 {% endif %}
 
 {% endif %}
-## 七、数据缺口
+{% set show_listing = a.get('listed_at') and a.get('years')|length < 4 %}
+{% if show_listing or a.gaps or a.get('annual_fallback_reason') %}
+## 七、数据说明
 
-{% if a.get('completeness') == 'complete' %}
-本报告年报与季报核心证据齐备。
-{% if a.gaps %}
-- 其他字段缺口（不影响完整性）：{{ a.gaps|join('、') }}。可恢复的取数失败可重新生成，不适用字段不补零。
+{% if show_listing %}
+- 首次上市日：{{ a.listed_at }}（iFinD 标准 API）。
 {% endif %}
-{% elif a.gaps %}
-> 部分数据未取得，评价仅覆盖已获得证据，不形成完整财务判断或行动建议。
-- 数据缺口：{{ a.gaps|join('、') }}。请按披露与适用性核对缺口；可恢复的取数失败可重新生成，不适用字段不补零。
-{% else %}
-本报告年报核心证据齐备。
+{% if a.gaps %}
+- 数据缺项：{{ a.gaps|join('、') }}。
 {% endif %}
 {% if a.get('annual_fallback_reason') %}
 - 年报回退说明：iFinD 标准 API 年报整组不可用，已按既有策略回退 Choice 年报整组（{{ a.annual_fallback_reason }}）。
+{% endif %}
 {% endif %}
 
 ---

@@ -12,7 +12,7 @@ FAKE_ANALYSIS = {
     },
     "health_score": None, "gaps": [],
     "completeness": "complete", "annual_source": "choice",
-    "verification_errors": [], "analysis_version": 4, "data_contract": "legacy",
+    "verification_errors": [], "analysis_version": 5, "data_contract": "legacy",
     "quarterly": None,
     "years": [{"year": 2025, "revenue": 1.5e10, "net_profit": 8.6e10,
                "gross_margin": 89.56, "roe": 16.8, "debt_ratio": 25.0,
@@ -72,7 +72,7 @@ class TestService:
         monkeypatch.setattr(svc, "_resolve_unique_id", lambda base: "fa_test001")
         monkeypatch.setattr(svc, "_score_dims", lambda series, fund, quarterly=None: FAKE_ANALYSIS)
         monkeypatch.setattr(svc, "_fetch_annual_series", lambda code: {"years": []})
-        monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code: None)
+        monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code, **kwargs: None)
         import src.deep_research_dims.context as ctx_mod
 
         from types import SimpleNamespace
@@ -82,7 +82,7 @@ class TestService:
         FAKE_ANALYSIS["data_contract"] = get_config().financial_cache_contract
         FAKE_ANALYSIS["annual_source"] = _annual_source_expectation("600519")
         FAKE_ANALYSIS["annual_routing"] = _annual_source_expectation("600519")
-        out = svc.generate_report("600519", "贵州茅台")
+        out = svc.generate_report("SS600519", "贵州茅台")
         assert out["report_id"] == "fa_test001"
         md = out["markdown"]
         for kw in ["盈利质量", "剪刀差", "资产负债率", "PB", "PE(TTM) 19.09", "🔴 **盈利质量**"]:

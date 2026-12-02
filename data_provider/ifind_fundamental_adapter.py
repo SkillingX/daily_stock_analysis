@@ -151,12 +151,21 @@ _DISCLOSURE_PLACEHOLDER_CELLS = {"", "--", "—", "-", "‐"}
 def _quarterly_row_period(
     row: dict[str, str], label: str = "",
 ) -> tuple[str | None, PeriodBasis] | None:
-    """Return actual period evidence or reject conflicting row dates."""
-    reported, basis = report_period_from_fields(row, label)
-    dated, date_basis = normalize_report_period(row.get("日期"))
-    if reported and dated and reported != dated:
+    """Reconcile every explicit date and basis in a quarterly response row."""
+    evidence = [
+        normalize_report_period(row.get(key))
+        for key in ("period_end", "report_period", "报告期", "期末日期", "report_date", "报告日期", "日期")
+    ]
+    bases: set[PeriodBasis] = {basis for _, basis in evidence if basis != "unknown"}
+    periods = {period for period, _ in evidence if period is not None}
+    for fields, column in (({"period_basis": row.get("period_basis")}, ""), ({}, label)):
+        _, basis = report_period_from_fields(fields, column)
+        if basis != "unknown":
+            bases.add(basis)
+    if len(periods) > 1 or len(bases) > 1:
         return None
-    return reported or dated, basis if basis != "unknown" else date_basis
+    resolved_basis: PeriodBasis = next(iter(bases), None) or "unknown"
+    return next(iter(periods), None), resolved_basis
 
 
 def _strict_quarterly_disclosure(
@@ -190,8 +199,8 @@ def _strict_quarterly_disclosure(
                 continue
             if row_actual != actual:
                 continue
-            cell_date = normalize_report_period(cell)[0]
-            if cell_date:
+            cell_date, cell_basis = normalize_report_period(cell)
+            if cell_date and cell_basis == "unknown":
                 matched.append(cell_date)
     if not matched:
         return None
@@ -821,6 +830,8 @@ def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period
             error = None
             if actual and parameter_period and actual != parameter_period:
                 error = "period_conflict"
+            if strict_quarterly and basis != "unknown" and parameter_basis not in ("unknown", basis):
+                continue
             actual = actual or parameter_period
             if basis == "unknown":
                 basis = parameter_basis
@@ -1120,7 +1131,10 @@ class IfindFetcher:
             raise SourceReadError("ifind", "invalid_response")
         return readings
 
-    def quarterly_snapshot(self, code: str, period: str, *, deadline: float) -> dict[str, AnchorReading]:
+    def quarterly_snapshot(
+        self, code: str, period: str, *, deadline: float,
+        disclosed_at_out: list[str] | None = None,
+    ) -> dict[str, AnchorReading]:
         """季报专项显式期批次（issue #110 修订）：问句只含季度组所需字段
         （营收/归母净利/经营现金流净额/营业成本/资产/负债，合并报表（调整）），
         逐字段复用同一解析器出证（实际报告期/单位/币种/口径/披露日期）。
@@ -1141,11 +1155,23 @@ class IfindFetcher:
         raw = json.dumps({"code": 1, "data": data.model_dump()}, ensure_ascii=False)
         readings: dict[str, AnchorReading] = {}
         for field, keywords in _QUARTERLY_MCP_FIELD_KEYWORDS.items():
-            reading = _parse_ifind_response(raw, keywords, field, period, code=code,
-                                            a_share_contract=True, strict_quarterly=True)
+            try:
+                reading = _parse_ifind_response(raw, keywords, field, period, code=code,
+                                                a_share_contract=True, strict_quarterly=True)
+            except SourceReadError as exc:
+                if exc.reason_code != "invalid_response":
+                    raise
+                # Conflicting values do not erase independent disclosure evidence.
+                continue
             if reading is not None:
                 readings[field] = reading
-        if not readings:
+        if disclosed_at_out is not None:
+            target = normalize_report_period(period)[0]
+            meta = data.indicators_params.get("定期报告实际披露日期", {})
+            disclosed = _strict_quarterly_disclosure(data, code, target, normalize_report_period(meta.get("报告期"))[0])
+            if disclosed and target and target < disclosed:
+                disclosed_at_out.append(disclosed)
+        if not readings and not disclosed_at_out:
             raise SourceReadError("ifind", "invalid_response")
         return readings
 

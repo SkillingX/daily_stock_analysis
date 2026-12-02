@@ -108,7 +108,7 @@ def _quarterly_curl(values_by_period: dict[str, dict | bytes] | None = None):
     return calls, handler
 
 
-def _blank_disclosure(handler, hidden_period: str):
+def _blank_disclosure(handler, hidden_period: str, value: str | None = None):
     """包一层：把指定期次的披露日格置空（供应商空白 = 未知，非确定未披露）。"""
 
     def patched(url, headers, body, *, label):
@@ -116,7 +116,7 @@ def _blank_disclosure(handler, hidden_period: str):
         request_period = json.loads(body)["indipara"][0]["indiparams"][0]
         if request_period == hidden_period:
             data = json.loads(payload_bytes)
-            data["tables"][0]["table"][A._FINANCE_DISCLOSED_AT_INDICATOR] = [None]
+            data["tables"][0]["table"][A._FINANCE_DISCLOSED_AT_INDICATOR] = [value]
             return status, json.dumps(data).encode("utf-8")
         return status, payload_bytes
     return patched
@@ -247,7 +247,7 @@ class TestAdapterQuarterlyCurrent:
         ], "锁定即止：仅本期 + 两个比较期出站"
         for call in calls:
             assert call["body"]["codes"] == IDENTITY
-            params = {p["indicator"]: p["indiparams"] for p in call["body"]["indipara"]}
+            params = {p["indicator"]: p.get("indiparams") for p in call["body"]["indipara"]}
             for indicator in ("ths_revenue_stock", "ths_np_atoopc_stock", "ths_ncf_from_oa_stock",
                               "ths_total_assets_stock", "ths_total_liab_stock",
                               "ths_operating_cost_stock"):
@@ -282,7 +282,8 @@ class TestAdapterQuarterlyCurrent:
         assert "营业成本" in quarterly
         assert "报告期20260930" in quarterly, "显式期出站"
 
-    def test_walks_past_unknown_newest_and_marks_latest_unconfirmed(self, quarterly_env, monkeypatch):
+    @pytest.mark.parametrize("disclosed", [None, "未披露（预计20261028）"])
+    def test_walks_past_unknown_newest_and_marks_latest_unconfirmed(self, quarterly_env, monkeypatch, disclosed):
         """最新期披露空白（未知，非确定未披露）→ 向前选期锁定较早已披露季报；
         报告组携带最新期无法确认证据；候选不含年末期（无年/季交叉）。"""
         calls, handler = _quarterly_curl({
@@ -290,7 +291,7 @@ class TestAdapterQuarterlyCurrent:
             PRIOR_YE_PERIOD: dict(XINLAI_PRIOR_YE),
             "20260630": dict(XINLAI_H1),
         })
-        monkeypatch.setattr(A, "_http_api_curl_post", _blank_disclosure(handler, LOCK_PERIOD))
+        monkeypatch.setattr(A, "_http_api_curl_post", _blank_disclosure(handler, LOCK_PERIOD, disclosed))
         out = A.ifind_http_quarterly_current(CODE, deadline=_real_deadline(10))
         requested = [call["body"]["indipara"][0]["indiparams"][0] for call in calls]
         assert requested[0] == LOCK_PERIOD
@@ -473,7 +474,8 @@ class TestAdapterQuarterlyCurrent:
         assert out["prior_ytd"] is None
         assert out["missing"] == [{"period": "2025-09-30", "reason": "invalid_response"}]
 
-    def test_period_echo_contradiction_rejects_and_walks_earlier(self, quarterly_env, monkeypatch):
+    @pytest.mark.parametrize("wrong_echo", ["1", 1])
+    def test_period_echo_contradiction_rejects_and_walks_earlier(self, quarterly_env, monkeypatch, wrong_echo):
         """FDREPORT/FL 回显核对随季报规格生效（真实回显根）：错 FL 整期拒绝
         并向前选期。"""
         calls, handler = _quarterly_curl({
@@ -491,7 +493,7 @@ class TestAdapterQuarterlyCurrent:
                 for group in data["inputParams"]["params"]:
                     for item in group["params"]:
                         if item["name"] == "FL":
-                            item["value"] = "1"  # 与请求 C='3' 矛盾
+                            item["value"] = wrong_echo
                 return status, json.dumps(data).encode("utf-8")
             return status, payload_bytes
         monkeypatch.setattr(A, "_http_api_curl_post", wrong_fl)
@@ -707,8 +709,10 @@ class TestAdapterMcpOnlyChannel:
             mcp_timeout=8.0,
         )
         assert questions, "MCP-only 真实传输批次出站"
-        assert out["locked"] is None, "异期母公司调整前候选不得被采纳为最新期"
-        assert out["locked"] is None
+        assert out["locked"]["period"] == "2026-06-30"
+        assert out["locked"]["revenue"] is None, "同一财期的母公司值仍须拒绝"
+        assert out["locked"]["read_channel"] == "mcp"
+        assert out["latest_unconfirmed"]
         assert all(u["reason"] in ("no_eligible_reading", "invalid_response")
                    for u in out["unconfirmed"])
 
@@ -733,6 +737,32 @@ class TestAdapterMcpOnlyChannel:
             and out["prior_year_end"] is not None and not out["latest_unconfirmed"]
         assert all(meta["channel"] == "mcp"
                    for meta in out["locked"]["field_meta"].values())
+
+    @pytest.mark.parametrize(("disclosed", "conflicting"), [
+        ("2026-10-28", False), ("2026-10-28", True), ("2026年报", False),
+    ])
+    def test_mcp_disclosure_only_requires_actual_date(self, quarterly_env, monkeypatch, disclosed, conflicting):
+        self._mcp_only(monkeypatch)
+        payloads = self._mcp_payloads_full()
+        payloads[LOCK_PERIOD] = _mcp_ifind_data(LOCK_PERIOD, {}, disclosed=disclosed)
+        if conflicting:
+            first = _mcp_ifind_data(LOCK_PERIOD, {"revenue": 100.0}, disclosed=disclosed)
+            conflict = _mcp_ifind_data(LOCK_PERIOD, {"revenue": 200.0}, disclosed=disclosed)
+            payloads[LOCK_PERIOD] = first.model_copy(update={
+                "answer": first.answer + "\n" + conflict.answer.splitlines()[-1],
+            })
+        payloads["20260630"] = _mcp_ifind_data("20260630", XINLAI_H1, disclosed="2026-08-29")
+        _mount_mcp_query(monkeypatch, payloads)
+        out = A.ifind_http_quarterly_current(
+            CODE, deadline=_real_deadline(10),
+            mcp_endpoint="https://fixture.invalid/mcp", mcp_token="test-only", mcp_timeout=8.0,
+        )
+        if disclosed == "2026-10-28":
+            assert out["locked"]["period"] == "2026-09-30" and not out["latest_unconfirmed"]
+            assert out["locked"]["revenue"] is None
+            assert out["locked"]["read_channel"] == "mcp"
+        else:
+            assert out["locked"]["period"] == "2026-06-30" and out["latest_unconfirmed"]
 
     @pytest.mark.parametrize("symbol", ["920493", "920493.BJ", "920493 .BJ", "BJ920493"])
     def test_bse_reports_preserve_choice_annual_without_ifind_egress(
@@ -783,7 +813,7 @@ class TestAdapterMcpOnlyChannel:
 class TestSpecialistQuarterlyReport:
     def _mount_xinlai(self, monkeypatch, *, locked_overrides: dict | None = None,
                       prior_ytd_blank: bool = False):
-        """年报（1231）与季报（非 1231）共用一个按期次分发的传输替身。"""
+        """按 C 枚举区分年报与季报，包括两者共用的 12 月 31 日。"""
         from tests.test_financial_analysis_annual_ifind import _annual_payload
         calls: list[str] = []
 
@@ -791,7 +821,7 @@ class TestSpecialistQuarterlyReport:
             payload = json.loads(body)
             period = payload["indipara"][0]["indiparams"][0]
             calls.append(period)
-            if period.endswith("1231"):
+            if payload["indipara"][0]["indiparams"][1] == "1":
                 return 200, _annual_payload(period, dict(CORE))
             values = _xinlai_values_by_period().get(period)
             if period == LOCK_PERIOD and locked_overrides is not None:
@@ -820,7 +850,7 @@ class TestSpecialistQuarterlyReport:
         assert report["status"] == "success"
         analysis = report["analysis"]
         assert analysis["completeness"] == "complete"
-        assert analysis["analysis_version"] == 4
+        assert analysis["analysis_version"] == 5
         quarterly = analysis["quarterly"]
         assert quarterly["period"] == "2026-09-30"
         assert quarterly["label"] == "2026年三季报"
@@ -829,14 +859,137 @@ class TestSpecialistQuarterlyReport:
         ocf = rows["经营活动现金流净额（累计）"]
         assert ocf["current"] == "-15,578,636.77 元"
         assert ocf["comparison"] == "164,581,235.03 元"
-        assert ocf["change"].startswith("-"), "两期同比变化按数值呈现"
+        assert ocf["change"] == "-109.47%"
+        assert rows["总资产（期末 vs 上年末）"]["comparison"] == "5,663,383,720.51 元"
+        assert rows["总负债（期末 vs 上年末）"]["comparison"] == "3,559,803,120.51 元"
+        assert rows["资产负债率（期末 vs 上年末，同口径）"]["change"] == "+2.36 个百分点"
+        fields = {(item["slot"], item["field"]): item for item in quarterly["field_evidence"]}
+        assert fields["locked", "operating_cost"]["value"] == XINLAI_LOCKED["operating_cost"]
+        assert fields["locked", "operating_cost"]["channel"] == "http"
         detail = client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}").json()["data"]
         download = client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}/markdown?download=1")
         assert report["markdown"] == detail["markdown"] == download.text
-        assert "最新季报对比" in report["markdown"]
+        assert "最新可核实季报对比" in report["markdown"]
         assert "-15,578,636.77 元" in report["markdown"]
         repeated = client.post("/api/v1/financial-analysis/generate?stock_code=300260")
         assert repeated.json()["status"] == "already_exists"
+        self._mount_xinlai(monkeypatch, locked_overrides={"op_cash_flow": -1.00})
+        refreshed = client.post("/api/v1/financial-analysis/generate?stock_code=300260&force_refresh=true").json()
+        assert refreshed["status"] == "success"
+        assert refreshed["report_id"] != report["report_id"]
+        refreshed_download = client.get(f"/api/v1/financial-analysis/reports/{refreshed['report_id']}/markdown?download=1")
+        assert "-1.00 元" in refreshed["markdown"] == refreshed_download.text
+        assert client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}/markdown?download=1").text == download.text
+
+    def test_long_generation_remains_reserved_until_request_finishes(self, specialist_env, monkeypatch, tmp_path):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from fastapi.testclient import TestClient
+        from api.app import create_app
+        from src.services import financial_analysis_service as service
+
+        calls = self._mount_xinlai(monkeypatch)
+        entered, release = Event(), Event()
+        original = service._fetch_annual_series
+        original_time = time.time
+
+        def pause_first(code):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5), "test must release the first request"
+            return original(code)
+
+        monkeypatch.setattr(service, "_fetch_annual_series", pause_first)
+        client = TestClient(create_app(static_dir=tmp_path / "static"))
+        url = f"/api/v1/financial-analysis/generate?stock_code={CODE}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(client.post, url + "&force_refresh=true")
+            try:
+                assert entered.wait(5)
+                monkeypatch.setattr(time, "time", lambda: original_time() + 30)
+                assert client.post(url).status_code == 409
+                assert client.post(url + "&force_refresh=true").status_code == 409
+                assert calls == []
+            finally:
+                release.set()
+            generated = pending.result(timeout=5).json()
+        assert generated["status"] == "success"
+        assert client.post(url).json()["report_id"] == generated["report_id"]
+
+    @pytest.mark.parametrize(("listed_at", "mcp_disclosed", "expected_years"), [
+        ("20251110", False, 1), (None, False, 1), ("20251110", True, 1),
+        ("20260601", False, 0),
+    ])
+    def test_short_history_requires_listing_evidence(
+        self, specialist_env, monkeypatch, listed_at, mcp_disclosed, expected_years,
+    ):
+        from src.services.financial_analysis_service import generate_report
+        from tests.test_financial_analysis_annual_ifind import _annual_payload
+
+        def supply(url, headers, body, *, label):
+            request = json.loads(body)
+            period, report_type = request["indipara"][0]["indiparams"]
+            annual = report_type == "1"
+            raw = _annual_payload(period, CORE) if annual else _quarterly_payload(period, _xinlai_values_by_period()[period])
+            result = json.loads(raw)
+            table = result["tables"][0]["table"]
+            if any(item["indicator"] == A._FIRST_LISTED_AT_INDICATOR for item in request["indipara"]):
+                table[A._FIRST_LISTED_AT_INDICATOR] = [listed_at]
+            if (
+                (annual and (period != PRIOR_YE_PERIOD or expected_years == 0))
+                or period == PRIOR_YTD_PERIOD
+                or (period == PRIOR_YE_PERIOD and expected_years == 0)
+            ):
+                table[A._FINANCE_DISCLOSED_AT_INDICATOR] = [None]
+            return 200, json.dumps(result).encode()
+
+        monkeypatch.setattr(A, "_http_api_curl_post", supply)
+        if expected_years == 0:
+            monkeypatch.setattr(
+                "src.services.financial_analysis_service._choice_annual_series",
+                lambda code, limit: {"years": [], "annual_source": "choice", "annual_routing": "choice"},
+            )
+        if mcp_disclosed:
+            specialist_env.enable_ifind_mcp = True
+            specialist_env.ifind_mcp_endpoint = "https://fixture.invalid/mcp"
+            specialist_env.ifind_mcp_token = "test-only"
+            _mount_mcp_query(monkeypatch, {
+                PRIOR_YTD_PERIOD: _mcp_ifind_data(PRIOR_YTD_PERIOD, {}, disclosed="2025-11-05"),
+            })
+        first = generate_report(CODE, "fixture")
+        assert len(first["analysis"]["years"]) == expected_years
+        complete = bool(listed_at) and not mcp_disclosed
+        assert first["status"] == ("success" if complete else "partial")
+        second = generate_report(CODE, "fixture")
+        assert (second["report_id"] == first["report_id"]) == complete
+        if complete:
+            assert "首次上市日：" in first["markdown"]
+            assert "常规披露窗口结束时尚未上市" in first["markdown"]
+        if mcp_disclosed:
+            assert "no_core_amount" in first["markdown"]
+
+    @pytest.mark.parametrize(("annual_profit", "snapshot_pe"), [(-60.0, None), (-60.0, 12.0), (None, None)])
+    def test_pe_loss_can_use_existing_comparable_ttm(self, specialist_env, monkeypatch, annual_profit, snapshot_pe):
+        from src.services.financial_analysis_service import generate_report
+        from src.deep_research_dims import context
+        from tests.test_financial_analysis_annual_ifind import _fund_snapshot, _mount_ifind_specialist
+
+        monkeypatch.setattr(context, "_safe_fundamental", lambda code, ctx: _fund_snapshot(pe=snapshot_pe, pb=1.7))
+        calls = _mount_ifind_specialist(monkeypatch, quarterly_by_period={
+            LOCK_PERIOD: {**XINLAI_LOCKED, "net_profit": -20.0},
+            PRIOR_YTD_PERIOD: {**XINLAI_PRIOR_YTD, "net_profit": 50.0},
+            PRIOR_YE_PERIOD: {**XINLAI_PRIOR_YE, "net_profit": annual_profit},
+        })
+        report = generate_report(CODE, "fixture")
+        assert len(calls) == 7, "复用已有的三期，不新增估值出站"
+        assert "PB 1.70" in report["analysis"]["valuation"]["summary"]
+        if annual_profit is not None:
+            assert "滚动十二个月归母净利润为 -130.00 元，市盈率不适用" in report["markdown"]
+            assert report["analysis"]["valuation"]["pe_disp"] is None
+        else:
+            assert "PE（TTM）缺失或不可用于规则" in report["markdown"]
 
     def test_quarterly_gap_when_standard_api_not_participating(self, specialist_env, monkeypatch):
         """标准 API 与 MCP 均不可用：零专项出站，季报缺口披露，年报照常
@@ -906,19 +1059,22 @@ class TestSpecialistQuarterlyReport:
         channels = {s["role"]: s["channel"] for s in quarterly["slots"]}
         assert channels == {"locked": "mcp", "prior_ytd": "mcp", "prior_year_end": "mcp"}
         assert "上年同期 2025-09-30（MCP，披露 2025-10-28）" in out["markdown"]
-        assert "（MCP 逐字段口径证据）" in out["markdown"], "MCP-only 不得宣称 C=3"
-        assert "C=3" not in out["markdown"].split("最新季报对比")[1].split("## 七")[0]
+        assert "本期 2026-09-30（MCP，披露 2026-10-28）" in out["markdown"]
+        assert "C=3" not in out["markdown"].split("最新可核实季报对比")[1].split("## 七")[0]
 
-    def test_latest_unconfirmed_falls_back_to_earlier_quarter(self, specialist_env, monkeypatch):
-        """最新期无法确认（披露空白）：较早季报按实际日期回退展示为部分结果。"""
+    def test_displays_newest_verified_quarter_and_upgrades_on_refresh(self, specialist_env, monkeypatch, tmp_path):
+        from fastapi.testclient import TestClient
+        from api.app import create_app
         from tests.test_financial_analysis_annual_ifind import _annual_payload
+
+        q3_available = False
 
         def handler(url, headers, body, *, label):
             payload = json.loads(body)
-            period = payload["indipara"][0]["indiparams"][0]
-            if period.endswith("1231"):
+            period, report_type = payload["indipara"][0]["indiparams"]
+            if report_type == "1":
                 return 200, _annual_payload(period, dict(CORE))
-            if period == LOCK_PERIOD:
+            if period == LOCK_PERIOD and not q3_available:
                 response = _quarterly_payload(period, dict(XINLAI_LOCKED))
                 data = json.loads(response)
                 data["tables"][0]["table"][A._FINANCE_DISCLOSED_AT_INDICATOR] = [None]
@@ -930,20 +1086,27 @@ class TestSpecialistQuarterlyReport:
             values = _xinlai_values_by_period().get(period) or {}
             return 200, _quarterly_payload(period, values)
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
-        from src.services.financial_analysis_service import generate_report
-        out = generate_report("300260", "fixture")
-        assert out["status"] == "partial"
+        client = TestClient(create_app(static_dir=tmp_path / "static"))
+        url = "/api/v1/financial-analysis/generate?stock_code=300260&stock_name=fixture"
+        out = client.post(url).json()
+        assert out["status"] == "success"
         analysis = out["analysis"]
-        assert analysis["completeness"] == "partial"
+        assert analysis["completeness"] == "complete"
         quarterly = analysis["quarterly"]
         assert quarterly["period"] == "2026-06-30"
         assert quarterly["label"] == "2026年半年报"
-        assert quarterly["unconfirmed_note"] and "最新期无法确认" in quarterly["unconfirmed_note"]
-        assert "最新期无法确认（2026-09-30 invalid_response）" in analysis["gaps"]
-        assert "最新期无法确认" in out["markdown"]
+        assert quarterly["unconfirmed_note"] is None
+        assert not any("2026-09-30" in gap for gap in analysis["gaps"])
+        assert "最新可核实季报对比（2026 年半年报，累计）" in out["markdown"]
+        assert "部分" not in out["markdown"] and "最新期无法确认" not in out["markdown"]
         assert quarterly["disclosed_at"] == "2026-08-29", "较早季报按实际披露日呈现"
         assert "上年同期 2025-06-30（标准 API，披露 2025-08-29）" in out["markdown"], \
             "比较期显式日期与渠道徽标"
+        assert client.post(url).json()["report_id"] == out["report_id"]
+        q3_available = True
+        refreshed = client.post(url + "&force_refresh=true").json()
+        assert refreshed["analysis"]["quarterly"]["period"] == "2026-09-30"
+        assert refreshed["report_id"] != out["report_id"]
 
     def test_bank_missing_gross_margin_stays_complete_and_reused(self, specialist_env, monkeypatch):
         """招商银行样本：营业成本缺值 → 毛利率行独立破折号 + 缺项说明，
@@ -1069,7 +1232,7 @@ class TestSpecialistQuarterlyReport:
         assert "MCP 补缺" in out["markdown"]
         assert "同源核对" in out["markdown"]
         # 逐字段证据：MCP 渠道字段保留期间/单位/口径/披露日。
-        filled = {f["field"]: f for f in quarterly["filled_fields"]}
+        filled = {f["field"]: f for f in quarterly["field_evidence"] if f["channel"] == "mcp"}
         assert filled["net_profit"]["channel"] == "mcp"
         assert filled["net_profit"]["disclosed_at"] == "2026-10-28"
         assert filled["net_profit"]["statement_scope"] == "consolidated"
@@ -1157,6 +1320,30 @@ class TestSpecialistQuarterlyReport:
 # ---------------------------------------------------------------------------
 
 class TestProvenanceAndEvidence:
+    def test_rejected_comparison_slot_does_not_publish_fill(self, quarterly_env, monkeypatch):
+        from src.config import get_config
+
+        get_config().enable_ifind_mcp = True
+        _mount_mcp_query(monkeypatch, {
+            PRIOR_YTD_PERIOD: _mcp_ifind_data(PRIOR_YTD_PERIOD, {"operating_cost": 70.0}, disclosed="2025-10-28"),
+        })
+        _, handler = _quarterly_curl({**_xinlai_values_by_period(), PRIOR_YTD_PERIOD: {}})
+        monkeypatch.setattr(A, "_http_api_curl_post", handler)
+        result = A.ifind_http_quarterly_current(
+            CODE, deadline=_real_deadline(10),
+            mcp_endpoint="https://fixture.invalid/mcp", mcp_token="test-only",
+        )
+        assert result["prior_ytd"] is None and not result["mcp_filled"]
+        assert result["missing"] == [{"period": "2025-09-30", "reason": "no_core_amount"}]
+
+    def test_mcp_rejects_single_quarter_metadata_on_cumulative_row(self, monkeypatch):
+        data = _mcp_ifind_data(LOCK_PERIOD, {"revenue": 123.0}, row_date=f"{LOCK_PERIOD} YTD",
+                               disclosed="2026-10-28")
+        data.indicators_params[_MCP_FIELD_LABELS["revenue"]]["报告期"] = f"{LOCK_PERIOD} single_quarter"
+        monkeypatch.setattr(m.IfindFetcher, "query", lambda *args, **kwargs: data)
+        fetcher = m.IfindFetcher("https://fixture.invalid/mcp", "test-only", 8.0)
+        with pytest.raises(m.SourceReadError, match="invalid_response"):
+            fetcher.quarterly_snapshot(IDENTITY, LOCK_PERIOD, deadline=_real_deadline(10))
     def test_operating_cost_evidence_uses_actual_reading(self, quarterly_env, monkeypatch):
         """营业成本读数实际用于毛利率 → 字段证据取实际值与供应商列名；
         无读数字段不冒认来源/渠道（#110 二审）。"""
@@ -1339,7 +1526,7 @@ class TestProvenanceAndEvidence:
         channels = {s["role"]: s["channel"] for s in quarterly["slots"]}
         assert set(channels.values()) == {"mcp"}
         markdown = report["markdown"]
-        assert "（MCP 逐字段口径证据）" in markdown
+        assert "本期 2026-09-30（MCP，披露 2026-10-28）" in markdown
         quarterly_section = markdown.split("## 六、")[1].split("## 七、")[0]
         assert "标准 API，C=3" not in quarterly_section, "C=3 不得挂在 MCP 承载的报告上"
         assert "季报 iFinD MCP" in markdown, "页脚按真实渠道标注"
@@ -1381,10 +1568,13 @@ class TestProvenanceAndEvidence:
             "locked": "http", "prior_ytd": "mcp",
             "prior_year_end": "mcp" if disclosure_only else "http",
         }
+        assert quarterly["slots"][1]["fallback_reason"] == "failed"
         markdown = out["markdown"]
         assert "上年同期 2025-09-30（MCP，披露 2025-10-28）" in markdown
         assert "本期 2026-09-30（标准 API，披露 2026-10-28）" in markdown
-        assert "（标准 API C=3 与 MCP 口径证据并存）" in markdown
+        assert "上年同期采用 MCP，标准 API failed" in markdown
+        if disclosure_only:
+            assert "口径：本期金额未取得" in markdown
         assert "季报 iFinD 标准 API 与 MCP" in markdown
 
     def test_rendered_table_header_isolated_line(self, specialist_env, monkeypatch):

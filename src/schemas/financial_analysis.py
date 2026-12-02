@@ -97,16 +97,20 @@ class FinancialQuarterlySlot(_StrictBase):
     channel: Literal["http", "mcp", "http+mcp"]
     disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
     """该期已验证的实际披露日（无合格披露证据时 None，不代拟）。"""
+    fallback_reason: Optional[Annotated[str, Field(max_length=64)]] = None
+    """采用 MCP 读数时标准 API 的脱敏缺口或失败原因。"""
 
 
 class FinancialQuarterlyField(_StrictBase):
-    """MCP 渠道字段的逐值证据（经统一资格门；#110 修订）。"""
+    """标准 API 或 MCP 实际采用字段的逐值证据。"""
 
     slot: Literal["locked", "prior_ytd", "prior_year_end"]
     field: Annotated[str, Field(min_length=1, max_length=32)]
     channel: Literal["http", "mcp"]
     period: Optional[Annotated[str, Field(max_length=32)]] = None
+    period_basis: Optional[Literal["annual", "YTD"]] = None
     unit: Optional[Annotated[str, Field(max_length=32)]] = None
+    currency: Optional[Literal["CNY"]] = None
     value: Optional[float] = None
     """实际读数值（含营业成本等无展示键字段；None=无读数）。"""
     statement_scope: Optional[Literal["consolidated", "parent"]] = None
@@ -135,12 +139,12 @@ class FinancialQuarterly(_StrictBase):
     """季报组实际读取渠道（按已选定 slot 的实际接受字段渠道派生；
     http/mcp/http+mcp，无合格 slot 为 None）。"""
     unconfirmed_note: Optional[Annotated[str, Field(max_length=200)]] = None
-    """最新期无法确认说明（锁定较早期时必填语义；确认最新时 None）。"""
+    """旧版的财期提示。当前报告直接展示所用财期和披露日。"""
     rows: List[FinancialQuarterlyRow] = Field(default_factory=list, max_length=16)
     slots: List[FinancialQuarterlySlot] = Field(default_factory=list, max_length=8)
     """各期次采集证据（本期/上年同期/上年末的真实渠道与披露日）。"""
-    filled_fields: List[FinancialQuarterlyField] = Field(default_factory=list, max_length=48)
-    """MCP 渠道字段的逐值证据（资格门通过；同源核对不在此列）。"""
+    field_evidence: List[FinancialQuarterlyField] = Field(default_factory=list, max_length=48)
+    """两个渠道的实际采用值，包含用于计算的营业成本。"""
     notes: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
         default_factory=list, max_length=10,
     )
@@ -178,6 +182,10 @@ class FinancialAnalysis(_StrictBase):
     """最小路由资格（ifind / choice / legacy；同日复用隔离依据）。"""
     annual_fallback_reason: Optional[Annotated[str, Field(max_length=300)]] = None
     """iFinD 整组回退 Choice 的脱敏原因（未回退时 None）。"""
+    listed_at: Optional[Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]] = None
+    """同证券经 iFinD 标准 API 核实的首次上市日。"""
+    no_expected_years: bool = False
+    """首次上市前已结束目前所有年度的常规披露窗口。"""
     quarterly: Optional[FinancialQuarterly] = None
     """最新已披露季报对比视图（v4 起；无锁定季报时 None，历史报告保持原样）。"""
     gaps: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(

@@ -47,7 +47,7 @@ def _annual_payload(
     disclosed: str | None = None,
     code: str = IDENTITY,
 ) -> bytes:
-    """年报期响应替身：按年报字段规格填表；disclosed=None 模拟未披露期。"""
+    """年报期响应替身。不传披露日时使用次年 4 月 28 日。"""
     year = int(period[:4])
     table: dict = {}
     for field, indicator, _unit, _form, _cal in A._ANNUAL_FIELD_SPECS:
@@ -79,6 +79,7 @@ def _annual_curl(values_by_period: dict[str, dict | bytes] | None = None):
 def annual_env(monkeypatch):
     """标准 HTTP 启用（MCP 关闭）+ 认证替身。"""
     http_enabled_config(monkeypatch, enabled=True, mcp_enabled=False)
+    _fixed_specialist_clock(monkeypatch)
     monkeypatch.setattr(
         A, "_resolve_access_token",
         lambda refresh, *, force_refresh=False: (
@@ -93,12 +94,12 @@ class TestAdapterAnnualSeries:
         calls, handler = _annual_curl()
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         series = A.ifind_http_annual_series(CODE, 4, deadline=_real_deadline(10))
-        today = date.today()
+        today = A._date.today()
         expected = [f"{today.year - 1 - i}1231" for i in range(4)]
         assert [call["body"]["indipara"][0]["indiparams"][0] for call in calls] == expected
         for call in calls:
             assert call["body"]["codes"] == IDENTITY
-            params = {p["indicator"]: p["indiparams"] for p in call["body"]["indipara"]}
+            params = {p["indicator"]: p.get("indiparams") for p in call["body"]["indipara"]}
             for indicator in ("ths_revenue_stock", "ths_np_atoopc_stock", "ths_ncf_from_oa_stock",
                               "ths_total_assets_stock", "ths_total_liab_stock"):
                 assert params[indicator][1] == "1", indicator
@@ -117,7 +118,7 @@ class TestAdapterAnnualSeries:
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         series = A.ifind_http_annual_series(CODE, 1, deadline=_real_deadline(10))
         latest = series["years"][0]
-        assert latest["disclosure_date"] == f"{date.today().year}-04-28"
+        assert latest["disclosure_date"] == f"{A._date.today().year}-04-28"
         for field in ("revenue", "net_profit", "op_cash_flow", "assets_total", "total_debt"):
             meta = latest["field_meta"][field]
             assert meta["statement_scope"] == "consolidated"
@@ -130,7 +131,7 @@ class TestAdapterAnnualSeries:
     def test_core_amounts_units_and_derived_debt_ratio(self, annual_env, monkeypatch):
         """核心金额按元保留（含负值/零值），资产负债率同口径计算。"""
         values = {**CORE, "net_profit": -2_500_000.0, "op_cash_flow": 0.0}
-        _calls, handler = _annual_curl({f"{date.today().year - 1}1231": values})
+        _calls, handler = _annual_curl({f"{A._date.today().year - 1}1231": values})
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         series = A.ifind_http_annual_series(CODE, 1, deadline=_real_deadline(10))
         latest = series["years"][0]
@@ -146,7 +147,7 @@ class TestAdapterAnnualSeries:
 
     def test_blank_disclosure_with_amounts_is_unknown_not_definitely_unpublished(self, annual_env, monkeypatch):
         """披露空白但金额有值：未知缺口并继续更早年（不宣称确定未披露）。"""
-        hidden = f"{date.today().year - 3}1231"
+        hidden = f"{A._date.today().year - 3}1231"
         _calls, handler = _annual_curl({hidden: {}})
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
 
@@ -163,13 +164,13 @@ class TestAdapterAnnualSeries:
         # 披露空白 = unknown（invalid_response）；候选窗扩展后更早年补满 4 份
         assert len(series["years"]) == 4
         assert series["missing"] == [
-            {"period": f"{date.today().year - 3}-12-31", "reason": "invalid_response"}]
+            {"period": f"{A._date.today().year - 3}-12-31", "reason": "invalid_response"}]
         assert series["status"] == "partial"
 
     def test_period_echo_contradiction_is_period_level_rejection(self, annual_env, monkeypatch):
         """真实 vendor 形态（根级 inputParams + function 键）回显核对：
         错 FDREPORT、错 FL、错披露组 FDREPORT 均期次级拒绝并继续更早候选。"""
-        today = date.today()
+        today = A._date.today()
         wrong_report = f"{today.year - 2}1231"
         wrong_fl = f"{today.year - 3}1231"
         # 披露组矛盾与 FDREPORT 同期（数值组正常、仅披露组回显错也须拒绝）
@@ -223,7 +224,7 @@ class TestAdapterAnnualSeries:
                 table[indicator] = [123.45]
             table[A._FINANCE_DISCLOSED_AT_INDICATOR] = [f"{year + 1}0428"]
             functions = [{"function": A._FINANCE_FIELD_SPECS[0][1], "id": "fid-0",
-                          "params": [{"name": "FDREPORT", "value": f"{int(period[:4]) + 1}1231"},
+                          "params": [{"name": "FDREPORT", "value": int(f"{int(period[:4]) + 1}1231")},
                                      {"name": "FDREPORT", "value": period}]}]
             return 200, json.dumps({
                 "errorcode": 0, "errmsg": "",
@@ -246,23 +247,23 @@ class TestAdapterAnnualSeries:
         """整组无任何含核心金额的年度读数 → 异常（调用方回退 Choice 整组）。"""
         non_core = {"gross_margin": 23.4, "roe": 4.2}
         _calls, handler = _annual_curl({p: dict(non_core) for p in (
-            f"{date.today().year - 1 - i}1231" for i in range(6))})
+            f"{A._date.today().year - 1 - i}1231" for i in range(6))})
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         with pytest.raises(SourceReadError):
             A.ifind_http_annual_series(CODE, 4, deadline=_real_deadline(10))
 
     def test_year_with_only_non_core_amounts_is_missing(self, annual_env, monkeypatch):
         """单年仅非核心值（ROE/毛利率）→ 该年不保留，记 missing，其余年份保留。"""
-        hidden = f"{date.today().year - 2}1231"
+        hidden = f"{A._date.today().year - 2}1231"
         _calls, handler = _annual_curl({hidden: {"roe": 4.2, "gross_margin": 23.4}})
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         series = A.ifind_http_annual_series(CODE, 4, deadline=_real_deadline(10))
         assert len(series["years"]) == 4
-        assert series["missing"] == [{"period": f"{date.today().year - 2}-12-31", "reason": "no_core_amount"}]
+        assert series["missing"] == [{"period": f"{A._date.today().year - 2}-12-31", "reason": "no_core_amount"}]
 
     def test_transport_failure_keeps_acquired_years(self, annual_env, monkeypatch):
         """中途传输失败：保留已取得年度并停止，status=partial（不伪装成功）。"""
-        failed = f"{date.today().year - 2}1231"
+        failed = f"{A._date.today().year - 2}1231"
         calls, handler = _annual_curl()
 
         def flaky(url, headers, body, *, label):
@@ -273,7 +274,7 @@ class TestAdapterAnnualSeries:
         monkeypatch.setattr(A, "_http_api_curl_post", flaky)
         series = A.ifind_http_annual_series(CODE, 4, deadline=_real_deadline(10))
         assert len(series["years"]) == 1
-        assert series["missing"] == [{"period": f"{date.today().year - 2}-12-31", "reason": "failed"}]
+        assert series["missing"] == [{"period": f"{A._date.today().year - 2}-12-31", "reason": "failed"}]
         assert series["status"] == "partial"
 
     def test_first_period_transport_failure_propagates(self, annual_env, monkeypatch):
@@ -416,8 +417,7 @@ def _quarterly_disclosed_for(period: str) -> str:
 
 def _mount_ifind_specialist(monkeypatch, *, annual_by_period: dict | None = None,
                             quarterly_by_period: dict | None = None):
-    """年报 + 季报共用替身（issue #110）：1231 期按年报规格、非 1231 期按
-    季报规格（C=3 语义由解析侧断言），并固定适配器时钟到测试锚。"""
+    """按 C 枚举区分年报与季报，并固定适配器时钟到测试锚。"""
     _fixed_specialist_clock(monkeypatch)
     calls: list[str] = []
 
@@ -425,7 +425,7 @@ def _mount_ifind_specialist(monkeypatch, *, annual_by_period: dict | None = None
         payload = json.loads(body)
         period = payload["indipara"][0]["indiparams"][0]
         calls.append(period)
-        is_annual = period.endswith("1231")
+        is_annual = payload["indipara"][0]["indiparams"][1] == "1"
         specs = A._ANNUAL_FIELD_SPECS if is_annual else A._QUARTERLY_FIELD_SPECS
         values = (annual_by_period if is_annual else quarterly_by_period) or {}
         table = {}
@@ -454,7 +454,7 @@ class TestSpecialistRouting:
         analysis = out["analysis"]
         assert analysis["annual_source"] == "ifind"
         assert analysis["completeness"] == "complete"
-        assert analysis["analysis_version"] == 4
+        assert analysis["analysis_version"] == 5
         assert len(analysis["years"]) == 4
         assert all(row["source"] == "ifind" for row in analysis["years"])
         assert analysis["quarterly"] is not None
@@ -513,7 +513,7 @@ class TestSpecialistRouting:
     def test_ifind_partial_years_saved_partial(self, specialist_env, monkeypatch):
         """iFinD 部分年度（一年未披露）：partial 可读，保留已取得年份与缺口。"""
         from src.services.financial_analysis_service import generate_report
-        today = date.today()
+        today = A._date.today()
         hidden = f"{today.year - 3}1231"
 
         def handler(url, headers, body, *, label):
@@ -548,7 +548,7 @@ class TestValuationPresentation:
             lambda code, ctx: _fund_snapshot(pe=-6.48, pb=1.70),
         )
         _mount_ifind_annual(monkeypatch, values_by_period={
-            f"{date.today().year - 1 - i}1231": {**CORE, "net_profit": -2_500_000.0}
+            f"{A._date.today().year - 1 - i}1231": {**CORE, "net_profit": -2_500_000.0}
             for i in range(4)})
         out = generate_report("300260", "fixture")
         valuation = out["analysis"]["valuation"]
@@ -573,7 +573,7 @@ class TestValuationPresentation:
             lambda code, ctx: _fund_snapshot(pe=None, pb=1.70),
         )
         _mount_ifind_annual(monkeypatch, values_by_period={
-            f"{date.today().year - 1}1231": {**CORE, "net_profit": -2_500_000.0}})
+            f"{A._date.today().year - 1}1231": {**CORE, "net_profit": -2_500_000.0}})
         out = generate_report("300260", "fixture")
         valuation = out["analysis"]["valuation"]
         assert valuation["pe_ttm"] is None
@@ -634,7 +634,7 @@ class TestCompleteness:
         """短序列：无明确上市证据时未披露期照实 partial（不自行视为上市前），
         披露证据（not_disclosed）与取数失败分开呈现。"""
         from src.services.financial_analysis_service import generate_report
-        today = date.today()
+        today = A._date.today()
         values_by_period = {
             f"{today.year - 1}1231": dict(CORE),
             f"{today.year - 2}1231": dict(CORE),
@@ -676,7 +676,7 @@ class TestCompleteness:
         """反例：2025/2024 取得后 2023 传输失败——缺失期早于最早已取得期，
         但失败不是上市证据，报告照实 partial。"""
         from src.services.financial_analysis_service import generate_report
-        today = date.today()
+        today = A._date.today()
         failed = f"{today.year - 3}1231"
 
         def handler(url, headers, body, *, label):
@@ -703,7 +703,7 @@ class TestCompleteness:
     def test_core_amount_gap_is_partial_and_not_reused(self, specialist_env, monkeypatch):
         """核心金额缺口（如经营现金流缺失）→ partial、不复用、恢复后新报告。"""
         from src.services.financial_analysis_service import generate_report
-        today = date.today()
+        today = A._date.today()
         latest_period = f"{today.year - 1}1231"
         values_by_period = {latest_period: {**CORE, "op_cash_flow": None}}
         _mount_ifind_annual(monkeypatch, values_by_period=values_by_period)
@@ -738,8 +738,9 @@ class TestReuseAndHistory:
         monkeypatch.setattr("data_provider.choice_adapter.ChoiceAdapter._native_request",
                             staticmethod(native))
         from src.services.financial_analysis_service import generate_report
-        _mount_ifind_annual(monkeypatch)
+        _mount_ifind_specialist(monkeypatch)
         first = generate_report("300260", "fixture")
+        assert first["status"] == "success"
         assert first["analysis"]["annual_source"] == "ifind"
         specialist_env.enable_ifind_http_api = False
         specialist_env.ifind_http_refresh_token = None
@@ -878,7 +879,7 @@ class TestAcceptanceEdges:
         calls, handler = _annual_curl()
         monkeypatch.setattr(A, "_http_api_curl_post", handler)
         series = A.ifind_http_annual_series(CODE, 4, deadline=A.monotonic() + 0.001)
-        today = date.today()
+        today = A._date.today()
         assert len(series["years"]) == 1
         assert series["status"] == "partial"
         # 只列还需要的财年槽位（1 取得 + 3 缺口 = 4），扩展候选年不是必需缺口
@@ -963,7 +964,7 @@ class TestReviewRoundTwo:
         缺份且无上市覆盖证据 → partial 且如实呈现来源限制。"""
         from src.services.financial_analysis_service import generate_report
         native, _adapter = _choice_annual_native()
-        today = date.today()
+        today = A._date.today()
         stopped_after = f"{today.year - 2}-12-31"
 
         def partial_stop(method, args, options, deadline):
