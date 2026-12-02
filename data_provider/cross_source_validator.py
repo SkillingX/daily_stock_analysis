@@ -36,7 +36,7 @@ MODE_DIRECTION = "direction"  # 方向+量级比对（主力净流入；两源�
 PeriodBasis = Literal["annual", "YTD", "single_quarter", "unknown"]
 FINANCIAL_ANCHORS = frozenset({"revenue", "net_profit", "roe", "gross_margin", "revenue_yoy", "net_profit_yoy"})
 PERCENTAGE_ANCHORS = frozenset({"roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "top10_holder_change"})
-MONEY_ANCHORS = frozenset({"current_price", "total_mv", "circ_mv", "revenue", "net_profit", "main_inflow", "margin_balance", "assets", "liabilities"})
+MONEY_ANCHORS = frozenset({"current_price", "total_mv", "circ_mv", "revenue", "net_profit", "main_inflow", "margin_balance", "assets", "liabilities", "op_cash_flow", "operating_cost"})
 Unit = Literal["currency_base", "percentage_point", "multiple", "shares"]
 _CURRENCY_MARKERS = {
     "CNY": ("CNY", "RMB", "人民币"), "USD": ("USD", "美元"),
@@ -93,7 +93,7 @@ class SourceReadError(RuntimeError):
     def __init__(self, source: str, reason_code: str) -> None:
         known = {"invalid_configuration", "authentication_failed", "quota_exhausted", "rate_limited", "business_error", "invalid_response", "period_unknown", "timeout", "source_error", "sdk_unavailable", "permission_denied", "calendar_unavailable",
                  # Choice 预算/阶段细分：预算耗尽未分派、等锁超时、SDK 登录/查询停留阶段超时
-                 "budget_exhausted", "lock_wait_timeout", "login_timeout", "query_timeout"}
+                 "budget_exhausted", "lock_wait_timeout", "login_timeout", "query_timeout", "pre_listing"}
         self.reason_code = reason_code if reason_code in known or re.fullmatch(r"http_[1-5][0-9]{2}", reason_code) else "source_error"
         super().__init__(f"{source}:{self.reason_code}")
 
@@ -328,6 +328,12 @@ def caliber_from_label(field: str, label: str) -> Optional[str]:
     if field in {"assets", "liabilities"}:
         stems = r"资产(?:总计|合计)|总资产" if field == "assets" else r"负债(?:合计|总计)|总负债"
         return "balance_sheet_total" if re.fullmatch(stems, text) else None
+    if field == "op_cash_flow":
+        # issue #110 季报专项新增字段（增量映射，不改既有字段语义）。
+        return ("net_operating_cash_flow"
+                if re.fullmatch(r"经营活动产生的?现金流量净额|net_operating_cash_flow", text) else None)
+    if field == "operating_cost":
+        return "operating_cost" if re.fullmatch(r"营业成本|operating_cost", text) else None
     if field in {"revenue", "revenue_yoy"}:
         if re.fullmatch(r"(?:营业总收入|营业收入|营收)" + suffix, text):
             stem = "total_operating_revenue" if text.startswith("营业总收入") else "operating_revenue"
