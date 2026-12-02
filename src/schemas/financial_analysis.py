@@ -64,14 +64,98 @@ class FinancialDims(_StrictBase):
 
 
 class FinancialValuation(_StrictBase):
-    """估值子结构（PE TTM / PB MRQ + 摘要 + 评分）。"""
+    """估值子结构（PE TTM / PB MRQ + 事实呈现；v3 起无评级分，issue #109）。"""
 
     pe_ttm: Optional[float] = None
     pe_disp: Optional[Annotated[str, Field(max_length=32)]] = None
     pb: Optional[float] = None
     pb_disp: Optional[Annotated[str, Field(max_length=32)]] = None
     summary: Annotated[str, Field(min_length=1, max_length=200)]
-    score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]]
+    score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]] = None
+    observed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """PE（TTM）读数的实际观测日（合格证据缺失时 None，不代用 PB 日期）。"""
+    pb_observed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """PB 读数的实际观测日（合格证据缺失时 None，不代用 PE 日期）。"""
+    note: Optional[Annotated[str, Field(max_length=300)]] = None
+    """PE/PB 不适用或缺口原因（估值节说明；无缺口时 None）。"""
+
+
+class FinancialQuarterlyRow(_StrictBase):
+    """季报对比行（service 预计算展示串；缺项为 None 由模板渲染破折号）。"""
+
+    item: Annotated[str, Field(min_length=1, max_length=64)]
+    current: Optional[Annotated[str, Field(min_length=1, max_length=64)]] = None
+    comparison: Optional[Annotated[str, Field(min_length=1, max_length=64)]] = None
+    change: Optional[Annotated[str, Field(min_length=1, max_length=96)]] = None
+
+
+class FinancialQuarterlySlot(_StrictBase):
+    """季报期次采集证据（真实渠道与已验证披露日；#110 修订）。"""
+
+    role: Literal["locked", "prior_ytd", "prior_year_end"]
+    period: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    channel: Literal["http", "mcp", "http+mcp"]
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """该期已验证的实际披露日（无合格披露证据时 None，不代拟）。"""
+    fallback_reason: Optional[Annotated[str, Field(max_length=64)]] = None
+    """采用 MCP 读数时标准 API 的脱敏缺口或失败原因。"""
+
+
+class FinancialQuarterlyField(_StrictBase):
+    """标准 API 或 MCP 实际采用字段的逐值证据。"""
+
+    slot: Literal["locked", "prior_ytd", "prior_year_end"]
+    field: Annotated[str, Field(min_length=1, max_length=32)]
+    channel: Literal["http", "mcp"]
+    period: Optional[Annotated[str, Field(max_length=32)]] = None
+    period_basis: Optional[Literal["annual", "YTD"]] = None
+    unit: Optional[Annotated[str, Field(max_length=32)]] = None
+    currency: Optional[Literal["CNY"]] = None
+    value: Optional[float] = None
+    """实际读数值（含营业成本等无展示键字段；None=无读数）。"""
+    statement_scope: Optional[Literal["consolidated", "parent"]] = None
+    adjustment: Optional[Literal["restated", "unadjusted"]] = None
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    raw_indicator: Optional[Annotated[str, Field(max_length=128)]] = None
+    """供应商实际指标标识（MCP 原列名；HTTP 用请求指标名，无读数为 None）。"""
+
+
+class FinancialQuarterly(_StrictBase):
+    """最新已披露季报对比视图（v4 起；issue #110）。
+
+    展示串为 service 以 Decimal 预计算的最终形态（原值元/同比百分比/口径差）；
+    渠道与补缺证据以列表承载（``slot:field`` 形态）。无锁定季报时整个视图为
+    None（历史报告原样）。
+    """
+
+    period: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    """锁定季报期（YYYY-MM-DD，已证实披露）。"""
+    label: Annotated[str, Field(min_length=1, max_length=32)]
+    disclosed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    period_basis: Optional[Literal["annual", "YTD"]] = None
+    statement_scope: Optional[Literal["consolidated", "parent"]] = None
+    adjustment: Optional[Literal["restated", "unadjusted"]] = None
+    read_channel: Optional[Literal["http", "mcp", "http+mcp"]] = None
+    """季报组实际读取渠道（按已选定 slot 的实际接受字段渠道派生；
+    http/mcp/http+mcp，无合格 slot 为 None）。"""
+    unconfirmed_note: Optional[Annotated[str, Field(max_length=200)]] = None
+    """旧版的财期提示。当前报告直接展示所用财期和披露日。"""
+    rows: List[FinancialQuarterlyRow] = Field(default_factory=list, max_length=16)
+    slots: List[FinancialQuarterlySlot] = Field(default_factory=list, max_length=8)
+    """各期次采集证据（本期/上年同期/上年末的真实渠道与披露日）。"""
+    field_evidence: List[FinancialQuarterlyField] = Field(default_factory=list, max_length=48)
+    """两个渠道的实际采用值，包含用于计算的营业成本。"""
+    notes: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default_factory=list, max_length=10,
+    )
+    mcp_filled: List[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=24,
+    )
+    """MCP 补缺字段（``slot:field``；同报告期、同口径、披露日已证实）。"""
+    cross_checked: List[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=24,
+    )
+    """与标准 API 一致的重合字段（同源核对，同一资格门通过；非独立核验）。"""
 
 
 class FinancialAnalysis(_StrictBase):
@@ -90,6 +174,20 @@ class FinancialAnalysis(_StrictBase):
     dims: Dict[Annotated[str, Field(min_length=1, max_length=32)], FinancialDimension]
     """服务实际键：profitability / growth / safety / valuation（用 dict 接收，避开字段名漂移）。"""
     health_score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]]
+    completeness: Optional[Literal["complete", "partial"]] = None
+    """年报证据完整性统一判定（v3 起承载报告状态与同日复用；旧版本 None）。"""
+    annual_source: Optional[Annotated[str, Field(max_length=16)]] = None
+    """年报实际采用来源（ifind / choice / legacy；证据呈现用）。"""
+    annual_routing: Optional[Annotated[str, Field(max_length=16)]] = None
+    """最小路由资格（ifind / choice / legacy；同日复用隔离依据）。"""
+    annual_fallback_reason: Optional[Annotated[str, Field(max_length=300)]] = None
+    """iFinD 整组回退 Choice 的脱敏原因（未回退时 None）。"""
+    listed_at: Optional[Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]] = None
+    """同证券经 iFinD 标准 API 核实的首次上市日。"""
+    no_expected_years: bool = False
+    """首次上市前已结束目前所有年度的常规披露窗口。"""
+    quarterly: Optional[FinancialQuarterly] = None
+    """最新已披露季报对比视图（v4 起；无锁定季报时 None，历史报告保持原样）。"""
     gaps: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
         default_factory=list,
         max_length=20,
@@ -100,6 +198,8 @@ class FinancialAnalysis(_StrictBase):
     scissors: Optional[float] = None
     cash_quality: Optional[Annotated[float, Field(allow_inf_nan=False)]] = None
     """OCF/归母净利比率；低利润基数下可大于 10，范围不作人为截断。"""
+    gm_trend_note: Optional[Annotated[str, Field(max_length=64)]] = None
+    """毛利率趋势事实呈现（service 预计算；仅相邻同口径年比较，否则不比较）。"""
     ocf: Optional[float] = None
     np: Optional[float] = None
     # 预格式化字符串（模板渲染用，避开 |format() 与 % 冲突）

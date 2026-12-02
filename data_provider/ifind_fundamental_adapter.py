@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from icontract import ensure
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
-from .cross_source_validator import SourceReadError, source_failure_reason, AnchorReading, caliber_from_label, normalize_anchor_value, observation_time_from_fields, reading_input_reasons, report_period_from_fields, select_report_period, normalize_report_period
+from .cross_source_validator import SourceReadError, source_failure_reason, AnchorReading, PeriodBasis, caliber_from_label, normalize_anchor_value, observation_time_from_fields, reading_input_reasons, report_period_from_fields, select_report_period, normalize_report_period
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +118,97 @@ _PERIOD_FIELDS = {
     # issue #71：资产负债与六项财务同一锚点解析/资格层；期间与单季列语义一致。
     "assets",
     "liabilities",
+    # issue #110 季报专项新增字段（增量）：期间/基数/单季列排除与六项同语义；
+    # 共享快照默认问句与字段集不含这两个字段，行为不受影响。
+    "op_cash_flow",
+    "operating_cost",
 }
 # issue #71：资产负债列关键词，与六项财务共用 _parse_ifind_response 单列解析。
 _BALANCE_FIELD_KEYWORDS: Dict[str, List[str]] = {
     "assets": ["资产总计（单位：元）", "资产总计"],
     "liabilities": ["负债合计（单位：元）", "负债合计"],
 }
+# issue #110：季报专项 MCP 批次字段关键词（显式期；问句只含季度组所需字段）。
+_QUARTERLY_MCP_FIELD_KEYWORDS: Dict[str, List[str]] = {
+    "revenue": _IFIND_ANCHOR_QUERIES["revenue"][2],
+    "net_profit": _IFIND_ANCHOR_QUERIES["net_profit"][2],
+    "op_cash_flow": [
+        "经营活动产生的现金流量净额（单位：元）",
+        "经营活动产生的现金流量净额",
+        "经营活动现金流净额",
+    ],
+    "operating_cost": ["营业成本（单位：元）", "营业成本"],
+    "assets": _BALANCE_FIELD_KEYWORDS["assets"],
+    "liabilities": _BALANCE_FIELD_KEYWORDS["liabilities"],
+}
+# issue #110 二审：专项批次元数据矛盾与披露占位识别（共享解析默认不变）。
+_ADJUSTED_SCOPE_LABELS = {"合并报表(调整)", "合并报表（调整）"}
+_RESTATED_ADJUSTMENTS = {"重述", "重述后", "调整后"}
+_EXPLICIT_UNADJUSTED_LABELS = {"调整前", "未调整"}
+_DISCLOSURE_PLACEHOLDER_CELLS = {"", "--", "—", "-", "‐"}
+
+
+def _quarterly_row_period(
+    row: dict[str, str], label: str = "",
+) -> tuple[str | None, PeriodBasis] | None:
+    """Reconcile every explicit date and basis in a quarterly response row."""
+    evidence = [
+        normalize_report_period(row.get(key))
+        for key in ("period_end", "report_period", "报告期", "期末日期", "report_date", "报告日期", "日期")
+    ]
+    bases: set[PeriodBasis] = {basis for _, basis in evidence if basis != "unknown"}
+    periods = {period for period, _ in evidence if period is not None}
+    for fields, column in (({"period_basis": row.get("period_basis")}, ""), ({}, label)):
+        _, basis = report_period_from_fields(fields, column)
+        if basis != "unknown":
+            bases.add(basis)
+    if len(periods) > 1 or len(bases) > 1:
+        return None
+    resolved_basis: PeriodBasis = next(iter(bases), None) or "unknown"
+    return next(iter(periods), None), resolved_basis
+
+
+def _strict_quarterly_disclosure(
+    data: IfindData, code: str | None, actual: Optional[str], disclosure_meta_period: Optional[str],
+) -> Optional[str]:
+    """季报专项披露行匹配（issue #110 二审；仅 strict_quarterly 路径使用）。
+
+    与金额行核对同样的实际财期字段；占位单元格不作证据；财期与披露
+    指标 ``报告期`` 参数矛盾的行拒绝；仅采纳与目标实际期一致的行；同目标
+    期出现多个互异披露日期 → 一律不采信（不可任选）。共享默认匹配语义不变。
+    """
+    import logging
+
+    matched: list[str] = []
+    for table in _ifind_tables(data.answer):
+        for row in table:
+            cell = str(row.get("定期报告实际披露日期") or "").strip()
+            if not cell or cell in _DISCLOSURE_PLACEHOLDER_CELLS:
+                continue
+            if code and not _same_security(row.get("证券代码"), code):
+                continue
+            row_period = _quarterly_row_period(row)
+            if row_period is None or row_period[0] is None:
+                continue
+            row_actual = row_period[0]
+            if disclosure_meta_period and row_actual != disclosure_meta_period:
+                logging.getLogger(__name__).warning(
+                    "quarterly snapshot 披露行日期 %s 与指标报告期 %s 矛盾，拒绝该行",
+                    row_actual, disclosure_meta_period,
+                )
+                continue
+            if row_actual != actual:
+                continue
+            cell_date, cell_basis = normalize_report_period(cell)
+            if cell_date and cell_basis == "unknown":
+                matched.append(cell_date)
+    if not matched:
+        return None
+    if len(set(matched)) > 1:
+        logging.getLogger(__name__).warning(
+            "quarterly snapshot 同报告期出现 %d 个互异披露日期，一律不采信", len(set(matched)))
+        return None
+    return matched[0]
 # ------------------------------------------------------------------
 # 解析（纯函数，100% 可单测）
 # ------------------------------------------------------------------
@@ -677,7 +762,32 @@ def _ifind_number(raw: str, label: str, unit: str | None, field: str, currency: 
     return value, normalized, currency, error
 
 
-def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period: Optional[str], *, code: str | None = None, a_share_contract: bool = False) -> Optional[AnchorReading]:
+def _quarterly_money_metadata(
+    params: dict[str, Any], row: dict[str, str], field: str,
+) -> tuple[str | None, str | None] | None:
+    """Reconcile a monetary column's declarations before selecting its unit."""
+    units = [str(value).strip() for value in (params.get("单位"), row.get("unit"), row.get("单位"))
+             if value is not None and str(value).strip()]
+    # A unit amount preserves scale in this comparison, even when the actual cell is zero.
+    amounts = [_ifind_number("1", "", unit, field) for unit in dict.fromkeys(units)]
+    if any(error for _amount, _unit, _currency, error in amounts):
+        return None
+    if len({(amount, unit) for amount, unit, _currency, _error in amounts}) > 1:
+        return None
+    currencies = {currency for _amount, _unit, currency, _error in amounts if currency}
+    for value in (params.get("币种"), row.get("currency"), row.get("币种")):
+        if value is None or not str(value).strip():
+            continue
+        _amount, _unit, currency, error = _ifind_number("1", str(value), "元", field)
+        if currency is None or error:
+            return None
+        currencies.add(currency)
+    if len(currencies) > 1:
+        return None
+    return (units[0] if units else None), next(iter(currencies), None)
+
+
+def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period: Optional[str], *, code: str | None = None, a_share_contract: bool = False, strict_quarterly: bool = False) -> Optional[AnchorReading]:
     try:
         raw = json.loads(raw_text)
     except (json.JSONDecodeError, TypeError):
@@ -694,20 +804,34 @@ def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period
                 continue
             bare = re.sub(r"[（(][^()（）]*单位[^()（）]*[）)]", "", col).strip()
             params = data.indicators_params.get(bare, {})
-            unit = str(params["单位"]).strip() if params.get("单位") else row.get("unit")
-            currency = str(params.get("币种") or row.get("currency") or "").strip() or None
-            currency = {"人民币": "CNY", "人民币元": "CNY", "美元": "USD", "港币": "HKD"}.get(currency, currency)
+            if strict_quarterly:
+                money = _quarterly_money_metadata(params, row, field)
+                if money is None:
+                    continue
+                unit, currency = money
+            else:
+                unit = str(params["单位"]).strip() if params.get("单位") else row.get("unit")
+                currency = str(params.get("币种") or row.get("currency") or "").strip() or None
+                currency = {"人民币": "CNY", "人民币元": "CNY", "美元": "USD", "港币": "HKD"}.get(currency, currency)
             raw_currency = currency
             # Explicit deployment decision for this A-share MCP batch, not supplier metadata.
             if a_share_contract and currency is None and (unit == "元" or re.search(r"单位[：:]\s*元[）)]", col)):
                 currency = "CNY"
-            actual, basis = report_period_from_fields(row, col)
-            if actual is None and field in _PERIOD_FIELDS:
-                actual, basis = normalize_report_period(row.get("日期"))
+            if strict_quarterly:
+                row_period = _quarterly_row_period(row, col)
+                if row_period is None:
+                    continue
+                actual, basis = row_period
+            else:
+                actual, basis = report_period_from_fields(row, col)
+                if actual is None and field in _PERIOD_FIELDS:
+                    actual, basis = normalize_report_period(row.get("日期"))
             parameter_period, parameter_basis = normalize_report_period(params.get("报告期"))
             error = None
             if actual and parameter_period and actual != parameter_period:
                 error = "period_conflict"
+            if strict_quarterly and basis != "unknown" and parameter_basis not in ("unknown", basis):
+                continue
             actual = actual or parameter_period
             if basis == "unknown":
                 basis = parameter_basis
@@ -716,14 +840,36 @@ def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period
                 basis = "single_quarter" if "单季度" in col or "单季" in col else "annual" if actual.endswith("12-31") else "YTD"
             scope = str(params.get("报表类型") or row.get("报表类型") or "")
             adjustment = str(params.get("调整口径") or params.get("数据调整") or row.get("调整口径") or "")
+            normalized_adjustment = (
+                "restated" if adjustment in _RESTATED_ADJUSTMENTS or scope in _ADJUSTED_SCOPE_LABELS
+                else "unadjusted" if adjustment in _EXPLICIT_UNADJUSTED_LABELS else None
+            )
+            if strict_quarterly:
+                scope_labels = {str(value).strip() for value in (
+                    params.get("报表类型"), row.get("报表类型"),
+                ) if value and str(value).strip()}
+                scopes = {"合并报表" if value in _ADJUSTED_SCOPE_LABELS else value for value in scope_labels}
+                adjustments = {str(value).strip() for value in (
+                    params.get("调整口径"), params.get("数据调整"),
+                    row.get("调整口径"), row.get("数据调整"),
+                ) if value and str(value).strip()}
+                restated = bool(adjustments & _RESTATED_ADJUSTMENTS or scope_labels & _ADJUSTED_SCOPE_LABELS)
+                unadjusted = bool(adjustments & _EXPLICIT_UNADJUSTED_LABELS)
+                if len(scopes) > 1 or restated and unadjusted:
+                    continue
+                scope = next(iter(scopes), "")
+                normalized_adjustment = "restated" if restated else "unadjusted" if unadjusted else None
             number, normalized_unit, currency, number_error = _ifind_number(row[col], col, unit, field, currency)
             if number is None:
                 continue
             disclosure_period = normalize_report_period(data.indicators_params.get("定期报告实际披露日期", {}).get("报告期"))[0]
-            disclosed = next((r.get("定期报告实际披露日期") for t in _ifind_tables(data.answer) for r in t
-                              if r.get("定期报告实际披露日期") and (not code or _same_security(r.get("证券代码"), code))
-                              and (report_period_from_fields(r)[0] or disclosure_period) == actual
-                              and (not disclosure_period or disclosure_period == actual)), None)
+            if strict_quarterly:
+                disclosed = _strict_quarterly_disclosure(data, code, actual, disclosure_period)
+            else:
+                disclosed = next((r.get("定期报告实际披露日期") for t in _ifind_tables(data.answer) for r in t
+                                  if r.get("定期报告实际披露日期") and (not code or _same_security(r.get("证券代码"), code))
+                                  and (report_period_from_fields(r)[0] or disclosure_period) == actual
+                                  and (not disclosure_period or disclosure_period == actual)), None)
             candidates.append(AnchorReading(
                 "ifind", number, caliber=caliber_from_label(field, col),
                 period=actual if field in _PERIOD_FIELDS else None, period_basis=basis if field in _PERIOD_FIELDS else "unknown",
@@ -733,7 +879,7 @@ def _parse_ifind_response(raw_text: str, keywords: List[str], field: str, period
                 raw_value=row[col], raw_label=col, raw_unit=unit, raw_currency=raw_currency,
                 normalization_error=error or number_error,
                 statement_scope="consolidated" if scope in {"合并报表", "合并报表(调整)", "合并报表（调整）"} else "parent" if scope == "母公司报表" else "consolidated" if a_share_contract and not scope and field in {"roe", "gross_margin", "revenue_yoy", "net_profit_yoy"} else None,
-                adjustment="restated" if adjustment in {"重述", "重述后", "调整后"} or scope in {"合并报表(调整)", "合并报表（调整）"} else "unadjusted" if adjustment in {"调整前", "未调整"} else None,
+                adjustment=normalized_adjustment,
                 disclosed_at=normalize_report_period(disclosed)[0],
             ))
     from .cross_source_validator import has_current_financial_period
@@ -982,6 +1128,50 @@ class IfindFetcher:
             if reading is not None:
                 readings[field] = reading
         if not readings:
+            raise SourceReadError("ifind", "invalid_response")
+        return readings
+
+    def quarterly_snapshot(
+        self, code: str, period: str, *, deadline: float,
+        disclosed_at_out: list[str] | None = None,
+    ) -> dict[str, AnchorReading]:
+        """季报专项显式期批次（issue #110 修订）：问句只含季度组所需字段
+        （营收/归母净利/经营现金流净额/营业成本/资产/负债，合并报表（调整）），
+        逐字段复用同一解析器出证（实际报告期/单位/币种/口径/披露日期）。
+
+        共享 ``financial_snapshot`` 的默认问句与字段集保持逐字不变（issue
+        #109 深研与共享快照语义不受影响）；本方法仅个股财务季报专项路径调用，
+        以 ``strict_quarterly=True`` 在既有解析点统一两条专项严格校验（不改
+        共享默认行为）：元数据矛盾（报表类型合并调整 vs 显式调整口径相反）
+        候选直接跳过；披露行按行级实际期证据严格匹配目标期（占位不作证据、
+        日期与指标报告期矛盾拒绝、同目标期互异披露日期不采信）。
+        """
+        from data_provider.choice_adapter import ChoiceAdapter
+        query = (f"{ChoiceAdapter.stock_code(code)} 报告期{period}的营业收入、归属于母公司所有者净利润、"
+                 "经营活动产生的现金流量净额、营业成本、资产总计、负债合计，合并报表（调整）。"
+                 "结果每行列出证券代码、实际报告期，未披露期不输出；同时查询各期定期报告实际披露日期。"
+                 "明确单位、币种、报表类型、调整口径；无数据请保留空值，不推算。")
+        data = self.query("get_stock_financials", query, deadline=deadline)
+        raw = json.dumps({"code": 1, "data": data.model_dump()}, ensure_ascii=False)
+        readings: dict[str, AnchorReading] = {}
+        for field, keywords in _QUARTERLY_MCP_FIELD_KEYWORDS.items():
+            try:
+                reading = _parse_ifind_response(raw, keywords, field, period, code=code,
+                                                a_share_contract=True, strict_quarterly=True)
+            except SourceReadError as exc:
+                if exc.reason_code != "invalid_response":
+                    raise
+                # Conflicting values do not erase independent disclosure evidence.
+                continue
+            if reading is not None:
+                readings[field] = reading
+        if disclosed_at_out is not None:
+            target = normalize_report_period(period)[0]
+            meta = data.indicators_params.get("定期报告实际披露日期", {})
+            disclosed = _strict_quarterly_disclosure(data, code, target, normalize_report_period(meta.get("报告期"))[0])
+            if disclosed and target and target < disclosed:
+                disclosed_at_out.append(disclosed)
+        if not readings and not disclosed_at_out:
             raise SourceReadError("ifind", "invalid_response")
         return readings
 
