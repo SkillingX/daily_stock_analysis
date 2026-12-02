@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""个股财务分析模块：盈利/成长/安全/估值四维度专项报告。
+"""个股财务分析模块：盈利/成长/财务安全分项评价 + 估值事实呈现（issue #109）。
 
-数据源由部署策略选择；年度口径与最新估值日期分别披露。
-分档打分复用 fundamental_dim 的分档逻辑；缺数据记缺口不硬算。
+年报序列专项路由：iFinD 标准 API（C=1 初次披露合并）优先，整组不合格回退
+Choice 整组；legacy profile 维持原路径。新报告停发综合健康分与买卖建议，
+估值只呈现合格 PE（TTM）/PB、观测日与缺口原因；历史报告原文保留。
+完整性判定（``completeness``）同时承载报告状态与同日复用。
 """
 
 from __future__ import annotations
@@ -13,7 +15,8 @@ from uuid import uuid4
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from time import monotonic
+from typing import Any, Dict, List, Optional
 
 from icontract import ensure, require
 
@@ -22,9 +25,9 @@ logger = logging.getLogger(__name__)
 _REPORT_DIR = Path(__file__).parent.parent.parent / "reports" / "financial_analysis"
 _ID_PATTERN = "fa_{ts:%Y%m%d%H%M%S}"   # Fix 12: 精确到秒，避免并发冲突
 
-# 健康分维度权重
-_DIM_WEIGHTS = {"profitability": 0.30, "growth": 0.30, "safety": 0.20, "valuation": 0.20}
-_ANALYSIS_VERSION = 2  # Older reports predate valuation eligibility and completeness checks.
+_ANALYSIS_VERSION = 3  # v3: annual iFinD routing + no health score/valuation rating (issue #109).
+_CORE_ANNUAL_FIELDS = ("revenue", "net_profit", "op_cash_flow", "assets_total", "total_debt")
+_EXPECTED_ANNUAL_COUNT = 4  # Full coverage without verified listing evidence of fewer expected.
 
 
 def get_report_dir() -> Path:
@@ -43,7 +46,12 @@ class FinancialReportInProgressError(RuntimeError):
 
 
 def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
-    """当天同代码已生成过报告则返回已有记录，避免重复生成。"""
+    """当天同代码完整报告复用（issue #109：与生成状态同一完整性判定）。
+
+    复用只接受当前分析版本、当前财务缓存身份与当前专项来源资格对应的
+    ``complete`` 报告——来源资格切换（HTTP 开关/凭据/证券资格变化）不误用
+    旧报告；部分报告、旧版本报告不命中，普通生成按当前输入重新取数。
+    """
     today = datetime.now().date().isoformat()[:10]
     try:
         from src.storage import get_db
@@ -61,11 +69,14 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
                     analysis = json.loads(full.get("analysis_json") or "{}")
                     if analysis.get("data_contract", "legacy") != contract:
                         continue
-                    if analysis.get("analysis_version") != _ANALYSIS_VERSION or analysis.get("gaps") or analysis.get("verification_errors"):
-                        return None
-                    if not analysis.get("years") or any(
-                        (analysis.get("dims", {}).get(key) or {}).get("score") is None for key in _DIM_WEIGHTS
-                    ):
+                    if analysis.get("analysis_version") != _ANALYSIS_VERSION:
+                        continue
+                    # 复用按最小路由资格（expectation）判定，而非实际采用源：
+                    # iFinD 有资格但整组失败回退 Choice 的完整报告在同资格下
+                    # 可复用；资格切换（HTTP 开关/凭据/证券资格变化）不复用。
+                    if analysis.get("annual_routing") != _annual_source_expectation(code):
+                        continue
+                    if analysis.get("completeness") != "complete":
                         return None
                     return full
     except Exception:  # noqa: BLE001
@@ -142,9 +153,18 @@ def _fetch_gross_margin_akshare(code: str, years: list[int]) -> dict[int, float]
 @ensure(
     lambda result: (
         isinstance(result, dict)
-        and {"dims", "health_score", "gaps", "years", "valuation"}.issubset(result.keys())
+        and {"dims", "health_score", "gaps", "years", "valuation",
+             "completeness", "annual_source"}.issubset(result.keys())
     ),
     "_score_dims must return the documented dict contract",
+)
+@ensure(
+    lambda result: result["completeness"] in ("complete", "partial"),
+    "completeness must be complete or partial",
+)
+@ensure(
+    lambda result: result["health_score"] is None,
+    "v3 reports no longer emit a composite health score (issue #109)",
 )
 @ensure(
     lambda result: (
@@ -159,12 +179,27 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
     latest = years_data[0] if years_data else {}
     prev = years_data[1] if len(years_data) > 1 else {}
     gaps: list[str] = list(series.get("errors") or [])
-    if series.get("status") == "partial":
+    evidence = _annuals_completeness(series)
+    completeness = evidence["completeness"]
+    if not evidence["covered"]:
         gaps.append("年度财报覆盖不完整")
+    elif not evidence["core_ok"]:
+        gaps.append("年报核心金额存在缺口")
+    # 未取得年度期如实呈现实际失败语义（未知类含披露空白/占位/回显矛盾，
+    # 不宣称确定未披露，issue #109 复审）。
+    for m in _annual_missing_from_series(series):
+        year_label = str(m.get("period") or "")[:4]
+        gaps.append(f"{year_label} 年报未取得（{m.get('reason')}）")
     from src.config import get_config
     if get_config().data_source_profile == "choice":
         from data_provider.choice_adapter import AnnualReport
-        years_data = [AnnualReport.from_record(row).as_record() for row in years_data]
+        # Choice 记录经 AnnualReport 规范化（缓存恢复语义不变）；专项 iFinD
+        # 年报记录已是最终形态（解析层产出），不进 Choice 模型（source 断言
+        # 不匹配），保持记录原样（#109）。
+        years_data = [
+            AnnualReport.from_record(row).as_record() if row.get("source") == "choice" else dict(row)
+            for row in years_data
+        ]
         latest = years_data[0] if years_data else {}
         prev = years_data[1] if len(years_data) > 1 else {}
     if not years_data:
@@ -255,6 +290,29 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
     # Fix 3: cash_quality 保留 2 位小数
     cash_quality = float(round(Decimal(str(ocf))/Decimal(str(np_)), 2)) if ocf is not None and np_ is not None and np_ > 0 else None
 
+    # 毛利率趋势在 service 预计算（模板行内输出，规避 trim_blocks 拼接）：
+    # 必须年份相邻（差 1）且**字段级**证据可比——两条记录的
+    # ``field_meta.gross_margin`` 均含已知且一致的口径（statement_scope/
+    # adjustment）；任一侧缺失/口径未知/不一致 → 用现有「无相邻可比期，
+    # 不比较」（不算合成毛利率，行级口径不可替代字段证据）。
+    gm_trend_note = "无相邻可比期，不比较"
+    if (len(years_data) >= 2 and years_data[0].get("gross_margin") is not None
+            and years_data[1].get("gross_margin") is not None
+            and int(years_data[0].get("year") or 0) - int(years_data[1].get("year") or 0) == 1):
+        latest_meta = (years_data[0].get("field_meta") or {}).get("gross_margin") or {}
+        prev_meta = (years_data[1].get("field_meta") or {}).get("gross_margin") or {}
+        field_comparable = all(
+            meta.get("statement_scope") and meta.get("adjustment")
+            for meta in (latest_meta, prev_meta)
+        ) and (latest_meta.get("statement_scope") == prev_meta.get("statement_scope")
+               and latest_meta.get("adjustment") == prev_meta.get("adjustment"))
+        if field_comparable:
+            prev_gm = float(years_data[1]["gross_margin"])
+            latest_gm = float(years_data[0]["gross_margin"])
+            direction = ("↑ 较上期改善" if latest_gm > prev_gm
+                         else "↓ 较上期下滑" if latest_gm < prev_gm else "→ 持平")
+            gm_trend_note = f"{direction}（最新一年 vs 上一相邻年度）"
+
     # Fix 2: safety.label 只描述债务水位，ocf 单独出
     safety_label = f"资产负债率 {debt_label}"
     if debt_v is not None:
@@ -265,22 +323,84 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
     if ocf is None:
         gaps.append("经营现金流")
 
-    # ---- 估值 ----
-    from src.scoring.indicators_v2 import score_valuation
-    from src.deep_research_dims.fundamental_dim import eligible_financial_value, financial_field_quality
+    # ---- 估值（#109：事实呈现，不做分档打分或贵贱评级）----
+    # 每字段只消费一次 ``financial_field_quality``，合格值直接从 quality 读取
+    # （``eligible_financial_value`` 本身即委托同一 quality，不重复解析）；
+    # 观测日经既有 ``normalize_report_period`` 归一化：只接受 canonical 日期
+    # 与真实时间戳（ISO 日期/时间戳、YYYYMMDD），占位符、不可解析、财期
+    # 标签（annual/YTD 报告期字符串，basis 非 unknown）与未来日期一律按缺
+    # 失处理，不代用报告期或其他 multiple 的日期，字段各自独立；显示需要
+    # 实际观测日——日期缺失按该字段缺口处理；有日期的合格负 TTM PE 标
+    # 不适用（PE=0 是合格数值，不从 0 或单期亏损推断）；「不适用」不进通
+    # 用缺失 gaps（只有真缺口进）；估值缺口在估值节说明，不参与完整性判定。
+    from datetime import date as _date
+    from data_provider.cross_source_validator import normalize_report_period
+    from src.deep_research_dims.fundamental_dim import financial_field_quality
     snap = fund or {}
-    pe_ttm = eligible_financial_value(snap, "pe_ratio")
-    pb = eligible_financial_value(snap, "pb_ratio")
-    valuation = score_valuation(pe_ttm, pb) or {"score": None, "summary": "估值数据缺失"}
-    if pe_ttm is None or pb is None:
-        gaps.extend(snap.get("errors") or [])
-        gaps.extend(label for value, label in ((pe_ttm, "PE 缺失或不可用于规则"), (pb, "PB 缺失或不可用于规则")) if value is None)
-    if valuation.get("score") is None:
-        gaps.append("估值数据缺失或不可用于规则")
+    pe_quality = financial_field_quality(snap, "pe_ratio")
+    pb_quality = financial_field_quality(snap, "pb_ratio")
+    pe_ttm = (pe_quality.reading.value
+              if pe_quality.rule_eligible and pe_quality.reading is not None else None)
+    pb = (pb_quality.reading.value
+          if pb_quality.rule_eligible and pb_quality.reading is not None else None)
 
-    # Fix 5: PE/PB 保留 2 位小数
-    pe_disp = f"{pe_ttm:.2f}" if pe_ttm is not None else None
-    pb_disp = f"{pb:.2f}" if pb is not None else None
+    def _reading_observed_at(quality: Any) -> Optional[str]:
+        """实际有效观测日：canonical 日期/真实时间戳；占位、不可解析、财期
+        标签与未来日期按缺失（不代用报告期，不伪装引用）。"""
+        reading = quality.reading if quality.rule_eligible else None
+        observed = getattr(reading, "observed_at", None) if reading is not None else None
+        if not observed:
+            return None
+        normalized, basis = normalize_report_period(observed)
+        if normalized is None or basis != "unknown":
+            return None
+        if _date.fromisoformat(normalized) > _date.today():
+            return None
+        return normalized
+
+    pe_observed_at = _reading_observed_at(pe_quality)
+    pb_observed_at = _reading_observed_at(pb_quality)
+    valuation_notes: list[str] = []
+    pe_disp: Optional[str] = None
+    pe_state = "gap"  # ok=合格展示 / na=有日期负值不适用 / gap=真缺口
+    if pe_ttm is not None and pe_ttm < 0 and pe_observed_at:
+        pe_state = "na"
+        valuation_notes.append(f"PE（TTM）为负：最近十二个月亏损，市盈率不适用（观测 {pe_observed_at}）")
+    elif pe_ttm is not None and pe_observed_at:
+        pe_state = "ok"
+        # Fix 5: PE 保留 2 位小数
+        pe_disp = f"{pe_ttm:.2f}"
+    elif pe_ttm is not None:
+        valuation_notes.append("PE 缺口：读数缺少有效观测日，不得引用")
+    else:
+        valuation_notes.append("PE（TTM）缺失或不可用于规则")
+    pb_disp: Optional[str] = None
+    pb_state = "gap"
+    if pb is not None and pb_observed_at:
+        pb_state = "ok"
+        # Fix 5: PB 保留 2 位小数
+        pb_disp = f"{pb:.2f}"
+    elif pb is not None:
+        valuation_notes.append("PB 缺口：读数缺少有效观测日，不得引用")
+    else:
+        valuation_notes.append("PB 缺失或不可用于规则")
+    if pe_state == "gap" or pb_state == "gap":
+        gaps.extend(snap.get("errors") or [])
+        gaps.extend(label for state, label in ((pe_state, "PE 缺失或不可用于规则"),
+                                               (pb_state, "PB 缺失或不可用于规则"))
+                    if state == "gap")
+
+    # 行状态真值表（summary/detail/gaps 同一状态）：ok=合格展示、na=有日期
+    # 负 PE 不适用（不进缺失 gaps）、gap=真缺口（进 gaps）。总览直接拼接
+    # 两个状态标签；两项均真缺口用原句。
+    pe_label = (f"PE(TTM) {pe_disp}" if pe_state == "ok"
+                else "PE 不适用" if pe_state == "na" else "PE 缺口")
+    pb_label = f"PB {pb_disp}" if pb_state == "ok" else "PB 缺口"
+    if pe_state == "gap" and pb_state == "gap":
+        valuation_summary = "估值数据缺失"
+    else:
+        valuation_summary = f"{pe_label} ｜ {pb_label}"
+    valuation_note = "；".join(valuation_notes) or None
 
     # ---- 综合 ----
     dims = {
@@ -299,14 +419,10 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
             "label": safety_label,
         },
         "valuation": {
-            "score": valuation.get("score"),
-            "label": valuation.get("summary", "估值数据缺失"),
+            "score": None,
+            "label": valuation_summary,
         },
     }
-
-    available = [(d["score"], w) for d, w in zip(dims.values(), _DIM_WEIGHTS.values()) if d["score"] is not None]
-    has_financial_score = any(dims[key]["score"] is not None for key in ("profitability", "growth", "safety"))
-    health = round(sum(s * w for s, w in available) / sum(w for _, w in available), 1) if available and has_financial_score else None
 
     # Fix: 预格式化增长率，避免在模板里用 |format() 与 % 格式化冲突
     rev_yoy_fmt = f"{rev_yoy:+.2f}" if rev_yoy is not None else None
@@ -318,12 +434,18 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "dims": dims,
-        "health_score": health,
+        # issue #109：新版本停发综合健康分（兼容字段保留为 None）；历史
+        # 报告原文与原有分数不动。
+        "health_score": None,
         "gaps": list(dict.fromkeys(gaps))[:20],
         "financial_snapshot": snapshot,
         "verification_errors": verification_errors,
         "analysis_version": _ANALYSIS_VERSION,
         "data_contract": get_config().financial_cache_contract,
+        "completeness": completeness,
+        "annual_source": series.get("annual_source"),
+        "annual_routing": series.get("annual_routing"),
+        "annual_fallback_reason": series.get("annual_fallback_reason"),
         "years": years_data,
         "rev_yoy": rev_yoy,
         "rev_yoy_fmt": rev_yoy_fmt,
@@ -332,6 +454,7 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
         "scissors": scissors,
         "scissors_fmt": scissors_fmt,
         "cash_quality": cash_quality,
+        "gm_trend_note": gm_trend_note,
         "ocf": ocf,
         "np": np_,
         "valuation": {
@@ -339,9 +462,160 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any]) -> Dict[str, Any]:
             "pe_disp": pe_disp,
             "pb": pb,
             "pb_disp": pb_disp,
-            "summary": valuation.get("summary", "估值数据缺失"),
-            "score": valuation.get("score"),
+            "summary": valuation_summary,
+            "score": None,
+            # 结构化估值证据：合格负 PE 的实际日期保留在 observed_at（倍数
+            # 行展示由 pe_disp 控制，不会误配）；无实际日期的倍数只呈现缺口
+            # （原始共享快照仍留作证据，不在投影中伪装可展示）。
+            "observed_at": pe_observed_at,
+            "pb_observed_at": pb_observed_at,
+            "note": valuation_note,
         },
+    }
+
+
+def _annual_source_expectation(code: str) -> str:
+    """专项年报来源资格（单一判定：路由、缓存身份与同日复用共用，#109）。
+
+    legacy profile 维持 ``legacy``；Choice profile 下仅当标准 API 全资格
+    （choice + 开关 + 有效凭据与超时 + 证券资格）时为 ``ifind``，否则
+    ``choice``。深研执行上下文门（``http_financial_participation_active``）
+    不参与本判定——专项出站条件按 #108 出站范围定义，深研路径不受影响。
+    """
+    from src.config import get_config
+    if get_config().data_source_profile != "choice":
+        return "legacy"
+    from data_provider.ifind_http_daily_adapter import http_qualified_identity, ifind_http_daily_enabled
+    if ifind_http_daily_enabled() and http_qualified_identity(code) is not None:
+        return "ifind"
+    return "choice"
+
+
+def _fetch_annual_series(code: str, limit: int = 4) -> Dict[str, Any]:
+    """专项年报序列路由（#109）：iFinD 标准 API 优先，Choice 整组回退。
+
+    - ``ifind``：标准 API 四年序列（C=1 初次披露合并）。不设独立数据缓存：
+      ``generate_report`` 取数前总是设置 ``financial_refresh``（新报告需要
+      当前输入），独立缓存会被正常入口绕过成死层；频控由同日报告复用承载，
+      Choice 整组缓存语义保持原样；
+    - 标准 API 不参与或整组无合格核心金额（``SourceReadError``/传输失败）
+      → 现有 Choice 年报整组路径（含既有缓存语义），记录脱敏回退原因；
+      用户取消（``ResearchStopped``，``TimeoutError`` 子类）穿透传播，不
+      触发回退；
+    - 整段取数共用同一个绝对截止：iFinD 与 Choice 回退都受它约束（Choice
+      路径经 ``request_deadline`` 外层取 min，不另开完整 stage 预算）；
+    - ``annual_routing`` 保存最小路由资格（expectation），``annual_source``
+      保存实际采用源：同资格下整组失败回退 Choice 的完整报告可复用，资格
+      切换不复用；
+    - ``legacy``：``fetch_fuyao_financial_series`` 原路径，行为不变。
+    """
+    from src.config import get_config
+    profile = get_config().data_source_profile
+    if profile != "choice":
+        from src.deep_research_dims.context import fetch_fuyao_financial_series
+        series = fetch_fuyao_financial_series(code, limit, project_balances=True)
+        series["annual_source"] = "legacy"
+        series["annual_routing"] = "legacy"
+        return series
+    expectation = _annual_source_expectation(code)
+    if expectation == "ifind":
+        from src.core.research_run import ResearchStopped
+        from data_provider.base import DataFetchError
+        from data_provider.cross_source_validator import SourceReadError
+        from data_provider.ifind_http_daily_adapter import ifind_http_annual_series
+        from src.patches.eastmoney_patch import request_deadline
+        deadline = monotonic() + get_config().fundamental_stage_timeout_seconds
+        outer = request_deadline.get()
+        if outer is not None:
+            deadline = min(deadline, outer)
+        deadline_token = request_deadline.set(deadline)
+        try:
+            try:
+                series = ifind_http_annual_series(code, limit, deadline=deadline)
+            except Exception as exc:  # noqa: BLE001 - 整组不可用按 #108 回退 Choice
+                # 取消/用户停止是 TimeoutError 子类：穿透，不回退、不伪装失败。
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, ResearchStopped)):
+                    raise
+                if not isinstance(exc, (SourceReadError, DataFetchError, TimeoutError)):
+                    raise
+                from src.services.run_diagnostics import sanitize_diagnostic_text
+                reason = (
+                    sanitize_diagnostic_text(f"{type(exc).__name__}: {exc}", max_length=200)
+                    or type(exc).__name__
+                )
+                logger.warning("[FinAnalysis] iFinD 年报整组不可用，回退 Choice：%s", reason)
+                fallback = _choice_annual_series(code, limit)
+                fallback["annual_fallback_reason"] = reason
+                fallback["annual_routing"] = expectation
+                return fallback
+            series["annual_source"] = "ifind"
+            series["annual_routing"] = expectation
+            return series
+        finally:
+            request_deadline.reset(deadline_token)
+    return _choice_annual_series(code, limit)
+
+
+def _choice_annual_series(code: str, limit: int) -> Dict[str, Any]:
+    """现有 Choice 年报整组路径（缓存/强刷语义不变，issue #109 回退与关闭态）。"""
+    from src.deep_research_dims.context import fetch_fuyao_financial_series
+    series = fetch_fuyao_financial_series(code, limit)
+    series["annual_source"] = "choice"
+    series["annual_routing"] = "choice"
+    return series
+
+
+def _annual_missing_from_series(series: Dict[str, Any]) -> List[Dict[str, str]]:
+    """未取得年度期的统一证据（iFinD 结构化 missing；Choice 从 errors 提取）。
+
+    Choice 年度级失败形态为 ``choice:{YYYY-12-31}:{reason}``（字段级错误
+    含第二个冒号，不在此列）；两条路径的 ``missing`` 语义一致：实际请求
+    过且未取得合格年度记录的期。
+    """
+    missing = [dict(m) for m in (series.get("missing") or [])]
+    if not missing:
+        for entry in series.get("errors") or []:
+            parts = str(entry).split(":")
+            if len(parts) == 3 and parts[0] == "choice" and parts[1].endswith("-12-31"):
+                missing.append({"period": parts[1], "reason": parts[2]})
+    return missing
+
+
+def _annuals_completeness(series: Dict[str, Any]) -> Dict[str, Any]:
+    """年报完整性统一判定（报告状态与同日复用同一依据，#109/#108）。
+
+    返回 ``{"completeness", "covered", "core_ok"}``：
+
+    - 年度覆盖（``covered``）：整组完整（``status=="ok"``），或无未取得期
+      **且**取得份数达到四份——两份相邻核心齐备的年报后静默停（如 Choice
+      截止提前中断且不留错误条目）不构成完整覆盖；短序列完整需要调用方
+      持有同证券已证实的上市/披露覆盖证据（#108「已证实」前提），专项
+      当前没有经既有真实数据验证的上市证据通道，缺份一律照实 partial；
+    - 关键证据（``core_ok``）：每条年度记录五项核心金额齐备（营收/归母
+      净利/经营现金流净额/总资产/总负债）；Choice 整组 ``ok`` 本身要求
+      全指标齐备；
+    - 可比依据：最新两期相邻且同口径；
+    - 非核心缺项（ROE/毛利率）、证实不适用与估值缺口不参与本判定。
+    """
+    years: List[Dict[str, Any]] = series.get("years") or []
+    if not years:
+        return {"completeness": "partial", "covered": False, "core_ok": False}
+    missing = _annual_missing_from_series(series)
+    covered = series.get("status") == "ok" or (not missing and len(years) == _EXPECTED_ANNUAL_COUNT)
+    core_ok = all(year.get(field) is not None for year in years for field in _CORE_ANNUAL_FIELDS)
+    adjacent = (
+        len(years) >= 2
+        and int(years[0].get("year") or 0) - int(years[1].get("year") or 0) == 1
+    )
+    comparable = len(years) >= 2 and all(
+        years[0].get(key) == years[1].get(key)
+        for key in ("currency", "statement_scope", "adjustment")
+    )
+    complete = covered and core_ok and adjacent and comparable
+    return {
+        "completeness": "complete" if complete else "partial",
+        "covered": covered,
+        "core_ok": core_ok,
     }
 
 
@@ -373,6 +647,14 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
     code = normalize_code(raw) if raw else ""
     if not code or not code.isdigit() or len(code) != 6:
         raise ValueError(f"仅支持 A 股 6 位代码：{raw_code}")
+    # 显式交易所身份在路由/缓存之前按既有资格段校验（issue #109 验收反例）：
+    # 000001.SH 是上证指数，剥后缀后会被误查为平安银行 000001.SZ 甚至复用其
+    # 同日报告；显式后缀/前缀输入若与既有沪深普通股资格段矛盾（指数/ETF/
+    # 交叉后缀），直接拒绝该请求，不剥壳降级。裸码输入不受影响。
+    if raw != code:
+        from data_provider.ifind_daily_adapter import qualified_daily_identity
+        if qualified_daily_identity(raw) is None:
+            raise ValueError(f"证券身份与显式交易所不符或不支持：{raw_code}")
     name = (raw_name or "").strip()
     if name and code in name:
         name = name.replace(code, "").replace(".SZ", "").replace(".SH", "").strip()
@@ -430,7 +712,7 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
             except Exception:  # noqa: BLE001
                 pass
 
-        from src.deep_research_dims.context import build_shared_context, fetch_fuyao_financial_series, SharedContext, _safe_fundamental
+        from src.deep_research_dims.context import build_shared_context, SharedContext, _safe_fundamental
         from src.config import get_config
         # A new report (including a retry after partial acquisition) needs current inputs.
         refresh_token = financial_refresh.set((code, uuid4().hex))
@@ -443,7 +725,9 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
                 name = str(ctx.fundamental.get("stock_name") or code)
         else:
             ctx = build_shared_context(code, name)
-        series = fetch_fuyao_financial_series(code)
+        # issue #109：年报序列专项路由（iFinD 标准 API 优先、Choice 整组回退），
+        # 与估值快照互不重复取数（估值仍走共享快照 _safe_fundamental）。
+        series = _fetch_annual_series(code)
         # 把 code 注入 series years，方便 AkShare fallback 查毛利率
         for y in series.get("years") or []:
             y["code"] = code
@@ -470,7 +754,9 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
         return {
             "report_id": rid if ok else None,
             "stock_code": code, "stock_name": name,
-            "status": ("partial" if analysis["gaps"] or analysis.get("verification_errors") else "success") if ok else "failed",
+            # issue #109：报告状态与同日复用同一完整性判定（completeness）；
+            # 证实不适用、上市历史不足与非核心缺口不把报告降级为 partial。
+            "status": ("partial" if analysis["completeness"] == "partial" else "success") if ok else "failed",
             "markdown": md, "analysis": analysis,
         }
     finally:

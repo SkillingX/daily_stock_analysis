@@ -513,8 +513,15 @@ def build_shared_context(stock_code: str, stock_name: str, *, deadline: float | 
     return ctx
 
 
-def fetch_fuyao_financial_series(code: str, limit: int = 4) -> Dict[str, Any]:
+def fetch_fuyao_financial_series(
+    code: str, limit: int = 4, *, project_balances: bool = False,
+) -> Dict[str, Any]:
     """fuyao 多年年报序列（估值快照 + 利润表/负债表/现金流），24h 快照缓存控频。
+
+    ``project_balances``（issue #109 复审）：仅需要核心金额完整性判定的调用方
+    （个股财务专项）设 True，把已取得的余额原始值投影为 ``assets_total``/
+    ``total_debt`` 字段；默认 False 保持既有共享输出键集不变（业绩分析等
+    消费方的既有读取面不受影响，不新增网络出站）。
 
     Returns:
         {"years": [{year, revenue, net_profit, gross_margin, roe, debt_ratio,
@@ -555,7 +562,15 @@ def fetch_fuyao_financial_series(code: str, limit: int = 4) -> Dict[str, Any]:
 
     key = f"fin_series_legacy_v2_{code}"
     refresh = financial_refresh.get()
-    cached = None if refresh and refresh[0] == code else load_snapshot(key, ttl_hours=24.0)
+    # ``project_balances`` 的专项路径不读写该共享缓存（issue #109 复审）：
+    # 专项强刷会把带余额投影键的序列写进共享键，业绩分析随后读到会看到
+    # 多出的字段；专项的同日报告复用已承载频控，共享形态缓存留给默认
+    # legacy 调用方原样使用。
+    cached = (
+        None
+        if (project_balances or (refresh and refresh[0] == code))
+        else load_snapshot(key, ttl_hours=24.0)
+    )
     if cached is not None:
         return cached
 
@@ -602,24 +617,28 @@ def fetch_fuyao_financial_series(code: str, limit: int = 4) -> Dict[str, Any]:
         equity = bal.get("holder_equity_total")
         assets = bal.get("assets_total")
         debt = bal.get("total_debt")
-        out["years"].append(
-            {
-                "year": year,
-                "revenue": rev,
-                "net_profit": np_,
-                "gross_margin": round((rev - cost) / rev * 100, 2) if rev and cost is not None else None,
-                "roe": None,
-                "ending_equity_return": round(np_ / equity * 100, 2) if np_ is not None and equity else None,
-                "roe_method": "unknown",
-                "source": "fuyao",
-                "debt_ratio": round(debt / assets * 100, 2) if debt is not None and assets else None,
-                "op_cash_flow": cf.get("act_cash_flow_net"),
-                "eps": item.get("basic_eps"),
-            }
-        )
+        record: Dict[str, Any] = {
+            "year": year,
+            "revenue": rev,
+            "net_profit": np_,
+            "gross_margin": round((rev - cost) / rev * 100, 2) if rev and cost is not None else None,
+            "roe": None,
+            "ending_equity_return": round(np_ / equity * 100, 2) if np_ is not None and equity else None,
+            "roe_method": "unknown",
+            "source": "fuyao",
+            "debt_ratio": round(debt / assets * 100, 2) if debt is not None and assets else None,
+            "op_cash_flow": cf.get("act_cash_flow_net"),
+            "eps": item.get("basic_eps"),
+        }
+        if project_balances:
+            # issue #109：五核心金额完整性需要余额原始值（已有证据，不新增
+            # 取数）；仅专项调用方投影，共享输出的键集保持不变。
+            record["assets_total"] = assets
+            record["total_debt"] = debt
+        out["years"].append(record)
     if snaps:
         out["valuation"] = snaps[0]
     out["as_of"] = datetime.now().isoformat(timespec="seconds")
-    if out["years"]:
+    if out["years"] and not project_balances:
         save_snapshot(key, out)
     return out

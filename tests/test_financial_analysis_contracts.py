@@ -56,13 +56,11 @@ class TestScoreDimsContracts:
 
 class TestGenerateReportContracts:
     def test_valid_code_returns_required_keys(self):
-        """用真实 code 跑端到端 — 验证 status 是枚举之一 + 必需 key 齐全。"""
-        # 不调真实 service（避免网络），改为直接验合约 — 用 isinstance 检查代替
-        # 实际 status 来自 service 返回值；合约保证它在白名单
-        from src.services.financial_analysis_service import _DIM_WEIGHTS
-        # _DIM_WEIGHTS 和 = 1.0 是隐含合约（service 算 health 用它）
-        s = sum(_DIM_WEIGHTS.values())
-        assert abs(s - 1.0) < 1e-6, f"_DIM_WEIGHTS must sum to 1.0, got {s}"
+        """issue #109：v3 起无综合健康分（_DIM_WEIGHTS 已退役），模块级契约
+        由 completeness 枚举承载；status 白名单由 generate_report ensure 保证。"""
+        from src.services.financial_analysis_service import _CORE_ANNUAL_FIELDS
+        assert set(_CORE_ANNUAL_FIELDS) == {
+            "revenue", "net_profit", "op_cash_flow", "assets_total", "total_debt"}
 
     def test_empty_code_rejected(self):
         with pytest.raises(ViolationError):
@@ -73,19 +71,27 @@ class TestGenerateReportContracts:
             svc.generate_report(123, None)  # type: ignore[arg-type]
 
 
-# _DIM_WEIGHTS 模块级合约
+# completeness 契约（issue #109：报告状态与同日复用同一判定）
 
-class TestDimWeightsContract:
-    def test_weights_sum_to_one(self):
-        from src.services.financial_analysis_service import _DIM_WEIGHTS
-        s = sum(_DIM_WEIGHTS.values())
-        assert abs(s - 1.0) < 1e-6
+class TestCompletenessContract:
+    @staticmethod
+    def _year(year: int) -> dict:
+        return {"year": year, "period": f"{year}-12-31", "revenue": 100.0, "net_profit": 10.0,
+                "op_cash_flow": 12.0, "assets_total": 300.0, "total_debt": 120.0,
+                "currency": "CNY", "statement_scope": "consolidated", "adjustment": "unadjusted"}
 
-    def test_weights_have_expected_keys(self):
-        from src.services.financial_analysis_service import _DIM_WEIGHTS
-        assert set(_DIM_WEIGHTS.keys()) == {"profitability", "growth", "safety", "valuation"}
+    def test_annuals_completeness_enumeration(self):
+        from src.services.financial_analysis_service import _annuals_completeness
+        four = {"years": [self._year(y) for y in (2025, 2024, 2023, 2022)], "status": "ok"}
+        assert _annuals_completeness(four)["completeness"] == "complete"
+        four["status"] = "partial"
+        four["missing"] = [{"period": "2021-12-31", "reason": "failed"}]
+        assert _annuals_completeness(four)["completeness"] == "partial"
+        assert _annuals_completeness({"years": []})["completeness"] == "partial"
 
-    def test_weights_in_unit_interval(self):
-        from src.services.financial_analysis_service import _DIM_WEIGHTS
-        for k, v in _DIM_WEIGHTS.items():
-            assert 0.0 < v < 1.0, f"{k} weight {v} out of (0, 1)"
+    def test_two_adjacent_years_without_evidence_are_not_complete(self):
+        """两份相邻核心齐备年报后静默停（无错误条目）≠ 完整：缺份且无同
+        证券上市覆盖证据 → partial（复审：显式覆盖要求四份已披露）。"""
+        from src.services.financial_analysis_service import _annuals_completeness
+        quiet_stop = {"years": [self._year(2025), self._year(2024)], "status": "partial"}
+        assert _annuals_completeness(quiet_stop)["completeness"] == "partial"

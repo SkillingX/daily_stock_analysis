@@ -1185,6 +1185,25 @@ _FINANCE_DISCLOSED_AT_INDICATOR = "ths_regular_report_actual_dd_stock"  # 仅 D
 _FINANCE_BASIC_ENDPOINT = "https://quantapi.51ifind.com/api/v1/basic_data_service"
 _FINANCE_REPORT_TYPE_ENUM = "3"  # 合并报表(调整)：官方 C 参数 choice 值（非显示文本）
 
+# ---------------------------------------------------------------------------
+# 四年已披露年报（issue #109 个股财务专项）：同一 basic_data_service 端点，
+# 金额改用 C='1'（合并报表，初次披露口径）并补经营现金流净额指标。核心
+# 金额 = 营收/归母净利/经营现金流净额/总资产/总负债（#108 整组判定依据）。
+# 披露加权 ROE 与毛利率请求只带报告期（官方模板无报表类型参数）——口径
+# 未证明，不得贴 C=1 标签（与快照 d_only 同一标注纪律）。
+# ---------------------------------------------------------------------------
+_ANNUAL_FIELD_SPECS: Tuple[Tuple[str, str, str, str, str], ...] = (
+    ("revenue", "ths_revenue_stock", "currency_base", "dc", "operating_revenue"),
+    ("net_profit", "ths_np_atoopc_stock", "currency_base", "dc", "parent_net_profit"),
+    ("op_cash_flow", "ths_ncf_from_oa_stock", "currency_base", "dc", "net_operating_cash_flow"),
+    ("assets", "ths_total_assets_stock", "currency_base", "dc", "balance_sheet_total"),
+    ("liabilities", "ths_total_liab_stock", "currency_base", "dc", "balance_sheet_total"),
+    ("roe", "ths_roe_wgt_publish_stock", "percentage_point", "d_only", "weighted_roe"),
+    ("gross_margin", "ths_gross_selling_rate_stock", "percentage_point", "d_only", "gross_margin"),
+)
+_ANNUAL_REPORT_TYPE_ENUM = "1"  # 合并报表（初次披露）：官方 C 参数 choice 值
+_ANNUAL_CORE_AMOUNT_FIELDS = ("revenue", "net_profit", "op_cash_flow", "assets", "liabilities")
+
 
 def _canonical_period(period: str) -> str:
     """期次统一规范化（第三十六轮）：整个请求、解析与业务资格的单一事实来源。
@@ -1213,12 +1232,15 @@ def _canonical_period(period: str) -> str:
     return digits
 
 
-def _finance_indiparams(indicator: str, form: str, period: str) -> List[str]:
+def _finance_indiparams(
+    indicator: str, form: str, period: str,
+    report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
+) -> List[str]:
     """按该指标官方模板构造参数（枚举值非显示文本）。"""
     if indicator == _FINANCE_DISCLOSED_AT_INDICATOR or form == "d_only":
         return [period]
     if form == "dc":
-        return [period, _FINANCE_REPORT_TYPE_ENUM]
+        return [period, report_type_enum]
     raise DataFetchError(f"ifind http finance unknown param form {form!r} for {indicator}")
 
 
@@ -1244,11 +1266,20 @@ def _finance_api_deadline(deadline: float) -> float:
     return now + max(budget - reserve, 1.0)
 
 
-def _finance_body(identity: str, period: str) -> Dict[str, object]:
-    """basic_data_service 请求体：八字段（各自官方模板出参）+ 披露日指标。"""
+def _finance_body(
+    identity: str, period: str, *,
+    specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
+    report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
+) -> Dict[str, object]:
+    """basic_data_service 请求体：字段批（各自官方模板出参）+ 披露日指标。
+
+    ``dc`` 形态字段的报表类型枚举由 ``report_type_enum`` 承载：快照默认
+    C='3'（合并调整）；年报序列（issue #109）传 C='1'（初次披露合并）。
+    """
     indipara = [
-        {"indicator": indicator, "indiparams": _finance_indiparams(indicator, form, period)}
-        for _field, indicator, _unit, form, _caliber in _FINANCE_FIELD_SPECS
+        {"indicator": indicator,
+         "indiparams": _finance_indiparams(indicator, form, period, report_type_enum=report_type_enum)}
+        for _field, indicator, _unit, form, _caliber in specs
     ]
     indipara.append({
         "indicator": _FINANCE_DISCLOSED_AT_INDICATOR,
@@ -1259,14 +1290,20 @@ def _finance_body(identity: str, period: str) -> Dict[str, object]:
 
 def _post_finance_query_authorized(
     identity: str, period: str, *, access_token: str, refresh_token: str,
+    body_specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
+    report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
 ) -> Tuple[Dict[str, object], str]:
     """认证 POST + 401/403 强制续用重试一次（与日线 authorized 模式一致）。
 
     传输复用既有 curl 硬截止；凭据只进 0600 临时 header 文件；重试仅一次
-    （供应商错误不重试），失败原因保真脱敏。
+    （供应商错误不重试），失败原因保真脱敏。请求字段批与报表类型枚举随
+    调用方语义（快照 C='3' / 年报 C='1'）透传。
     """
     headers = {"Content-Type": "application/json", "access_token": access_token, "ifindlang": "cn"}
-    body = json.dumps(_finance_body(identity, period), default=str).encode("utf-8")
+    body = json.dumps(
+        _finance_body(identity, period, specs=body_specs, report_type_enum=report_type_enum),
+        default=str,
+    ).encode("utf-8")
     status, response_body = _http_api_curl_post(
         _FINANCE_BASIC_ENDPOINT, headers, body, label="finance",
     )
@@ -1275,7 +1312,10 @@ def _post_finance_query_authorized(
         # 鉴权失败：强制刷新续用后重试同一请求一次（不重试供应商业务错误）。
         refreshed = _resolve_access_token(refresh_token, force_refresh=True)
         headers = {**headers, "access_token": refreshed}
-        body = json.dumps(_finance_body(identity, period), default=str).encode("utf-8")
+        body = json.dumps(
+            _finance_body(identity, period, specs=body_specs, report_type_enum=report_type_enum),
+            default=str,
+        ).encode("utf-8")
         status, response_body = _http_api_curl_post(
             _FINANCE_BASIC_ENDPOINT, headers, body, label="finance",
         )
@@ -1292,22 +1332,107 @@ def _same_security_identity(returned: str, requested: str) -> bool:
     return norm(returned) == norm(requested)
 
 
+def _period_echo_contradicts(
+    payload: Dict[str, object], period: str,
+    specs: Tuple[Tuple[str, str, str, str, str], ...], report_type_enum: str,
+) -> Optional[str]:
+    """根级回显逐组核对（issue #109 复审：真实形态单遍实现，无嵌套 map）。
+
+    真实形态（300260.SZ 20251231 C=1 实测）：响应根
+    ``payload['inputParams']['params']``（不在 tables[0]，tables[0] 只有
+    ``thscode``/``table``），每条目 ``{"function": 指标, "id": ..., "params":
+    [{"name": "FDREPORT"/"FL", "value": ...}]}``；披露组
+    ``function=ths_regular_report_actual_dd_stock`` 同样携带 FDREPORT。
+
+    遍历所有已知组（specs 指标 + 披露组）的实际相关回显：同名参数矛盾
+    重复（[错误, 正确] 的 last-wins 陷阱）按 sector_sw_market 同语义拒绝；
+    日期用严格 YYYYMMDD / YYYY-MM-DD 归一化（不截前 8 位）。返回内部矛盾
+    类型短码（不含供应商原串）或 None（无回显/全部一致——无回显无从核对，
+    如实跳过）。
+    """
+    input_params = payload.get("inputParams")
+    if not isinstance(input_params, dict):
+        return None
+    groups = input_params.get("params")
+    if not isinstance(groups, list):
+        return None
+    expected_forms: Dict[str, str] = {
+        indicator: form for _f, indicator, _u, form, _c in specs
+    }
+    expected_forms[_FINANCE_DISCLOSED_AT_INDICATOR] = "d_only"
+
+    def normalized_date(text: str) -> Optional[str]:
+        for pattern in ("%Y%m%d", "%Y-%m-%d"):
+            try:
+                return _datetime.strptime(text, pattern).strftime("%Y%m%d")
+            except ValueError:
+                continue
+        return None
+
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        function_name = str(group.get("function") or "").strip()
+        form = expected_forms.get(function_name)
+        if form is None:
+            continue
+        entries = group.get("params")
+        if not isinstance(entries, list):
+            continue
+        seen: Dict[str, str] = {}
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip().upper()
+            value = item.get("value")
+            if name not in ("FDREPORT", "FL") or not isinstance(value, str):
+                continue
+            value = value.strip()
+            if not value:
+                continue
+            previous = seen.get(name)
+            if previous is not None and previous != value:
+                return f"{function_name}:{name}:conflicting_duplicates"
+            seen[name] = value
+        echoed_report = seen.get("FDREPORT")
+        if echoed_report is not None and normalized_date(echoed_report) != period:
+            return f"{function_name}:FDREPORT:mismatch"
+        echoed_fl = seen.get("FL")
+        if echoed_fl is not None and form == "dc" and echoed_fl != report_type_enum:
+            return f"{function_name}:FL:mismatch"
+    return None
+
+
 def _parse_finance_table(
     payload: Dict[str, object], identity: str, period: str, *,
     access_token: str, extra_secrets: Tuple[str, ...],
+    specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
+    report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
+    period_echo: bool = False,
 ) -> Dict[str, Any]:
-    """校验 errorcode/表形状/证券归属并解析八字段 + 披露日；采纳前校验披露时点。
+    """校验 errorcode/表形状/证券归属并解析字段批 + 披露日；采纳前校验披露时点。
 
     - 每字段按 indicator 取值：缺失（None/空串/'--'）不进快照（自然缺项
       如银行/非银毛利率、未披露期），不补零不推算；
-    - 披露日只取披露日指标实际值；None 或晚于分析时点（本地今日，与既有
-      ``confirmed_disclosed_period`` 锚一致）→ 整期拒绝（供应商可能回退
-      返回未披露期数据，值本身不可信）——走 MCP 兜底而非采纳；
-    - 报表口径按字段证据（第二十轮）：仅 **D+C 指标**（请求携带 C='3'
-      合并报表(调整) 枚举）标注 ``statement_scope="consolidated"`` +
-      ``adjustment="restated"``（对齐既有合格契约，P1/主源采纳判定按此
-      比较）；**d_only 指标**（roe/毛利率/两同比，请求仅日期参数）口径
-      未证明——None 真实未知，不伪装 restated，由 fallback 按「口径待补」
+    - 披露日只取披露日指标实际值；披露日缺失（含空白单元格）、占位符或
+      不可解析文本均按 ``invalid_response``（未知）整期拒绝——供应商对
+      未披露期可能回退旧值，值本身不可信；**没有供应商正证据时不得宣称
+      「确定未披露」**（issue #109 复审：不使用硬编码披露日历推断）；
+      晚于分析时点（本地今日，与既有 ``confirmed_disclosed_period`` 锚
+      一致）或早于/等于报告期 → 整期拒绝；
+    - **期次回显核对（仅 ``period_echo=True`` 的专项路径）**：响应顶层
+      ``inputParams.params[].params[]`` 按 function 回显 ``FDREPORT``（报告
+      期）与 ``FL``（报表类型 C 枚举）；与请求 canonical 期次/枚举矛盾的
+      整期按 ``invalid_response`` 期次级拒绝（供应商回退/错乱响应不得按
+      请求期冒充财期或贴错误 C 口径）；证券归属矛盾在该路径同为期次级
+      ``invalid_response``（调用方可继续更早候选），共享路径保持既有
+      ``DataFetchError`` 语义不变；
+    - 报表口径按字段证据（第二十轮）：仅 **D+C 指标**（请求携带报表类型
+      枚举）标注 ``statement_scope="consolidated"`` + ``adjustment``——
+      C='3'（合并调整）→ ``restated``；C='1'（初次披露合并，issue #109
+      年报）→ ``unadjusted``（与 Choice 年报 unadjusted 契约对齐）；
+      **d_only 指标**（roe/毛利率/两同比，请求仅日期参数）口径未证明——
+      None 真实未知，不伪装 restated/unadjusted，由 fallback 按「口径待补」
       交 MCP 补缺/消费层 unknown 资格路径处理。
     """
     import logging
@@ -1323,10 +1448,25 @@ def _parse_finance_table(
     entry = tables[0]
     returned_code = str(entry.get("thscode") or "")
     if not _same_security_identity(returned_code, identity):
+        if period_echo:
+            # 专项路径：证券归属矛盾按期次级响应矛盾处理（可继续更早候选）。
+            raise SourceReadError("ifind", "invalid_response")
         raise DataFetchError(f"ifind http finance {identity} returned {returned_code or 'unknown'}")
     table = entry.get("table")
     if not isinstance(table, dict):
         raise DataFetchError(f"ifind http finance {identity} missing table")
+
+    if period_echo:
+        # 期次回显核对（真实形态见 _period_echo_contradicts）：任一已知组
+        # 的相关回显矛盾 → 整期拒绝，不按请求期冒充财期、不给数值贴错误
+        # 的 C 口径；日志只记内部矛盾类型，不回显供应商原串。
+        contradiction = _period_echo_contradicts(payload, period, specs, report_type_enum)
+        if contradiction:
+            logger.warning(
+                "ifind http finance %s %s 期次回显核对失败（%s），该期拒绝采纳",
+                identity, period, contradiction,
+            )
+            raise SourceReadError("ifind", "invalid_response")
 
     disclosed_raw = table.get(_FINANCE_DISCLOSED_AT_INDICATOR)
     disclosed_cell = disclosed_raw[0] if isinstance(disclosed_raw, list) and disclosed_raw else None
@@ -1336,11 +1476,19 @@ def _parse_finance_table(
         digits = re.sub(r"\D", "", disclosed_text)[:8]
         if len(digits) == 8:
             disclosed_at = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
-    # 采纳前披露时点校验：未披露（无披露日）或披露日晚于分析时点 → 该期
-    # 数据不可采纳（供应商对未披露期可能回退最近可得值，值本身不可信）。
+    if disclosed_text and disclosed_at is None:
+        # 占位符/不可解析文本：未知（不宣称确定未披露）。
+        logger.warning(
+            "ifind http finance %s %s 披露日不可解析: %r（按未知处理）",
+            identity, period, disclosed_text,
+        )
+        raise SourceReadError("ifind", "invalid_response")
+    # 采纳前披露时点校验：披露日缺失（含供应商返回空白）按未知整期拒绝
+    # （供应商对未披露期可能回退旧值，值本身不可信；没有供应商正证据不得
+    # 宣称「确定未披露」，issue #109 复审）；晚于今日/不晚于报告期同样拒绝。
     if disclosed_at is None:
         logger.warning(
-            "ifind http finance %s %s 披露日缺失（未披露期），该期拒绝采纳", identity, period,
+            "ifind http finance %s %s 披露日缺失，该期按未知拒绝采纳", identity, period,
         )
         raise SourceReadError("ifind", "invalid_response")
     try:
@@ -1373,8 +1521,11 @@ def _parse_finance_table(
     # 消费方采纳门（has_current_financial_period/_eligible_current_financial）
     # 要求 basis ∈ {annual, YTD}，最终业务字段才合格。
     period_basis = "annual" if period.endswith("1231") else "YTD"
+    dc_adjustment = (
+        "unadjusted" if report_type_enum == _ANNUAL_REPORT_TYPE_ENUM else "restated"
+    )
     readings: Dict[str, Any] = {}
-    for field, indicator, unit, form, caliber in _FINANCE_FIELD_SPECS:
+    for field, indicator, unit, form, caliber in specs:
         cells = table.get(indicator)
         value = cells[0] if isinstance(cells, list) and cells else None
         if value is None or str(value).strip() in ("", "--"):
@@ -1409,12 +1560,13 @@ def _parse_finance_table(
             unit=unit,
             currency="CNY",
             disclosed_at=disclosed_at,
-            # 报表口径按字段证据（第二十轮）：仅 D+C 指标（C='3' 合并报表
-            # (调整) 枚举）标注 consolidated/restated；d_only 指标请求不含
-            # 报表类型参数、口径未证明——None（真实未知），不伪装 restated，
-            # 待 MCP 补缺/消费层 unknown 资格路径处理。
+            # 报表口径按字段证据（第二十轮）：仅 D+C 指标（请求携带报表类型
+            # 枚举）标注 consolidated + 请求枚举对应的调整口径（C='3' →
+            # restated；C='1' 初次披露合并 → unadjusted）；d_only 指标请求
+            # 不含报表类型参数、口径未证明——None（真实未知），不伪装任何
+            # 调整口径，待 MCP 补缺/消费层 unknown 资格路径处理。
             statement_scope="consolidated" if form == "dc" else None,
-            adjustment="restated" if form == "dc" else None,
+            adjustment=dc_adjustment if form == "dc" else None,
             # source_family 不显式设置：AnchorReading post_init 从
             # source="ifind" 自动推导 "ths"（与 MCP 读数同供应商家族）——
             # 同花顺 HTTP 与 MCP 是同一来源家族，不得被交叉验证误判为
@@ -1428,18 +1580,25 @@ def _parse_finance_table(
     # API/MCP 渠道区分的可验收证据在日志层（本条 + fallback 回退/补缺日志）。
     logger.info(
         "ifind http finance %s %s API 快照采纳（%d/%d 字段）",
-        identity, period, len(readings), len(_FINANCE_FIELD_SPECS),
+        identity, period, len(readings), len(specs),
     )
     return readings
 
 
-def _ifind_http_financial_snapshot_once(code: str, period: str, *, deadline: float) -> Dict[str, Any]:
+def _ifind_http_financial_snapshot_once(
+    code: str, period: str, *, deadline: float,
+    body_specs: Tuple[Tuple[str, str, str, str, str], ...] = _FINANCE_FIELD_SPECS,
+    report_type_enum: str = _FINANCE_REPORT_TYPE_ENUM,
+    period_echo: bool = False,
+) -> Dict[str, Any]:
     """单期快照的实际出站体：``deadline`` 已是绝对 API 截止，不再预留。
 
     公开单期入口与多期探测共用（第五十轮）：多期入口只在入口预留一次
     （MCP 兜底份额），各单期出站直接复用该绝对截止——若每期再套
     ``_finance_api_deadline`` 会重复预留（线上 600031 事件：90 秒阶段
-    预算的财务半窗 45 秒被两层预留 45→27→约 19 秒）。"""
+    预算的财务半窗 45 秒被两层预留 45→27→约 19 秒）。字段批与报表类型
+    枚举随调用方语义透传（快照 C='3' / 年报 C='1'）；``period_echo`` 仅
+    专项路径开启响应 FDREPORT/FL 回显核对（共享快照默认关闭，语义不变）。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.config import get_config
     from src.patches.eastmoney_patch import request_deadline
@@ -1458,12 +1617,15 @@ def _ifind_http_financial_snapshot_once(code: str, period: str, *, deadline: flo
         access_token = _resolve_access_token(refresh)
         payload, used = _post_finance_query_authorized(
             identity, canonical_period, access_token=access_token, refresh_token=refresh,
+            body_specs=body_specs, report_type_enum=report_type_enum,
         )
         # canonical 期次作为请求、解析与期间基数（annual/YTD）的单一事实
         # 来源：带/不带横线的同一期间产出完全等价的读数与资格（第三十六轮）。
         return _parse_finance_table(
             payload, identity, canonical_period,
             access_token=used, extra_secrets=_redaction_secrets(refresh, used),
+            specs=body_specs, report_type_enum=report_type_enum,
+            period_echo=period_echo,
         )
     finally:
         request_deadline.reset(deadline_token)
@@ -1593,6 +1755,223 @@ def ifind_http_financial_snapshot_latest(code: str, *, deadline: float) -> Dict[
             )
             raise SourceReadError("ifind", "invalid_response")
         return merged
+    finally:
+        request_deadline.reset(deadline_token)
+
+
+def _annual_record_from_readings(
+    canonical_period: str, readings: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """年度读数 → Choice 年报记录形态（消费层字段名对齐，issue #109）。
+
+    - 字段名映射：assets→assets_total、liabilities→total_debt（``_score_dims``
+      与模板按 Choice ``AnnualReport.as_record`` 字段消费）；
+    - 金额单位 currency_base（元）、币种 CNY；负值/零值原样保留；
+    - 资产负债率按同口径资产负债金额计算（缺任一侧为 None，不推算）；
+    - 报表口径取 D+C 读数证据（consolidated/unadjusted）；d_only（ROE/
+      毛利率）口径 None 照实透传；无任何核心金额的读数组返回 None（该年
+      不可用，由调用方记 missing）。
+    """
+    core_values = {
+        field: (readings[field].value if field in readings else None)
+        for field in _ANNUAL_CORE_AMOUNT_FIELDS
+    }
+    if all(value is None for value in core_values.values()):
+        return None
+    disclosed_at = next(
+        (reading.disclosed_at for reading in readings.values() if reading.disclosed_at), None,
+    )
+    dc_reading = next((reading for reading in readings.values() if reading.statement_scope == "consolidated"), None)
+    year = int(canonical_period[:4])
+    report_date = f"{canonical_period[:4]}-{canonical_period[4:6]}-{canonical_period[6:]}"
+    assets_value = core_values["assets"]
+    debt_value = core_values["liabilities"]
+    # 资产负债率按同口径金额 Decimal 计算（与 Choice AnnualReport 同一精度语义）。
+    debt_ratio = (
+        float(Decimal(str(debt_value)) / Decimal(str(assets_value)) * Decimal("100"))
+        if assets_value not in (None, 0) and debt_value is not None else None
+    )
+    record: Dict[str, Any] = {
+        "year": year,
+        "period": report_date,
+        "report_date": report_date,
+        "disclosure_date": disclosed_at,
+        "revenue": core_values["revenue"],
+        "net_profit": core_values["net_profit"],
+        "op_cash_flow": core_values["op_cash_flow"],
+        "assets_total": assets_value,
+        "total_debt": debt_value,
+        "debt_ratio": debt_ratio,
+        "gross_margin": readings["gross_margin"].value if "gross_margin" in readings else None,
+        "roe": readings["roe"].value if "roe" in readings else None,
+        "eps": None,
+        "source": "ifind",
+        "currency": "CNY",
+        "statement_scope": dc_reading.statement_scope if dc_reading else None,
+        "adjustment": dc_reading.adjustment if dc_reading else None,
+        "roe_method": "weighted_roe" if "roe" in readings else None,
+    }
+    record["field_meta"] = {}
+    for field, indicator, unit, _form, caliber in _ANNUAL_FIELD_SPECS:
+        record_field = {"assets": "assets_total", "liabilities": "total_debt"}.get(field, field)
+        value = record.get(record_field)
+        reading = readings.get(field)
+        record["field_meta"][record_field] = {
+            "indicator": indicator,
+            "source": "ifind",
+            "source_family": "ths",
+            "period": report_date,
+            "period_basis": "annual",
+            "disclosed_at": disclosed_at,
+            "currency": "CNY" if unit == "currency_base" else None,
+            "unit": unit,
+            "caliber": caliber,
+            "statement_scope": reading.statement_scope if reading else None,
+            "adjustment": reading.adjustment if reading else None,
+            "value": value,
+        }
+    return record
+
+
+def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> Dict[str, Any]:
+    """最近最多 ``limit`` 份已披露年报序列（issue #109 个股财务专项）。
+
+    显式报告期（去年年末往前 YYYY1231）+ C='1' 初次披露合并口径，复用既有
+    认证传输与披露采纳门（披露日缺失按未知整期拒绝）：
+
+    - **候选窗取 ``limit+2`` 期**（沿用既有 Choice 年报候选窗），取得满
+      ``limit`` 份已披露年报即止——1~4 月最新财年确未披露时不漏取更早年；
+      取满四份后不再把多余候选记为预期缺口；
+    - **期次级响应矛盾（含回显 FDREPORT/FL 不符、证券归属错乱、披露未知、
+      整期无值）**：该期按 ``invalid_response`` 记缺口并继续更早候选；
+      **没有供应商正证据不宣称「确定未披露」**（issue #109 复审：披露
+      空白/占位/解析失败一律未知，不使用硬编码披露日历推断）；
+    - 年度保留条件（#108 整组判定）：该期读数至少含一项核心金额（营收/
+      归母净利/经营现金流净额/总资产/总负债）；仅非核心值（ROE/毛利率）
+      的年份不保留，记 ``no_core_amount``；
+    - 整组无任何含核心金额的年度读数 → ``SourceReadError``（调用方回退
+      Choice 整组年报，防混拼两种调整口径）；
+    - 硬失败（配额/认证等供应商业务失败）与传输失败：保留已取得年度并
+      停止（供应商业务 ``reason_code``/``failed``），首期即失败则传播；
+      取消（``ResearchStopped``）穿透；
+    - 预算只在入口预留一次（与 latest 探测同模式），各期复用绝对 API 截止；
+      **预算中断的剩余候选期记缺口**（``budget_exhausted``），不凭 missing
+      空白把短序列伪装成完整。
+
+    返回 ``{"years": [新→旧], "missing": [{period, reason}], "status":
+    "ok"/"partial", "source": "ifind_http", "as_of": ...}``；``missing``
+    记录每个「应取得而未取得」的计划期（reason 保留实际失败语义）。
+    """
+    import logging
+
+    from data_provider.cross_source_validator import SourceReadError
+    from src.core.research_run import ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+
+    logger = logging.getLogger(__name__)
+    if not 1 <= limit <= 4:
+        raise ValueError("Annual series limit must be between one and four")
+    identity = http_qualified_identity(code)
+    if identity is None:
+        raise SourceReadError("ifind", "permission_denied")
+    api_deadline = _finance_api_deadline(float(deadline))
+    floor = api_deadline - _HTTP_PARSE_STAGE_SECONDS
+    years: List[Dict[str, Any]] = []
+    missing: List[Dict[str, str]] = []
+    deadline_token = request_deadline.set(api_deadline)
+    try:
+        today = _date.today()
+        for offset in range(limit + 2):
+            if len(years) == limit:
+                break
+            canonical_period = f"{today.year - 1 - offset}1231"
+            report_date = f"{canonical_period[:4]}-12-31"
+            if years and monotonic() >= floor:
+                # 预算中断：剩余候选期如实记缺口（消费层完整性判定依赖
+                # missing 完备性，不记会把短序列伪装成完整）。
+                logger.warning(
+                    "ifind http finance %s 年报探测预算线到达，剩余期次记缺口转由调用方兜底", code,
+                )
+                # 只列还需要的财年槽位（已取得 + 已记缺口凑满 limit 为止）；
+                # 用于探测的额外候选年不是必需缺口。
+                for rest in range(offset, limit + 2):
+                    if len(years) + len(missing) >= limit:
+                        break
+                    rest_period = f"{today.year - 1 - rest}1231"
+                    missing.append({
+                        "period": f"{rest_period[:4]}-12-31",
+                        "reason": "budget_exhausted",
+                    })
+                break
+            try:
+                readings = _ifind_http_financial_snapshot_once(
+                    code, canonical_period, deadline=api_deadline,
+                    body_specs=_ANNUAL_FIELD_SPECS, report_type_enum=_ANNUAL_REPORT_TYPE_ENUM,
+                    period_echo=True,
+                )
+            except SourceReadError as exc:
+                if exc.reason_code == "invalid_response":
+                    # 期次级响应矛盾（回显/身份/披露未知/无值）：记缺口并
+                    # 继续更早候选。
+                    missing.append({"period": report_date, "reason": exc.reason_code})
+                    continue
+                if years:
+                    # 已有合格年度后遭遇供应商硬失败（配额/认证/权限等）：
+                    # 保留已取得序列并停止（不因更早年继续出站放大故障）。
+                    logger.warning(
+                        "ifind http finance %s 年报 %s 业务失败（%s），保留已取得 %d 年",
+                        code, canonical_period, exc.reason_code, len(years),
+                    )
+                    missing.append({"period": report_date, "reason": exc.reason_code})
+                    break
+                raise
+            except ResearchStopped:
+                raise
+            except (DataFetchError, TimeoutError):
+                if years:
+                    logger.warning(
+                        "ifind http finance %s 年报 %s 传输失败，保留已取得 %d 年",
+                        code, canonical_period, len(years),
+                    )
+                    missing.append({"period": report_date, "reason": "failed"})
+                    break
+                raise
+            record = _annual_record_from_readings(canonical_period, readings)
+            if record is None:
+                missing.append({"period": report_date, "reason": "no_core_amount"})
+                continue
+            years.append(record)
+            logger.info(
+                "ifind http finance %s 年报 %s 采纳（%d/%d 项核心金额齐备）",
+                code, canonical_period,
+                sum(1 for f in _ANNUAL_CORE_AMOUNT_FIELDS
+                    if record.get({"assets": "assets_total", "liabilities": "total_debt"}.get(f, f)) is not None),
+                len(_ANNUAL_CORE_AMOUNT_FIELDS),
+            )
+        if not years:
+            logger.warning(
+                "ifind http finance %s 年报序列无任何含核心金额的年度读数: %s",
+                code, "; ".join(m["reason"] for m in missing) or "无候选",
+            )
+            raise SourceReadError("ifind", "invalid_response")
+        record_core_fields = tuple(
+            {"assets": "assets_total", "liabilities": "total_debt"}.get(field, field)
+            for field in _ANNUAL_CORE_AMOUNT_FIELDS
+        )
+        # 结构完整性（缓存资格语义）：取满 limit 且无缺口、每年核心金额齐备。
+        # 跨期相邻性/口径可比等报告完整性语义由消费层统一判定（不在此重复）。
+        core_complete = all(
+            all(record.get(field) is not None for field in record_core_fields)
+            for record in years
+        )
+        status = "ok" if len(years) == limit and not missing and core_complete else "partial"
+        return {
+            "years": years,
+            "missing": missing,
+            "status": status,
+            "source": "ifind_http",
+            "as_of": _datetime.now().isoformat(timespec="seconds"),
+        }
     finally:
         request_deadline.reset(deadline_token)
 

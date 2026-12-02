@@ -45,7 +45,8 @@ def financial_client(annual_transport, monkeypatch, tmp_path):
     DatabaseManager.reset_instance()
 
 
-def test_snapshot_valuation_failure_is_partial_through_report_and_download(financial_client, monkeypatch):
+def test_snapshot_valuation_failure_is_disclosed_through_report_and_download(financial_client, monkeypatch):
+    """issue #109：估值快照失败在估值节披露缺口，不把报告降级为 partial。"""
     from data_provider.cross_source_validator import SourceReadError
     transport = ChoiceAdapter._native_request
     def unavailable(method, args, options, deadline):
@@ -56,9 +57,11 @@ def test_snapshot_valuation_failure_is_partial_through_report_and_download(finan
     response = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260")
     assert response.status_code == 200, response.text
     report = response.json()
-    assert report["status"] == "partial"
+    assert report["status"] == "success"
+    assert report["analysis"]["completeness"] == "complete"
     assert report["analysis"]["valuation"]["score"] is None
-    assert "估值数据缺失或不可用于规则" in report["analysis"]["gaps"]
+    assert "PE 缺失或不可用于规则" in report["analysis"]["gaps"]
+    assert report["analysis"]["health_score"] is None
     assert "持有或加仓" not in report["markdown"]
     detail = financial_client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}").json()["data"]
     download = financial_client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}/markdown?download=1")
@@ -127,25 +130,44 @@ def test_annual_valuation_scalar_cannot_bypass_snapshot_quality(annual_transport
     assert result["valuation"]["score"] is None
 
 
-def test_older_annual_gap_stays_partial_until_recovered(financial_client, monkeypatch):
+def test_older_core_amount_gap_stays_partial_until_recovered(financial_client, monkeypatch):
+    """核心金额缺口（经营现金流）→ partial；恢复后普通生成取得完整报告。"""
     transport = ChoiceAdapter._native_request
     missing = True
     def native(method, args, options, deadline):
         reply = transport(method, args, options, deadline)
         if missing and method == "css" and "OPERATEREVENEW" in args[1] and "ReportDate=2023-12-31" in options:
-            reply["data"][args[0]][reply["indicators"].index("GPMARGIN")] = None
+            reply["data"][args[0]][reply["indicators"].index("NETOPERATECASHFLOWNEW")] = None
         return reply
     monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(native))
     first = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
     assert first["status"] == "partial"
-    assert first["analysis"]["years"][2]["gross_margin"] is None
-    assert "年度财报覆盖不完整" in first["analysis"]["gaps"]
+    assert first["analysis"]["years"][2]["op_cash_flow"] is None
+    assert "年报核心金额存在缺口" in first["analysis"]["gaps"]
     assert "持有或加仓" not in first["markdown"]
     missing = False
     recovered = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
     assert recovered["status"] == "success"
-    assert recovered["analysis"]["years"][2]["gross_margin"] == 50
+    assert recovered["analysis"]["years"][2]["op_cash_flow"] == -3
     assert recovered["report_id"] != first["report_id"]
+
+
+def test_natural_missing_gross_margin_stays_complete_and_reused(financial_client, monkeypatch):
+    """银行式毛利率自然缺项：如实列缺口，不降级完整报告，同日复用命中。"""
+    transport = ChoiceAdapter._native_request
+    def native(method, args, options, deadline):
+        reply = transport(method, args, options, deadline)
+        if method == "css" and "OPERATEREVENEW" in args[1] and "ReportDate=2023-12-31" in options:
+            reply["data"][args[0]][reply["indicators"].index("GPMARGIN")] = None
+        return reply
+    monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(native))
+    first = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
+    assert first["status"] == "success"
+    assert first["analysis"]["completeness"] == "complete"
+    assert first["analysis"]["years"][2]["gross_margin"] is None
+    repeated = financial_client.post("/api/v1/financial-analysis/generate?stock_code=300260").json()
+    assert repeated["status"] == "already_exists"
+    assert repeated["report_id"] == first["report_id"]
 
 
 def test_legacy_annual_refresh_replaces_cached_financials(monkeypatch, tmp_path):

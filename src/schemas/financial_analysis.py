@@ -64,14 +64,20 @@ class FinancialDims(_StrictBase):
 
 
 class FinancialValuation(_StrictBase):
-    """估值子结构（PE TTM / PB MRQ + 摘要 + 评分）。"""
+    """估值子结构（PE TTM / PB MRQ + 事实呈现；v3 起无评级分，issue #109）。"""
 
     pe_ttm: Optional[float] = None
     pe_disp: Optional[Annotated[str, Field(max_length=32)]] = None
     pb: Optional[float] = None
     pb_disp: Optional[Annotated[str, Field(max_length=32)]] = None
     summary: Annotated[str, Field(min_length=1, max_length=200)]
-    score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]]
+    score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]] = None
+    observed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """PE（TTM）读数的实际观测日（合格证据缺失时 None，不代用 PB 日期）。"""
+    pb_observed_at: Optional[Annotated[str, Field(max_length=32)]] = None
+    """PB 读数的实际观测日（合格证据缺失时 None，不代用 PE 日期）。"""
+    note: Optional[Annotated[str, Field(max_length=300)]] = None
+    """PE/PB 不适用或缺口原因（估值节说明；无缺口时 None）。"""
 
 
 class FinancialAnalysis(_StrictBase):
@@ -90,6 +96,14 @@ class FinancialAnalysis(_StrictBase):
     dims: Dict[Annotated[str, Field(min_length=1, max_length=32)], FinancialDimension]
     """服务实际键：profitability / growth / safety / valuation（用 dict 接收，避开字段名漂移）。"""
     health_score: Optional[Annotated[float, Field(ge=0.0, le=100.0)]]
+    completeness: Optional[Literal["complete", "partial"]] = None
+    """年报证据完整性统一判定（v3 起承载报告状态与同日复用；旧版本 None）。"""
+    annual_source: Optional[Annotated[str, Field(max_length=16)]] = None
+    """年报实际采用来源（ifind / choice / legacy；证据呈现用）。"""
+    annual_routing: Optional[Annotated[str, Field(max_length=16)]] = None
+    """最小路由资格（ifind / choice / legacy；同日复用隔离依据）。"""
+    annual_fallback_reason: Optional[Annotated[str, Field(max_length=300)]] = None
+    """iFinD 整组回退 Choice 的脱敏原因（未回退时 None）。"""
     gaps: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
         default_factory=list,
         max_length=20,
@@ -100,6 +114,8 @@ class FinancialAnalysis(_StrictBase):
     scissors: Optional[float] = None
     cash_quality: Optional[Annotated[float, Field(allow_inf_nan=False)]] = None
     """OCF/归母净利比率；低利润基数下可大于 10，范围不作人为截断。"""
+    gm_trend_note: Optional[Annotated[str, Field(max_length=64)]] = None
+    """毛利率趋势事实呈现（service 预计算；仅相邻同口径年比较，否则不比较）。"""
     ocf: Optional[float] = None
     np: Optional[float] = None
     # 预格式化字符串（模板渲染用，避开 |format() 与 % 冲突）
