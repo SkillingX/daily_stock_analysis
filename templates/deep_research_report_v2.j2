@@ -14,10 +14,6 @@
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
 
-## 财务快照（最新披露期）
-
-{{ fin_snapshot }}
-
 ## 目录
 
 1. 结论：现在买什么、什么时候买
@@ -270,8 +266,8 @@
 财务安全：
 {{ s.env.financial_safety | cn }}
 {% endif %}
-{%- if s.env.valuation_detail %}
-- 估值：{{ s.env.valuation_detail.assessment }}
+{%- if valuation_snapshot_md %}
+{{ valuation_snapshot_md }}
 {% endif %}
 {%- if s.env.data_gaps %}
 - 数据缺口：{{ s.env.data_gaps|join('、') }}（按纪律记中性分）
@@ -381,17 +377,6 @@
 ---
 
 ## 附录
-
-### 子报告下载索引（每维度独立详版）
-{% if report_id %}
-| 维度 | 查看 | 下载 |
-|------|------|------|
-{% for s in dim_sections %}
-| {{ s.label }}（{{ s.id }}） | [/查看](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ s.id }}) | [/下载](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ s.id }}?download=1) |
-{% endfor %}
-{% else %}
-（报告 id 缺失，索引不可用）
-{% endif %}
 
 ### 术语速查
 

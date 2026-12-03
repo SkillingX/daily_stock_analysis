@@ -4,7 +4,7 @@ No live model or provider calls; records use the observed production payload sha
 """
 import pytest
 from src.deep_research.researchers.ownership import parse
-from src.deep_research_dims.render import build_view, render_markdown
+from src.deep_research_dims.render import build_view, render_markdown, split_dim_sections
 from tests.test_deep_research_dims import _all_default_dims
 
 
@@ -285,6 +285,121 @@ def test_exact_duplicate_passage_renders_once_with_front_page_priority():
     assert unique_note in md
     assert '■ **独有说明。**' in md
     assert _FINAL not in md
+
+
+# ---------------------------------------------------------------------------
+# issue #117：分项重复收敛——首屏财务快照归入基本面、附录重复索引移除、
+# 资金/技术指标摘要不再重复研究员正文
+# ---------------------------------------------------------------------------
+
+
+def test_front_financial_snapshot_merges_into_fundamental_section():
+    """首屏财务快照整节移除；ROE/增速四项由基本面分节盈利/成长质量承载
+    （同一 profitability/growth_quality 源），PE/PB/市值（单位+评价）落
+    基本面估值快照行，评分采用期核验表保持共享模板不动。"""
+    dims = _all_default_dims()
+    dims['fundamental'] = dims['fundamental'].model_copy(update={
+        'profitability': {'roe': {'value': 7.9, 'label': '偏弱'}},
+        'valuation_detail': {'pe_ttm': 51.0, 'pb': 4.2, 'market_cap': 23500000000, 'assessment': '估值偏高'},
+    })
+    md = render_markdown(build_view('样本', '300260', 'fixture', [], dims, []))
+    front = md.split('## 一、结论')[0]
+    fundamental = split_dim_sections(md)['fundamental']
+    assert '## 财务快照' not in md
+    assert '| ROE |' not in front
+    assert 'ROE（净资产收益率）：7.9%（评价：偏弱）' in fundamental
+    assert '估值快照' in fundamental and '最新披露期' not in fundamental
+    assert 'PE(TTM)：51.00 倍' in fundamental and 'PB：4.20 倍' in fundamental
+    assert '市值：235.00 亿元' in fundamental and '估值评价：估值偏高' in fundamental
+
+
+def test_valuation_snapshot_defers_to_same_value_quality_readings():
+    """核验表已有同口径同值 PE/PB 采用读数（新报告两者同源 obtained，协创
+    19.19 类真实样例）时由核验表承载，估值快照不再重复；不同口径独有数值、
+    市值与评价保留；快照不宣称未取得的报告期。"""
+    from src.deep_research_dims.fundamental_dim import build_fundamental_dim
+    from src.deep_research_dims.render import _valuation_snapshot
+    from tests.test_f1_financial_quality import context
+
+    dim = build_fundamental_dim(context({'pe_ratio': 19.19, 'pb_ratio': 2.1}))
+    assert dim.valuation_detail['pe_ttm'] == dim.data_quality.fields['pe_ratio'].reading.value
+    md = _valuation_snapshot(dim)
+    assert 'PE(TTM)：' not in md and 'PB：' not in md
+    assert '市值：' in md and '未提供报告期' in md
+    assert '最新披露期' not in md and '估值评价：' in md
+    legacy = _valuation_snapshot(dim.model_copy(update={
+        'valuation_detail': {**dim.valuation_detail, 'pe_ttm': 25.0},
+    }))
+    assert 'PE(TTM)：25.00 倍' in legacy and 'PB：' not in legacy
+
+
+def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
+    """无核验读数的旧载荷估值（data_quality 缺席）：PE/PB 独有数值保留在
+    估值快照，零值按数值呈现，市值缺失披露保留，空估值不渲染。"""
+    from src.deep_research_dims.render import _valuation_snapshot
+    from src.schemas.deep_research_dims import FundamentalDim
+
+    md = _valuation_snapshot(FundamentalDim().model_copy(update={
+        'valuation_detail': {'pe_ttm': 0, 'pb': 0.0, 'market_cap': 0, 'assessment': '零值口径'},
+    }))
+    assert 'PE(TTM)：0.00 倍' in md and 'PB：0.00 倍' in md and '市值：0.00 亿元' in md
+    assert '数据缺失' not in md and '估值评价：零值口径' in md
+    gaps = _valuation_snapshot(FundamentalDim().model_copy(update={
+        'valuation_detail': {'pe_ttm': None, 'pb': '缺失', 'market_cap': None},
+    }))
+    assert 'PE(TTM)' not in gaps and 'PB：' not in gaps
+    assert '市值：数据缺失' in gaps
+    assert _valuation_snapshot(FundamentalDim()) == ''
+
+
+def test_appendix_drops_duplicate_subreport_index_but_keeps_per_section_entries():
+    """附录重复子报告索引移除；分项章节入口（查看/下载文字定位）保留，
+    Markdown/PDF 沿既有链接定位子报告。"""
+    dims = _all_default_dims()
+    md = render_markdown(build_view('样本', '300260', 'fixture', [], dims, [], report_id='r117'))
+    assert '## 附录' in md
+    assert '子报告下载索引' not in md
+    fundamental = split_dim_sections(md)['fundamental']
+    assert '/api/v1/deep-research/reports/r117/dims/fundamental' in fundamental
+    assert '本维度详细报告' in fundamental and '?download=1' in fundamental
+
+
+def test_capital_technical_indicator_summaries_do_not_repeat_researcher_body():
+    """资金/技术分节：basis=llm 且摘要恰为研究员叙述前缀截断的指标行不再
+    重复渲染（叙述与评分依据保留：叙述在节首一次，评分在评分表）；规则
+    摘要（罗盘/缠论规则回退）保留；情绪面同形态不属本次范围、原样保留。"""
+    from src.schemas.research_framework import DimensionScore, IndicatorScore, ResearchFramework
+
+    capital_narr = '主力资金连续两日净流入，融资余额抬升，量价配合尚可。'
+    technical_narr = '日线多头排列，回踩 MA20 附近获得支撑。'
+    dims = _all_default_dims()
+    dims['capital'] = dims['capital'].model_copy(update={'narrative': capital_narr})
+    dims['technical'] = dims['technical'].model_copy(update={'narrative': technical_narr})
+    dims['sentiment'] = dims['sentiment'].model_copy(update={'narrative': '机构评级以增持为主。'})
+    dims['six_dim'] = dims['six_dim'].model_copy(update={'framework': ResearchFramework(
+        dimension_total=50.0, scoring_version='v2', dimensions=[
+            DimensionScore(dimension='资金面', weight=0.15, score=60.0, indicators=[
+                IndicatorScore(name='资金流向', score=60.0, weight=1.0, basis='llm', summary=capital_narr[:200]),
+            ]),
+            DimensionScore(dimension='技术面', weight=0.15, score=55.0, indicators=[
+                IndicatorScore(name='缠论结构', score=55.0, weight=0.5, basis='llm', summary=technical_narr[:200]),
+                IndicatorScore(name='周线罗盘', score=50.0, weight=0.5, basis='rule', summary='周线多头（EMA50 上穿 EMA200）'),
+            ]),
+            DimensionScore(dimension='情绪面', weight=0.1, score=58.0, indicators=[
+                IndicatorScore(name='机构观点', score=58.0, weight=1.0, basis='llm', summary='机构评级以增持为主。'),
+            ]),
+        ],
+    )})
+    md = render_markdown(build_view('样本', '300260', 'fixture', [], dims, []))
+    capital = split_dim_sections(md)['capital']
+    technical = split_dim_sections(md)['technical']
+    sentiment = split_dim_sections(md)['sentiment']
+    assert capital.count(capital_narr) == 1
+    assert '资金流向' not in capital
+    assert technical.count(technical_narr) == 1
+    assert '缠论结构' not in technical
+    assert '周线多头（EMA50 上穿 EMA200）' in technical
+    assert '机构观点' in sentiment and '机构评级以增持为主' in sentiment
 
 
 def test_model_timeout_with_acquired_facts_does_not_claim_source_is_unconnected():

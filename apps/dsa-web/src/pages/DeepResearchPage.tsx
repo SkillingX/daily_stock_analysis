@@ -253,6 +253,20 @@ export function DeepResearchPage() {
   // 子报告链接只来自后端确认的实际产物（issue #64：dimensions JSON 条目不是文件；
   // available_dim_reports 缺失/空 = 不推测链接，无已知产物时不回退全目录）
   const availableDimLinks = (displayReport?.available_dim_reports ?? []).filter((id) => DIM_ID_SET.has(id));
+  // 正文子报告入口与顶部 chips 同一事实源（available_dim_reports 实际产物；
+  // 缺失清单按顶部现有规则处理为不可用，不推测放行）。只降级当前报告
+  // 准确生成路径的锚点：其它报告 id、外部域名同路径、非生成路径形态与
+  // 代码内容全部保留原样。
+  const currentDimPathPrefix = displayId ? `/api/v1/deep-research/reports/${displayId}/dims/` : null;
+  const isDimLinkUnavailable = useCallback(
+    (href: string | undefined): boolean => {
+      if (!currentDimPathPrefix || !href || !href.startsWith(currentDimPathPrefix)) return false;
+      const match = href.slice(currentDimPathPrefix.length).match(/^([a-z_]+)(?:\?|#|$)/);
+      if (!match) return false;
+      return !(displayReport?.available_dim_reports ?? []).includes(match[1]);
+    },
+    [currentDimPathPrefix, displayReport?.available_dim_reports],
+  );
   const showReport =
     !!displayReport && !!displayReport.markdown && !isGenerating && status !== 'error';
 
@@ -705,6 +719,7 @@ export function DeepResearchPage() {
               </div>
               <ReportMarkdownBody
                 content={displayReport.markdown}
+                isLinkUnavailable={isDimLinkUnavailable}
                 className="deep-research-prose"
               />
             </div>

@@ -602,16 +602,31 @@ def _degraded_note(dim: Any) -> str:
     return ""
 
 
-def _dim_indicator_md(six_dim: Any, dim_name: str) -> str:
-    """六维中某维度指标的预格式化 markdown 行（模板直接输出）。"""
+def _dim_indicator_md(six_dim: Any, dim_name: str, dedupe_researcher_text: Optional[str] = None) -> str:
+    """六维中某维度指标的预格式化 markdown 行（模板直接输出）。
+
+    dedupe_researcher_text：该维度研究员叙述（issue #117 定向去重）。指标
+    basis=llm 且摘要恰为该叙述的前缀截断（``_researcher_score`` 的构造形态）
+    时跳过该行——分节正文已完整承载同一叙述，评分依据仍在评分表；规则摘要
+    （缠论规则回退、罗盘等）与兜底文案不匹配，原样保留。不做模糊相似度。
+    """
     framework = getattr(six_dim, "framework", None)
     if not framework:
         return ""
+    source = str(dedupe_researcher_text or "").strip()
     lines: List[str] = []
     for d in framework.dimensions:
         if d.dimension != dim_name:
             continue
         for i in d.indicators:
+            summary = str(getattr(i, "summary", "") or "").strip()
+            if (
+                source
+                and summary
+                and str(getattr(i, "basis", "") or "") == "llm"
+                and source.startswith(summary)
+            ):
+                continue
             gap = "（缺口）" if getattr(i, "data_gap", False) else ""
             lines.append(
                 f"- {i.name}（权重 {round(i.weight * 100)}%）：{i.score} 分 —— {i.summary}{gap}"
@@ -741,15 +756,13 @@ def _ev_sensitivity(scenarios: Any) -> str:
     return "\n".join(rows)
 
 
-_SNAPSHOT_METRICS: List[tuple[str, str, str]] = [
-    # (中文名, fundamental 字段路径源, 键)
-    ("ROE", "profitability", "roe"),
-    ("毛利率", "profitability", "gross_margin"),
-    ("营收同比增速", "growth_quality", "revenue_yoy"),
-    ("净利同比增速", "growth_quality", "net_profit_yoy"),
-    ("PE(TTM)", "valuation_detail", "pe_ttm"),
-    ("PB", "valuation_detail", "pb"),
-    ("市值", "valuation_detail", "market_cap"),
+# 估值快照行键（首屏旧财务快照的估值三列归入基本面分节，issue #117；
+# ROE/增速四项由盈利/成长质量块承载，同一 profitability/growth_quality 源）。
+# 市值无核验字段（估算市场值，未提供报告期）。
+_VALUATION_SNAPSHOT_CELLS: List[tuple[str, str, str]] = [
+    ("PE(TTM)", "pe_ttm", "pe_ratio"),
+    ("PB", "pb", "pb_ratio"),
+    ("市值", "market_cap", ""),
 ]
 
 # 六维总评分区间 → 定性（对标卖方评分卡：分数必须落到一句话区间定位）
@@ -783,29 +796,61 @@ def _score_band_view(total: Any, as_of: str) -> Dict[str, str]:
     return {"score": "数据不足" if score is None else f"{round(score, 2)}", "band": band, "settlement": settlement}
 
 
-def _fin_snapshot(fundamental: Any) -> str:
-    """财务快照表（单期最新披露）：指标/最新值/评价三列，缺口按纪律标「数据缺失」。"""
-    lines = ["| 指标 | 最新披露值 | 评价 |", "|------|-----------|------|"]
-    gaps = 0
-    for label, block_name, key in _SNAPSHOT_METRICS:
-        block = getattr(fundamental, block_name, None) or {}
-        metric = block.get(key) if isinstance(block, dict) else None
-        if isinstance(metric, dict):
-            value = metric.get("value")
-            eval_label = str(metric.get("label") or "").strip()
-        else:
-            value, eval_label = metric, ""
+def _quality_adopts_same_value(fundamental: Any, field_name: str, value: Any) -> bool:
+    """核验表已有采用读数且与估值读数同值。
+
+    新报告 valuation_detail 的 PE/PB 与核验表采用值同源（均取自 obtained
+    读数），同值即由核验表承载、快照不重复；旧载荷或不同口径的独有数值
+    不被承载，照常展示。
+    """
+    if not field_name or value in (None, "", "缺失") or isinstance(value, bool):
+        return False
+    quality = getattr(fundamental, "data_quality", None)
+    fields = getattr(quality, "fields", None)
+    field = fields.get(field_name) if isinstance(fields, dict) else None
+    adopted = getattr(getattr(field, "reading", None), "value", None)
+    if adopted is None or isinstance(adopted, bool):
+        return False
+    try:
+        return float(adopted) == float(value)
+    except (TypeError, ValueError):
+        return False
+
+
+def _valuation_snapshot(fundamental: Any) -> str:
+    """估值快照行（基本面分节）：核验表未承载的估值读数、估算市值与评价。
+
+    与上方财务核验表同值同口径的 PE/PB 由核验表承载（issue #117 复审：
+    不再重复同源同值行）；旧载荷或不同口径独有数值保留。市值为估算市场
+    值，不宣称报告期；PE/PB 缺失由核验表与数据缺口行披露，快照不重复缺
+    口行。合法零值按数值呈现不冒充缺失；valuation_detail 缺席时不渲染。
+    """
+    detail = getattr(fundamental, "valuation_detail", None)
+    if not isinstance(detail, dict) or not detail:
+        return ""
+    cells: List[str] = []
+    for label, key, quality_field in _VALUATION_SNAPSHOT_CELLS:
+        value = detail.get(key)
         if value in (None, "", "缺失"):
-            gaps += 1
-            lines.append(f"| {label} | 数据缺失 | — |")
+            if not quality_field:
+                cells.append(f"{label}：数据缺失")
+            continue
+        if _quality_adopts_same_value(fundamental, quality_field, value):
+            continue
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cell = f"{value / 100000000:,.2f} 亿元" if key == "market_cap" else f"{value:.2f} 倍"
         else:
-            if isinstance(value, (int, float)):
-                cell = f"{value / 100000000:,.2f} 亿元" if key == "market_cap" else f"{value:.2f}{' 倍' if key in ('pe_ttm', 'pb') else '%'}"
-            else:
-                cell = str(value)
-            lines.append(f"| {label} | {cell} | {eval_label or '—'} |")
-    if gaps:
-        lines.append(f"\n*快照为阶段 0 单期数据，{gaps} 项缺口按纪律不编造；补齐数据后看年报/中报分产品收入拆分与两期毛利率方向。*")
+            cell = str(value)
+        cells.append(f"{label}：{cell}")
+    if not cells:
+        return ""
+    lines = [
+        "估值快照（PE/PB 期间与核验状态以上方财务核验表为准；市值为估算市场值，未提供报告期）：",
+        f"- {' ｜ '.join(cells)}",
+    ]
+    assessment = str(detail.get("assessment") or "").strip()
+    if assessment:
+        lines.append(f"- 估值评价：{assessment}")
     return "\n".join(lines)
 
 
@@ -939,7 +984,7 @@ def build_view(
             getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
         ),
         "ev_sensitivity": _ev_sensitivity(scenarios),
-        "fin_snapshot": _fin_snapshot(fundamental),
+        "valuation_snapshot_md": _valuation_snapshot(fundamental),
         "event_plans": event_rows,
         "has_pending_verifications": has_pending_verifications,
         "event_plan_follow_note": _event_plan_follow_note(plan),
@@ -947,8 +992,8 @@ def build_view(
         "section_narrative": lambda key: str((manager.get("section_narratives") or {}).get(key) or ""),
         "history_rows": _dedup_history_rows(history),
         "dim_sections": dim_sections,
-        "ind_capital": _dim_indicator_md(six_dim, "资金面"),
-        "ind_technical": _dim_indicator_md(six_dim, "技术面"),
+        "ind_capital": _dim_indicator_md(six_dim, "资金面", getattr(capital, "narrative", "")),
+        "ind_technical": _dim_indicator_md(six_dim, "技术面", getattr(technical, "narrative", "")),
         "ind_sentiment": _dim_indicator_md(six_dim, "情绪面"),
         "ind_macro": _dim_indicator_md(six_dim, "宏观"),
         "fund_profitability_md": _format_metric_block(getattr(fundamental, "profitability", None)),

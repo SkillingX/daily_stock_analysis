@@ -689,16 +689,19 @@ class TestSellSideView:
         assert "| 中性锚 +10% | 33.68 | 33.92 | 34.16 |" in out
 
     def test_fin_snapshot_with_gaps(self):
-        from src.deep_research_dims.render import _fin_snapshot
+        """issue #117：首屏快照收敛后，估值快照承载核验表未承载的 PE/PB/
+        市值（单位/评价），四项盈利/成长指标由盈利质量块承载，不重复渲染；
+        不宣称「最新披露期」报告期。"""
+        from src.deep_research_dims.render import _valuation_snapshot
 
         dims = self._dims_full()
-        md = _fin_snapshot(dims["fundamental"])
-        assert "| ROE | 7.90% | 偏弱 |" in md
-        assert "| 毛利率 | 30.93% | 中高 |" in md
-        assert "| PE(TTM) | 51.00 倍 | — |" in md  # 倍数指标不加 %
-        assert "| 市值 | 235亿 | — |" in md
-        assert "| 营收同比增速 | 数据缺失 | — |" in md  # growth_quality 未注入
-        assert "补齐数据后看" in md  # 缺口声明
+        md = _valuation_snapshot(dims["fundamental"])
+        assert "| ROE |" not in md  # 盈利质量块承载，不重复
+        assert "PE(TTM)：51.00 倍" in md  # 倍数指标不加 %
+        assert "PB：4.20 倍" in md
+        assert "市值：235亿" in md  # 旧载荷字符串市值原样保留
+        assert "最新披露期" not in md
+        assert "估值评价：" not in md and "数据缺失" not in md  # fixture 无缺口、无 assessment
 
     def test_first_page_renders_thesis_risks_upside(self):
         manager = {
@@ -725,8 +728,10 @@ class TestSellSideView:
         # 评级行隐含空间 + PE(TTM)
         assert "参考价差：**1.3%**" in md
         assert "PE(TTM)：51.0 倍" in md
-        # 财务快照
-        assert "## 财务快照（最新披露期）" in md
+        # issue #117：首屏财务快照整节归入基本面，不再出现在首屏
+        assert "## 财务快照" not in md
+        fundamental = split_dim_sections(md)["fundamental"]
+        assert "估值快照" in fundamental and "PE(TTM)：51.00 倍" in fundamental and "PB：4.20 倍" in fundamental
         # 风险矩阵节与表
         assert "## 四、风险矩阵" in md
         assert "| 成熟制程价格战再起 | 2025年毛利率已降5.4pct | 毛利率破28% |" in md
