@@ -289,22 +289,22 @@ def _md_cell(text: str) -> str:
 def _event_plan_follow_note(plan: Any) -> str:
     """事件核验表尾注按规则计划实际状态说明一次（issue #68；issue #115 三态化）。
 
-    有有效点位时指向规则作战计划（结论节台账与按持仓状态的操作决策表）；
-    仅观察计划时指向观察条件；未完成/未选/缺席时按实际状态如实说明，
-    不提供替代交易点位，也不暗示不存在的计划。点位判定复用
-    manager_writeup.plan_has_valid_points（状态先行，与操作决策表同一谓词）。
+    有有效点位时指向规则作战计划（结论节规则作战计划表）；仅观察计划时指向
+    观察条件；未完成/未选/缺席时按实际状态如实说明，不提供替代交易点位，
+    也不暗示不存在的计划。点位判定复用 manager_writeup.plan_has_valid_points
+    （状态先行，与结论节规则作战计划表同一谓词）。
     """
     from src.deep_research_dims.manager_writeup import plan_has_valid_points
 
     if plan_has_valid_points(plan):
         return (
-            "操作条件以报告规则作战计划为准（结论节独立技术点位台账与按持仓状态的操作决策表）；"
+            "操作条件以报告规则作战计划为准（结论节规则作战计划表）；"
             "事件核验/跟踪动作不含交易点位。"
         )
     status = getattr(plan, "status", None)
     if status == "ok":
         return (
-            "规则计划未形成有效点位，仅有观察条件（见结论节操作决策表观察行）；"
+            "规则计划未形成有效点位，仅有观察条件（见结论节规则作战计划表观察条件行）；"
             "事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
         )
     if status == "skipped":
@@ -318,6 +318,172 @@ def _event_plan_follow_note(plan: Any) -> str:
             "事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
         )
     return "本报告未生成有效规则计划：事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
+
+
+# 结论节规则作战计划表（issue #116）：综合评级动作槽位的既有固定释义（原 v2
+# 模板硬编码映射，随表格装配迁入 Python，文案不变）。
+_PLAN_ACTION_DESC: Dict[str, str] = {
+    "建仓": "建议开始分批买入",
+    "加仓": "建议增加持仓",
+    "持有": "建议维持现有持仓",
+    "减仓": "建议降低持仓",
+    "止损": "建议止损离场",
+    "观察": "建议观望等待",
+}
+
+# 规则计划观察分支（plan_dim.build_plan_dim）产出的固定风控说明常量。
+_BUILDER_WATCH_RISK_NOTES = (
+    "支撑数据无效时无有效方案锚，不生成买卖指令",
+    "无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+)
+
+# 关系违规观察句的可信形态：完整匹配（尾部锚定）+ 括号内无括号 + 观察锚为
+# 纯数字（隐含有限正数）。锚数值抽取后重新拼固定文案，原文整句不透传
+# （issue #116 二轮审查：追加在尾部的指令、括号内的脏值不得借形态放行）。
+_BUILDER_WATCH_ENTRY_RE = re.compile(
+    r"^当前价格结构未形成可执行买入方案（[^()（）]*）；保留观察，触发条件："
+    r"回落站稳支撑 (\d+(?:\.\d+)?) 且量比放大$"
+)
+# 支撑无效观察句：形态只用于选择固定文案，括号内脏值原文不透传。
+_SUPPORT_INVALID_ENTRY_PREFIX = "支撑位数据无效（"
+_SUPPORT_INVALID_ENTRY_SUFFIX = "，本次不形成可执行买入方案；保留观察，待支撑数据修复后重估"
+_SUPPORT_INVALID_ENTRY_NOTE = "支撑位数据无效，本次不形成可执行买入方案；保留观察，待支撑数据修复后重估"
+# 关系违规观察句固定模板（锚为从可信形态严格抽取的数值）。
+_RELATION_VIOLATION_ENTRY_NOTE = (
+    "当前价格结构未形成可执行买入方案；保留观察，触发条件：回落站稳支撑 {anchor} 且量比放大"
+)
+_DEFAULT_WATCH_NOTE = "未形成可执行点位方案，保留观察。"
+
+
+def _builder_watch_entry_note(text: str) -> str:
+    """规则计划观察分支入场说明的安全重拼（issue #116 审查反例 1 及二轮审查）。
+
+    无有效点位时 position_strategy 是自由文本槽位，残留载荷可能携带
+    「立即买入123.45」类执行指令。可信形态（builder 固定产出）之外的文本
+    一律回退固定安全观察句，不当作观察条件展示：
+    - 关系违规句：完整正则匹配（尾部锚定、括号内无括号、锚为纯数字），
+      仅抽取锚数值重新拼固定文案，括号内 violation 原文不透传；
+    - 支撑无效句：形态识别只用于选择固定文案，括号内脏值原文不透传。
+    """
+    if not text:
+        return ""
+    matched = _BUILDER_WATCH_ENTRY_RE.match(text)
+    if matched:
+        return _RELATION_VIOLATION_ENTRY_NOTE.format(anchor=matched.group(1))
+    if text.startswith(_SUPPORT_INVALID_ENTRY_PREFIX) and text.endswith(_SUPPORT_INVALID_ENTRY_SUFFIX):
+        return _SUPPORT_INVALID_ENTRY_NOTE
+    return ""
+
+
+def _is_builder_watch_note(text: str) -> bool:
+    """规则观察分支风控常量的精确匹配（两条固定解释，无动态内容）。"""
+    return text in _BUILDER_WATCH_RISK_NOTES
+
+
+def _plan_rule_has_points(plan: Any) -> bool:
+    """规则作战计划表是否含有效点位（台账编号说明与买卖脚注的展示条件）。
+
+    与表格装配、事件表尾注共用 manager_writeup.plan_has_valid_points
+    同一谓词（issue #116 审查反例 2：点位关系判定含 sniper_relation_violation）。
+    """
+    from src.deep_research_dims.manager_writeup import plan_has_valid_points
+
+    return plan_has_valid_points(plan)
+
+
+def _rule_plan_table(
+    plan: Any,
+    data: Any,
+    signal: Any,
+    conclusion: Any,
+    investment_available: bool,
+) -> List[Dict[str, str]]:
+    """结论节规则作战计划表（issue #116）：技术点位与按持仓状态的操作合成一张表。
+
+    可执行动作、点位及触发条件均来自规则计划事实，判定状态先行——复用
+    manager_writeup.plan_has_valid_points（与事件表尾注同一谓词，点位关系
+    判定含 plan_dim.sniper_relation_violation）：
+    - 有效点位：编号行（T1-L/T1-R/T1-SL/T1-S1）带适用状态，点位与规则输出
+      一致；入场计划、仓位、风险约束保留规则原文（含量比条件、止损锚点、
+      实际持仓成本未知说明）；
+    - 仅有观察条件（status=ok 无有效点位）：position_strategy 自由文本槽位
+      不盲信——只展示识别为规则观察分支产出的只读说明，仓位固定「观察」，
+      不显示点位行，残留执行指令一律不渲染；
+    - 未完成（degraded）/未选（skipped）：只显示对应状态说明；残留载荷
+      （点位/入场/风控命令/仓位）一律不渲染，不在表内继续输出可操作点位。
+      阶段决策 watch_conditions 含「跌破止损位无条件执行」类执行文案
+      （phase_dim 固定产出），无有效计划的表内不借其整列表。
+    """
+    from src.deep_research_dims.manager_writeup import plan_has_valid_points
+
+    def _row(row_id: str, scope: str, item: str, detail: Any) -> Dict[str, str]:
+        text = str(detail).strip() if detail is not None else ""
+        return {
+            "id": row_id,
+            "scope": scope,
+            "item": item,
+            "detail": _md_cell(text) if text else "N/A",
+        }
+
+    rows: List[Dict[str, str]] = []
+
+    # 综合评级行：与技术参考分开标注；依据不足时如实标注，不冒充有效评级。
+    conclusion_obj = getattr(conclusion, "conclusion", None)
+    if investment_available and conclusion_obj:
+        action = str(getattr(conclusion_obj, "action", "") or "").strip() or "观察"
+        rating_bit = (
+            f"评级：{getattr(signal, 'rating', 'N/A')} ｜ 置信度：{getattr(signal, 'confidence', 'N/A')}"
+        )
+    else:
+        action = "观察"
+        rating_bit = "评级：依据不足（综合评级不可用）"
+    action_desc = _PLAN_ACTION_DESC.get(action, "建议观望等待")
+    rows.append(_row("T1-0", "—", "综合评级（非技术参考）", f"{action}（{action_desc}）｜ {rating_bit}"))
+
+    cur_price = getattr(
+        getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
+    )
+    rows.append(_row("—", "—", "现价", cur_price if cur_price is not None else "N/A"))
+
+    strategy = getattr(plan, "position_strategy", None)
+    entry = str(getattr(strategy, "entry_plan", "") or "").strip()
+    position = str(getattr(strategy, "suggested_position", "") or "").strip()
+    risk = str(getattr(strategy, "risk_control", "") or "").strip()
+
+    if plan_has_valid_points(plan):
+        sniper = plan.sniper_points
+        rows.extend([
+            _row("T1-L", "空仓/未入场", "首批入场", sniper.ideal_buy),
+            _row("T1-R", "空仓/未入场", "补仓", sniper.secondary_buy),
+            _row("T1-SL", "已持仓（参考）", "止损", sniper.stop_loss),
+            _row("T1-S1", "已持仓（参考）", "止盈", sniper.take_profit),
+            _row("—", "空仓/未入场", "入场计划（触发与观察纪律）", entry),
+            _row("—", "所有状态", "仓位建议", position),
+            _row("—", "所有状态", "风险约束（止损锚定首批入场成本）", risk),
+        ])
+        return rows
+
+    if getattr(plan, "status", None) == "ok":
+        rows.append(_row(
+            "—", "所有状态", "观察条件（未形成可执行点位）",
+            _builder_watch_entry_note(entry) or _DEFAULT_WATCH_NOTE,
+        ))
+        rows.append(_row("—", "所有状态", "仓位建议", "观察"))
+        rows.append(_row("—", "所有状态", "风险约束", risk if _is_builder_watch_note(risk) else ""))
+        return rows
+
+    status = getattr(plan, "status", None)
+    if status == "skipped":
+        rows.append(_row("—", "所有状态", "规则计划状态", "本报告未选择生成规则计划；本次不提供操作点位。"))
+    elif status == "degraded":
+        reason = _sanitize_reason(getattr(plan, "degraded_reason", None))
+        rows.append(_row(
+            "—", "所有状态", "规则计划状态",
+            f"规则计划未完整完成（{reason}）；本次不提供操作点位，保留观察。",
+        ))
+    else:
+        rows.append(_row("—", "所有状态", "规则计划状态", "本报告未生成有效规则计划；本次不提供操作点位。"))
+    return rows
 
 
 # 旧 playbook 纯规则提示形态（issue #115 二轮审查）：无核验内容、只写「操作
@@ -758,7 +924,8 @@ def build_view(
         "risk_matrix": manager.get("risk_matrix") or [],
         "money_paths": manager.get("money_paths") or [],
         "scenarios_narrative": scenarios_narrative,
-        "decision_matrix": manager.get("decision_matrix") or [],
+        "plan_rule_table": _rule_plan_table(plan, data, signal, conclusion, investment_available),
+        "plan_rule_has_points": _plan_rule_has_points(plan),
         "scenario_triggers": manager.get("scenario_triggers") or {},
         "dim_verdicts": manager.get("dim_verdicts") or {},
         "score_band": _score_band_view(

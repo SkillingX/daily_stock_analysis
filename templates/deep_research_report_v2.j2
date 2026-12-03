@@ -46,42 +46,17 @@
 {% endfor %}
 
 {% endif %}
-{% set action = conclusion.conclusion.action if investment_available and conclusion.conclusion else '观察' %}
-{% set action_desc = {'建仓':'建议开始分批买入','加仓':'建议增加持仓','持有':'建议维持现有持仓','减仓':'建议降低持仓','止损':'建议止损离场','观察':'建议观望等待'}[action] %}
-{% set cur_price = data.perspective.price_position.current_price if data.perspective and data.perspective.price_position else None %}
-{% set ideal_buy = plan.sniper_points.ideal_buy if plan.sniper_points else None %}
-{% set secondary_buy = plan.sniper_points.secondary_buy if plan.sniper_points else None %}
-{% set stop_loss = plan.sniper_points.stop_loss if plan.sniper_points else None %}
-{% set take_profit = plan.sniper_points.take_profit if plan.sniper_points else None %}
-{% set position = plan.position_strategy.suggested_position if plan.position_strategy else None %}
-{% set entry = plan.position_strategy.entry_plan if plan.position_strategy else None %}
-{% set risk = plan.position_strategy.risk_control if plan.position_strategy else None %}
+{% if plan_rule_table %}
+**规则作战计划**（点位与操作条件均来自本报告规则计算，技术参考与综合评级分开标注{% if plan_rule_has_points %}，不能替代财务估值或因综合结论不可用而被视为推荐。台账编号：T1-0 基准 ｜ T1-L 左侧参考 ｜ T1-R 右侧参考 ｜ T1-S1 止盈参考 ｜ T1-SL 止损参考{% endif %}）：
 
-**独立技术点位与模拟记录（非综合买卖建议）**——以下点位来自价格、支撑阻力与技术规则，不能替代财务估值或因综合结论不可用而被视为推荐。台账编号：T1-0 基准 ｜ T1-L 左侧参考 ｜ T1-R 右侧参考 ｜ T1-S1 止盈参考 ｜ T1-SL 止损参考。
-
-| 编号 | 项 | 指令 |
-|------|----|------|
-| T1-0 | 动作 | {{ action }}（{{ action_desc }}） ｜ 评级：{{ signal.rating }} ｜ 置信度：{{ signal.confidence }} |
-| — | 现价 | {{ cur_price if cur_price is not none else 'N/A' }} |
-| T1-L | 理想买价 | {{ ideal_buy if ideal_buy is not none else 'N/A' }} |
-| T1-R | 二次买价 | {{ secondary_buy if secondary_buy is not none else 'N/A' }} |
-| T1-SL | 止损 | {{ stop_loss if stop_loss is not none else 'N/A' }} |
-| T1-S1 | 止盈 | {{ take_profit if take_profit is not none else 'N/A' }} |
-| — | 仓位建议 | {{ position if position is not none else 'N/A' }} |
-| — | 入场计划 | {{ entry if entry is not none else 'N/A' }} |
-| — | 失效/风控 | {{ risk if risk is not none else (phase.phase.watch_conditions | join('；') if phase.phase and phase.phase.watch_conditions else 'N/A') }} |
-
-{% if decision_matrix %}
-**按持仓状态的操作决策**（同一价格，不同仓位状态动作不同）：
-
-| 你的状态 | 操作指令 | 价格区间 | 理由与条件 |
-|---------|---------|---------|-----------|
-{% for r in decision_matrix %}
-| {{ r.persona }} | {{ r.action }} | {{ r.price_range or '—' }} | {{ r.rationale or '—' }} |
+| 编号 | 适用状态 | 项 | 点位/说明 |
+|------|---------|----|----------|
+{% for r in plan_rule_table %}
+| {{ r.id }} | {{ r.scope }} | {{ r.item }} | {{ r.detail }} |
 {% endfor %}
-{% endif %}
 
-📌 怎么读这张表：理想买价是「深度回调后才考虑买入」的参考价，不是按现价追高的建议；若现价明显高于理想买价，说明当前赔率不足、以观察为主。止损是跌破后无条件离场的纪律线，止盈是到达后分批兑现的目标线。
+{% if plan_rule_has_points %}📌 怎么读这张表：首批入场价是「深度回调后才考虑买入」的参考价，不是按现价追高的建议；若现价明显高于首批入场价，说明当前赔率不足、以观察为主。止损是跌破后无条件离场的纪律线，止盈是到达后分批兑现的目标线。
+{% endif %}{% endif %}
 
 ---
 

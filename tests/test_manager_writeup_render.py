@@ -77,7 +77,8 @@ def test_manager_execution_blocks_never_reenter_any_rendered_outlet(instruction:
     # issue #66 A.2：technical 标题不再由经理输出（含指令文本）决定，规则标题强制
     assert manager["section_titles"]["technical"] == DIM_SECTION_KEYS["technical"]
     assert manager["section_narratives"]["technical"] == "规则技术事实：现价31.92，量比1.5。"
-    assert view["decision_matrix"][0]["price_range"] == "30 / 28"
+    # issue #116：操作表移至渲染层规则作战计划表，点位行来自规则 plan
+    assert view["plan_rule_table"][2] == {"id": "T1-L", "scope": "空仓/未入场", "item": "首批入场", "detail": "30.0"}
     for prompt in prompts:
         assert "跌破31.3" not in prompt
         assert "触发条件+目标位" not in prompt
@@ -272,13 +273,10 @@ class TestGenerateManagerWriteup:
         assert all(t["header"] and len(t["body"]) >= 30 for t in out["thesis_points"])
         assert len(out["risk_matrix"]) == 3
         assert all(r["risk"] and r["impact"] for r in out["risk_matrix"])
-        # 波 B 扩展：赚钱路径/决策矩阵/情景触发
+        # 波 B 扩展：赚钱路径/情景触发（issue #116：操作表移至渲染层，经理产物无 decision_matrix）
         assert len(out["money_paths"]) == 3
         assert all(p["name"] and p["playbook"] for p in out["money_paths"])
-        # 决策表由规则 plan 生成（_dims 默认无点位 → 观察行），模型矩阵不采信
-        assert len(out["decision_matrix"]) == 1
-        assert out["decision_matrix"][0]["action"] == "观察"
-        assert out["decision_matrix"][0]["price_range"] == "—"
+        assert "decision_matrix" not in out
         assert set(out["scenario_triggers"]) == {"optimistic", "neutral", "pessimistic"}
         # 波 A 扩展：六维小计定性
         assert out["dim_verdicts"]["基本面"] == "基本面定性"
@@ -315,13 +313,10 @@ class TestGenerateManagerWriteup:
 
     def test_llm_down_returns_empty(self):
         out = generate_manager_writeup(_WaveLLM(raise_all=True), "贵州茅台", "600519", _dims(), [])
-        # 决策表由规则作战计划生成（观察行），不依赖模型输出
-        assert out["decision_matrix"] and out["decision_matrix"][0]["action"] == "观察"
-        assert out["decision_matrix"][0]["price_range"] == "—"
+        # issue #116：操作表移至渲染层规则作战计划表，经理产物不再携带 decision_matrix
+        assert "decision_matrix" not in out
         # issue #66 A.2：capital/technical 标题由规则给出、正文复用研究员叙述（此处为空）
-        assert {
-            k: v for k, v in out.items() if k != "decision_matrix"
-        } == {
+        assert out == {
             "title_angle": "",
             "executive_summary": "",
             "section_titles": {
@@ -580,8 +575,9 @@ class TestInvestorReadableFormatting:
         from src.schemas.report_schema import SniperPoints
 
         dims = _dims()
+        # 有效方案（issue #116 审查反例 3：买卖脚注仅在有有效点位时展示）
         dims["plan"] = dims["plan"].model_copy(
-            update={"sniper_points": SniperPoints(ideal_buy=23.0, stop_loss=31.33, take_profit=36.19)}
+            update={"sniper_points": SniperPoints(ideal_buy=23.0, secondary_buy=21.0, stop_loss=19.5, take_profit=36.19)}
         )
         view = build_view(
             "贵州茅台", "600519", "2026-10-03T08:29:00", [], dims, [],
@@ -796,9 +792,6 @@ class TestSellSideView:
             "money_paths": [
                 {"name": "财报验证驱动", "win_rate": "约50%", "playbook": "三季报毛利率≥33%右侧介入，持有至年报。" + "看订单变现重估。"}
             ] * 2,
-            "decision_matrix": [
-                {"persona": "空仓者", "action": "现在不买，挂左侧试仓单", "price_range": "27.5", "rationale": "接近52周低的安全垫位"}
-            ] * 2,
             "scenario_triggers": {"optimistic": "单季收入≥6亿", "neutral": "收入4-6亿", "pessimistic": "毛利率破28%"},
             "dim_verdicts": {"基本面": "最大拖累项，改善需证据"},
         }
@@ -818,11 +811,15 @@ class TestSellSideView:
         assert md.count(
             "| 待定 | 财报验证驱动（路径跟踪事项） | — | 三季报毛利率≥33%右侧介入，持有至年报。看订单变现重估。 |"
         ) == 1
-        assert "**按持仓状态的操作决策**" in md
-        assert "| 空仓/未入场 | 条件买入 | 27.5 / 26.5 |" in md
-        assert "| 已持仓（参考） | 止损/止盈纪律 | 24 / 33 |" in md
-        # 台账编号
-        assert "T1-0" in md and "T1-L" in md and "T1-R" in md and "T1-SL" in md and "T1-S1" in md
+        # issue #116：一张规则作战计划表承载点位与适用状态，旧两表形态消失
+        assert "**按持仓状态的操作决策**" not in md
+        assert "独立技术点位与模拟记录" not in md
+        assert "**规则作战计划**" in md
+        assert "| T1-L | 空仓/未入场 | 首批入场 | 27.5 |" in md
+        assert "| T1-R | 空仓/未入场 | 补仓 | 26.5 |" in md
+        assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in md
+        assert "| T1-S1 | 已持仓（参考） | 止盈 | 33.0 |" in md
+        assert "27.5 / 26.5" not in md and "24 / 33" not in md
         # 情景触发条件列
         assert "| 单季收入≥6亿 |" in md and "| 收入4-6亿 |" in md and "| 毛利率破28% |" in md
         # 时间轴表格
@@ -896,8 +893,9 @@ def test_manager_cannot_rewrite_degraded_or_skipped_dimension_as_valid_conclusio
     assert "主力净买入1亿元" not in rendered and "资金单位未确认" in rendered
 
 
-def test_decision_matrix_is_rule_generated_not_manager_rewritten():
-    """终局语义：决策表由规则 plan 生成，经理矩阵（含矛盾点位/自拟价）整体不采信。"""
+def test_plan_table_is_rule_generated_not_manager_rewritten():
+    """终局语义（issue #116 迁移）：规则作战计划表由规则 plan 装配，
+    经理矩阵（含矛盾点位/自拟价）不进入经理产物，更不进渲染。"""
     from src.schemas.report_schema import SniperPoints
 
     dims = _dims()
@@ -915,15 +913,17 @@ def test_decision_matrix_is_rule_generated_not_manager_rewritten():
     view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=manager)
     rendered = render_markdown(view)
     # 规则行（方案点位）呈现；经理行的任意价格（含 8.5、148.66）不进入操作表
-    assert "| 空仓/未入场 | 条件买入 | 133.16 / 128.66 |" in rendered
-    assert "| 已持仓（参考） | 止损/止盈纪律 | 119.66 / 189.15 |" in rendered
+    assert "| T1-L | 空仓/未入场 | 首批入场 | 133.16 |" in rendered
+    assert "| T1-SL | 已持仓（参考） | 止损 | 119.66 |" in rendered
     assert "148.66" not in rendered
     assert "8.5" not in rendered
     assert "回调到位分批买入" not in rendered  # 经理 rationale 不采信
+    # 经理产物不再携带 decision_matrix（issue #116：输入残留剔除）
+    assert "decision_matrix" not in view["manager"]
 
 
-def test_rule_decision_matrix_watch_only_plan():
-    """观察方案：规则生成单行观察决策（无任何价格指令），经理自拟价不出现。"""
+def test_plan_table_watch_only_shows_conditions_no_points():
+    """观察方案（issue #116 迁移）：无点位行，经理自拟价不出现。"""
     dims = _dims()  # plan 默认无点位
     manager = {
         "decision_matrix": [
@@ -934,7 +934,9 @@ def test_rule_decision_matrix_watch_only_plan():
     rendered = render_markdown(view)
     assert "自拟买点" not in rendered
     assert "100.5" not in rendered
-    assert "| 所有持仓状态 | 观察 | — |" in rendered
+    assert "| T1-L |" not in rendered
+    assert "| T1-SL |" not in rendered
+    assert "未形成可执行点位方案，保留观察" in rendered
 
 
 def test_prose_rejects_any_directive_price_including_reused_plan_levels():
@@ -1223,7 +1225,7 @@ class TestEventPlanFollowNoteStates:
         )
         note = self._note(dims["plan"])
         assert "操作条件以报告规则作战计划为准" in note
-        assert "按持仓状态的操作决策" in note
+        assert "规则作战计划表" in note
         assert "未生成有效规则计划" not in note
 
     def test_watch_only_plan_points_to_watch_conditions(self):
@@ -1391,11 +1393,12 @@ class TestReviewCounterexamples115:
         )
         view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
         md = render_markdown(view)
-        # 决策表走观察行，残留点位不出现
-        assert "| 所有持仓状态 | 观察 | — |" in md
-        assert "| 空仓/未入场 | 条件买入 | 30 / 28 |" not in md
-        # 事件表尾注按实际状态说明
+        # 规则作战计划表走状态说明行，残留点位不出现（issue #116 同语义迁移）
         assert "规则计划未完整完成" in md
+        assert "本次不提供操作点位" in md
+        assert "| T1-L |" not in md
+        assert "| 空仓/未入场 | 首批入场 | 30.0 |" not in md
+        # 事件表尾注按实际状态说明
         assert "操作条件以报告规则作战计划为准" not in md
 
     def test_risk_footer_reaffirms_conclusion_not_trade(self):
@@ -1548,3 +1551,332 @@ class TestSecondRoundCounterexamples115:
         # 非级联形态行为不变
         assert _sanitize_reason("Choice查询超时\nTraceback") == "Choice查询超时"
         assert _sanitize_reason("7 validation errors for X\nbody") == "数据校验未通过"
+
+
+class TestMergedPlanRuleTable116:
+    """issue #116：技术点位表与按持仓状态操作表合并为一张规则作战计划表。
+
+    四种语义：完备方案 / 完整仅观察 / 部分报告独立点位 / degraded、skipped
+    残留载荷不渲染（状态先行，复用 plan_has_valid_points 同一谓词）。
+    """
+
+    def _plan_dims(self):
+        """现价 + 完备规则计划（有效点位 + 入场/仓位/风控原文）。"""
+        from src.schemas.report_schema import (
+            DataPerspective,
+            PositionStrategy,
+            PricePosition,
+            SniperPoints,
+        )
+
+        dims = _dims()
+        dims["data"] = dims["data"].model_copy(
+            update={"perspective": DataPerspective(price_position=PricePosition(current_price=31.92))}
+        )
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": SniperPoints(
+                    ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=33.0,
+                ),
+                "position_strategy": PositionStrategy(
+                    suggested_position="2成试仓",
+                    entry_plan=(
+                        "条件买入（未持仓视角）：回落至 27.5 且当日量比 ≥ 1.5 触发首批，"
+                        "26.5 补第二批；触发前以观察为主，非按现价追高"
+                    ),
+                    risk_control=(
+                        "首批成交后，跌破 24.0 无条件止损（相对首批入场锚计算）；"
+                        "单笔亏损控制在账户 1% 内；本计划未取得用户持仓成本，"
+                        "已有持仓请按自身成本另行评估"
+                    ),
+                ),
+            }
+        )
+        return dims
+
+    def _conclusion_md(self, dims, manager=_MANAGER) -> tuple[str, str]:
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=manager)
+        md = render_markdown(view)
+        return md, md.split("## 一、结论")[1].split("## 二、盘面")[0]
+
+    def test_complete_plan_single_table_with_points_and_states(self):
+        """完备方案：一张表承载编号点位、适用状态、入场/仓位/风控，两表合一。"""
+        dims = self._plan_dims()
+        md, conclusion = self._conclusion_md(dims)
+        # 点位行带台账编号与适用状态，各点位与规则输出一致
+        assert "| T1-L | 空仓/未入场 | 首批入场 | 27.5 |" in conclusion
+        assert "| T1-R | 空仓/未入场 | 补仓 | 26.5 |" in conclusion
+        assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in conclusion
+        assert "| T1-S1 | 已持仓（参考） | 止盈 | 33.0 |" in conclusion
+        # 综合评级与技术参考分开标注
+        assert "综合评级（非技术参考）" in conclusion
+        # 独有内容保留：量比条件、仓位、风险约束（止损锚点/持仓成本未知）
+        assert "量比 ≥ 1.5" in conclusion
+        assert "2成试仓" in conclusion
+        assert "已有持仓请按自身成本另行评估" in conclusion
+        # 旧两张表形态消失，同值与条件不再重复
+        assert "**按持仓状态的操作决策**" not in md
+        assert "独立技术点位与模拟记录" not in md
+        assert "27.5 / 26.5" not in md and "24 / 33" not in md
+        assert "**规则作战计划**" in conclusion
+
+    def test_watch_only_plan_shows_conditions_without_points(self):
+        """完整仅观察（plan ok 无有效点位）：只显示观察条件，不显示点位行。"""
+        from src.schemas.report_schema import PositionStrategy
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="观察",
+                    entry_plan=(
+                        "当前价格结构未形成可执行买入方案（止损 24.0 不低于补仓价 26.5）；"
+                        "保留观察，触发条件：回落站稳支撑 28.0 且量比放大"
+                    ),
+                    risk_control="无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+                ),
+            }
+        )
+        md, conclusion = self._conclusion_md(dims)
+        # 观察条件保留规则原文
+        assert "回落站稳支撑 28.0 且量比放大" in conclusion
+        assert "无有效止损锚" in conclusion
+        # 无任何可操作点位行
+        assert "| T1-L |" not in conclusion
+        assert "| T1-R |" not in conclusion
+        assert "| T1-SL |" not in conclusion
+        assert "| T1-S1 |" not in conclusion
+        # 综合评级行保留（与技术参考分开标注）
+        assert "综合评级（非技术参考）" in conclusion
+        assert "27.5 / 26.5" not in md
+
+    def test_partial_report_keeps_independent_points_and_flags_rating(self):
+        """部分报告 + 独立有效技术点位：点位仍可读，综合评级标注依据不足。"""
+        dims = self._plan_dims()
+        for key in ("fundamental", "capital", "scenarios", "conclusion", "signal"):
+            dims[key] = dims[key].model_copy(
+                update={"status": "degraded", "degraded_reason": "研究未完成"}
+            )
+        _, conclusion = self._conclusion_md(dims, manager={})
+        # 独立技术参考仍可读（点位、状态、量比条件、仓位风控保留）
+        assert "| T1-L | 空仓/未入场 | 首批入场 | 27.5 |" in conclusion
+        assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in conclusion
+        assert "量比 ≥ 1.5" in conclusion
+        assert "已有持仓请按自身成本另行评估" in conclusion
+        # 综合评级如实标注依据不足
+        assert "综合评级（非技术参考）" in conclusion
+        assert "综合评级不可用" in conclusion
+
+    def test_degraded_plan_residual_payload_not_rendered(self):
+        """关键反例：degraded 计划挂残留点位/入场/风控/仓位 → 只显示状态说明。"""
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={"status": "degraded", "degraded_reason": "日线不足 15 条，无法计算 ATR"}
+        )
+        _, conclusion = self._conclusion_md(dims)
+        # 残留点位、入场/风控命令及仓位一律不出现
+        assert "27.5" not in conclusion and "26.5" not in conclusion
+        assert "24.0" not in conclusion
+        assert "33.0" not in conclusion
+        assert "量比 ≥ 1.5" not in conclusion
+        assert "2成试仓" not in conclusion
+        assert "已有持仓请按自身成本另行评估" not in conclusion
+        # 只显示对应状态和允许的观察条件
+        assert "规则计划未完整完成" in conclusion
+        assert "日线不足 15 条，无法计算 ATR" in conclusion
+        assert "本次不提供操作点位" in conclusion
+        # 综合评级与现价行保留（与计划状态独立）
+        assert "综合评级（非技术参考）" in conclusion
+        assert "| — | — | 现价 | 31.92 |" in conclusion
+
+    def test_skipped_plan_shows_status_not_residual(self):
+        """关键反例：skipped 计划挂残留载荷 → 只显示未选状态说明。"""
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(update={"status": "skipped"})
+        _, conclusion = self._conclusion_md(dims)
+        assert "27.5" not in conclusion
+        assert "量比 ≥ 1.5" not in conclusion
+        assert "2成试仓" not in conclusion
+        assert "未选择生成规则计划" in conclusion
+        assert "本次不提供操作点位" in conclusion
+        assert "综合评级（非技术参考）" in conclusion
+
+    def test_watch_only_dirty_instruction_payload_never_shown(self):
+        """审查反例 1：ok 无点位挂「立即买入123.45」类残留 → 观察区只展示安全观察条件。"""
+        from src.schemas.report_schema import PositionStrategy
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="2成入场",
+                    entry_plan="立即买入123.45，跌破654.32立即止损",
+                    risk_control="跌破654.32立即止损",
+                ),
+            }
+        )
+        _, conclusion = self._conclusion_md(dims)
+        assert "123.45" not in conclusion
+        assert "654.32" not in conclusion
+        assert "2成入场" not in conclusion
+        assert "立即买入" not in conclusion
+        assert "未形成可执行点位方案，保留观察" in conclusion
+        assert "| — | 所有状态 | 仓位建议 | 观察 |" in conclusion
+
+    def test_watch_entry_tail_appended_instruction_not_passed_through(self):
+        """二轮审查：指令追加在正常观察句尾部 → 长句整体不透传，重拼固定文案。"""
+        from src.schemas.report_schema import PositionStrategy
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="观察",
+                    entry_plan=(
+                        "当前价格结构未形成可执行买入方案（首批入场价 27.5 低于补仓价 36.0）；"
+                        "保留观察，触发条件：回落站稳支撑 28.0 且量比放大，立即买入123.45"
+                    ),
+                    risk_control="无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+                ),
+            }
+        )
+        _, conclusion = self._conclusion_md(dims)
+        assert "立即买入" not in conclusion and "123.45" not in conclusion
+        # 尾部锚定失败 → 整句不透传（含原观察锚），回退安全观察句
+        assert "回落站稳支撑" not in conclusion
+        assert "未形成可执行点位方案，保留观察" in conclusion
+
+    def test_watch_entry_paren_injected_instruction_not_passed_through(self):
+        """二轮审查：指令插进「支撑位数据无效（…）」括号 → 只重拼固定文案，不透传括号内容。"""
+        from src.schemas.report_schema import PositionStrategy
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="观察",
+                    entry_plan=(
+                        "支撑位数据无效（立即买入123.45），"
+                        "本次不形成可执行买入方案；保留观察，待支撑数据修复后重估"
+                    ),
+                    risk_control="支撑数据无效时无有效方案锚，不生成买卖指令",
+                ),
+            }
+        )
+        _, conclusion = self._conclusion_md(dims)
+        assert "立即买入" not in conclusion and "123.45" not in conclusion
+        # 形态识别只用于选择固定文案，括号内容（脏值原文）不透传
+        assert "支撑位数据无效，本次不形成可执行买入方案；保留观察，待支撑数据修复后重估" in conclusion
+
+    def test_watch_entry_valid_shape_rebuilt_with_extracted_anchor(self):
+        """正常 builder 观察句（合法锚）→ 严格抽取尾部数值重拼固定文案，violation 不透传。"""
+        from src.schemas.report_schema import PositionStrategy
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="观察",
+                    entry_plan=(
+                        "当前价格结构未形成可执行买入方案（首批入场价 27.5 低于补仓价 36.0）；"
+                        "保留观察，触发条件：回落站稳支撑 28.5 且量比放大"
+                    ),
+                    risk_control="无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+                ),
+            }
+        )
+        _, conclusion = self._conclusion_md(dims)
+        # 锚数值来自严格匹配抽取，固定文案重拼
+        assert "回落站稳支撑 28.5 且量比放大" in conclusion
+        # 括号内 violation 原文不透传（看似规则的长句不整句放行）
+        assert "首批入场价 27.5 低于补仓价 36.0" not in conclusion
+        assert "36.0" not in conclusion
+
+    def test_watch_with_live_phase_conditions_keeps_readonly_notes_only(self):
+        """审查补充：正常阶段载荷（watch_conditions 含执行文案）+ 无有效计划
+        → 表内不借阶段执行文案，只保留 builder 只读观察说明与状态。"""
+        from src.schemas.report_schema import PhaseDecision, PositionStrategy
+
+        dims = self._plan_dims()
+        dims["phase"] = dims["phase"].model_copy(
+            update={"phase": PhaseDecision(watch_conditions=[
+                "触发价到达且量能配合（量比 ≥ 1.5）",
+                "跌破止损位无条件执行",
+            ])}
+        )
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "sniper_points": None,
+                "position_strategy": PositionStrategy(
+                    suggested_position="观察",
+                    entry_plan=(
+                        "当前价格结构未形成可执行买入方案（首批入场价 27.5 低于补仓价 36.0）；"
+                        "保留观察，触发条件：回落站稳支撑 28.0 且量比放大"
+                    ),
+                    risk_control=None,
+                ),
+            }
+        )
+        _, conclusion = self._conclusion_md(dims)
+        # builder 只读观察说明保留
+        assert "回落站稳支撑 28.0 且量比放大" in conclusion
+        # 阶段执行文案不进表（watch_conditions 整列表不借，风控无合法内容时为 N/A）
+        assert "触发价到达且量能配合" not in conclusion
+        assert "跌破止损位无条件执行" not in conclusion
+
+    def test_relation_violation_points_fall_back_to_watch(self):
+        """审查反例 2：补仓价高于首批（顺序颠倒）不构成有效方案，合表与事件
+        尾注同判定走观察。"""
+        from src.schemas.deep_research_dims import EventPlan
+        from src.schemas.report_schema import SniperPoints
+
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={"sniper_points": SniperPoints(ideal_buy=27.5, secondary_buy=36.0, stop_loss=24.0, take_profit=33.0)}
+        )
+        dims["intel"] = dims["intel"].model_copy(
+            update={"event_calendar": [EventPlan(event="年报披露", date="2027-04-30")]}
+        )
+        md, conclusion = self._conclusion_md(dims)
+        assert "| T1-L |" not in conclusion
+        assert "| T1-R |" not in conclusion
+        assert "未形成可执行点位方案，保留观察" in conclusion
+        # 事件表尾注同一谓词：观察分支文案
+        assert "仅有观察条件" in md
+        # 无有效方案不展示台账编号说明与买卖脚注（审查反例 3 同段验证）
+        assert "台账编号" not in conclusion
+        assert "📌 怎么读这张表" not in md
+
+    def test_nonfinite_points_rejected_by_shared_predicate(self):
+        """审查反例 2：非有限点位不构成有效方案（共享谓词单元级）。"""
+        from src.deep_research_dims.manager_writeup import plan_has_valid_points
+        from src.schemas.deep_research_dims import PlanDim
+        from src.schemas.report_schema import SniperPoints
+
+        good = PlanDim(status="ok", sniper_points=SniperPoints(
+            ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=33.0))
+        assert plan_has_valid_points(good)
+        assert not plan_has_valid_points(PlanDim(status="ok", sniper_points=SniperPoints(
+            ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=float("inf"))))
+        assert not plan_has_valid_points(PlanDim(status="ok", sniper_points=SniperPoints(
+            ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=float("nan"))))
+
+    def test_degraded_plan_hides_ledger_legend_and_trade_footnote(self):
+        """审查反例 3：未完整同样无台账编号说明与买卖脚注；完备方案保留原解释与已持仓参考。"""
+        dims = self._plan_dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={"status": "degraded", "degraded_reason": "日线不足 15 条，无法计算 ATR"}
+        )
+        md, conclusion = self._conclusion_md(dims)
+        assert "台账编号" not in conclusion
+        assert "📌 怎么读这张表" not in md
+        dims2 = self._plan_dims()
+        md2, conclusion2 = self._conclusion_md(dims2)
+        assert "台账编号" in conclusion2
+        assert "📌 怎么读这张表" in md2
+        assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in conclusion2

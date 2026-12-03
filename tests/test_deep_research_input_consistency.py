@@ -103,5 +103,5 @@ def test_orchestration_keeps_guarded_final_payload_for_missing_evidence(financia
     result = run_dual_track("600519", "样本", ResearchLLM(), dims_filter={"phase", "history"}, write_cache=False)
     assert result.final_conclusion == INCOMPLETE_EVIDENCE_NOTE
     assert result.manager_writeup["money_paths"] == []
-    assert result.manager_writeup["decision_matrix"] == []
+    assert "decision_matrix" not in result.manager_writeup
     assert INCOMPLETE_EVIDENCE_NOTE in result.markdown

@@ -98,7 +98,7 @@ def test_partial_report_keeps_useful_content_before_limits_and_reference_in_its_
         'retained_evidence': [RetainedEvidence(tool='search', title='公司公告', url='https://example.com/report', source='公告', snippet='主营收入资料')],
     })
     # 情景研究未完成且无定性内容：合法非估值模式不成立，全局依据不足时才应
-    # 出现独立技术点位与 EV N/A（issue #64：不能用默认空壳冒充完整非估值报告）。
+    # 出现规则作战计划表与 EV N/A（issue #64：不能用默认空壳冒充完整非估值报告）。
     dims['scenarios'] = dims['scenarios'].model_copy(update={
         'status': 'degraded', 'degraded_reason': '模型请求超时，未完成本维度研究',
     })
@@ -110,7 +110,7 @@ def test_partial_report_keeps_useful_content_before_limits_and_reference_in_its_
     assert business.index('已取得主营产品收入') < business.index('模型请求超时')
     assert '[公司公告](https://example.com/report)' in business
     assert '尚未完整完成' in business
-    assert '独立技术点位' in md and 'EV：**N/A' in md
+    assert '规则作战计划' in md and 'EV：**N/A' in md
 
 
 def test_known_historical_scope_label_changes_without_inventing_failure_cause():
@@ -211,8 +211,10 @@ def test_single_judgment_outlet_full_report_without_manager():
     assert md.count(_ONE_SENTENCE) == 1 and '核心逻辑：' + _ONE_SENTENCE in front
     assert _ONE_SENTENCE not in conclusion
     assert '总评分50.0分' not in md and '三条核心判断' not in md
-    # 结论节仍结构完整：规则回退标题、操作表、评分表
-    assert '独立技术点位' in conclusion and '📌 怎么读这张表' in conclusion
+    # 结论节仍结构完整：规则回退标题、操作表、评分表（plan 默认无有效点位，
+    # issue #116 审查反例 3：买卖脚注与台账编号说明仅在有有效方案时展示）
+    assert '规则作战计划' in conclusion and '📌 怎么读这张表' not in conclusion
+    assert '台账编号' not in conclusion
 
 
 def test_single_judgment_outlet_partial_report_note_once():

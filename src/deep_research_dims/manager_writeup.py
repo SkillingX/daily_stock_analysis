@@ -55,61 +55,23 @@ def mask_research_role_terms(text: str) -> str:
 
 
 def plan_has_valid_points(plan: Any) -> bool:
-    """规则计划处于完成状态且含全部可执行点位（决策表与事件表尾注共用判定）。
+    """规则计划处于完成状态且含全部可执行点位（规则作战计划表与事件表尾注共用判定）。
 
     状态先行（issue #115 审查反例 3）：未完成/未选的计划即使载荷残留点位
     （旧缓存/异常输入）也不构成有效操作指引，一律按观察处理。
+    点位有效性复用规则计划产出同一判定 plan_dim.sniper_relation_violation
+    （issue #116 审查反例 2）：四个点位须为正的有限数值且满足多头方案必要
+    价格关系（止损 < 补仓 < 首批 ≤ 现价锚、止盈 > 首批），顺序颠倒或非有限
+    点位不构成有效操作指引；金融公式不变。
     """
     if getattr(plan, "status", None) != "ok":
         return False
     sniper = getattr(plan, "sniper_points", None)
-    points = {
-        key: getattr(sniper, key, None)
-        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
-    }
-    return sniper is not None and all(
-        isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
-        for v in points.values()
-    )
+    if sniper is None:
+        return False
+    from src.deep_research_dims.plan_dim import sniper_relation_violation
 
-
-def _rule_decision_matrix(plan: Any) -> List[Dict[str, str]]:
-    """操作决策表由规则作战计划统一生成（issue #39 终局语义）。
-
-    可执行动作及触发条件只有一个来源——规则 plan；经理矩阵不采信，
-    价格与动作不再经自然语言解析转述（平行解析器既漏检又误删，已移除）。
-    """
-    if not plan_has_valid_points(plan):
-        strategy = getattr(plan, "position_strategy", None)
-        entry = str(getattr(strategy, "entry_plan", None) or "").strip()
-        rationale = entry[:100] or "未形成可执行方案，保留观察；触发条件见作战计划"
-        return [
-            {"persona": "所有持仓状态", "action": "观察", "price_range": "—", "rationale": rationale}
-        ]
-
-    sniper = getattr(plan, "sniper_points", None)
-    points = {
-        key: getattr(sniper, key, None)
-        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
-    }
-
-    def _fmt(value: Any) -> str:
-        return f"{float(value):g}"
-
-    return [
-        {
-            "persona": "空仓/未入场",
-            "action": "条件买入",
-            "price_range": f"{_fmt(points['ideal_buy'])} / {_fmt(points['secondary_buy'])}",
-            "rationale": "回落至首批价且量比≥1.5 触发首批，补仓价更低半档；未取得用户持仓成本，非按现价追高",
-        },
-        {
-            "persona": "已持仓（参考）",
-            "action": "止损/止盈纪律",
-            "price_range": f"{_fmt(points['stop_loss'])} / {_fmt(points['take_profit'])}",
-            "rationale": "跌破止损无条件离场，到达止盈分批兑现；止损锚定方案首批成本，已有持仓按自身成本另行评估",
-        },
-    ]
+    return sniper_relation_violation(sniper) is None
 
 
 def _prose_carries_directive(text: str) -> bool:
@@ -151,17 +113,17 @@ def qualified_manager_writeup(manager: Dict[str, Any], dims: Mapping[str, Any]) 
     """Keep evidenced sections; unstructured global claims cannot be separated safely."""
     result = dict(manager)
     complete = manager_evidence_complete(dims)
+    # issue #116：操作条件由渲染层规则作战计划表直接从规则计划事实装配
+    # （issue #39 终局语义不变），经理终稿不再携带 decision_matrix 字段；
+    # 输入残留（旧调用方/旧测试夹具）一律剔除，不进入输出契约。
+    result.pop("decision_matrix", None)
     if not complete:
         for key in ("title_angle", "executive_summary"):
             result[key] = ""
-        for key in ("thesis_points", "risk_matrix", "money_paths", "decision_matrix"):
+        for key in ("thesis_points", "risk_matrix", "money_paths"):
             result[key] = []
         for key in ("scenario_triggers", "dim_verdicts"):
             result[key] = {}
-    # 可执行动作及触发条件由规则作战计划统一生成（issue #39 终局语义）：
-    # 经理矩阵不采信，决策表直接采用规则行（含价格与动作）。
-    if complete:
-        result["decision_matrix"] = _rule_decision_matrix(dims.get("plan"))
     # 经理只解释事实；交易动作块整块回退，不维护平行的指令/价格解析器。
     # money_paths 的 verifications 是跟踪动作槽位（issue #115）：逐条用动作
     # 槽位词表拒绝，不拖走同路径的有效证据；其余字段仍整块检测。
@@ -850,7 +812,6 @@ def generate_manager_writeup(
         "thesis_points": [],
         "risk_matrix": [],
         "money_paths": [],
-        "decision_matrix": [],
         "scenario_triggers": {},
         "dim_verdicts": {},
     }
@@ -923,7 +884,7 @@ def generate_manager_writeup(
     except Exception as exc:  # noqa: BLE001 - 单波失败只降级
         logger.warning("[DualTrack] 经理终稿波A失败: %s", exc)
 
-    # 波 B：主干四节叙事 + 首屏论点 + 风险矩阵 + 赚钱路径/情景触发/维度定性（决策表由规则生成，模型不产出）
+    # 波 B：主干四节叙事 + 首屏论点 + 风险矩阵 + 赚钱路径/情景触发/维度定性（操作表由渲染层规则作战计划表装配，模型不产出）
     try:
         parsed = _call_wave(
             llm_adapter,
