@@ -813,8 +813,11 @@ class TestSellSideView:
         assert md.count("加权总分") == 1 and md.count("结算验证") == 1
         assert "**加权总分：45.95/100 —— 中性震荡**" in md
         assert "2026-11-04 结算验证" in md
-        assert "## 三条赚钱路径（按确定性排序）" in md
-        assert "**财报验证驱动**（胜率 约50%）" in md
+        # issue #115 审查收敛：旧「三条赚钱路径」节移除，老形态 playbook 保全为待定事项
+        assert "## 三条赚钱路径" not in md
+        assert md.count(
+            "| 待定 | 财报验证驱动（路径跟踪事项） | — | 三季报毛利率≥33%右侧介入，持有至年报。看订单变现重估。 |"
+        ) == 1
         assert "**按持仓状态的操作决策**" in md
         assert "| 空仓/未入场 | 条件买入 | 27.5 / 26.5 |" in md
         assert "| 已持仓（参考） | 止损/止盈纪律 | 24 / 33 |" in md
@@ -970,7 +973,8 @@ def test_prose_rejects_any_directive_price_including_reused_plan_levels():
     assert "回落至 30 买入" not in rendered
     assert "这是经理自拟" not in rendered
     assert "路径乙" not in rendered  # 反例路径丢弃
-    assert "路径甲" in rendered  # 定性路径保留
+    # 定性路径（老形态 playbook）保全为待定事项行，名字随来源可定位
+    assert "| 待定 | 路径甲（路径跟踪事项） | — | 三季报验证后按计划触发执行，不追高。 |" in rendered
     assert "按作战计划触发条件执行" in rendered  # 定性论点保留
     assert "量比 1.5" in rendered  # 研究员资金叙述（干净）照常渲染
     assert "MACD 金叉" not in rendered  # 技术节由研究员叙述强制，经理文本不进入
@@ -1002,3 +1006,545 @@ def test_price_recognition_edges():
     assert "量比 1.5" in rendered
     assert "异常价位" not in rendered  # 负价格条目丢弃
     assert "经理自拟单价" not in rendered  # 裸个位数单价（无"元"）同样拦下
+
+
+# ---------------------------------------------------------------------------
+# issue #115：赚钱路径核验事项并入「未来事件与跟踪」/ 表尾规则计划状态 / 风险指引
+# ---------------------------------------------------------------------------
+
+
+class _VerificationsLLM:
+    """波 B 输出带 verifications 的 fake LLM；捕获出站消息供契约断言。"""
+
+    def __init__(self, dims_have_calendar: bool):
+        self.have_calendar = dims_have_calendar
+        self.systems: list = []
+        self.facts: list = []
+
+    def call_text(self, messages, **kwargs):
+        self.systems.append(messages[0]["content"])
+        self.facts.append(json.loads(messages[1]["content"]))
+        if '"title_angle"' in self.systems[-1]:
+            payload = {"title_angle": "协创数据订单验证", "section_titles": {}, "dim_verdicts": {}}
+        elif '"worldview"' in self.systems[-1]:
+            payload = {
+                "section_narratives": {k: f"四段式论述{'内容' * 30}" for k in SECTION_FALLBACK_TITLES},
+                "money_paths": [
+                    {
+                        "name": "长单验证驱动",
+                        "win_rate": "约50%",
+                        "playbook": "长单验收落地与收入确认口径为判断依据，观察收入弹性。",
+                        "verifications": [
+                            {"action": "年报披露后复核毛利率方向", "event_ref": 2 if self.have_calendar else 0},
+                            {"action": "未挂事件号的核验", "event_ref": 99},
+                        ],
+                    },
+                    {
+                        "name": "应收质量复核",
+                        "win_rate": "约40%",
+                        "playbook": "应收账款与现金流匹配度为依据，需原文核验。",
+                        "verifications": [{"action": "补核三季报原文应收款明细", "event_ref": 0}],
+                    },
+                ],
+            }
+        else:
+            payload = {"section_narratives": {}}
+        return type("R", (), {"content": json.dumps(payload, ensure_ascii=False)})()
+
+
+def _dims_with_xiechuang_calendar() -> dict:
+    """协创数据场景：两个已有日程事件（issue #115 验收场景 2）。"""
+    from src.schemas.deep_research_dims import EventPlan
+
+    dims = _dims()
+    dims["intel"] = dims["intel"].model_copy(
+        update={
+            "event_calendar": [
+                EventPlan(
+                    event="大客户长单交付验收",
+                    date="2026-12-20",
+                    outcomes=["按期交付", "交付延期"],
+                    plans=["对照公告核验交付进度"],
+                ),
+                EventPlan(event="年报披露", date="2027-04-30", outcomes=["净利兑现"], plans=[]),
+            ]
+        }
+    )
+    return dims
+
+
+class TestPathVerificationsMergeIntoEventTracking:
+    """issue #115：路径核验事项回指事件并入原行、精确去重、独立事项待定可查。"""
+
+    def test_wave_b_contract_carries_calendar_refs_and_verifications(self):
+        """成文契约：波 B 事实注入稳定事件编号，money_paths 增加 verifications 契约。"""
+        llm = _VerificationsLLM(dims_have_calendar=True)
+        out = generate_manager_writeup(llm, "协创数据", "300857", _dims_with_xiechuang_calendar(), [])
+        wave_b_index = next(
+            i for i, s in enumerate(llm.systems) if '"worldview"' in s and '"title_angle"' not in s
+        )
+        assert "verifications" in llm.systems[wave_b_index]
+        assert "event_ref" in llm.systems[wave_b_index]
+        assert llm.facts[wave_b_index]["event_calendar_ref"] == [
+            {"ref": 1, "event": "大客户长单交付验收", "date": "2026-12-20"},
+            {"ref": 2, "event": "年报披露", "date": "2027-04-30"},
+        ]
+        # 清洗后的路径带 verifications（形状清洗：action 文本 + int 编号）
+        paths = {p["name"]: p for p in out["money_paths"]}
+        assert paths["长单验证驱动"]["verifications"][0] == {
+            "action": "年报披露后复核毛利率方向", "event_ref": 2,
+        }
+        # 越界编号保留原值交给渲染层判定（此处 99 越界 → 渲染为待定）
+        assert paths["长单验证驱动"]["verifications"][1]["event_ref"] == 99
+
+    def test_wave_b_contract_without_calendar_omits_ref_fact(self):
+        """日历为空：不注入 event_calendar_ref，verifications 仍可输出（全走待定）。"""
+        llm = _VerificationsLLM(dims_have_calendar=False)
+        out = generate_manager_writeup(llm, "协创数据", "300857", _dims(), [])
+        wave_b_index = next(
+            i for i, s in enumerate(llm.systems) if '"worldview"' in s and '"title_angle"' not in s
+        )
+        assert "event_calendar_ref" not in llm.facts[wave_b_index]
+        # verifications 契约照常清洗（形状合法的条目保留，编号留给渲染层判定）
+        assert all(isinstance(p["verifications"], list) for p in out["money_paths"])
+        assert out["money_paths"][1]["verifications"][0]["action"] == "补核三季报原文应收款明细"
+
+    def test_merge_dedupe_and_pending_in_tracking_table(self):
+        """协创场景渲染：映射动作并入原行、跨路径重复精确去重、独有事项待定单独可查。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {
+                    "name": "长单验证驱动", "win_rate": "约50%",
+                    "playbook": "长单验收落地与收入确认口径为判断依据，观察收入弹性。",
+                    "verifications": [
+                        {"action": "对照公告核验交付进度", "event_ref": 1},  # 与事件已有预案 exact 相同
+                        {"action": "年报披露后复核毛利率方向", "event_ref": 2},
+                    ],
+                },
+                {
+                    "name": "应收质量复核", "win_rate": "约40%",
+                    "playbook": "应收账款与现金流匹配度为依据，需原文核验。",
+                    "verifications": [{"action": "补核三季报原文应收款明细", "event_ref": 0}],
+                },
+                {
+                    "name": "重复路径", "win_rate": "约30%",
+                    "playbook": "与长单路径同源，验证同一订单事实。",
+                    "verifications": [{"action": "年报披露后复核毛利率方向", "event_ref": 2}],  # 跨路径重复
+                },
+            ],
+        }
+        view = build_view(
+            "协创数据", "300857", "2026-11-28T22:45:00", [], _dims_with_xiechuang_calendar(), [],
+            report_id="r115", manager=manager,
+        )
+        md = render_markdown(view)
+        # issue #115 审查收敛：旧「三条赚钱路径」节消失
+        assert "## 三条赚钱路径" not in md
+        # 2 个事件 + 4 条待定（1 条无回指动作 + 3 条未与已呈现动作整条重复的 playbook）
+        assert "### 未来事件与跟踪（6 个）" in md
+        # 已映射动作并入原事件行；与已有预案 exact 相同 → 不重复出现
+        assert md.count("对照公告核验交付进度") == 1
+        assert md.count("年报披露后复核毛利率方向") == 1
+        # 独有核验事项：待定行单独可查，来源路径可定位
+        assert "| 待定 | 应收质量复核（路径跟踪事项） | — | 补核三季报原文应收款明细 |" in md
+        # playbook 与已呈现动作非整条相同 → 各自保全（二轮审查：精确比对，不整块丢弃）
+        assert "| 待定 | 长单验证驱动（路径跟踪事项） | — | 长单验收落地与收入确认口径为判断依据，观察收入弹性。 |" in md
+        # 待定说明随表尾出现一次
+        assert md.count("日期「待定」的行为独立核验事项") == 1
+
+    def test_pending_without_calendar_keeps_independent_items(self):
+        """有效核验事项存在而事件日历为空：独立待定事项保留在跟踪区（验收场景 2）。"""
+        dims = _dims()  # 无日历
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {
+                    "name": "财报验证驱动", "win_rate": "约50%",
+                    "playbook": "以披露的订单与成本数据验证判断。",
+                    "verifications": [{"action": "补核最新一期财报现金流附注", "event_ref": 1}],  # 编号越界
+                },
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r116", manager=manager)
+        md = render_markdown(view)
+        assert "| 待定 | 财报验证驱动（路径跟踪事项） | — | 补核最新一期财报现金流附注 |" in md
+        assert "日期「待定」的行为独立核验事项" in md
+
+    def test_directive_in_verification_rejected_action_wise(self):
+        """动作槽位守卫（issue #68 同款词表，含 T1-R/仓位）：指令动作逐条拒绝，
+        同路径的有效证据与干净路径的核验事项保留（issue #115）。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {
+                    "name": "带指令动作的路径", "win_rate": "约50%",
+                    "playbook": "订单落地后验证收入弹性。",
+                    "verifications": [{"action": "T1-R 触发后按计划右侧确认", "event_ref": 1}],
+                },
+                {
+                    "name": "干净路径", "win_rate": "约40%",
+                    "playbook": "以披露口径验证成本走势。",
+                    "verifications": [{"action": "对照公告原文核验交付口径", "event_ref": 0}],
+                },
+                {
+                    "name": "仓位指令路径", "win_rate": "约30%",
+                    "playbook": "以披露口径验证成本走势。",
+                    "verifications": [{"action": "核验后控制仓位在半仓以内", "event_ref": 0}],
+                },
+            ],
+        }
+        dims = _dims_with_xiechuang_calendar()
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r117", manager=manager)
+        md = render_markdown(view)
+        # 指令动作（T1-R、仓位词）不出现在任何出口
+        assert "T1-R 触发后按计划右侧确认" not in md
+        assert "控制仓位在半仓以内" not in md
+        # 干净路径的核验事项保留为独立待定事项
+        assert "| 待定 | 干净路径（路径跟踪事项） | — | 对照公告原文核验交付口径 |" in md
+        # 动作被全拒的路径：合格 playbook 保全为待定事项（不整块丢失）
+        assert "| 待定 | 带指令动作的路径（路径跟踪事项） | — | 订单落地后验证收入弹性。 |" in md
+
+
+class TestEventPlanFollowNoteStates:
+    """issue #115 验收 3：表尾按规则计划实际状态说明一次。"""
+
+    def _note(self, plan) -> str:
+        from src.deep_research_dims.render import _event_plan_follow_note
+
+        return _event_plan_follow_note(plan)
+
+    def test_valid_points_point_to_rule_plan(self):
+        from src.schemas.report_schema import SniperPoints
+
+        dims = _dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={"sniper_points": SniperPoints(ideal_buy=30.0, secondary_buy=28.0, stop_loss=24.0, take_profit=35.0)}
+        )
+        note = self._note(dims["plan"])
+        assert "操作条件以报告规则作战计划为准" in note
+        assert "按持仓状态的操作决策" in note
+        assert "未生成有效规则计划" not in note
+
+    def test_watch_only_plan_points_to_watch_conditions(self):
+        dims = _dims()  # 默认 plan：status ok、无点位
+        note = self._note(dims["plan"])
+        assert "仅有观察条件" in note
+        assert "未生成有效规则计划" not in note
+
+    def test_skipped_plan_states_actual_status(self):
+        dims = _dims()
+        dims["plan"] = dims["plan"].model_copy(update={"status": "skipped"})
+        note = self._note(dims["plan"])
+        assert "未选择生成规则计划" in note
+        assert "未生成有效规则计划" in note  # 兼容既有披露断言
+        assert "不含交易点位" in note
+
+    def test_degraded_plan_states_actual_status(self):
+        dims = _dims()
+        dims["plan"] = dims["plan"].model_copy(update={"status": "degraded", "degraded_reason": "日线不足"})
+        note = self._note(dims["plan"])
+        assert "未完整完成" in note
+        assert "未生成有效规则计划" in note
+
+    def test_missing_plan_keeps_disclosure(self):
+        assert "未生成有效规则计划" in self._note(None)
+
+
+class TestRiskFallbackGuidance:
+    """issue #115 验收 4：仅有消息面风险清单时，风险节给分项指引，原文只在消息面一份。"""
+
+    def _md_with_alerts(self) -> str:
+        from src.schemas.report_schema import Intelligence
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(
+            update={"intelligence": Intelligence(risk_alerts=["股东高位减持公告", "原料价格上行"])}
+        )
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
+        return render_markdown(view)
+
+    def test_risk_section_guides_to_intel_without_duplicating_text(self):
+        md = self._md_with_alerts()
+        risk_section = md.split("## 四、风险矩阵")[1].split("## 五、评分表")[0]
+        assert "股东高位减持公告" not in risk_section and "原料价格上行" not in risk_section
+        assert "消息面详析" in risk_section
+        assert "2 条" in risk_section
+        assert "未生成风险矩阵" in risk_section
+
+    def test_alert_text_kept_once_in_intel_section(self):
+        md = self._md_with_alerts()
+        assert md.count("股东高位减持公告") == 1
+        intel_section = md.split("### 消息面详析")[1].split("### ")[0]
+        assert "股东高位减持公告" in intel_section
+        assert "风险警报" in intel_section
+
+    def test_empty_alerts_keep_placeholder(self):
+        dims = _dims()  # 无 intelligence
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
+        md = render_markdown(view)
+        assert "（情报维度未产出风险条目，本节为占位）" in md
+
+
+class TestReviewCounterexamples115:
+    """issue #115 独立审查反例收敛：老形态保全/逐事件去重/状态先行/走势重复。"""
+
+    def test_old_form_playbook_only_kept_as_pending(self):
+        """反例 1：老形态路径只含 playbook → 旧节消失，合格 playbook 保全为待定事项。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "财报验证驱动", "win_rate": "约50%",
+                 "playbook": "以披露的订单落地与成本数据验证判断，观察收入弹性。"},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r118", manager=manager)
+        md = render_markdown(view)
+        assert "## 三条赚钱路径" not in md
+        assert "| 待定 | 财报验证驱动（路径跟踪事项） | — | 以披露的订单落地与成本数据验证判断，观察收入弹性。 |" in md
+
+    def test_new_form_with_verifications_does_not_repeat_playbook(self):
+        """反例 1：新形态共存（playbook + verifications）→ 核验入表，playbook 不重复输出。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(
+            update={"event_calendar": [EventPlan(event="年报披露", date="2027-04-30", plans=[])]}
+        )
+        playbook = "年报披露后以披露口径复核增长方向，判断依据为成本走势。"
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "财报验证驱动", "win_rate": "约50%", "playbook": playbook,
+                 "verifications": [{"action": "年报披露后复核毛利率方向", "event_ref": 1}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r119", manager=manager)
+        md = render_markdown(view)
+        assert "## 三条赚钱路径" not in md
+        assert "年报披露后复核毛利率方向" in md  # 核验动作并入事件行
+        # 二轮审查：playbook 与动作非整条相同 → 含独有文本整条保全为待定
+        assert f"| 待定 | 财报验证驱动（路径跟踪事项） | — | {playbook} |" in md
+
+    def test_same_action_text_kept_per_event_not_globally_dropped(self):
+        """反例 2：全局去重吞同文异事件 → 每个事件各自精确去重，两行各自保留。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(
+            update={
+                "event_calendar": [
+                    EventPlan(event="一季报披露", date="2026-04-30", outcomes=[], plans=["核验利润兑现节奏"]),
+                    EventPlan(event="年报披露", date="2027-04-30", outcomes=[], plans=[]),
+                ]
+            }
+        )
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "年度复核", "win_rate": "约40%", "playbook": "年度增长以披露口径复核。",
+                 "verifications": [{"action": "核验利润兑现节奏", "event_ref": 2}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r120", manager=manager)
+        md = render_markdown(view)
+        assert md.count("核验利润兑现节奏") == 2  # 事件 1 原预案 + 事件 2 并入，各自保留
+
+    def test_slot_vocabulary_allows_research_context_and_keeps_t1_guard(self):
+        """协调者反例：「核验首批交付及订单兑现进度」是有效核验（首批/兑现为研究
+        语境）不得误删；对照 T1-R 真交易编号仍逐条拒绝。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "交付核验路径", "win_rate": "约50%",
+                 "playbook": "交付落地后以公告口径确认收入弹性。",
+                 "verifications": [{"action": "核验首批交付及订单兑现进度", "event_ref": 0}]},
+                {"name": "交易编号路径", "win_rate": "约40%",
+                 "playbook": "订单披露后核对客户结构变化。",
+                 "verifications": [{"action": "T1-R 触发后按计划右侧确认", "event_ref": 0}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r121", manager=manager)
+        md = render_markdown(view)
+        # 研究语境动作放行（待定保留）
+        assert "| 待定 | 交付核验路径（路径跟踪事项） | — | 核验首批交付及订单兑现进度 |" in md
+        # 二轮审查：playbook 与动作非整条相同 → 保全为待定（不整块丢弃）
+        assert "| 待定 | 交付核验路径（路径跟踪事项） | — | 交付落地后以公告口径确认收入弹性。 |" in md
+        # 真交易编号仍拒；同路径合格 playbook 保全
+        assert "T1-R 触发后按计划右侧确认" not in md
+        assert "| 待定 | 交易编号路径（路径跟踪事项） | — | 订单披露后核对客户结构变化。 |" in md
+
+    def test_degraded_plan_with_residual_points_not_actionable(self):
+        """反例 3：计划未完成但载荷残留点位 → 不产生有效操作指引（状态先行）。"""
+        from src.schemas.deep_research_dims import EventPlan
+        from src.schemas.report_schema import SniperPoints
+
+        dims = _dims()
+        dims["plan"] = dims["plan"].model_copy(
+            update={
+                "status": "degraded", "degraded_reason": "日线不足 15 条，无法计算 ATR",
+                "sniper_points": SniperPoints(ideal_buy=30.0, secondary_buy=28.0, stop_loss=24.0, take_profit=35.0),
+            }
+        )
+        dims["intel"] = dims["intel"].model_copy(
+            update={"event_calendar": [EventPlan(event="年报披露", date="2027-04-30")]}
+        )
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
+        md = render_markdown(view)
+        # 决策表走观察行，残留点位不出现
+        assert "| 所有持仓状态 | 观察 | — |" in md
+        assert "| 空仓/未入场 | 条件买入 | 30 / 28 |" not in md
+        # 事件表尾注按实际状态说明
+        assert "规则计划未完整完成" in md
+        assert "操作条件以报告规则作战计划为准" not in md
+
+    def test_risk_footer_reaffirms_conclusion_not_trade(self):
+        """反例 3：风险矩阵尾注不再把研究反证触发变作交易执行。"""
+        manager = {
+            **_MANAGER,
+            "risk_matrix": [
+                {"risk": "原料价格上行", "impact": "成本上行压缩毛利", "trigger": "原料披露价格高于已披露区间"},
+            ],
+        }
+        view = build_view("fixture", "300260", "2026-10-13", [], _dims(), [], manager=manager)
+        md = render_markdown(view)
+        assert "按操作日志的风控线执行" not in md
+        assert "先复核上文结论是否还成立" in md
+        assert "交易执行条件不在本表，以报告规则作战计划为准" in md
+
+    def _worldview_md(self, narrative: str, reason: str) -> str:
+        dims = _dims()
+        dims["scenarios"] = dims["scenarios"].model_copy(
+            update={"status": "degraded", "degraded_reason": reason, "narrative": narrative}
+        )
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
+        return render_markdown(view).split("## 三、走势")[1].split("## 四、")[0]
+
+    def test_worldview_narrative_suppressed_when_repeating_degraded_lead(self):
+        """反例 4：回退叙事与降级注记重复同一主因（含依赖后缀形态）→ 只留注记一处。"""
+        reason = "暂缺机构目标价。主缺口及受影响章节：缺少可追溯目标价，情景、结论与信号因此受限"
+        section = self._worldview_md("暂缺机构目标价", reason)
+        assert section.count("暂缺机构目标价") == 1  # 只在降级注记主因处
+        assert "本节研究尚未完整完成" in section
+        assert "主缺口及受影响章节" in section  # 后缀随注记保留
+
+    def test_worldview_unique_narrative_kept_alongside_note(self):
+        """反例 4：独有叙事与主因不同 → 叙事照常渲染，注记主因保留。"""
+        reason = "暂缺机构目标价。主缺口及受影响章节：缺少可追溯目标价，情景、结论与信号因此受限"
+        section = self._worldview_md("情景独有叙述：回调至支撑后放量企稳。", reason)
+        assert "情景独有叙述：回调至支撑后放量企稳。" in section
+        assert section.count("暂缺机构目标价") == 1
+
+
+class TestSecondRoundCounterexamples115:
+    """issue #115 二轮审查实证：数字调仓模式 / mixed playbook / 多句主因。"""
+
+    def test_slot_directive_pattern_rejects_numeric_rebalance(self):
+        """真实报告对照：「首批交付/兑现」放行，「增持至4%」与 T1-R 拒绝。"""
+        from src.deep_research_dims.manager_writeup import _action_carries_directive
+
+        assert not _action_carries_directive("核验首批交付及订单兑现进度")
+        assert _action_carries_directive("增持至4%")
+        assert _action_carries_directive("减持到 5%")
+        assert _action_carries_directive("T1-R 触发后按计划右侧确认")
+        # 词表裸词豁免的研究语境不因模式误伤
+        assert not _action_carries_directive("核对卖方一致预期后复核利润口径")
+
+    def test_numeric_rebalance_never_reaches_markdown(self):
+        """渲染级：「增持至4%」指令动作逐条拒绝，不出现在任何出口。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "调仓指令路径", "win_rate": "约50%",
+                 "playbook": "订单落地后核对客户结构变化。",
+                 "verifications": [{"action": "股东增持至4%后复核一致性", "event_ref": 0}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r122", manager=manager)
+        md = render_markdown(view)
+        assert "增持至4%后复核一致性" not in md
+        # 动作被拒后合格 playbook 保全为待定
+        assert "| 待定 | 调仓指令路径（路径跟踪事项） | — | 订单落地后核对客户结构变化。 |" in md
+
+    def test_mixed_playbook_unique_text_kept_as_pending(self):
+        """mixed 反例：verifications 覆盖部分事项，playbook 独有核验文本不得丢失。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(
+            update={"event_calendar": [EventPlan(event="三季报披露", date="2026-10-31", plans=[])]}
+        )
+        playbook = "长单验收后确认收入弹性，查对三季度审计附注所列新客户名单。"
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "审计复核路径", "win_rate": "约40%", "playbook": playbook,
+                 "verifications": [{"action": "长单验收后确认收入弹性", "event_ref": 1}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r123", manager=manager)
+        md = render_markdown(view)
+        # 已覆盖动作进事件行；playbook 整条（含独有文本）保全为待定，不模糊拆分
+        assert "长单验收后确认收入弹性" in md
+        assert "| 待定 | 审计复核路径（路径跟踪事项） | — | 长单验收后确认收入弹性，查对三季度审计附注所列新客户名单。 |" in md
+
+    def test_identical_playbook_not_repeated(self):
+        """identical 反例：playbook 整条与已呈现动作精确相同 → 不重复输出。"""
+        action = "查对三季度审计附注所列新客户名单"
+        dims = _dims()
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "审计复核路径", "win_rate": "约40%", "playbook": action,
+                 "verifications": [{"action": action, "event_ref": 0}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r124", manager=manager)
+        md = render_markdown(view)
+        assert md.count(action) == 1  # 只在待定行一次
+
+    def test_rule_hint_playbook_merged_into_footer(self):
+        """旧 playbook 只有规则提示 → 归并到统一尾注，不输出待定行。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "观察路径", "win_rate": "约30%",
+                 "playbook": "操作条件只引用规则作战计划。",
+                 "verifications": [{"action": "年报披露后复核毛利率方向", "event_ref": 0}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r125", manager=manager)
+        md = render_markdown(view)
+        assert "操作条件只引用规则作战计划" not in md  # 提示归并尾注
+        assert "年报披露后复核毛利率方向" in md  # 有效动作照常待定
+
+    def _worldview_md(self, narrative: str, reason: str) -> str:
+        dims = _dims()
+        dims["scenarios"] = dims["scenarios"].model_copy(
+            update={"status": "degraded", "degraded_reason": reason, "narrative": narrative}
+        )
+        view = build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER)
+        return render_markdown(view).split("## 三、走势")[1].split("## 四、")[0]
+
+    def test_multi_sentence_lead_cause_deduplicated(self):
+        """多句主因实证：原因含多个句号时按完整主因回剥比较，不按首段截断。"""
+        from src.deep_research_dims.scenarios_dim import with_valuation_cascade
+
+        lead = "机构目标价尚未取得：Choice查询超时，暂时无法提供估值参考。恢复数据连接后可重新生成。"
+        section = self._worldview_md(lead, with_valuation_cascade(lead))
+        assert section.count("机构目标价尚未取得") == 1  # narrative 与注记不再重复两遍
+        assert "恢复数据连接后可重新生成" in section
+        assert "主缺口及受影响章节" in section
+
+    def test_sanitize_reason_preserves_trusted_cascade_annotation(self):
+        """影响说明保全：主因按既有规则清理后，VALUATION_CASCADE 完整附回。"""
+        from src.deep_research_dims.render import _sanitize_reason
+        from src.deep_research_dims.scenarios_dim import with_valuation_cascade
+
+        lead = "机构目标价尚未取得：Choice查询超时，暂时无法提供估值参考。恢复数据连接后可重新生成。"
+        out = _sanitize_reason(with_valuation_cascade(lead))
+        assert "恢复数据连接后可重新生成" in out
+        assert "主缺口及受影响章节：缺少可追溯目标价，情景、结论与信号因此受限" in out
+        # 非级联形态行为不变
+        assert _sanitize_reason("Choice查询超时\nTraceback") == "Choice查询超时"
+        assert _sanitize_reason("7 validation errors for X\nbody") == "数据校验未通过"

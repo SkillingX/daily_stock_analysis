@@ -13,5 +13,5 @@
 | {{ ev.date }} | {{ ev.event }} | {{ ev.outcomes_md }} | {{ ev.plans_md }} |
 {% endfor %}
 
-结果与核验动作为同一事件下的独立清单，数量不等时不逐项配对。{{ event_plan_follow_note }}
+结果与核验动作为同一事件下的独立清单，数量不等时不逐项配对。{% if has_pending_verifications %}日期「待定」的行为独立核验事项，尚未对应到日历事件，来自对应赚钱路径。{% endif %}{{ event_plan_follow_note }}
 {% endif %}

@@ -54,27 +54,44 @@ def mask_research_role_terms(text: str) -> str:
     return text
 
 
+def plan_has_valid_points(plan: Any) -> bool:
+    """规则计划处于完成状态且含全部可执行点位（决策表与事件表尾注共用判定）。
+
+    状态先行（issue #115 审查反例 3）：未完成/未选的计划即使载荷残留点位
+    （旧缓存/异常输入）也不构成有效操作指引，一律按观察处理。
+    """
+    if getattr(plan, "status", None) != "ok":
+        return False
+    sniper = getattr(plan, "sniper_points", None)
+    points = {
+        key: getattr(sniper, key, None)
+        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
+    }
+    return sniper is not None and all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+        for v in points.values()
+    )
+
+
 def _rule_decision_matrix(plan: Any) -> List[Dict[str, str]]:
     """操作决策表由规则作战计划统一生成（issue #39 终局语义）。
 
     可执行动作及触发条件只有一个来源——规则 plan；经理矩阵不采信，
     价格与动作不再经自然语言解析转述（平行解析器既漏检又误删，已移除）。
     """
-    sniper = getattr(plan, "sniper_points", None)
-    points = {
-        key: getattr(sniper, key, None)
-        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
-    }
-    if sniper is None or not all(
-        isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
-        for v in points.values()
-    ):
+    if not plan_has_valid_points(plan):
         strategy = getattr(plan, "position_strategy", None)
         entry = str(getattr(strategy, "entry_plan", None) or "").strip()
         rationale = entry[:100] or "未形成可执行方案，保留观察；触发条件见作战计划"
         return [
             {"persona": "所有持仓状态", "action": "观察", "price_range": "—", "rationale": rationale}
         ]
+
+    sniper = getattr(plan, "sniper_points", None)
+    points = {
+        key: getattr(sniper, key, None)
+        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
+    }
 
     def _fmt(value: Any) -> str:
         return f"{float(value):g}"
@@ -107,6 +124,29 @@ def _prose_carries_directive(text: str) -> bool:
     return any(word in masked for word in DIRECTIVE_WORDS)
 
 
+# 跟踪/预案动作槽位共享词表（issue #68 情报事件预案槽位；issue #115 路径核验
+# 动作槽位）：经理词表剔除研究语境词——「增持/减持」（评级引用/股东行为）、
+# 「跌破/兑现/首批/退出」（核验动作常见业务语境，如「核验首批交付及订单兑现
+# 进度」是有效核验）——再补充仓位词与 T1 买卖编号（真正交易指令标记）。
+# 数字指令模式共享同一真源：「增持至4%」类带数字的调仓指令即使词表豁免裸词
+# 「增持」也被模式拒绝。共享真源在本模块，orchestrator 与渲染层复用同一词表
+# 与模式，避免平行词表漂移；槽位逐条拒绝，不拖走同条目的有效证据，经理边界
+# 不继承情报侧评级引用豁免。
+_SLOT_MANAGER_ONLY_WORDS = frozenset({"增持", "减持", "跌破", "兑现", "首批", "退出"})
+SLOT_DIRECTIVE_WORDS = (
+    *(word for word in DIRECTIVE_WORDS if word not in _SLOT_MANAGER_ONLY_WORDS),
+    "半仓", "满仓", "T1-L", "T1-R", "T1-S1", "T1-SL",
+)
+SLOT_DIRECTIVE_PATTERNS = (r"[增减]持\s*[至到]\s*\d",)
+
+
+def _action_carries_directive(text: str) -> bool:
+    masked = mask_research_role_terms(str(text or ""))
+    if any(word in masked for word in SLOT_DIRECTIVE_WORDS):
+        return True
+    return any(re.search(pattern, masked) for pattern in SLOT_DIRECTIVE_PATTERNS)
+
+
 def qualified_manager_writeup(manager: Dict[str, Any], dims: Mapping[str, Any]) -> Dict[str, Any]:
     """Keep evidenced sections; unstructured global claims cannot be separated safely."""
     result = dict(manager)
@@ -123,7 +163,22 @@ def qualified_manager_writeup(manager: Dict[str, Any], dims: Mapping[str, Any]) 
     if complete:
         result["decision_matrix"] = _rule_decision_matrix(dims.get("plan"))
     # 经理只解释事实；交易动作块整块回退，不维护平行的指令/价格解析器。
-    for key in ("thesis_points", "money_paths", "risk_matrix"):
+    # money_paths 的 verifications 是跟踪动作槽位（issue #115）：逐条用动作
+    # 槽位词表拒绝，不拖走同路径的有效证据；其余字段仍整块检测。
+    cleaned_money_paths = []
+    for item in result.get("money_paths") or []:
+        if _prose_carries_directive(" ".join(
+            str(v) for key, v in (item or {}).items() if key != "verifications"
+        )):
+            continue
+        entry = dict(item or {})
+        entry["verifications"] = [
+            v for v in (entry.get("verifications") or [])
+            if not _action_carries_directive(str((v or {}).get("action") or ""))
+        ]
+        cleaned_money_paths.append(entry)
+    result["money_paths"] = cleaned_money_paths
+    for key in ("thesis_points", "risk_matrix"):
         result[key] = [
             item for item in (result.get(key) or [])
             if not _prose_carries_directive(" ".join(str(v) for v in (item or {}).values()))
@@ -451,14 +506,36 @@ def _clean_risk_matrix(value: Any) -> List[Dict[str, str]]:
     return out
 
 
-def _clean_money_paths(value: Any) -> List[Dict[str, str]]:
-    """三条研究路径：name（路径名）/win_rate（胜率估计）/playbook（验证事实）。
+def _clean_path_verifications(value: Any) -> List[Dict[str, Any]]:
+    """赚钱路径核验事项（issue #115）：action 研究核验动作 + event_ref 事件回指。
 
-    对标卖方"按确定性排序的路径表"；不超过 3 条。
+    event_ref 回指波 B 事实注入 event_calendar_ref 的稳定编号（0/None=无对应
+    事件）；编号是否落在日历范围内在渲染层结合 intel 判定，这里只清洗形状。
     """
     if not isinstance(value, list):
         return []
-    out: List[Dict[str, str]] = []
+    out: List[Dict[str, Any]] = []
+    for item in value[:3]:
+        if not isinstance(item, dict):
+            continue
+        action = _clean_narrative(item.get("action"))[:100]
+        ref = item.get("event_ref")
+        if isinstance(ref, bool) or not isinstance(ref, int) or ref < 0:
+            ref = None
+        if action:
+            out.append({"action": action, "event_ref": ref})
+    return out
+
+
+def _clean_money_paths(value: Any) -> List[Dict[str, Any]]:
+    """三条研究路径：name（路径名）/win_rate（胜率估计）/playbook（验证事实）。
+
+    对标卖方"按确定性排序的路径表"；不超过 3 条。verifications 是每条路径的
+    研究核验事项（issue #115），渲染层并入「未来事件与跟踪」。
+    """
+    if not isinstance(value, list):
+        return []
+    out: List[Dict[str, Any]] = []
     for item in value[:3]:
         if not isinstance(item, dict):
             continue
@@ -466,7 +543,12 @@ def _clean_money_paths(value: Any) -> List[Dict[str, str]]:
         win_rate = _clean_narrative(item.get("win_rate"))[:20]
         playbook = _clean_narrative(item.get("playbook"))[:200]
         if name and len(playbook) >= 20:
-            out.append({"name": name, "win_rate": win_rate, "playbook": playbook})
+            out.append({
+                "name": name,
+                "win_rate": win_rate,
+                "playbook": playbook,
+                "verifications": _clean_path_verifications(item.get("verifications")),
+            })
     return out
 
 
@@ -694,7 +776,12 @@ def _wave_a_facts(
 def _wave_b_facts(
     stock_name: str, stock_code: str, dims: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """主干四节：信号/结论/计划/情景/贝叶斯/数据/消息有界事实 + 受保护研究摘要。"""
+    """主干四节：信号/结论/计划/情景/贝叶斯/数据/消息有界事实 + 受保护研究摘要。
+
+    issue #115：事件日历非空时注入稳定编号 event_calendar_ref（ref=1 起，
+    与渲染层 _event_plans_view 的日历顺序一致），供 money_paths.verifications
+    回指确切事件；编号是否有效在渲染层结合 intel 判定。
+    """
     keys = ("signal", "conclusion", "plan", "scenarios", "bayesian", "data", "intel")
     facts: Dict[str, Any] = {
         "stock": f"{stock_name}（{stock_code}）",
@@ -704,6 +791,18 @@ def _wave_b_facts(
             if k in dims
         },
     }
+    calendar_ref = [
+        {
+            "ref": index,
+            "event": str(getattr(ev, "event", "") or ""),
+            "date": str(getattr(ev, "date", "") or ""),
+        }
+        for index, ev in enumerate(
+            getattr(dims.get("intel"), "event_calendar", []) or [], start=1
+        )
+    ]
+    if calendar_ref:
+        facts["event_calendar_ref"] = calendar_ref
     # 主干解释若引用技术/资金，必须与已完成研究同源（issue #66 A.2）。
     protected = _research_digest(
         dims, PROTECTED_RESEARCH_SECTIONS, narrative_limit=600
@@ -836,9 +935,17 @@ def generate_manager_writeup(
             " × 3 条], \"risk_matrix\": ["
             "{\"risk\": \"…(≤30字)\", \"impact\": \"…(≤40字影响路径)\", \"trigger\": \"…(≤40字事实验证条件，如 毛利率低于已披露阈值，不写交易条件)\"}"
             " × ≤5 条], \"money_paths\": ["
-            "{\"name\": \"…(≤16字路径名，如 财报验证驱动)\", \"win_rate\": \"…(胜率估计，如 约50%)\", \"playbook\": \"…(研究验证事件与依据，≤80字；操作条件只引用规则作战计划)\"}"
+            "{\"name\": \"…(≤16字路径名，如 财报验证驱动)\", \"win_rate\": \"…(胜率估计，如 约50%)\", "
+            "\"playbook\": \"…(研究依据与逻辑，≤80字；操作条件只引用规则作战计划)\", "
+            "\"verifications\": [{\"action\": \"…(本路径要核验的事实/事件与核验动作，≤60字，不含交易指令)\", "
+            "\"event_ref\": 事件日历编号或0} × ≤3 条]}"
             " × ≤3 条，按确定性降序], \"scenario_triggers\": {"
-            "\"optimistic\": \"…(可验证触发条件)\", \"neutral\": \"…\", \"pessimistic\": \"…\"}}",
+            "\"optimistic\": \"…(可验证触发条件)\", \"neutral\": \"…\", \"pessimistic\": \"…\"}}"
+            "\n\n【事件跟踪回指（必须遵守）】facts.event_calendar_ref 列出本报告事件日历的稳定"
+            "编号 ref。money_paths.verifications 把读者要核验的事实归入「未来事件与跟踪」："
+            "event_ref 只能取 event_calendar_ref 中已有的 ref 值，确无对应事件写 0；禁止用文字"
+            "引用事件或自造编号。同一核验事实若已在对应事件的已有预案中出现，仍按唯一 action "
+            "照常输出，系统会精确去重；action 不含交易指令。",
             _wave_b_facts(stock_name, stock_code, dims),
             wave="wave_b_main_sections",
         )

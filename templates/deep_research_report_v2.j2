@@ -14,14 +14,6 @@
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
 
-{% if money_paths %}
-## 三条赚钱路径（按确定性排序）
-
-{% for p in money_paths %}
-{{ loop.index }}. **{{ p.name }}**{% if p.win_rate %}（胜率 {{ p.win_rate }}）{% endif %}：{{ p.playbook }}
-{% endfor %}
-{% endif %}
-
 ## 财务快照（最新披露期）
 
 {{ fin_snapshot }}
@@ -134,7 +126,7 @@
 
 {% if section_narrative('worldview') %}{{ section_narrative('worldview') }}
 
-{% elif scenarios.narrative %}{{ scenarios.narrative }}
+{% elif scenarios_narrative %}{{ scenarios_narrative }}
 
 {% endif %}
 {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}
@@ -211,12 +203,10 @@
 | {{ r.risk }} | {{ r.impact }} | {{ r.trigger or '—' }} |
 {% endfor %}
 
-📌 怎么读这张表：没有「概率高中低」的虚标——每条风险的份量由触发阈值决定，阈值一到，上文的判断自动作废、按操作日志的风控线执行。
+📌 怎么读这张表：没有「概率高中低」的虚标——每条风险的份量由触发阈值决定，阈值一到，先复核上文结论是否还成立；交易执行条件不在本表，以报告规则作战计划为准。
 {% else %}
 {% if intel.intelligence and intel.intelligence.risk_alerts %}
-{% for a in intel.intelligence.risk_alerts %}
-- {{ a }}
-{% endfor %}
+- 本报告未生成风险矩阵：原始风险资料保留在「消息面详析」节（风险警报 {{ intel.intelligence.risk_alerts|length }} 条）及其子报告，逐条原文与证据在消息面可查。
 {% else %}
 - （情报维度未产出风险条目，本节为占位）
 {% endif %}

@@ -40,7 +40,11 @@ from src.deep_research_dims.data_dim import (
 )
 from src.deep_research_dims.dim_cache import quote_market_identity
 from src.deep_research_dims.fundamental_dim import build_fundamental_dim, nonvaluation_financial_inputs_ok
-from src.deep_research_dims.manager_writeup import DIRECTIVE_WORDS, mask_research_role_terms
+from src.deep_research_dims.manager_writeup import (
+    SLOT_DIRECTIVE_PATTERNS,
+    SLOT_DIRECTIVE_WORDS,
+    mask_research_role_terms,
+)
 from src.deep_research_dims.sector_dim import build_sector_dim
 from src.deep_research_dims.guardrail import apply_guardrails
 from src.deep_research_dims.history_dim import build_history_dim
@@ -176,24 +180,21 @@ def _bounded(text: Any, limit: int) -> str:
     return value[:limit] + "（内容超长，已截断）"
 
 
-# issue #68：情报动作/结果字段只允许研究核验/跟踪动作与事实描述。该检测
-# 复用经理指令拒绝词表，并加 T1 买卖编号——它们是情报任务旧契约下独立交易
-# 预案的标记。只用于 plans/outcomes/evidence_items 结构化条目，不用于事件
-# 标题以外的自由叙述（「券商维持增持、目标价29.4」等合法研报引用必须保留）。
-# 经理词表中的「增持/减持」（评级引用/股东行为语境）、「跌破/兑现/首批/退出」
-# （核验动作常见业务语境）不生效；补充「半仓/满仓」仓位指令词。
+# issue #68：情报动作/结果字段只允许研究核验/跟踪动作与事实描述。词表与数字
+# 指令模式共享真源在 manager_writeup.SLOT_DIRECTIVE_WORDS / SLOT_DIRECTIVE_
+# PATTERNS（issue #115 收敛：情报预案槽位与经理跟踪动作槽位同一词表与模式
+# ——剔除研究语境词、补仓位词与 T1 买卖编号，「增持至4%」类数字调仓指令由
+# 模式拒绝），不再维护平行定义。只用于 plans/outcomes/evidence_items 结构化
+# 条目，不用于事件标题以外的自由叙述（「券商维持增持、目标价29.4」等合法
+# 研报引用保留）。
 # 评级引用豁免与引号风格无关（spec/standards 反例）：评级标签紧邻「评级/
 # 评分/rating」语境（之间只允许至多 4 个引号/标点/空白字符）时按引用豁免——
 # 维持买入评级、“买入”评级、"买入"评级 语义相同。豁免只遮蔽标签本身：同一
 # 文本其他位置的指令（执行"36元买入、仓位3%"）、无评级语境的裸标签
 # （若业绩超预期则"买入"）与非评级交易命令原样接受检测。「核验/若…则」
 # 等前缀不豁免指令。英文评级词（buy/sell 等）不在中文指令词表内，无需豁免。
-_PLAN_MANAGER_ONLY_WORDS = frozenset({"增持", "减持", "跌破", "兑现", "首批", "退出"})
-_PLAN_DIRECTIVE_WORDS = (
-    *(word for word in DIRECTIVE_WORDS if word not in _PLAN_MANAGER_ONLY_WORDS),
-    "半仓", "满仓", "T1-L", "T1-R", "T1-S1", "T1-SL",
-)
-_DIRECTIVE_PATTERNS = (r"[增减]持\s*[至到]\s*\d",)
+_PLAN_DIRECTIVE_WORDS = SLOT_DIRECTIVE_WORDS
+_DIRECTIVE_PATTERNS = SLOT_DIRECTIVE_PATTERNS
 _RATING_LABEL_RE = re.compile(
     "买入|卖出|增持|减持|中性|持有|推荐|看多|看空|回避"
 )

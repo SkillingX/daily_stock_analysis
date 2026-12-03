@@ -758,7 +758,11 @@ def test_no_target_real_orchestration_service_vertical(
             assert "股权架构与高管" not in markdown, "退役维度不得出现在新报告"
             assert "无目标价下的资金观察" in markdown, "经理波A标题真实渲染"
             assert "以订单落地与资金连续性作为主要验证事实" in markdown, "经理波B主干叙述不得隐藏"
-            assert "胜率 不提供" in markdown, "不请求/不输出胜率猜值"
+            # issue #115 审查收敛：旧路径节并入事件跟踪，胜率列不再渲染
+            # （贝叶斯「先验/后验/市场隐含胜率」为既有机器口径文案，不受影响）；
+            # 老形态 playbook 保全为待定事项（负向验证路径未被丢弃）
+            assert "胜率 不提供" not in markdown, "路径胜率列不再渲染"
+            assert "| 待定 | 财报验证驱动（路径跟踪事项） | — | 以披露的订单落地与成本数据验证判断，操作条件只引用规则作战计划。 |" in markdown
             assert "约50%" not in markdown
             assert "最关键论据" not in markdown, "含总分终读不直灌正文（issue #114 呈现收敛）"
             assert result["final_conclusion"], "done 事件保留终读结构化字段"
@@ -826,9 +830,11 @@ def test_no_target_real_orchestration_service_vertical(
             assert "观察" in pdf_text and "中性" in pdf_text, "观察/中性口径一致"
             assert "约50%" not in pdf_text
             assert not re.search(r"目标价[：:]\s*\d", pdf_text), "PDF 不得出现编造目标价数值"
-            # money-path 胜率必须保持「不提供」；贝叶斯先验/后验胜率是既有机器
-            # 口径（规格保留 总分→贝叶斯先验 链），数值原样保留、不受本禁令约束。
-            assert "胜率 不提供" in pdf_text, "研究路径胜率不提供猜值"
+            # money-path 胜率列随路径节并入事件跟踪不再渲染；贝叶斯先验/后验
+            # 胜率是既有机器口径（规格保留 总分→贝叶斯先验 链），数值原样保留、
+            # 不受本禁令约束。老形态 playbook 保全为待定事项（PDF 表格提取会
+            # 拆行，断言用路径名短词）。
+            assert "财报验证驱动" in pdf_text, "路径 playbook 待定行保全进 PDF"
             assert not re.search(r"（胜率\s*(?:约)?[\d.]", pdf_text), "PDF 不得出现编造胜率估值"
             assert "后验胜率" in pdf_text, "既有贝叶斯量化数值不被全局禁令误伤"
             assert not re.search(r"预期收益空间[：:]?\s*[+-]?\d", pdf_text), "PDF 不得出现编造收益空间"

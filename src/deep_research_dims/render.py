@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from src.deep_research_dims.scenarios_dim import VALUATION_CASCADE
 from src.schemas.deep_research_dims import (
     BayesianDim,
     ConclusionDim,
@@ -239,8 +240,17 @@ def _format_metric_block(block: Any) -> str:
 
 
 def _sanitize_reason(reason: Any) -> str:
-    """降级原因对投资人可见：只留首行、截断，校验错误收敛为中文短语。"""
+    """降级原因对投资人可见：只留首行、截断，校验错误收敛为中文短语。
+
+    with_valuation_cascade 形态先按 VALUATION_CASCADE 精确后缀回剥：主因按
+    既有规则清理，固定影响说明（情景、结论与信号受限）完整附回，不因统一
+    长度限制截掉可信影响注记。
+    """
     first = str(reason or "未知原因").split("\n")[0].strip()
+    cascade_suffix = f"。{VALUATION_CASCADE}"
+    if first.endswith(cascade_suffix):
+        lead = _sanitize_reason(first[: -len(cascade_suffix)])
+        return f"{lead}。{VALUATION_CASCADE}"
     if "validation error" in first.lower():
         return "数据校验未通过"
     return first[:60] or "未知原因"
@@ -277,28 +287,128 @@ def _md_cell(text: str) -> str:
 
 
 def _event_plan_follow_note(plan: Any) -> str:
-    """事件核验表尾注按规则计划实际可用性披露（issue #68）。
+    """事件核验表尾注按规则计划实际状态说明一次（issue #68；issue #115 三态化）。
 
-    plan 维度正常完成时引用规则作战计划；未选择/失败/降级时如实说明本次
-    未生成有效规则计划，不提供替代交易点位，也不暗示不存在的计划。
+    有有效点位时指向规则作战计划（结论节台账与按持仓状态的操作决策表）；
+    仅观察计划时指向观察条件；未完成/未选/缺席时按实际状态如实说明，
+    不提供替代交易点位，也不暗示不存在的计划。点位判定复用
+    manager_writeup.plan_has_valid_points（状态先行，与操作决策表同一谓词）。
     """
-    if getattr(plan, "status", None) == "ok":
-        return "操作条件以报告规则作战计划为准。"
+    from src.deep_research_dims.manager_writeup import plan_has_valid_points
+
+    if plan_has_valid_points(plan):
+        return (
+            "操作条件以报告规则作战计划为准（结论节独立技术点位台账与按持仓状态的操作决策表）；"
+            "事件核验/跟踪动作不含交易点位。"
+        )
+    status = getattr(plan, "status", None)
+    if status == "ok":
+        return (
+            "规则计划未形成有效点位，仅有观察条件（见结论节操作决策表观察行）；"
+            "事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
+        )
+    if status == "skipped":
+        return (
+            "本报告未选择生成规则计划（未生成有效规则计划）："
+            "事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
+        )
+    if status == "degraded":
+        return (
+            "本报告规则计划未完整完成（未生成有效规则计划）："
+            "事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
+        )
     return "本报告未生成有效规则计划：事件核验/跟踪动作不含交易点位，也不提供替代交易指令。"
 
 
-def _event_plans_view(intel: Any) -> List[Dict[str, Any]]:
-    """事件日历视图（issue #40；issue #68 语义收敛）：日期/事件/可能结果/
-    研究核验跟踪四列表格素材。
+# 旧 playbook 纯规则提示形态（issue #115 二轮审查）：无核验内容、只写「操作
+# 条件只引用/见规则作战计划」类提示——语义已由事件表尾注统一承载，不再输出
+# 待定行。精确形态匹配（整句 + 允许尾部标点），不做语义模糊判断。
+_RULE_HINT_PLAYBOOK_RE = re.compile(
+    r"操作条件(只引用|见|以)?(报告)?(规则)?作战计划[。．.；;！!？?]*"
+)
+
+
+def _pending_row(source_name: str, text: str) -> Dict[str, str]:
+    """待定事项行素材：无对应日历事件的核验动作或路径 playbook（统一提示）。"""
+    return {
+        "event": _md_cell(f"{source_name}（路径跟踪事项）" if source_name else "独立跟踪事项"),
+        "date": "待定",
+        "outcomes_md": "—",
+        "plans_md": _md_cell(text),
+    }
+
+
+def _merge_path_verifications(
+    calendar: List[Any], money_paths: Optional[List[Dict[str, Any]]]
+) -> tuple[List[List[str]], List[Dict[str, str]]]:
+    """赚钱路径核验事项并入事件行或转为独立待定事项（issue #115）。
+
+    回指精确化：event_ref 是波 B 契约注入的日历稳定编号（1 起），编号落在
+    日历范围内才并入对应事件行的核验清单。去重按事件各自进行（同文异事件
+    各自保留，只在同一事件内与已有预案/已并入动作 exact 去重）；待定事项
+    单独精确去重。编号缺失/越界/日历为空时保留独立待定事项（不猜测文字
+    对应、不新增模型请求）。
+
+    旧形态路径（无结构化 verifications 或动作全部为空）：合格 playbook 整体
+    保留为待定事项行，不因旧节移除而整块丢失；已有有效 verifications 的
+    路径不再输出 playbook 待定行（避免同义段落重复）。
+    """
+    merged: List[List[str]] = [[] for _ in calendar]
+    existing: List[set] = [
+        {str(p) for p in (getattr(ev, "plans", None) or [])} for ev in calendar
+    ]
+    pending: List[Dict[str, str]] = []
+    pending_seen: set = set()
+    for path in money_paths or []:
+        path_name = str((path or {}).get("name") or "").strip()
+        presented: set = set()
+        for item in (path or {}).get("verifications") or []:
+            action = str((item or {}).get("action") or "").strip()
+            if not action:
+                continue
+            presented.add(action)
+            ref = (item or {}).get("event_ref")
+            if isinstance(ref, int) and not isinstance(ref, bool) and 1 <= ref <= len(calendar):
+                index = ref - 1
+                if action not in existing[index]:
+                    existing[index].add(action)
+                    merged[index].append(action)
+            elif action not in pending_seen:
+                pending_seen.add(action)
+                pending.append(_pending_row(path_name, action))
+        # playbook 整条精确比对本路径已呈现的核验内容：identical（verifications
+        # 已覆盖同一事项）不再输出；mixed（含 verifications 未覆盖的独有核验
+        # 文本）整条保全为待定，不做模糊拆分。纯规则提示（无核验内容）语义已
+        # 由事件表尾注统一承载，归并到尾注不重复输出。
+        playbook = str((path or {}).get("playbook") or "").strip()
+        if (
+            playbook
+            and playbook not in presented
+            and playbook not in pending_seen
+            and not _RULE_HINT_PLAYBOOK_RE.fullmatch(playbook)
+        ):
+            pending_seen.add(playbook)
+            pending.append(_pending_row(path_name, playbook))
+    return merged, pending
+
+
+def _event_plans_view(
+    intel: Any, money_paths: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """事件日历视图（issue #40；issue #68 语义收敛；issue #115 并入路径核验）：
+    日期/事件/可能结果/研究核验跟踪四列表格素材。
 
     date 经清洗；结果与核验动作是独立清单，数量不等时不逐项配对，
     各自按原顺序编号（模板见 event_plans.j2）；独立交易指令已在采用边界
-    （_parse_intel）拒绝并写入 truncation_notes，此层只排版。
+    （_parse_intel）拒绝并写入 truncation_notes，此层只排版。路径核验事项
+    按稳定编号并入对应事件行，无法确认对应的保留为「待定」独立事项行。
     """
+    calendar = getattr(intel, "event_calendar", []) or []
+    merged, pending = _merge_path_verifications(calendar, money_paths)
     out = []
-    for ev in getattr(intel, "event_calendar", []) or []:
+    for index, ev in enumerate(calendar):
         outcomes = [str(o) for o in (getattr(ev, "outcomes", None) or [])]
-        plans = [str(p) for p in (getattr(ev, "plans", None) or [])]
+        plans = [str(p) for p in (getattr(ev, "plans", None) or [])] + merged[index]
         out.append(
             {
                 "event": _md_cell(str(getattr(ev, "event", "") or "").strip()),
@@ -313,6 +423,7 @@ def _event_plans_view(intel: Any) -> List[Dict[str, Any]]:
                 or "—",
             }
         )
+    out.extend(pending)
     return out
 
 
@@ -608,6 +719,24 @@ def build_view(
         if body:
             seen_passages.append(body)
 
+    # issue #115：路径核验事项并入事件行/独立待定行，标记供表尾说明。
+    event_rows = _event_plans_view(intel, manager.get("money_paths") or [])
+    has_pending_verifications = any("（路径跟踪事项）" in row["event"] for row in event_rows)
+
+    # issue #115 审查反例：走势回退叙事与降级注记重复同一主因时只保留注记
+    # 一处。主因比较按现有 VALUATION_CASCADE 的精确后缀回剥得到完整主因文本
+    # （合法原因可含多个句号，不按句号截断）；独立叙事照常渲染。
+    scenarios_narrative = str(getattr(scenarios, "narrative", "") or "").strip()
+    scenarios_reason = str(getattr(scenarios, "degraded_reason", None) or "").strip()
+    cascade_suffix = f"。{VALUATION_CASCADE}"
+    scenarios_lead = (
+        scenarios_reason[: -len(cascade_suffix)].strip()
+        if scenarios_reason.endswith(cascade_suffix)
+        else scenarios_reason
+    )
+    if scenarios_narrative and scenarios_narrative in (scenarios_reason, scenarios_lead):
+        scenarios_narrative = ""
+
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
@@ -628,6 +757,7 @@ def build_view(
         "investment_narrative": investment_narrative,
         "risk_matrix": manager.get("risk_matrix") or [],
         "money_paths": manager.get("money_paths") or [],
+        "scenarios_narrative": scenarios_narrative,
         "decision_matrix": manager.get("decision_matrix") or [],
         "scenario_triggers": manager.get("scenario_triggers") or {},
         "dim_verdicts": manager.get("dim_verdicts") or {},
@@ -643,7 +773,8 @@ def build_view(
         ),
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "fin_snapshot": _fin_snapshot(fundamental),
-        "event_plans": _event_plans_view(intel),
+        "event_plans": event_rows,
+        "has_pending_verifications": has_pending_verifications,
         "event_plan_follow_note": _event_plan_follow_note(plan),
         "section_title": lambda key: section_title(manager, key),
         "section_narrative": lambda key: str((manager.get("section_narratives") or {}).get(key) or ""),
