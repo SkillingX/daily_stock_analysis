@@ -1132,6 +1132,9 @@ def _run_dual_track(
         report_id=report_id or "",
         final_conclusion=final_conclusion,
         manager=manager_writeup,
+        # 阶段 0 已采用行情价原值透传（视图内同一 valid_quote_price 谓词判定）：
+        # 首屏现价/价差的唯一事实来源，不以历史回退收盘冒充现价。
+        adopted_quote_price=ctx.quote.get("price"),
     )
     markdown = render_markdown(view)
     missing = validate_structure(markdown)
@@ -1443,7 +1446,11 @@ def _interrupted_result(run: ResearchRun, stock_code: str, stock_name: str, sele
     from src.deep_research_dims.context import sync_unmet_history_notes
 
     sync_unmet_history_notes(ctx, run)
-    view = build_view(stock_name, stock_code, ctx.as_of, ctx.limitations, dims, events, report_id=report_id or "")
+    view = build_view(
+        stock_name, stock_code, ctx.as_of, ctx.limitations, dims, events,
+        report_id=report_id or "",
+        adopted_quote_price=ctx.quote.get("price"),
+    )
     markdown = render_markdown(view)
     valid = _has_useful_data(dims)
     interrupted_usage = summarize_attempts(run.attempts, origin_run_id=run.run_id, origin_report_id=report_id)

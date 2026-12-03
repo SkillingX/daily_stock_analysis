@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from src.deep_research_dims.scenarios_dim import VALUATION_CASCADE
+from src.deep_research_dims.dim_cache import valid_quote_price
 from src.schemas.deep_research_dims import (
     BayesianDim,
     ConclusionDim,
@@ -387,6 +388,7 @@ def _rule_plan_table(
     signal: Any,
     conclusion: Any,
     investment_available: bool,
+    historical_price_row: bool = False,
 ) -> List[Dict[str, str]]:
     """结论节规则作战计划表（issue #116）：技术点位与按持仓状态的操作合成一张表。
 
@@ -441,14 +443,9 @@ def _rule_plan_table(
         cur_price = getattr(
             getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
         )
-        # 缺现价降级信号下保留历史收盘对照但明确非实时现价（DataDim 回退收盘
-        # 不冒充已采用现价），正常有现价报告的字样不变。
-        price_label = (
-            "历史收盘参考（非实时现价）"
-            if getattr(signal, "status", None) == "degraded"
-            and getattr(signal, "target_price", None) is not None
-            else "现价"
-        )
+        # 市场价不可用时保留历史收盘对照但明确非实时现价（与首屏统一判定同一
+        # 实际状态），正常有现价报告的字样不变。
+        price_label = "历史收盘参考（非实时现价）" if historical_price_row else "现价"
         rows.append(_row("—", "—", price_label, cur_price if cur_price is not None else "N/A"))
         sniper = plan.sniper_points
         rows.extend([
@@ -973,6 +970,12 @@ def _merge_intel_alert_repeats(narrative: str, intel: Any, scenarios: Any) -> st
     return head + " " + _SCENARIO_RISK_SEGMENT + "；".join(kept) + "。"
 
 
+# 阶段 0 已采用行情价的「未透传」哨兵（issue #117 复审根因化）：orchestrator
+# 两入口总透传真值（有效价或 None），直接渲染/历史 replay 不传时走既有兼容
+# 推断——哨兵区分「明确无有效行情」与「未传」。
+_QUOTE_PRICE_UNSET = object()
+
+
 def build_view(
     stock_name: str,
     stock_code: str,
@@ -983,6 +986,7 @@ def build_view(
     report_id: str = "",
     final_conclusion: str = "",
     manager: Optional[Dict[str, Any]] = None,
+    adopted_quote_price: Any = _QUOTE_PRICE_UNSET,
 ) -> Dict[str, Any]:
     """把契约模型装配成模板视图（纯数据搬运，不做计算）。"""
     signal: SignalDim = dims["signal"]
@@ -1118,16 +1122,26 @@ def build_view(
         if getattr(signal, "status", None) == "degraded"
         else ""
     )
-    # 缺现价而已有机构参考价的降级信号（build_signal_dim 唯一携带 target_price
-    # 的 degraded 路径）：DataDim 的历史回退收盘不冒充首屏现价，也不以其计算
-    # 参考价差；历史行情证据保留（规则表对照行标注历史收盘参考）。
-    missing_current_price = (
-        getattr(signal, "status", None) == "degraded"
-        and getattr(signal, "target_price", None) is not None
-    )
+    # 市场价唯一事实来源（issue #117 复审根因化）：orchestrator 两个入口透传
+    # 阶段 0 已采用 quote price 原值（同一 valid_quote_price 谓词判定有效性），
+    # 视图按该实际状态统一决定首屏现价、目标价差与规则表行标签——不再逐个
+    # 补 signal 状态，也不存在「布尔可用但显示值取自 DataDim」的双源歧义。
+    # 缺现价时 DataDim 的历史回退收盘不冒充首屏现价、不以其计算参考价差；
+    # 历史行情证据保留（规则表对照行标注历史收盘参考）。
     data_current_price = getattr(
         getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
     )
+    if adopted_quote_price is _QUOTE_PRICE_UNSET:
+        # 未透传（直接渲染/历史 replay 兼容）：沿用既有 signal 状态推断，
+        # 现价仍从 DataDim 读。
+        missing_current_price = (
+            getattr(signal, "status", None) == "degraded"
+            and getattr(signal, "target_price", None) is not None
+        )
+        front_price: Optional[float] = None if missing_current_price else data_current_price
+    else:
+        missing_current_price = not valid_quote_price(adopted_quote_price)
+        front_price = None if missing_current_price else adopted_quote_price
 
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
@@ -1166,7 +1180,10 @@ def build_view(
         "risk_matrix": manager.get("risk_matrix") or [],
         "money_paths": manager.get("money_paths") or [],
         "scenarios_narrative": scenarios_narrative,
-        "plan_rule_table": _rule_plan_table(plan, data, signal, conclusion, investment_available),
+        "plan_rule_table": _rule_plan_table(
+            plan, data, signal, conclusion, investment_available,
+            historical_price_row=missing_current_price,
+        ),
         "plan_rule_has_points": plan_has_valid_points(plan),
         "scenario_triggers": manager.get("scenario_triggers") or {},
         "dim_verdicts": manager.get("dim_verdicts") or {},
@@ -1177,10 +1194,10 @@ def build_view(
             None if missing_current_price
             else _upside_pct(
                 scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
-                data_current_price,
+                front_price,
             )
         ),
-        "current_price": None if missing_current_price else data_current_price,
+        "current_price": front_price,
         "current_price_unavailable": missing_current_price,
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "valuation_snapshot_md": _valuation_snapshot(fundamental),

@@ -561,9 +561,30 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
         'sniper_points': SniperPoints(ideal_buy=18.0, secondary_buy=17.0, stop_loss=16.0, take_profit=24.0),
         'position_strategy': PositionStrategy(suggested_position='观察', entry_plan='条件买入', risk_control='风控'),
     })
-    table = _rule_plan_table(dims['plan'], data, signal, dims['conclusion'], False)
+    table = _rule_plan_table(dims['plan'], data, signal, dims['conclusion'], False, historical_price_row=True)
     price_row = next(row for row in table if row['item'].startswith('历史收盘参考'))
     assert price_row['detail'] == '20.0'
+    # signal 主动未选 + 同输入（真实 builders：quote 空 + 回退收盘 20 + 目标价 25）：
+    # 现价以阶段 0 已采用行情价为唯一事实来源（透传真值，不逐个补 signal
+    # 状态）——同一组
+    # dims 换 skipped signal，首屏同样不可用、无价差；机构目标价保留。
+    data_skip, scenarios_skip, _ = _builders({})
+    dims_skip = _all_default_dims()
+    dims_skip['data'], dims_skip['scenarios'] = data_skip, scenarios_skip
+    dims_skip['signal'] = dims_skip['signal'].model_copy(update={'status': 'skipped'})
+    md_skip = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_skip, [],
+                                         adopted_quote_price=None))
+    front_skip = md_skip.split('## 一、结论')[0]
+    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in front_skip
+    assert '｜ 参考价差：' not in front_skip
+    assert '机构目标价综合值：**25.0 元**' in front_skip
+    assert '置信度：不可用（未选信号）' in front_skip
+    # 显式传真值形态：缺现价报告同一断言（orchestrator 传入路径的等价入口）
+    dims_p = _all_default_dims()
+    dims_p['data'], dims_p['scenarios'], dims_p['signal'] = data, scenarios, signal
+    md_p = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_p, [],
+                                      adopted_quote_price=None))
+    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in md_p.split('## 一、结论')[0]
     # 正常有现价：同一 builders 换有效实时行情，首屏现价/价差照常
     data_ok, scenarios_ok, signal_ok = _builders({'price': 21.0, 'field_meta': {
         'current_price': {'source': 'ifind', 'fetched_at': '2026-12-03T14:59:00+08:00', 'observed_at': '2026-12-03 14:59:00'},
@@ -571,7 +592,8 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     assert signal_ok.status == 'ok'
     dims_ok = _all_default_dims()
     dims_ok['data'], dims_ok['scenarios'], dims_ok['signal'] = data_ok, scenarios_ok, signal_ok
-    md_ok = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_ok, []))
+    md_ok = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_ok, [],
+                                       adopted_quote_price=21.0))
     front_ok = md_ok.split('## 一、结论')[0]
     assert '现价：**21.0**' in front_ok and '参考价差：**19.0%**' in front_ok
     assert '历史收盘参考' not in md_ok
