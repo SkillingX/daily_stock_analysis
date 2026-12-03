@@ -14,30 +14,6 @@
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
 
-{% if executive_summary %}
-## 内容概括
-
-{{ executive_summary }}
-{% endif %}
-
-{% if thesis_points %}
-## 三条核心判断
-
-{% for t in thesis_points %}
-■ **{{ t.header }}。** {{ t.body }}
-{% endfor %}
-{% endif %}
-
-## 评分区间
-
-{% if investment_available %}
-**总评分 {{ score_band.score }}/100 —— {{ score_band.band }}**（区间标尺：0–30 强烈看空 ｜ 30–45 观望偏空 ｜ 45–60 中性震荡 ｜ 60–75 偏多 ｜ 75+ 强烈看多）
-{% else %}
-**可用维度评分 {{ score_band.score }}/100，仅作局部研究参考，不形成完整投资判断。**
-{% endif %}
-
-本评分已写入模拟盘存档，{{ score_band.settlement }} 结算验证——用真实涨跌回放「评分高低 ↔ 未来收益」的相关性，持续校准权重。
-
 {% if money_paths %}
 ## 三条赚钱路径（按确定性排序）
 
@@ -64,8 +40,20 @@
 
 ## 一、结论：{{ section_title('investment') }}
 
-{{ (section_narrative('investment') or signal.narrative or signal.one_sentence) if investment_available else final_conclusion }}
+{% if investment_narrative %}{{ investment_narrative }}
 
+{% endif %}
+{% if executive_summary %}{{ executive_summary }}
+
+{% endif %}
+{% if thesis_points %}
+**三条核心判断**：
+
+{% for t in thesis_points %}
+■ **{{ t.header }}。** {{ t.body }}
+{% endfor %}
+
+{% endif %}
 {% set action = conclusion.conclusion.action if investment_available and conclusion.conclusion else '观察' %}
 {% set action_desc = {'建仓':'建议开始分批买入','加仓':'建议增加持仓','持有':'建议维持现有持仓','减仓':'建议降低持仓','止损':'建议止损离场','观察':'建议观望等待'}[action] %}
 {% set cur_price = data.perspective.price_position.current_price if data.perspective and data.perspective.price_position else None %}
@@ -101,13 +89,6 @@
 {% endfor %}
 {% endif %}
 
-{% if investment_available %}
-{% if final_conclusion %}{{ final_conclusion }}
-
-{% else %}{{ signal.one_sentence }}
-
-{% endif %}
-{% endif %}
 📌 怎么读这张表：理想买价是「深度回调后才考虑买入」的参考价，不是按现价追高的建议；若现价明显高于理想买价，说明当前赔率不足、以观察为主。止损是跌破后无条件离场的纪律线，止盈是到达后分批兑现的目标线。
 
 ---
@@ -246,7 +227,13 @@
 ## 五、评分表：六维加权
 
 {{ degraded_note(six_dim) }}
-**加权总分：{{ six_dim.framework.dimension_total }}/100**（{{ six_dim.scoring_version }}，单一评分源：本表 = 投资结论的量化输入）
+{% if investment_available %}
+**加权总分：{{ score_band.score }}/100 —— {{ score_band.band }}**（区间标尺：0–30 强烈看空 ｜ 30–45 观望偏空 ｜ 45–60 中性震荡 ｜ 60–75 偏多 ｜ 75+ 强烈看多；{{ six_dim.scoring_version }}，单一评分源：本表 = 投资结论的量化输入）
+{% else %}
+**可用维度评分 {{ score_band.score }}/100，仅作局部研究参考，不形成完整投资判断。**（{{ six_dim.scoring_version }}）
+{% endif %}
+
+本评分已写入模拟盘存档，{{ score_band.settlement }} 结算验证——用真实涨跌回放「评分高低 ↔ 未来收益」的相关性，持续校准权重。
 
 | 维度 | 权重 | 得分 | 一句话 |
 |------|------|------|--------|

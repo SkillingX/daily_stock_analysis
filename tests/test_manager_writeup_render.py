@@ -382,7 +382,11 @@ class TestRenderV2:
         md = render_markdown(self._view(_MANAGER))
         assert validate_structure(md) == []
         assert md.startswith("# 贵州茅台（600519）深度投研：高端白酒现金流平台")
-        assert "## 内容概括" in md
+        # issue #114：内容概括不再是首屏节；独有合格概括落结论节正文
+        front = md.split("## 一、结论")[0]
+        conclusion = md.split("## 一、结论")[1].split("## 二、盘面")[0]
+        assert "## 内容概括" not in md and "不是简单的板块β标的" not in front
+        assert conclusion.count("不是简单的板块β标的") == 1
         # P0-1 后节标题只在 ## 行渲染一次，节首不再重复粗体行
         assert "## 一、结论：不是板块β，而是独立现金流" in md
         assert md.count("**不是板块β，而是独立现金流**") == 0
@@ -716,9 +720,12 @@ class TestSellSideView:
         )
         md = render_markdown(view)
         assert validate_structure(md) == []
-        # 首屏论点
-        assert "■ **MOSFET已是增长引擎。**" in md
-        assert "## 三条核心判断" in md
+        # issue #114 复审：论点移到结论节，首屏唯一判断出口
+        front = md.split("## 一、结论")[0]
+        conclusion = md.split("## 一、结论")[1].split("## 二、盘面")[0]
+        assert "■ **MOSFET已是增长引擎。**" not in front
+        # 同条目复述经 exact 去重只保留一次（issue #114 复审三）
+        assert conclusion.count("■ **MOSFET已是增长引擎。**") == 1 and "三条核心判断" in conclusion
         # 评级行隐含空间 + PE(TTM)
         assert "参考价差：**1.3%**" in md
         assert "PE(TTM)：51.0 倍" in md
@@ -742,7 +749,7 @@ class TestSellSideView:
         )
         md = render_markdown(view)
         assert validate_structure(md) == []
-        assert "## 三条核心判断" not in md
+        assert "三条核心判断" not in md
         assert "## 四、风险矩阵" in md
         assert "（情报维度未产出风险条目，本节为占位）" in md
         assert "参考价差：**1.3%**" in md  # 规则计算不依赖 LLM
@@ -801,8 +808,10 @@ class TestSellSideView:
         )
         md = render_markdown(view)
         assert validate_structure(md) == []
-        assert "## 评分区间" in md
-        assert "**总评分" in md and "中性震荡" in md
+        # issue #114：总分与区间只保留在第五节评分表一处
+        assert "## 评分区间" not in md
+        assert md.count("加权总分") == 1 and md.count("结算验证") == 1
+        assert "**加权总分：45.95/100 —— 中性震荡**" in md
         assert "2026-11-04 结算验证" in md
         assert "## 三条赚钱路径（按确定性排序）" in md
         assert "**财报验证驱动**（胜率 约50%）" in md
@@ -968,7 +977,12 @@ def test_prose_rejects_any_directive_price_including_reused_plan_levels():
 
 
 def test_price_recognition_edges():
-    """第四/五轮 Standards：个位数单价（裸 8.5）、负价格、均线误提取。"""
+    """第四/五轮 Standards：个位数单价（裸 8.5）、负价格、均线误提取。
+
+    issue #114 后叙述清洗断言迁移到仍渲染的论点 body（同一守卫函数）；
+    含指令的 executive_summary 不回流渲染出口由
+    test_manager_execution_blocks_never_reenter_any_rendered_outlet 覆盖。
+    """
     from src.schemas.report_schema import SniperPoints
 
     dims = _dims()
@@ -976,8 +990,8 @@ def test_price_recognition_edges():
         update={"sniper_points": SniperPoints(ideal_buy=30.0, secondary_buy=28.0, stop_loss=24.0, take_profit=35.0)}
     )
     manager = {
-        "executive_summary": "现价 31.92 观察，100日均线拐头，量比 1.5 正常。",
         "thesis_points": [
+            {"header": "技术结构", "body": "现价 31.92 观察，100日均线拐头，量比 1.5 正常。"},
             {"header": "负价格", "body": "挂单 -133.16 买入，异常价位。"},
             {"header": "裸单价", "body": "8.5 买入是经理自拟单价。"},
         ],
@@ -988,10 +1002,3 @@ def test_price_recognition_edges():
     assert "量比 1.5" in rendered
     assert "异常价位" not in rendered  # 负价格条目丢弃
     assert "经理自拟单价" not in rendered  # 裸个位数单价（无"元"）同样拦下
-
-    watch_dims = _dims()  # 观察方案：无任何锚
-    watch_manager = {
-        "executive_summary": "无方案锚点时 8.5元买入 是经理自拟指令。",
-    }
-    view2 = build_view("fixture", "300260", "2026-10-13", [], watch_dims, [], manager=watch_manager)
-    assert "经理自拟指令" not in render_markdown(view2)

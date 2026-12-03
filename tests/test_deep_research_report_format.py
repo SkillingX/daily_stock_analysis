@@ -137,6 +137,154 @@ def test_shared_financial_template_explains_unknown_period_without_changing_elig
     assert field == before
 
 
+def _scored_six_dim(dims):
+    """固定输入的六维评分框架（总分 50.0 → 中性震荡），供评分表断言。"""
+    from src.schemas.research_framework import DimensionScore, IndicatorScore, ResearchFramework
+    from src.scoring.indicators_v2 import aggregate_v2_dimensions, framework_total_v2
+    from src.scoring.weights_v2 import DIMENSION_WEIGHTS_V2
+
+    scores = aggregate_v2_dimensions({})
+    dims['six_dim'] = dims['six_dim'].model_copy(update={'framework': ResearchFramework(
+        dimension_total=framework_total_v2(scores),
+        dimensions=[DimensionScore(
+            dimension=row['dimension'], weight=DIMENSION_WEIGHTS_V2[row['dimension']],
+            score=row['score'], indicators=[IndicatorScore(**item) for item in row['indicators']],
+        ) for row in scores],
+    )})
+    return dims
+
+
+_FINAL = '总评分50.0分，建议持有。论据是资金与订单。风险是毛利率回落。关注三季报披露。'
+_ONE_SENTENCE = '多头排列且资金流入，短线以观察为主。'
+_EXEC_SUMMARY = '批价企稳是独有前提，渠道库存去化到历史低位。'
+_INV_NARRATIVE = '判断：观察。机制：缺乏催化。数据：现价与订单稳定。脆弱点：批价继续下行。'
+
+
+def _manager_fixt():
+    return {
+        'executive_summary': _EXEC_SUMMARY,
+        'thesis_points': [{'header': '现金流平台', 'body': '品牌现金流转好，成立条件是批价企稳。'}],
+        'section_narratives': {'investment': _INV_NARRATIVE},
+    }
+
+
+def _conclusion_part(md: str) -> str:
+    return md.split('## 一、结论')[1].split('## 二、盘面')[0]
+
+
+def test_single_judgment_outlet_full_report_with_manager():
+    """#114 复审：完整报告首屏唯一判断出口（信号一句话）；独有叙事/概括/论点
+    只在结论节各一次；含总分的终读文本不进正文渲染，评分表总分保持唯一。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=_FINAL, manager=_manager_fixt()))
+    front = md.split('## 一、结论')[0]
+    conclusion = _conclusion_part(md)
+    # 首屏唯一判断出口：信号一句话恰好一次；无综合判断节、无终读/概括/论点
+    assert '核心逻辑：' + _ONE_SENTENCE in front
+    assert md.count(_ONE_SENTENCE) == 1
+    assert '## 综合判断' not in md and '总评分50.0分' not in md
+    assert _EXEC_SUMMARY not in front and _INV_NARRATIVE not in front
+    assert '■ **现金流平台。**' not in front and '三条核心判断' not in front
+    # 引言块保留：数据截至/现价/综合评级/置信度/估值口径/章节完成状态
+    assert '数据截至：2026-11-20' in front and '估值口径：**非估值分析' in front
+    assert '评级：**' in front and '置信度：' in front and '本次章节：' in front
+    # 结论节承载合格正文：叙事/概括/论点各恰好一次
+    assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
+    assert '三条核心判断' in conclusion and md.count('■ **现金流平台。**') == 1
+    # 评分表总分唯一展示（终读首句总分不再重印）
+    assert md.count('加权总分') == 1 and '总评分' not in md
+    score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
+    assert '**加权总分：50.0/100 —— 中性震荡**' in score_section
+    assert md.count('区间标尺') == 1 and md.count('结算验证') == 1
+
+
+def test_single_judgment_outlet_full_report_without_manager():
+    """完整无经理稿：信号一句话不重印（结论节不再回退），含总分终读不渲染。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=_FINAL))
+    front = md.split('## 一、结论')[0]
+    conclusion = _conclusion_part(md)
+    assert md.count(_ONE_SENTENCE) == 1 and '核心逻辑：' + _ONE_SENTENCE in front
+    assert _ONE_SENTENCE not in conclusion
+    assert '总评分50.0分' not in md and '三条核心判断' not in md
+    # 结论节仍结构完整：规则回退标题、操作表、评分表
+    assert '独立技术点位' in conclusion and '📌 怎么读这张表' in conclusion
+
+
+def test_single_judgment_outlet_partial_report_note_once():
+    """部分报告：依据不足说明全文恰好一次（首屏），结论节/评分表不重印；
+    含总分的终读不渲染；局部评分适用范围只在评分表。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['scenarios'] = dims['scenarios'].model_copy(update={
+        'status': 'degraded', 'degraded_reason': '模型请求超时，未完成本维度研究',
+    })
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=_FINAL))
+    note = '财务估值或资金依据不完整，暂不形成综合目标价或操作建议'
+    assert md.count(note) == 1
+    front = md.split('## 一、结论')[0]
+    conclusion = _conclusion_part(md)
+    assert note in front and note not in conclusion
+    assert '总评分50.0分' not in md and '## 综合判断' not in md
+    assert md.count('可用维度评分') == 1 and md.count('仅作局部研究参考') == 1
+    score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
+    assert '**可用维度评分 50.0/100，仅作局部研究参考，不形成完整投资判断。**' in score_section
+    assert '—— 中性震荡' not in score_section
+    assert '未完整完成1项' in md
+
+
+def test_single_judgment_outlet_valid_valuation_report():
+    """有效估值：估值口径与目标价保留在引言块，判断出口收敛行为一致。"""
+    from datetime import date
+    from decimal import Decimal
+
+    from src.schemas.value_scenarios import AnalystTarget
+
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    dims['scenarios'] = dims['scenarios'].model_copy(update={
+        'valuation_basis': 'analyst_consensus', 'target_price': 32.32,
+        'analyst_target': AnalystTarget(as_of=date(2026, 11, 20), price=Decimal('32.32'),
+                                        low=Decimal('30.0'), high=Decimal('35.0')),
+        'expected_value': 31.5,
+    })
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=_FINAL, manager=_manager_fixt()))
+    front = md.split('## 一、结论')[0]
+    assert '机构目标价综合值：**32.32 元**' in front
+    assert md.count(_ONE_SENTENCE) == 1 and '总评分50.0分' not in md
+    assert _EXEC_SUMMARY not in front and '## 综合判断' not in md
+    assert md.count('加权总分') == 1
+
+
+def test_exact_duplicate_passage_renders_once_with_front_page_priority():
+    """#114 复审三：同一句在信号/叙事/概括/论点四处复述，局部 exact 去重后
+    只渲染一次（首屏优先），另一段独有说明保留；禁用模糊相似度。"""
+    dup = '现金流由营运改善驱动。'
+    unique_note = '渠道库存去化到历史低位是独有观察。'
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': dup})
+    manager = {
+        'executive_summary': dup,
+        'thesis_points': [
+            {'header': '营运改善', 'body': dup},
+            {'header': '独有说明', 'body': unique_note},
+        ],
+        'section_narratives': {'investment': dup},
+    }
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=_FINAL, manager=manager))
+    assert md.count(dup) == 1
+    assert '核心逻辑：' + dup in md
+    assert unique_note in md
+    assert '■ **独有说明。**' in md
+    assert _FINAL not in md
+
+
 def test_model_timeout_with_acquired_facts_does_not_claim_source_is_unconnected():
     from src.schemas.deep_research_dims import RetainedFact
     from src.schemas.research_framework import DimensionScore, IndicatorScore, ResearchFramework

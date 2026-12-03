@@ -760,7 +760,8 @@ def test_no_target_real_orchestration_service_vertical(
             assert "以订单落地与资金连续性作为主要验证事实" in markdown, "经理波B主干叙述不得隐藏"
             assert "胜率 不提供" in markdown, "不请求/不输出胜率猜值"
             assert "约50%" not in markdown
-            assert "最关键论据" in markdown, "终读结论真实渲染"
+            assert "最关键论据" not in markdown, "含总分终读不直灌正文（issue #114 呈现收敛）"
+            assert result["final_conclusion"], "done 事件保留终读结构化字段"
             assert result["available_dim_reports"], "实际标记章节应落盘子报告"
             for dim in result["available_dim_reports"]:
                 assert (tmp_path / f"{rid}_dim_{dim}.md").exists()
@@ -821,7 +822,7 @@ def test_no_target_real_orchestration_service_vertical(
             assert "未取得可追溯目标价" in pdf_text, "醒目范围说明进入 PDF"
             assert "订单回暖" in pdf_text, "实际定性内容未在导出中隐藏"
             assert "无目标价下的资金观察" in pdf_text, "经理终稿标题在 PDF 保留"
-            assert "最关键论据" in pdf_text, "终读结论在 PDF 保留"
+            assert "最关键论据" not in pdf_text, "含总分终读同样不进 PDF（与 Markdown 同源一致）"
             assert "观察" in pdf_text and "中性" in pdf_text, "观察/中性口径一致"
             assert "约50%" not in pdf_text
             assert not re.search(r"目标价[：:]\s*\d", pdf_text), "PDF 不得出现编造目标价数值"
@@ -899,7 +900,8 @@ def test_render_no_target_report_end_to_end() -> None:
     markdown = render_markdown(view)
     assert "股权架构与高管" not in markdown, "退役维度不得出现在新报告"
     assert "非估值" in markdown, "范围说明必须醒目"
-    assert "终读结论可用" in markdown, "终稿不得因 target_price 为空隐藏"
+    assert "终读结论可用" not in markdown, "终读不直灌正文（issue #114）；结论可见性由合格正文承载"
+    assert view["final_conclusion"] == "终读结论可用。", "结构化载荷保留终读字段"
     assert validate_structure(markdown) == []
 
 

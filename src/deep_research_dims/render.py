@@ -578,6 +578,36 @@ def build_view(
         if dim_id in dims
     ]
 
+    # issue #114 复审：首屏句子优先的局部 exact 去重——整块相等才跳过，
+    # 独有文本保留；按渲染顺序检查正文叙事、概括、论点，不做模糊相似度。
+    header_sentence = (
+        str(getattr(signal, "one_sentence", "") or "").strip() if investment_available else ""
+    )
+    seen_passages: List[str] = [header_sentence] if header_sentence else []
+    investment_narrative = ""
+    if investment_available:
+        candidate = str(
+            (manager.get("section_narratives") or {}).get("investment")
+            or getattr(signal, "narrative", "")
+            or ""
+        ).strip()
+        if candidate and candidate not in seen_passages:
+            investment_narrative = candidate
+            seen_passages.append(candidate)
+    executive_summary = str(manager.get("executive_summary") or "").strip()
+    if executive_summary and executive_summary in seen_passages:
+        executive_summary = ""
+    elif executive_summary:
+        seen_passages.append(executive_summary)
+    kept_points: List[Dict[str, str]] = []
+    for point in manager.get("thesis_points") or []:
+        body = str((point or {}).get("body") or "").strip()
+        if body and body in seen_passages:
+            continue
+        kept_points.append(point)
+        if body:
+            seen_passages.append(body)
+
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
@@ -593,8 +623,9 @@ def build_view(
         "report_type": "首次覆盖" if not getattr(history, "rows", None) else "跟踪更新",
         "manager": manager,
         "title_angle": str(manager.get("title_angle") or ""),
-        "executive_summary": str(manager.get("executive_summary") or ""),
-        "thesis_points": manager.get("thesis_points") or [],
+        "executive_summary": executive_summary,
+        "thesis_points": kept_points,
+        "investment_narrative": investment_narrative,
         "risk_matrix": manager.get("risk_matrix") or [],
         "money_paths": manager.get("money_paths") or [],
         "decision_matrix": manager.get("decision_matrix") or [],
