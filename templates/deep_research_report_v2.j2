@@ -2,21 +2,20 @@
 {% if report_id %}📄 本维度详细报告：[查看](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ dim_id }}) ｜ [下载](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ dim_id }}?download=1){% endif %}
 {%- endmacro -%}
 {#- v2 卖方笔记体：首屏投资更新页 + 六段正文；<!-- dim:{id} --> 切分标记不动 -#}
-{#- 行尾紧跟块标签会被 trim_blocks 吃掉换行，PE/52周 段预拼为变量、行尾用变量收口 -#}
-{% set pe_bit -%}{% if scenarios.current_pe_ttm is not none %}{% if scenarios.current_pe_ttm > 0 %} ｜ PE(TTM)：{{ scenarios.current_pe_ttm|round(1) }} 倍{% elif fundamental.valuation_detail.pb %} ｜ PE：亏损不适用 ｜ PB：{{ fundamental.valuation_detail.pb|round(1) }} 倍{% else %} ｜ PE：亏损不适用{% endif %}{% endif %}{% endset -%}
+{#- 行尾紧跟块标签会被 trim_blocks 吃掉换行，52周 段预拼为变量、行尾用变量收口 -#}
 {% set range_bit -%}{% if data.distance_from_52w_high_pct is not none %} ｜ 距 52 周高点：{{ data.distance_from_52w_high_pct }}%{% endif %}{% endset -%}
-{% set valuation_basis_bit -%}{% if scenarios.valuation_basis != 'none' %}（{{ scenarios.valuation_basis }} 口径{% if scenarios.current_pe_ttm %}，PE(TTM)={{ scenarios.current_pe_ttm|round(1) }} 倍{% endif %}）{% endif %}{% endset -%}
+{% set valuation_basis_bit -%}{% if scenarios.valuation_basis != 'none' %}（{{ scenarios.valuation_basis }} 口径）{% endif %}{% endset -%}
 # {{ stock_name }}（{{ stock_code }}）深度投研{% if title_angle %}：{{ title_angle }}{% endif %}
 
-> 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）｜ 评分框架 {{ six_dim.scoring_version }}
-> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ 现价：**{{ current_price or 'N/A' }}**{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ 置信度：{{ signal.confidence }}{{ range_bit }}{{ pe_bit }}
+> 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
+> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ 现价：**{{ current_price or 'N/A' }}**{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ {% if signal.status == 'skipped' %}置信度：不可用（未选信号）{% else %}置信度：{{ signal.confidence }}{% endif %}{{ range_bit }}
 > 核心逻辑：{{ signal.one_sentence if investment_available else final_conclusion }}
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
 
 ## 目录
 
-1. 结论：现在买什么、什么时候买
+1. 结论：投资判断
 2. 盘面：当下价格在反映什么
 3. 走势：三种世界观与钥匙事件
 4. 风险矩阵：什么会打掉上面的判断
@@ -35,10 +34,11 @@
 
 {% endif %}
 {% if thesis_points %}
-**三条核心判断**：
+**核心论点**：
 
 {% for t in thesis_points %}
-■ **{{ t.header }}。** {{ t.body }}
+■ **{{ t.header }}。**{% if t.body %} {{ t.body }}{% endif %}
+
 {% endfor %}
 
 {% endif %}
@@ -388,7 +388,11 @@
 - 财务健康分：ROE、毛利率、营收增长、净利增长、估值五组件的可得均值（0-100），无可用组件时不评分。
 
 ### 交易参考（择时类内容，非本报告重点）
+{% if signal.status == 'skipped' %}
+- 信号：本次未选择生成信号维度
+{% else %}
 - 信号：{{ signal.rating }} ｜ {{ signal.confidence }} ｜ 期望值 {{ signal.expected_value or 'N/A' }}
+{% endif %}
 {% if phase.phase %}
 - 窗口：{{ phase.phase.action_window }} ｜ 下次检查：{{ phase.phase.next_check_time }}
 {% endif %}
@@ -400,7 +404,7 @@
 {% endif %}
 
 ### 运行元信息（可复现审计）
-- 引擎：dual_track ｜ 评分框架：{{ six_dim.scoring_version }} ｜ 生成时间：{{ as_of }}
+- 引擎：dual_track ｜ 生成时间：{{ as_of }}
 - 护栏触发：{{ guardrail_events|length }} 条 ｜ 报告 id：{{ report_id or 'N/A' }}
 
 ### 护栏事件表

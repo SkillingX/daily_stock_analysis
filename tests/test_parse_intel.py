@@ -522,7 +522,7 @@ class TestEventPlansTableView:
         dim = _intel(
             [_calendar_entry(event="股权激励|授予", outcomes=["结果A\n带换行"], plans=["核验|含竖线"])]
         )
-        view = _event_plans_view(dim)
+        view = _event_plans_view(dim)[0]
         assert len(view) == 1
         row = view[0]
         assert "|" not in row["event"].replace("\\|", "")
@@ -534,7 +534,8 @@ class TestEventPlansTableView:
         dim = _intel(
             [_calendar_entry(outcomes=["结果甲", "结果乙"], plans=["唯一核验动作"])]
         )
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         # 两个结果、一个核验动作：各自独立编号，不按 1:1 配对
         assert row["outcomes_md"].count("<br>") == 1
         assert "结果甲" in row["outcomes_md"] and "结果乙" in row["outcomes_md"]
@@ -542,17 +543,19 @@ class TestEventPlansTableView:
 
     def test_unknown_date_rendered_as_pending(self):
         dim = _intel([_calendar_entry(date="")])
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         assert row["date"] == "日期待定"
 
     def test_empty_plans_show_placeholder(self):
         dim = _intel([_calendar_entry(plans=[])])
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         assert row["plans_md"] == "—"
 
     def test_event_order_preserved(self):
         dim = _intel([_calendar_entry(event=f"事件{i}") for i in range(1, 4)])
-        view = _event_plans_view(dim)
+        view = _event_plans_view(dim)[0]
         assert [r["event"] for r in view] == ["事件1", "事件2", "事件3"]
 
 
@@ -568,7 +571,7 @@ class TestEventTableInMarkdown:
         )
         template = env.get_template("event_plans.j2")
         return template.render(
-            event_plans=_event_plans_view(_intel(calendar)),
+            event_plans=_event_plans_view(_intel(calendar))[0],
             event_plan_follow_note=follow_note,
         )
 

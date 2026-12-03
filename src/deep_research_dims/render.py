@@ -380,17 +380,6 @@ def _is_builder_watch_note(text: str) -> bool:
     return text in _BUILDER_WATCH_RISK_NOTES
 
 
-def _plan_rule_has_points(plan: Any) -> bool:
-    """规则作战计划表是否含有效点位（台账编号说明与买卖脚注的展示条件）。
-
-    与表格装配、事件表尾注共用 manager_writeup.plan_has_valid_points
-    同一谓词（issue #116 审查反例 2：点位关系判定含 sniper_relation_violation）。
-    """
-    from src.deep_research_dims.manager_writeup import plan_has_valid_points
-
-    return plan_has_valid_points(plan)
-
-
 def _rule_plan_table(
     plan: Any,
     data: Any,
@@ -493,6 +482,26 @@ _RULE_HINT_PLAYBOOK_RE = re.compile(
     r"操作条件(只引用|见|以)?(报告)?(规则)?作战计划[。．.；;！!？?]*"
 )
 
+# 已知同义核验动词（issue #115 审查：同事件内仅核验动词不同的动作按词面保守
+# 归一）：「核验年报毛利率方向」与「复核年报毛利率方向」指向同一核验事实。
+# 归一只取首个动词后的剩余词面精确相等，不做通用语义匹配、不做全局去重；
+# 动词表只收领域明确的核验同义词（「对照」等复合句式起首不过宽归入），
+# 表外或非动词起首的文本原样保留。
+_VERIFY_ACTION_VERBS: tuple[str, ...] = ("核验", "复核", "复查", "查对", "核对")
+# playbook 完整条款分隔：仅按中文条款句读（全角句号/分号/逗号）确定性切分；
+# 半角标点多为数字内分隔（1,500.5），不切；剩余独有条款以「；」重组，
+# 无独有条款时整条原文保全（不做模糊拆分）。
+_PLAYBOOK_CLAUSE_SPLIT_RE = re.compile(r"[。．；，]")
+
+
+def _verify_action_normal_form(text: str) -> str:
+    """核验动作的保守归一词面：已知同义核验动词起首时取动词后剩余词面。"""
+    stripped = str(text or "").strip()
+    for verb in _VERIFY_ACTION_VERBS:
+        if stripped.startswith(verb):
+            return stripped[len(verb):]
+    return stripped
+
 
 def _pending_row(source_name: str, text: str) -> Dict[str, str]:
     """待定事项行素材：无对应日历事件的核验动作或路径 playbook（统一提示）。"""
@@ -511,17 +520,20 @@ def _merge_path_verifications(
 
     回指精确化：event_ref 是波 B 契约注入的日历稳定编号（1 起），编号落在
     日历范围内才并入对应事件行的核验清单。去重按事件各自进行（同文异事件
-    各自保留，只在同一事件内与已有预案/已并入动作 exact 去重）；待定事项
-    单独精确去重。编号缺失/越界/日历为空时保留独立待定事项（不猜测文字
-    对应、不新增模型请求）。
+    各自保留）：同一事件内与已有预案/已并入动作 exact 相同、或仅已知同义
+    核验动词不同（词面归一相同）时合并，各自独有证据保留。待定事项单独
+    精确去重。编号缺失/越界/日历为空时保留独立待定事项（不猜测文字对应、
+    不新增模型请求）。
 
-    旧形态路径（无结构化 verifications 或动作全部为空）：合格 playbook 整体
-    保留为待定事项行，不因旧节移除而整块丢失；已有有效 verifications 的
-    路径不再输出 playbook 待定行（避免同义段落重复）。
+    playbook 与本路径已呈现核验内容按完整条款比对（中文句读确定性切分）：
+    无条款可归并时整条原文保全为待定（旧形态不丢失）；部分条款与已呈现动作
+    归一相同时只保留剩余独有条款（已关联动作不再在待定整句重复）；全部条款
+    已覆盖则不再输出。纯规则提示（无核验内容）语义已由事件表尾注统一承载，
+    归并到尾注不重复输出。
     """
     merged: List[List[str]] = [[] for _ in calendar]
-    existing: List[set] = [
-        {str(p) for p in (getattr(ev, "plans", None) or [])} for ev in calendar
+    existing: List[List[str]] = [
+        [str(p) for p in (getattr(ev, "plans", None) or [])] for ev in calendar
     ]
     pending: List[Dict[str, str]] = []
     pending_seen: set = set()
@@ -536,38 +548,57 @@ def _merge_path_verifications(
             ref = (item or {}).get("event_ref")
             if isinstance(ref, int) and not isinstance(ref, bool) and 1 <= ref <= len(calendar):
                 index = ref - 1
-                if action not in existing[index]:
-                    existing[index].add(action)
+                normal = _verify_action_normal_form(action)
+                # 同事件内与已有预案 exact 相同、或仅已知同义核验动词不同
+                # （词面归一相同）时合并；各自独有证据保留。
+                if not any(
+                    normal == _verify_action_normal_form(plan)
+                    for plan in existing[index]
+                ):
+                    existing[index].append(action)
                     merged[index].append(action)
             elif action not in pending_seen:
                 pending_seen.add(action)
                 pending.append(_pending_row(path_name, action))
-        # playbook 整条精确比对本路径已呈现的核验内容：identical（verifications
-        # 已覆盖同一事项）不再输出；mixed（含 verifications 未覆盖的独有核验
-        # 文本）整条保全为待定，不做模糊拆分。纯规则提示（无核验内容）语义已
-        # 由事件表尾注统一承载，归并到尾注不重复输出。
         playbook = str((path or {}).get("playbook") or "").strip()
         if (
-            playbook
-            and playbook not in presented
-            and playbook not in pending_seen
-            and not _RULE_HINT_PLAYBOOK_RE.fullmatch(playbook)
+            not playbook
+            or playbook in presented
+            or playbook in pending_seen
+            or _RULE_HINT_PLAYBOOK_RE.fullmatch(playbook)
         ):
+            continue
+        presented_normal = {_verify_action_normal_form(text) for text in presented}
+        clauses = [c for c in _PLAYBOOK_CLAUSE_SPLIT_RE.split(playbook) if c.strip()]
+        kept = [
+            clause.strip()
+            for clause in clauses
+            if _verify_action_normal_form(clause) not in presented_normal
+        ]
+        if len(kept) == len(clauses):
+            # 无条款与已呈现动作归并：整条原文保全（旧形态与独有核验不丢失）。
             pending_seen.add(playbook)
             pending.append(_pending_row(path_name, playbook))
+        elif kept:
+            # 部分条款已关联事件：只保留剩余独有条款（已关联动作不重复）。
+            unique_text = "；".join(kept) + "。"
+            if unique_text not in pending_seen:
+                pending_seen.add(unique_text)
+                pending.append(_pending_row(path_name, unique_text))
     return merged, pending
 
 
 def _event_plans_view(
     intel: Any, money_paths: Optional[List[Dict[str, Any]]] = None
-) -> List[Dict[str, Any]]:
+) -> tuple[List[Dict[str, Any]], bool]:
     """事件日历视图（issue #40；issue #68 语义收敛；issue #115 并入路径核验）：
-    日期/事件/可能结果/研究核验跟踪四列表格素材。
+    日期/事件/可能结果/研究核验跟踪四列表格素材与「存在独立跟踪事项」事实。
 
     date 经清洗；结果与核验动作是独立清单，数量不等时不逐项配对，
     各自按原顺序编号（模板见 event_plans.j2）；独立交易指令已在采用边界
     （_parse_intel）拒绝并写入 truncation_notes，此层只排版。路径核验事项
     按稳定编号并入对应事件行，无法确认对应的保留为「待定」独立事项行。
+    存在判定用合并事实（bool(pending)），不用中文显示字符串反查表格。
     """
     calendar = getattr(intel, "event_calendar", []) or []
     merged, pending = _merge_path_verifications(calendar, money_paths)
@@ -590,7 +621,7 @@ def _event_plans_view(
             }
         )
     out.extend(pending)
-    return out
+    return out, bool(pending)
 
 
 def _degraded_note(dim: Any) -> str:
@@ -823,7 +854,8 @@ def _valuation_snapshot(fundamental: Any) -> str:
     与上方财务核验表同值同口径的 PE/PB 由核验表承载（issue #117 复审：
     不再重复同源同值行）；旧载荷或不同口径独有数值保留。市值为估算市场
     值，不宣称报告期；PE/PB 缺失由核验表与数据缺口行披露，快照不重复缺
-    口行。合法零值按数值呈现不冒充缺失；valuation_detail 缺席时不渲染。
+    口行。合法零值按数值呈现不冒充缺失；负 PE 的「亏损不适用」独有口径
+    说明在此保留（首屏不再重复该口径）；valuation_detail 缺席时不渲染。
     """
     detail = getattr(fundamental, "valuation_detail", None)
     if not isinstance(detail, dict) or not detail:
@@ -842,16 +874,61 @@ def _valuation_snapshot(fundamental: Any) -> str:
         else:
             cell = str(value)
         cells.append(f"{label}：{cell}")
-    if not cells:
+    pe_value = detail.get("pe_ttm")
+    loss_note = (
+        isinstance(pe_value, (int, float))
+        and not isinstance(pe_value, bool)
+        and pe_value < 0
+    )
+    if not cells and not loss_note:
         return ""
     lines = [
         "估值快照（PE/PB 期间与核验状态以上方财务核验表为准；市值为估算市场值，未提供报告期）：",
-        f"- {' ｜ '.join(cells)}",
+        f"- {' ｜ '.join(cells)}" if cells else "",
     ]
+    if loss_note:
+        lines.append("- PE：亏损不适用（TTM 净利润为负，市盈率倍数无意义）")
+    lines = [line for line in lines if line]
     assessment = str(detail.get("assessment") or "").strip()
     if assessment:
         lines.append(f"- 估值评价：{assessment}")
     return "\n".join(lines)
+
+
+# 情景非估值回退叙事的固定风险段标签；与 scenarios_dim 的回退拼接同一常量形态。
+_SCENARIO_RISK_SEGMENT = "主要风险/反证："
+
+
+def _merge_intel_alert_repeats(narrative: str, intel: Any, scenarios: Any) -> str:
+    """走势回退叙事与消息面同源风险原文的展示层合并（issue #115 审查追加）。
+
+    完整非估值场景把研究员风险清单原文拼进情景回退叙事，消息面又打印原文。
+    用 ScenariosDim 已有的 risks 原始条目重建已知回退的完整风险段，仅对完整
+    已知形态做替换（不按「；」拆原始条目，条目内分号安全）；与消息面风险
+    警报精确相同的条目去除，独有叙述、观察催化与风险节引导保留。未匹配
+    完整回退形态的叙述原样保留；ScenariosDim 载荷与 API 含义不变。
+    """
+    alerts = {
+        str(alert).strip().rstrip("。.")
+        for alert in (
+            getattr(getattr(intel, "intelligence", None), "risk_alerts", None) or []
+        )
+    }
+    top_risks = [
+        str(risk).strip()
+        for risk in (getattr(getattr(scenarios, "scenarios", None), "risks", None) or [])[:3]
+        if str(risk).strip()
+    ]
+    if not alerts or not top_risks:
+        return narrative
+    segment = f"{_SCENARIO_RISK_SEGMENT}{'；'.join(top_risks)}。"
+    if not narrative.endswith(segment):
+        return narrative
+    kept = [risk for risk in top_risks if risk.rstrip("。.") not in alerts]
+    head = narrative[: -len(segment)].rstrip()
+    if not kept:
+        return head
+    return head + " " + _SCENARIO_RISK_SEGMENT + "；".join(kept) + "。"
 
 
 def build_view(
@@ -889,7 +966,9 @@ def build_view(
     us_china: Any = dims["us_china"]
 
     from src.deep_research_dims.manager_writeup import (
-        INCOMPLETE_EVIDENCE_NOTE, manager_evidence_complete, qualified_manager_writeup, section_title,
+        INCOMPLETE_EVIDENCE_NOTE, SIGNAL_NOT_SELECTED_NOTE,
+        manager_evidence_complete, plan_has_valid_points,
+        qualified_manager_writeup, section_title,
     )
     manager = qualified_manager_writeup(manager or {}, dims)
     investment_available = manager_evidence_complete(dims)
@@ -913,6 +992,20 @@ def build_view(
             or getattr(signal, "narrative", "")
             or ""
         ).strip()
+        # 正文以完整首句开头且首句构成完整句（自带句读结尾，或其后紧跟句读）
+        # 时，确定性剥离完整重复句，保留独有后句；无句界前缀（「需求改善」vs
+        # 「需求改善有限」）不剥离，不做模糊相似度。
+        if (
+            candidate
+            and header_sentence
+            and candidate.startswith(header_sentence)
+            and (
+                header_sentence[-1:] in "。；;！？!?…"
+                or len(candidate) == len(header_sentence)
+                or candidate[len(header_sentence)] in "。；;，,！？!？"
+            )
+        ):
+            candidate = candidate[len(header_sentence):].strip().lstrip("。；;，, ")
         if candidate and candidate not in seen_passages:
             investment_narrative = candidate
             seen_passages.append(candidate)
@@ -922,17 +1015,27 @@ def build_view(
     elif executive_summary:
         seen_passages.append(executive_summary)
     kept_points: List[Dict[str, str]] = []
+    seen_headers: set = set()
     for point in manager.get("thesis_points") or []:
+        header = str((point or {}).get("header") or "").strip()
         body = str((point or {}).get("body") or "").strip()
+        if header and header in seen_headers:
+            # 标题也重复 = 同一条目整条复述，整条去重（无独有信息）。
+            continue
+        if header:
+            seen_headers.add(header)
         if body and body in seen_passages:
+            # body 与已见段落重复：只去掉重复的那部分，独有标题/限制保留。
+            kept_points.append({**point, "body": ""})
             continue
         kept_points.append(point)
         if body:
             seen_passages.append(body)
 
-    # issue #115：路径核验事项并入事件行/独立待定行，标记供表尾说明。
-    event_rows = _event_plans_view(intel, manager.get("money_paths") or [])
-    has_pending_verifications = any("（路径跟踪事项）" in row["event"] for row in event_rows)
+    # issue #115：路径核验事项并入事件行/独立待定行，存在判定用合并事实。
+    event_rows, has_pending_verifications = _event_plans_view(
+        intel, manager.get("money_paths") or []
+    )
 
     # issue #115 审查反例：走势回退叙事与降级注记重复同一主因时只保留注记
     # 一处。主因比较按现有 VALUATION_CASCADE 的精确后缀回剥得到完整主因文本
@@ -947,6 +1050,9 @@ def build_view(
     )
     if scenarios_narrative and scenarios_narrative in (scenarios_reason, scenarios_lead):
         scenarios_narrative = ""
+    # issue #115 审查追加：情景回退叙事与消息面同源的风险原文只在消息面保留
+    # 一份，独有叙述/催化保留（展示层合并，不改 ScenariosDim 载荷）。
+    scenarios_narrative = _merge_intel_alert_repeats(scenarios_narrative, intel, scenarios)
 
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
@@ -956,7 +1062,16 @@ def build_view(
         "stock_code": stock_code,
         "as_of": as_of,
         "report_id": report_id,
-        "final_conclusion": final_conclusion if investment_available else INCOMPLETE_EVIDENCE_NOTE,
+        # 首屏结论限制按实际状态生成（issue #114 审查追加）：仅主动未选信号时
+        # 不误报「依据不完整」；API 终读总结（final_conclusion 传入值）不变。
+        "final_conclusion": (
+            final_conclusion if investment_available
+            else (
+                SIGNAL_NOT_SELECTED_NOTE
+                if getattr(signal, "status", None) == "skipped"
+                else INCOMPLETE_EVIDENCE_NOTE
+            )
+        ),
         "investment_available": investment_available,
         "valuation_label": "机构目标价综合值" if scenarios.valuation_basis == "analyst_consensus" else "期望价值 EV",
         "valuation_price": scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
@@ -970,7 +1085,7 @@ def build_view(
         "money_paths": manager.get("money_paths") or [],
         "scenarios_narrative": scenarios_narrative,
         "plan_rule_table": _rule_plan_table(plan, data, signal, conclusion, investment_available),
-        "plan_rule_has_points": _plan_rule_has_points(plan),
+        "plan_rule_has_points": plan_has_valid_points(plan),
         "scenario_triggers": manager.get("scenario_triggers") or {},
         "dim_verdicts": manager.get("dim_verdicts") or {},
         "score_band": _score_band_view(

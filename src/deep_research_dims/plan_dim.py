@@ -60,8 +60,8 @@ def sniper_relation_violation(sniper: SniperPoints) -> Optional[str]:
     take_profit = float(sniper.take_profit) if _valid_positive(sniper.take_profit) else None
     if ideal is None or secondary is None or stop is None or take_profit is None:
         return "点位存在缺失、非正或非有限数值"
-    if ideal < secondary:
-        return f"首批入场价 {ideal} 低于补仓价 {secondary}"
+    if ideal <= secondary:
+        return f"首批入场价 {ideal} 不高于补仓价 {secondary}"
     if secondary <= stop:
         return f"止损 {stop} 不低于补仓价 {secondary}，入场后止损线高于成本"
     if take_profit <= ideal:
@@ -162,9 +162,14 @@ def build_plan_dim(
             f"条件买入（未持仓视角）：回落至 {ideal} 且当日量比 ≥ 1.5 触发首批，"
             f"{secondary} 补第二批；触发前以观察为主，非按现价追高"
         ),
+        # action_checklist 的独有约束（止损不补仓、分批止盈至少一半、报告外
+        # 重大公告暂停）聚合进现有风控文本，随规则作战计划表一处可读；清单
+        # 字段本身保留（API/保存载荷形状不变）。
         risk_control=(
-            f"首批成交后，跌破 {stop} 无条件止损（相对首批入场锚计算，ATR14={atr}）；"
-            "单笔亏损控制在账户 1% 内；本计划未取得用户持仓成本，已有持仓请按自身成本另行评估"
+            f"首批成交后，跌破 {stop} 无条件止损，不补仓（相对首批入场锚计算，ATR14={atr}）；"
+            f"到达 {take_profit} 分批止盈至少一半；"
+            "单笔亏损控制在账户 1% 内；出现报告外重大公告，暂停执行并重检；"
+            "本计划未取得用户持仓成本，已有持仓请按自身成本另行评估"
         ),
     )
     checklist = [

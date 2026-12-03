@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 INCOMPLETE_EVIDENCE_NOTE = "财务估值或资金依据不完整，暂不形成综合目标价或操作建议；有效的独立研究见各维度。"
 
+# 仅主动未选信号维度时的首屏结论限制（issue #114 审查追加）：笼统「依据不完整」
+# 会把主动未选误报成研究缺口；按实际状态生成简明、准确的限制说明。
+SIGNAL_NOT_SELECTED_NOTE = (
+    "本次未选择生成信号维度：综合评级与核心判断未参与本次研究；有效的独立研究见各维度。"
+)
+
 
 def manager_evidence_complete(dims: Mapping[str, Any]) -> bool:
     """Global investment prose combines these inputs and cannot outvote their quality."""
@@ -89,17 +95,24 @@ def _prose_carries_directive(text: str) -> bool:
 # 跟踪/预案动作槽位共享词表（issue #68 情报事件预案槽位；issue #115 路径核验
 # 动作槽位）：经理词表剔除研究语境词——「增持/减持」（评级引用/股东行为）、
 # 「跌破/兑现/首批/退出」（核验动作常见业务语境，如「核验首批交付及订单兑现
-# 进度」是有效核验）——再补充仓位词与 T1 买卖编号（真正交易指令标记）。
+# 进度」「核验毛利率是否跌破披露阈值」「核验基金退出主要股东名单」是有效
+# 核验）——再补充仓位词与 T1 买卖编号（真正交易指令标记）。
 # 数字指令模式共享同一真源：「增持至4%」类带数字的调仓指令即使词表豁免裸词
-# 「增持」也被模式拒绝。共享真源在本模块，orchestrator 与渲染层复用同一词表
-# 与模式，避免平行词表漂移；槽位逐条拒绝，不拖走同条目的有效证据，经理边界
-# 不继承情报侧评级引用豁免。
+# 「增持」也被模式拒绝；报价触发 + 执行动作的组合语境（「跌破20元立即退出」）
+# 同样由模式拒绝，裸词研究语境不扩大拒绝。共享真源在本模块，orchestrator 与
+# 渲染层复用同一词表与模式，避免平行词表漂移；槽位逐条拒绝，不拖走同条目的
+# 有效证据，经理边界不继承情报侧评级引用豁免。
 _SLOT_MANAGER_ONLY_WORDS = frozenset({"增持", "减持", "跌破", "兑现", "首批", "退出"})
 SLOT_DIRECTIVE_WORDS = (
     *(word for word in DIRECTIVE_WORDS if word not in _SLOT_MANAGER_ONLY_WORDS),
     "半仓", "满仓", "T1-L", "T1-R", "T1-S1", "T1-SL",
 )
-SLOT_DIRECTIVE_PATTERNS = (r"[增减]持\s*[至到]\s*\d",)
+SLOT_DIRECTIVE_PATTERNS = (
+    r"[增减]持\s*[至到]\s*\d",
+    # 报价触发词带价格数字且同句出现执行动作词（「跌破20元立即退出」）：
+    # 组合语境构成执行指令，与裸词研究语境（无价格数字或无执行词）区分。
+    r"(?:跌破|收复|站上|回落至|回落到|触及|到达)\s*\d+(?:\.\d+)?\s*元?[^。；]*?(?:退出|离场|清仓|卖出|买入|兑现)",
+)
 
 
 def _action_carries_directive(text: str) -> bool:
@@ -490,10 +503,12 @@ def _clean_path_verifications(value: Any) -> List[Dict[str, Any]]:
 
 
 def _clean_money_paths(value: Any) -> List[Dict[str, Any]]:
-    """三条研究路径：name（路径名）/win_rate（胜率估计）/playbook（验证事实）。
+    """三条研究路径：name（路径名）/win_rate（胜率估计，可选）/playbook（验证事实，可选）。
 
     对标卖方"按确定性排序的路径表"；不超过 3 条。verifications 是每条路径的
-    研究核验事项（issue #115），渲染层并入「未来事件与跟踪」。
+    研究核验事项（issue #115），是波 B 的结构化事实/动作出口：结构化动作
+    独立受资格与逐条交易守卫，不被旧 playbook 长度门槛早退吞掉；旧纯
+    playbook 输入（旧缓存/旧测试夹具）的资格与安全语义保留。
     """
     if not isinstance(value, list):
         return []
@@ -504,12 +519,13 @@ def _clean_money_paths(value: Any) -> List[Dict[str, Any]]:
         name = _clean_header(item.get("name"), limit=16)
         win_rate = _clean_narrative(item.get("win_rate"))[:20]
         playbook = _clean_narrative(item.get("playbook"))[:200]
-        if name and len(playbook) >= 20:
+        verifications = _clean_path_verifications(item.get("verifications"))
+        if name and (len(playbook) >= 20 or verifications):
             out.append({
                 "name": name,
                 "win_rate": win_rate,
                 "playbook": playbook,
-                "verifications": _clean_path_verifications(item.get("verifications")),
+                "verifications": verifications,
             })
     return out
 
@@ -835,8 +851,8 @@ def generate_manager_writeup(
     nonvaluation_rule = (
         "\n\n【本报告范围（必须遵守）】该报告无目标价，采用非估值分析：全部输出"
         "（含标题、概括、论点、风险、路径与情景触发）不得出现任何胜率/概率估计"
-        "（如「约50%」）、目标价、预期收益或估值驱动买卖建议；路径的 win_rate 一律"
-        "写「不提供」；结论表述为观察与条件跟踪，不视为看多或看空。"
+        "（如「约50%」）、目标价、预期收益或估值驱动买卖建议；路径不提供胜率；"
+        "结论表述为观察与条件跟踪，不视为看多或看空。"
         if nonvaluation_active
         else ""
     )
@@ -896,17 +912,17 @@ def generate_manager_writeup(
             " × 3 条], \"risk_matrix\": ["
             "{\"risk\": \"…(≤30字)\", \"impact\": \"…(≤40字影响路径)\", \"trigger\": \"…(≤40字事实验证条件，如 毛利率低于已披露阈值，不写交易条件)\"}"
             " × ≤5 条], \"money_paths\": ["
-            "{\"name\": \"…(≤16字路径名，如 财报验证驱动)\", \"win_rate\": \"…(胜率估计，如 约50%)\", "
-            "\"playbook\": \"…(研究依据与逻辑，≤80字；操作条件只引用规则作战计划)\", "
+            "{\"name\": \"…(≤16字路径名，如 财报验证驱动)\", "
             "\"verifications\": [{\"action\": \"…(本路径要核验的事实/事件与核验动作，≤60字，不含交易指令)\", "
             "\"event_ref\": 事件日历编号或0} × ≤3 条]}"
-            " × ≤3 条，按确定性降序], \"scenario_triggers\": {"
+            " × ≤3 条，按确定性降序；不输出胜率与操作条件，路径核验统一走"
+            " verifications], \"scenario_triggers\": {"
             "\"optimistic\": \"…(可验证触发条件)\", \"neutral\": \"…\", \"pessimistic\": \"…\"}}"
             "\n\n【事件跟踪回指（必须遵守）】facts.event_calendar_ref 列出本报告事件日历的稳定"
             "编号 ref。money_paths.verifications 把读者要核验的事实归入「未来事件与跟踪」："
             "event_ref 只能取 event_calendar_ref 中已有的 ref 值，确无对应事件写 0；禁止用文字"
-            "引用事件或自造编号。同一核验事实若已在对应事件的已有预案中出现，仍按唯一 action "
-            "照常输出，系统会精确去重；action 不含交易指令。",
+            "引用事件或自造编号。同一核验事实若已在对应事件的已有预案中出现（含仅核验动词"
+            "不同的同义表述），仍按唯一 action 照常输出，系统会按事件归并；action 不含交易指令。",
             _wave_b_facts(stock_name, stock_code, dims),
             wave="wave_b_main_sections",
         )

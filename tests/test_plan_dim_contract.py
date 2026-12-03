@@ -36,6 +36,13 @@ def _flat_history(price: float, low: float, high: float, days: int = 15) -> list
 
 
 class TestSniperRelations:
+    def test_equal_entry_and_secondary_violates_strict_relation(self):
+        """首批 == 补仓不构成有效方案（规格：止损 < 补仓 < 首批为严格小于）。"""
+        violation = sniper_relation_violation(
+            SniperPoints(ideal_buy=10.0, secondary_buy=10.0, stop_loss=9.9, take_profit=11.0)
+        )
+        assert violation == "首批入场价 10.0 不高于补仓价 10.0"
+
     def test_pm_counterexample_no_stop_above_buy(self):
         """现价 162.16 / 支撑 128.66 / ATR≈9：不得再出现买入 133 同时止损 148。"""
         ctx = SharedContext("fixture", "fixture", "2026-10-23")

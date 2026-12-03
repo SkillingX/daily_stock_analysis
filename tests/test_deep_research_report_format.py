@@ -186,13 +186,13 @@ def test_single_judgment_outlet_full_report_with_manager():
     assert md.count(_ONE_SENTENCE) == 1
     assert '## 综合判断' not in md and '总评分50.0分' not in md
     assert _EXEC_SUMMARY not in front and _INV_NARRATIVE not in front
-    assert '■ **现金流平台。**' not in front and '三条核心判断' not in front
+    assert '■ **现金流平台。**' not in front and '核心论点' not in front
     # 引言块保留：数据截至/现价/综合评级/置信度/估值口径/章节完成状态
     assert '数据截至：2026-11-20' in front and '估值口径：**非估值分析' in front
     assert '评级：**' in front and '置信度：' in front and '本次章节：' in front
     # 结论节承载合格正文：叙事/概括/论点各恰好一次
     assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
-    assert '三条核心判断' in conclusion and md.count('■ **现金流平台。**') == 1
+    assert '核心论点' in conclusion and md.count('■ **现金流平台。**') == 1
     # 评分表总分唯一展示（终读首句总分不再重印）
     assert md.count('加权总分') == 1 and '总评分' not in md
     score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
@@ -210,7 +210,7 @@ def test_single_judgment_outlet_full_report_without_manager():
     conclusion = _conclusion_part(md)
     assert md.count(_ONE_SENTENCE) == 1 and '核心逻辑：' + _ONE_SENTENCE in front
     assert _ONE_SENTENCE not in conclusion
-    assert '总评分50.0分' not in md and '三条核心判断' not in md
+    assert '总评分50.0分' not in md and '核心论点' not in md
     # 结论节仍结构完整：规则回退标题、操作表、评分表（plan 默认无有效点位，
     # issue #116 审查反例 3：买卖脚注与台账编号说明仅在有有效方案时展示）
     assert '规则作战计划' in conclusion and '📌 怎么读这张表' not in conclusion
@@ -350,6 +350,42 @@ def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
     assert 'PE(TTM)' not in gaps and 'PB：' not in gaps
     assert '市值：数据缺失' in gaps
     assert _valuation_snapshot(FundamentalDim()) == ''
+
+
+def test_front_pe_bit_removed_same_source_multiple_converges_to_fundamental():
+    """完整构造（真实 build_fundamental_dim + build_scenarios_dim 同源 PE 19.19）
+    经正常渲染入口：首屏不再复述缩位倍数，财务核验表承载采用读数一次。"""
+    from src.deep_research_dims.fundamental_dim import build_fundamental_dim
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from tests.test_f1_financial_quality import context
+
+    ctx = context({'pe_ratio': 19.19, 'pb_ratio': 2.1})
+    dims = _all_default_dims()
+    dims['fundamental'] = build_fundamental_dim(ctx)
+    dims['scenarios'] = build_scenarios_dim(ctx, current_price=31.0)
+    assert dims['scenarios'].current_pe_ttm == 19.19
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, []))
+    front = md.split('## 一、结论')[0]
+    fundamental = split_dim_sections(md)['fundamental']
+    assert 'PE(TTM)：19.2 倍' not in md and 'PB：2.1 倍' not in md
+    assert md.count('19.19 倍') == 1 and '19.19 倍' in fundamental  # 核验表唯一倍数出口
+
+
+def test_negative_pe_loss_note_kept_in_fundamental_section():
+    """负 PE 的「亏损不适用」独有口径由基本面估值快照承载（首屏 PE/PB 条删除后
+    主干不丢失该口径），原始读数仍按数值呈现。"""
+    dims = _all_default_dims()
+    dims['fundamental'] = dims['fundamental'].model_copy(update={
+        'valuation_detail': {'pe_ttm': -3.2, 'pb': 2.1, 'market_cap': 10000000000,
+                             'assessment': '亏损股按 PB 口径评估'},
+    })
+    md = render_markdown(build_view('样本', '300260', 'fixture', [], dims, []))
+    front = md.split('## 一、结论')[0]
+    fundamental = split_dim_sections(md)['fundamental']
+    assert 'PE：亏损不适用' not in front and 'PB：2.1 倍' not in front
+    assert 'PE(TTM)：-3.20 倍' in fundamental  # 原始读数按数值呈现
+    assert 'PE：亏损不适用（TTM 净利润为负，市盈率倍数无意义）' in fundamental
+    assert '估值评价：亏损股按 PB 口径评估' in fundamental
 
 
 def test_appendix_drops_duplicate_subreport_index_but_keeps_per_section_entries():

@@ -384,3 +384,26 @@ def test_complex_report_renders(tmp_path):
     assert "上游" in text
     assert "→" in text
     assert "煉" not in text
+
+
+@skip_no_weasy
+def test_table_row_not_split_across_pages(tmp_path):
+    """表格行不被页边界拆开（tr { break-inside: avoid; }）：每行各单元格同页。
+
+    issue #117 审查（规则表行「补仓 24.81」与「T1-R / 空仓、未入场」被拆到
+    两页）：行级避免分页，长表格仍按行自然续页，不做整表避免分页。
+    """
+    from src.md2pdf import markdown_to_pdf_file
+
+    rows = [f"| 行{i}-甲列 | 行{i}-乙列 | 行{i}-丙列 |" for i in range(1, 61)]
+    markdown = "| 甲 | 乙 | 丙 |\n|---|---|---|\n" + "\n".join(rows) + "\n"
+    out = tmp_path / "row-split.pdf"
+    assert markdown_to_pdf_file(markdown, str(out)) == str(out)
+    pages = [page.extract_text() or "" for page in PdfReader(str(out)).pages]
+    assert len(pages) > 1, "长表格应跨页，否则同页断言无意义"
+    for i in range(1, 61):
+        cells = (f"行{i}-甲列", f"行{i}-乙列", f"行{i}-丙列")
+        holder = [page for page in pages if cells[0] in page]
+        assert len(holder) == 1 and all(cell in holder[0] for cell in cells), (
+            f"第 {i} 行被拆到多页"
+        )
