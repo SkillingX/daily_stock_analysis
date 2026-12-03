@@ -305,18 +305,25 @@ class TestPlanDirectiveRejection:
 
     def test_cross_subject_price_verification_kept_adjacent_execution_rejected(self):
         """#115 复审：报价触发守卫不吃跨主体文本——「跌破20元后…是否退出…名单」
-        是合法核验（保留）；紧接执行动作（含标点/连接词）仍拒绝。"""
-        kept = "核验股价跌破20元后基金是否退出主要股东名单"
+        是合法核验（保留）；连接词/标点组合紧邻执行动作（后立即/，立即/就）仍
+        拒绝。"""
+        kept = "核验股价跌破20元后基金是否退出前十大股东"
         dim = _intel(
             [
                 _calendar_entry(
-                    plans=[kept, "股价跌破20元立即退出", "回落至15元，清仓"]
+                    plans=[
+                        kept,
+                        "股价跌破20元后立即退出",
+                        "跌破20元，立即退出",
+                        "跌破20元就退出",
+                        "回落至15元，清仓",
+                    ]
                 )
             ]
         )
         assert dim.event_calendar[0].plans == [kept]
         notes = "；".join(dim.truncation_notes)
-        assert notes.count("未采用") == 2
+        assert notes.count("未采用") == 4
 
     def test_directive_in_outcomes_rejected_not_adopted(self):
         """root 反例：outcomes 夹带「36元买入、仓位3%」不进入采用载荷。"""

@@ -2185,14 +2185,20 @@ class TestPostReviewSettlement113:
         assert md.count("应收周转 164 天是独有审计附注，回款质量是关键约束。") == 1
 
     def test_quote_trigger_adjacent_execution_rejected_cross_subject_verification_kept(self):
-        """#115 复审：守卫只吃报价触发后紧接的执行动作（含直接执行连接词/标点），
-        不再跨主体吞入「核验股价跌破20元后基金是否退出主要股东名单」类合法
-        核验；已知执行反例与 T1/数字调仓语义不变。"""
+        """#115 复审：守卫只吃报价触发后紧接的执行动作（条件/执行连接词与标点
+        的有限组合可重复，如「后立即」「，立即」「就」），不跨主体吞入「核验
+        股价跌破20元后基金是否退出前十大股东」类合法核验；已知执行反例与
+        T1/数字调仓语义不变。"""
         from src.deep_research_dims.manager_writeup import _action_carries_directive
 
-        assert not _action_carries_directive("核验股价跌破20元后基金是否退出主要股东名单")
+        assert not _action_carries_directive("核验股价跌破20元后基金是否退出前十大股东")
+        assert not _action_carries_directive("核对产品价格跌破20元后订单兑现进度")
         assert not _action_carries_directive("核验毛利率是否跌破披露阈值")
+        # 直接交易句：连接词与标点组合仍紧邻执行动作
         assert _action_carries_directive("跌破20元立即退出")
+        assert _action_carries_directive("跌破20元后立即退出")
+        assert _action_carries_directive("跌破20元，立即退出")
+        assert _action_carries_directive("跌破20元就退出")
         assert _action_carries_directive("跌破20元退出")
         assert _action_carries_directive("跌破20元，清仓离场")
         assert _action_carries_directive("增持至4%")
@@ -2203,12 +2209,12 @@ class TestPostReviewSettlement113:
             "money_paths": [
                 {"name": "股东名单路径", "win_rate": "约40%",
                  "playbook": "季报披露后核对股东名册。",
-                 "verifications": [{"action": "核验股价跌破20元后基金是否退出主要股东名单", "event_ref": 0}]},
+                 "verifications": [{"action": "核验股价跌破20元后基金是否退出前十大股东", "event_ref": 0}]},
             ],
         }
         view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r131", manager=manager)
         md = render_markdown(view)
-        assert "核验股价跌破20元后基金是否退出主要股东名单" in md
+        assert "核验股价跌破20元后基金是否退出前十大股东" in md
 
     def test_real_gapped_six_dim_warning_single_version_and_replay_note(self):
         """#114 终检：真实 build_six_dim 缺项评分（10 项缺口）——评分版本只在

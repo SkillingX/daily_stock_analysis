@@ -664,27 +664,28 @@ class TestIntelCacheIdentityMatrix:
     def test_old_intel_contract_misses_without_global_invalidation(
         self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """旧情报契约（无 intel_contract_version / 版本不符）重算；非 intel 维度不受影响。"""
-        import os
+        """当前契约 save 产物可命中（正对照，TTL 未过期）；旧情报契约版本重算；
+        非 intel 维度不受影响。"""
+        import json
+        from pathlib import Path
 
         self._prepare(tmp_path, monkeypatch)
-        os.makedirs(dim_cache._CACHE_DIR, exist_ok=True)
-        stale = {
-            "schema_version": dim_cache.SCHEMA_VERSION,
-            "source_label_version": dim_cache.SOURCE_LABEL_VERSION,
-            "saved_at": "2026-10-30T15:00:00",
-            "stock_code": "300398",
-            "dim": "intel",
-            "payload": _intel_payload(),
-        }
-        for version in (None, 1):
-            record = dict(stale)
+        identity = {"absent": True}
+        dim_cache.save_cached_dim("300398", "intel", _intel_payload(), quote_identity=identity)
+        assert dim_cache.load_cached_dim("300398", "intel", quote_identity=identity) is not None, (
+            "当前契约 + 当前保存时间必须可命中（排除 TTL 过期假绿）"
+        )
+        record_path = Path(dim_cache._cache_path("300398", "intel"))
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        assert record.get("intel_contract_version") == dim_cache.INTEL_CONTRACT_VERSION
+        for version in (None, dim_cache.INTEL_CONTRACT_VERSION - 1):
+            stale = dict(record)
             if version is not None:
-                record["intel_contract_version"] = version
-                record["quote_identity"] = {"absent": True}
-            with open(dim_cache._cache_path("300398", "intel"), "w", encoding="utf-8") as fh:
-                json.dump(record, fh, ensure_ascii=False)
-            assert dim_cache.load_cached_dim("300398", "intel", quote_identity={"absent": True}) is None, (
+                stale["intel_contract_version"] = version
+            else:
+                stale.pop("intel_contract_version", None)
+            record_path.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
+            assert dim_cache.load_cached_dim("300398", "intel", quote_identity=identity) is None, (
                 "旧契约 intel 缓存必须 miss 重算"
             )
         # 非 intel 维度（data）不带身份语义，保存/读取行为不变

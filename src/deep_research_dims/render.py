@@ -441,7 +441,15 @@ def _rule_plan_table(
         cur_price = getattr(
             getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
         )
-        rows.append(_row("—", "—", "现价", cur_price if cur_price is not None else "N/A"))
+        # 缺现价降级信号下保留历史收盘对照但明确非实时现价（DataDim 回退收盘
+        # 不冒充已采用现价），正常有现价报告的字样不变。
+        price_label = (
+            "历史收盘参考（非实时现价）"
+            if getattr(signal, "status", None) == "degraded"
+            and getattr(signal, "target_price", None) is not None
+            else "现价"
+        )
+        rows.append(_row("—", "—", price_label, cur_price if cur_price is not None else "N/A"))
         sniper = plan.sniper_points
         rows.extend([
             _row("T1-L", "空仓/未入场", "首批入场", sniper.ideal_buy),
@@ -902,8 +910,9 @@ def _scenarios_pe_line(scenarios: Any, fundamental: Any) -> str:
 
     build_scenarios_dim 从阶段 0 共享事实取得的合法 TTM PE（current_pe_ttm）
     在仅选情景维度时是全文唯一读数（基本面分节随 F1 未选不渲染）——核验表
-    采用读数与估值快照都未承载时在此保留一次，按已知口径标注「阶段 0 快照，
-    未经独立核验」，不声称未生成的独立核验已完成，首屏不加回该字段。
+    采用读数与估值快照都未承载时在此保留一次，按已知口径标注「阶段 0 快照
+    口径，本节未列核验明细」（阶段 0 读数可能已 verified，本行不带数值也无
+    核验表，不宣称核验状态），首屏不加回该字段。
     与核验表或快照同值同口径时由既有出口承载，不重复；不同数值（不同期间）
     保留。零值按数值呈现（与估值快照同一纪律）；仅负值沿用既有「亏损不适用」
     口径，不冒充有效估值倍数。
@@ -925,7 +934,7 @@ def _scenarios_pe_line(scenarios: Any, fundamental: Any) -> str:
     cell = f"PE(TTM)：{value:.2f} 倍"
     if value < 0:
         cell += "（TTM 净利润为负，市盈率倍数无意义）"
-    return f"- {cell}（阶段 0 快照口径，未经独立核验）"
+    return f"- {cell}（阶段 0 快照口径，本节未列核验明细）"
 
 
 # 情景非估值回退叙事的固定风险段标签；与 scenarios_dim 的回退拼接同一常量形态。
@@ -1109,6 +1118,16 @@ def build_view(
         if getattr(signal, "status", None) == "degraded"
         else ""
     )
+    # 缺现价而已有机构参考价的降级信号（build_signal_dim 唯一携带 target_price
+    # 的 degraded 路径）：DataDim 的历史回退收盘不冒充首屏现价，也不以其计算
+    # 参考价差；历史行情证据保留（规则表对照行标注历史收盘参考）。
+    missing_current_price = (
+        getattr(signal, "status", None) == "degraded"
+        and getattr(signal, "target_price", None) is not None
+    )
+    data_current_price = getattr(
+        getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
+    )
 
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
@@ -1154,13 +1173,15 @@ def build_view(
         "score_band": _score_band_view(
             getattr(getattr(six_dim, "framework", None), "dimension_total", None), as_of
         ),
-        "upside_pct": _upside_pct(
-            scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
-            getattr(getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None),
+        "upside_pct": (
+            None if missing_current_price
+            else _upside_pct(
+                scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
+                data_current_price,
+            )
         ),
-        "current_price": getattr(
-            getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
-        ),
+        "current_price": None if missing_current_price else data_current_price,
+        "current_price_unavailable": missing_current_price,
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "valuation_snapshot_md": _valuation_snapshot(fundamental),
         "scenarios_pe_line": _scenarios_pe_line(scenarios, fundamental),

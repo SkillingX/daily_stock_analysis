@@ -487,7 +487,7 @@ def test_scenarios_only_keeps_stage0_pe_when_fundamental_skipped():
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, []))
     front = md.split('## 一、结论')[0]
     worldview = md.split('## 三、走势')[1].split('## 四、')[0]
-    assert 'PE(TTM)：19.19 倍（阶段 0 快照口径，未经独立核验）' in worldview
+    assert 'PE(TTM)：19.19 倍（阶段 0 快照口径，本节未列核验明细）' in worldview
     assert '19.19 倍' not in front  # 首屏不加回
     # F1 完整且核验表同值承载时，情景节不重复印（核验表唯一倍数出口）
     from src.deep_research_dims.fundamental_dim import build_fundamental_dim
@@ -505,7 +505,73 @@ def test_scenarios_pe_zero_shows_value_negative_keeps_loss_caliber():
 
     dims = _all_default_dims()
     zero = _scenarios_pe_line(dims['scenarios'].model_copy(update={'current_pe_ttm': 0.0}), dims['fundamental'])
-    assert zero == '- PE(TTM)：0.00 倍（阶段 0 快照口径，未经独立核验）'
+    assert zero == '- PE(TTM)：0.00 倍（阶段 0 快照口径，本节未列核验明细）'
     negative = _scenarios_pe_line(dims['scenarios'].model_copy(update={'current_pe_ttm': -3.2}), dims['fundamental'])
     assert 'PE(TTM)：-3.20 倍（TTM 净利润为负，市盈率倍数无意义）' in negative
     assert _scenarios_pe_line(dims['scenarios'], dims['fundamental']) == ''  # 默认 None
+
+
+def test_missing_current_price_with_target_keeps_history_but_not_as_front_price():
+    """缺现价而已有机构参考价（真实 builders：quote 空 + 历史收盘回退 +
+    Choice 目标价）——首屏现价明确不可用、不以回退收盘计算参考价差，
+    与信号降级原因不再互相矛盾；机构目标价与历史收盘证据保留（规则表
+    对照行标历史收盘参考）；正常有现价报告行为不变。"""
+    from src.deep_research_dims.context import SharedContext
+    from src.deep_research_dims.data_dim import build_data_dim
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from src.deep_research_dims.signal_dim import build_signal_dim
+
+    def _builders(quote: dict):
+        ctx = SharedContext(stock_code='300398', stock_name='飞凯材料', as_of='2026-12-03T15:00:00')
+        ctx.quote = quote
+        ctx.history = [
+            {'date': f'2026-11-{1 + i:02d}', 'close': 20.0, 'high': 20.4, 'low': 19.6, 'volume': 1000}
+            for i in range(27)
+        ]
+        ctx.fundamental = {'research': {
+            'source': 'choice', 'as_of': '2026-12-03', 'target_window_days': 180,
+            'targets': {'RATINGTARGETPRICE': 25.0, 'RATINGTARGETPRICEMIN': 22.0, 'RATINGTARGETPRICEMAX': 28.0},
+        }}
+        data = build_data_dim(ctx)
+        scenarios = build_scenarios_dim(ctx, current_price=None)
+        signal = build_signal_dim(
+            ctx,
+            {'status': 'ok', 'conclusion': {'action': '观察'}},
+            {'status': 'ok', 'expected_value': None, 'target_price': scenarios.target_price,
+             'valuation_basis': scenarios.valuation_basis, 'probability_sum': scenarios.probability_sum},
+        )
+        return data, scenarios, signal
+
+    data, scenarios, signal = _builders({})
+    assert data.perspective.price_position.current_price == 20.0  # 历史收盘回退保留
+    assert signal.status == 'degraded' and signal.target_price == 25.0
+    assert '当前价格缺失或无效' in (signal.degraded_reason or '')
+    dims = _all_default_dims()
+    dims['data'], dims['scenarios'], dims['signal'] = data, scenarios, signal
+    md = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims, []))
+    front = md.split('## 一、结论')[0]
+    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in front
+    assert '｜ 参考价差：' not in front  # 回退收盘不计算/渲染价差段
+    assert '机构目标价综合值：**25.0 元**' in front  # 真实机构目标价保留
+    assert '信号未完整完成（当前价格缺失或无效，无法计算参考价差）' in front
+    # 历史行情证据保留：DataDim 叙述/统计中的收盘仍可见，规则对照行标非现价
+    from src.deep_research_dims.render import _rule_plan_table
+    from src.schemas.report_schema import SniperPoints, PositionStrategy
+    dims['plan'] = dims['plan'].model_copy(update={
+        'sniper_points': SniperPoints(ideal_buy=18.0, secondary_buy=17.0, stop_loss=16.0, take_profit=24.0),
+        'position_strategy': PositionStrategy(suggested_position='观察', entry_plan='条件买入', risk_control='风控'),
+    })
+    table = _rule_plan_table(dims['plan'], data, signal, dims['conclusion'], False)
+    price_row = next(row for row in table if row['item'].startswith('历史收盘参考'))
+    assert price_row['detail'] == '20.0'
+    # 正常有现价：同一 builders 换有效实时行情，首屏现价/价差照常
+    data_ok, scenarios_ok, signal_ok = _builders({'price': 21.0, 'field_meta': {
+        'current_price': {'source': 'ifind', 'fetched_at': '2026-12-03T14:59:00+08:00', 'observed_at': '2026-12-03 14:59:00'},
+    }})
+    assert signal_ok.status == 'ok'
+    dims_ok = _all_default_dims()
+    dims_ok['data'], dims_ok['scenarios'], dims_ok['signal'] = data_ok, scenarios_ok, signal_ok
+    md_ok = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_ok, []))
+    front_ok = md_ok.split('## 一、结论')[0]
+    assert '现价：**21.0**' in front_ok and '参考价差：**19.0%**' in front_ok
+    assert '历史收盘参考' not in md_ok

@@ -8,7 +8,7 @@
 # {{ stock_name }}（{{ stock_code }}）深度投研{% if title_angle %}：{{ title_angle }}{% endif %}
 
 > 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
-> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ 现价：**{{ current_price or 'N/A' }}**{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ {% if signal.status == 'skipped' %}置信度：不可用（未选信号）{% elif signal.status == 'degraded' %}置信度：不可用（信号未完整完成）{% else %}置信度：{{ signal.confidence }}{% endif %}{{ range_bit }}
+> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ {% if current_price_unavailable %}现价：**不可用（实时行情未取得，历史收盘不冒充现价）**{% else %}现价：**{{ current_price or 'N/A' }}**{% endif %}{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ {% if signal.status == 'skipped' %}置信度：不可用（未选信号）{% elif signal.status == 'degraded' %}置信度：不可用（信号未完整完成）{% else %}置信度：{{ signal.confidence }}{% endif %}{{ range_bit }}
 > 核心逻辑：{{ signal.one_sentence if investment_available else final_conclusion }}
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
