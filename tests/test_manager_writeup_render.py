@@ -821,7 +821,8 @@ class TestSellSideView:
         assert "独立技术点位与模拟记录" not in md
         assert "**规则作战计划**" in md
         assert "| T1-L | 空仓/未入场 | 首批入场 | 27.5 |" in md
-        assert "| T1-R | 空仓/未入场 | 补仓 | 26.5 |" in md
+        # issue #116 复审：补仓以首批成交为前提，适用状态不再是空仓语义
+        assert "| T1-R | 首批成交后 | 补仓 | 26.5 |" in md
         assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in md
         assert "| T1-S1 | 已持仓（参考） | 止盈 | 33.0 |" in md
         assert "27.5 / 26.5" not in md and "24 / 33" not in md
@@ -1836,9 +1837,9 @@ class TestMergedPlanRuleTable116:
         台账编号说明与买卖脚注仅在有效点位方案展示（对照 degraded 隐藏）。"""
         dims = self._plan_dims()
         md, conclusion = self._conclusion_md(dims)
-        # 点位行带台账编号与适用状态，各点位与规则输出一致
+        # 点位行带台账编号与适用状态，各点位与规则输出一致（补仓以首批成交为前提）
         assert "| T1-L | 空仓/未入场 | 首批入场 | 27.5 |" in conclusion
-        assert "| T1-R | 空仓/未入场 | 补仓 | 26.5 |" in conclusion
+        assert "| T1-R | 首批成交后 | 补仓 | 26.5 |" in conclusion
         assert "| T1-SL | 已持仓（参考） | 止损 | 24.0 |" in conclusion
         assert "| T1-S1 | 已持仓（参考） | 止盈 | 33.0 |" in conclusion
         # 综合评级与技术参考分开标注
@@ -1883,9 +1884,44 @@ class TestMergedPlanRuleTable116:
         assert "| T1-R |" not in conclusion
         assert "| T1-SL |" not in conclusion
         assert "| T1-S1 |" not in conclusion
-        # 综合评级行保留（与技术参考分开标注）
-        assert "综合评级（非技术参考）" in conclusion
+        # issue #116 终检：观察表只承载观察情况，无 T1-0 建仓语义与现价行
+        # （评级/现价已在首屏；合格建仓结论与「未形成可执行方案」不再同表矛盾）
+        assert "综合评级（非技术参考）" not in conclusion
+        assert "| — | — | 现价 |" not in conclusion
         assert "27.5 / 26.5" not in md
+
+    def test_real_watch_plan_with_qualified_conclusion_has_no_t10_conflict(self):
+        """终检反例：真实 build_plan_dim（支撑脏值 → status=ok 观察计划）配合格
+        建仓结论——表内不再并排「建仓（建议开始分批买入）」与「不形成可执行
+        买入方案」的矛盾语义，只显示观察条件；评级与现价以首屏为准。"""
+        from src.deep_research_dims.context import SharedContext
+        from src.deep_research_dims.plan_dim import build_plan_dim
+        from src.schemas.investment_conclusion import InvestmentConclusion
+
+        ctx = SharedContext("fixture", "fixture", "2026-10-23")
+        ctx.quote = {"price": 31.92}
+        ctx.history = [
+            {"high": 32.24, "low": 31.60, "close": 31.92} for _ in range(15)
+        ]
+        plan = build_plan_dim(
+            ctx,
+            {"perspective": {"price_position": {"current_price": 31.92, "support_level": 0}}},
+            "观察",
+        )
+        assert plan.status == "ok" and plan.sniper_points is None
+        assert "支撑位数据无效" in (plan.position_strategy.entry_plan or "")
+        dims = self._plan_dims()
+        dims["plan"] = plan
+        dims["conclusion"] = dims["conclusion"].model_copy(
+            update={"conclusion": InvestmentConclusion(action="建仓")}
+        )
+        _, conclusion = self._conclusion_md(dims)
+        assert "建仓（建议开始分批买入）" not in conclusion
+        assert "综合评级（非技术参考）" not in conclusion
+        assert "| — | — | 现价 |" not in conclusion
+        # 观察条件保留规则原文（重拼固定形态），仓位固定「观察」
+        assert "支撑位数据无效，本次不形成可执行买入方案；保留观察，待支撑数据修复后重估" in conclusion
+        assert "| — | 所有状态 | 仓位建议 | 观察 |" in conclusion
 
     def test_partial_report_keeps_independent_points_and_flags_rating(self):
         """部分报告 + 独立有效技术点位：点位仍可读，综合评级标注依据不足。"""
@@ -1931,9 +1967,9 @@ class TestMergedPlanRuleTable116:
         assert "规则计划未完整完成" in conclusion
         assert "日线不足 15 条，无法计算 ATR" in conclusion
         assert "本次不提供操作点位" in conclusion
-        # 综合评级与现价行保留（与计划状态独立）
-        assert "综合评级（非技术参考）" in conclusion
-        assert "| — | — | 现价 | 31.92 |" in conclusion
+        # issue #116 终检：degraded 表只留状态说明，无 T1-0 与现价行（首屏已承载）
+        assert "综合评级（非技术参考）" not in conclusion
+        assert "| — | — | 现价 |" not in conclusion
         # 事件表尾注按实际状态说明（不为 degraded 计划指向有效点位计划）
         assert "操作条件以报告规则作战计划为准" not in md
         # 无台账编号说明与买卖脚注
@@ -1950,7 +1986,9 @@ class TestMergedPlanRuleTable116:
         assert "2成试仓" not in conclusion
         assert "未选择生成规则计划" in conclusion
         assert "本次不提供操作点位" in conclusion
-        assert "综合评级（非技术参考）" in conclusion
+        # issue #116 终检：skipped 表只留状态说明，无 T1-0 与现价行
+        assert "综合评级（非技术参考）" not in conclusion
+        assert "| — | — | 现价 |" not in conclusion
 
     def test_watch_only_dirty_instruction_payload_never_shown(self):
         """审查反例 1：ok 无点位挂「立即买入123.45」类残留 → 观察区只展示安全观察条件。"""
@@ -2115,3 +2153,123 @@ class TestMergedPlanRuleTable116:
             ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=float("inf"))))
         assert not plan_has_valid_points(PlanDim(status="ok", sniper_points=SniperPoints(
             ideal_buy=27.5, secondary_buy=26.5, stop_loss=24.0, take_profit=float("nan"))))
+
+
+class TestPostReviewSettlement113:
+    """深度投研 #113–#117 复审终检：论点同名异正文、报价触发守卫紧邻边界、
+    真实缺项评分声明与回放说明各一处、降级信号真实原因不冒充占位信号。"""
+
+    def test_same_header_unique_bodies_both_render_true_duplicate_dropped(self):
+        """#114 复审：同名「需求改善」的两条独立正文都渲染（第二条独有审计附注
+        保留）；标题与正文均与已见条目相同时才整条去重；正文重复的条目保留
+        独有标题。按实际渲染核查。"""
+        manager = {
+            **_MANAGER,
+            "thesis_points": [
+                {"header": "需求改善", "body": "订单能见度到二季度，出货节奏前低后高。"},
+                {"header": "需求改善", "body": "应收周转 164 天是独有审计附注，回款质量是关键约束。"},
+                {"header": "需求改善", "body": "订单能见度到二季度，出货节奏前低后高。"},
+                {"header": "回款约束（独有标题）", "body": "应收周转 164 天是独有审计附注，回款质量是关键约束。"},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r130", manager=manager)
+        md = render_markdown(view)
+        # 同名异正文：两条正文都保留
+        assert "订单能见度到二季度，出货节奏前低后高。" in md
+        assert "应收周转 164 天是独有审计附注，回款质量是关键约束。" in md
+        assert md.count("■ **需求改善。**") == 2
+        # 同标题 + 同正文（整条复述）→ 整条去重，不再多渲染一条同名条目
+        assert md.count("订单能见度到二季度，出货节奏前低后高。") == 1
+        # 同正文异标题：独有标题保留，重复正文只去重复部分
+        assert "■ **回款约束（独有标题）。**" in md
+        assert md.count("应收周转 164 天是独有审计附注，回款质量是关键约束。") == 1
+
+    def test_quote_trigger_adjacent_execution_rejected_cross_subject_verification_kept(self):
+        """#115 复审：守卫只吃报价触发后紧接的执行动作（含直接执行连接词/标点），
+        不再跨主体吞入「核验股价跌破20元后基金是否退出主要股东名单」类合法
+        核验；已知执行反例与 T1/数字调仓语义不变。"""
+        from src.deep_research_dims.manager_writeup import _action_carries_directive
+
+        assert not _action_carries_directive("核验股价跌破20元后基金是否退出主要股东名单")
+        assert not _action_carries_directive("核验毛利率是否跌破披露阈值")
+        assert _action_carries_directive("跌破20元立即退出")
+        assert _action_carries_directive("跌破20元退出")
+        assert _action_carries_directive("跌破20元，清仓离场")
+        assert _action_carries_directive("增持至4%")
+        assert _action_carries_directive("T1-R 触发后按计划右侧确认")
+        # 经理真实入口：合法核验保留为待定跟踪事项，执行指令逐条拒绝
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "股东名单路径", "win_rate": "约40%",
+                 "playbook": "季报披露后核对股东名册。",
+                 "verifications": [{"action": "核验股价跌破20元后基金是否退出主要股东名单", "event_ref": 0}]},
+            ],
+        }
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [], report_id="r131", manager=manager)
+        md = render_markdown(view)
+        assert "核验股价跌破20元后基金是否退出主要股东名单" in md
+
+    def test_real_gapped_six_dim_warning_single_version_and_replay_note(self):
+        """#114 终检：真实 build_six_dim 缺项评分（10 项缺口）——评分版本只在
+        版本行一次（warning 同源版本头剥除、具体缺口保留），验证/回放说明
+        （结算日期 + 偏离即迭代权重）只在评分表一句；六维 warnings 载荷不变。"""
+        from src.deep_research_dims.context import SharedContext
+        from src.deep_research_dims.six_dim import build_six_dim
+
+        ctx = SharedContext(stock_code="600519", stock_name="样本", as_of="2026-10-09")
+        ctx.quote = {"price": 13.0}
+        ctx.history = [
+            {"date": f"2022-{1 + i // 30:02d}-{1 + i % 28:02d}", "close": 10.0 + (i % 7) * 0.1}
+            for i in range(1050)
+        ]
+        ctx.fundamental = {"pe_ttm": 25.0, "pb": 5.0}
+        real = build_six_dim(ctx, {}, None)
+        assert real.scoring_version == "v2.2"
+        assert any(w.startswith("评分框架 v2.2：") for w in real.warnings)  # 真实形态
+        dims = _dims()
+        dims["six_dim"] = real
+        md = render_markdown(build_view("样本", "300260", "2026-10-13", [], dims, [], manager=_MANAGER))
+        score_section = md.split("## 五、评分表")[1].split("## 六、分项依据")[0]
+        assert md.count("v2.2") == 1 and "v2.2" in score_section  # 版本只在版本行
+        assert "项指标缺数据按纪律记中性分" in score_section  # 具体缺口保留
+        assert "评分框架 v2.2：" not in score_section  # 同源版本头不再重复
+        assert md.count("结算验证") == 1 and md.count("回放") == 1
+        assert "偏离即迭代权重" in score_section  # 独有说明与日期合为一次
+
+    def test_degraded_signal_with_target_price_states_real_reason_not_placeholder(self):
+        """终检任务 5：真实 build_signal_dim 形态（有机构目标价、缺现价 →
+        degraded）——首屏核心逻辑复用真实降级原因并说明评级/操作建议不可用，
+        置信度不打印占位「低」，附录不把占位「中性｜低」当信号；机构目标价
+        等估值依据与 skipped 区别保留，API 终读传入值不变。"""
+        dims = _dims()
+        dims["signal"] = dims["signal"].model_copy(update={
+            "status": "degraded",
+            "degraded_reason": "当前价格缺失或无效，无法计算参考价差",
+            "rating": "中性", "confidence": "低", "target_price": 32.32,
+            "one_sentence": "已有机构目标价参考，但当前价格不可用，暂不形成综合信号。",
+            "narrative": "估值来源见情景维度；缺少现价不计算价差或买卖评级。",
+        })
+        dims["scenarios"] = dims["scenarios"].model_copy(update={
+            "valuation_basis": "analyst_consensus", "target_price": 32.32,
+        })
+        api_final = "终读总结不应被渲染回退改写"
+        view = build_view("样本", "300260", "2026-11-20", [], dims, [],
+                          final_conclusion=api_final, manager=_MANAGER)
+        assert view["final_conclusion"] != api_final  # 非投资可用时走真实原因回退
+        md = render_markdown(view)
+        front = md.split("## 一、结论")[0]
+        appendix = md.split("## 附录")[1]
+        assert "信号未完整完成（当前价格缺失或无效，无法计算参考价差）" in front
+        assert "综合评级依据不完整" in front
+        assert "置信度：不可用（信号未完整完成）" in front
+        assert "置信度：低" not in md
+        assert "机构目标价综合值：**32.32 元**" in front  # 估值有效数字保留
+        assert "信号：中性 ｜ 低" not in appendix
+        assert "信号：未完整完成（当前价格缺失或无效，无法计算参考价差）" in appendix
+        # skipped 区别保留：主动未选仍是「未选择生成」语义
+        dims_skipped = _dims()
+        dims_skipped["signal"] = DIM_MODELS["signal"](status="skipped")
+        md_skipped = render_markdown(build_view("样本", "300260", "2026-11-20", [], dims_skipped, [], manager=_MANAGER))
+        assert "本次未选择生成信号维度" in md_skipped
+        assert "信号未完整完成" not in md_skipped

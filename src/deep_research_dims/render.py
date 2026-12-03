@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import os
 from typing import Any, Dict, List, Optional
@@ -393,11 +394,14 @@ def _rule_plan_table(
     manager_writeup.plan_has_valid_points（与事件表尾注同一谓词，点位关系
     判定含 plan_dim.sniper_relation_violation）：
     - 有效点位：编号行（T1-L/T1-R/T1-SL/T1-S1）带适用状态，点位与规则输出
-      一致；入场计划、仓位、风险约束保留规则原文（含量比条件、止损锚点、
-      实际持仓成本未知说明）；
+      一致（补仓 T1-R 的适用状态是「首批成交后」——第二批补仓以首批已成交
+      为前提，不是空仓动作）；入场计划、仓位、风险约束保留规则原文（含量比
+      条件、止损锚点、实际持仓成本未知说明）；综合评级 T1-0 与现价对照行
+      仅在此分支保留作为模拟盘台账基准（评级与现价在首屏已有）；
     - 仅有观察条件（status=ok 无有效点位）：position_strategy 自由文本槽位
       不盲信——只展示识别为规则观察分支产出的只读说明，仓位固定「观察」，
-      不显示点位行，残留执行指令一律不渲染；
+      不显示点位行，残留执行指令一律不渲染；表内不并排 T1-0 建仓语义
+      （issue #116 终检：观察计划配合格建仓结论时两者同表矛盾）；
     - 未完成（degraded）/未选（skipped）：只显示对应状态说明；残留载荷
       （点位/入场/风控命令/仓位）一律不渲染，不在表内继续输出可操作点位。
       阶段决策 watch_conditions 含「跌破止损位无条件执行」类执行文案
@@ -416,34 +420,32 @@ def _rule_plan_table(
 
     rows: List[Dict[str, str]] = []
 
-    # 综合评级行：与技术参考分开标注；依据不足时如实标注，不冒充有效评级。
-    conclusion_obj = getattr(conclusion, "conclusion", None)
-    if investment_available and conclusion_obj:
-        action = str(getattr(conclusion_obj, "action", "") or "").strip() or "观察"
-        rating_bit = (
-            f"评级：{getattr(signal, 'rating', 'N/A')} ｜ 置信度：{getattr(signal, 'confidence', 'N/A')}"
-        )
-    else:
-        action = "观察"
-        rating_bit = "评级：依据不足（综合评级不可用）"
-    action_desc = _PLAN_ACTION_DESC.get(action, "建议观望等待")
-    rows.append(_row("T1-0", "—", "综合评级（非技术参考）", f"{action}（{action_desc}）｜ {rating_bit}"))
-
-    cur_price = getattr(
-        getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
-    )
-    rows.append(_row("—", "—", "现价", cur_price if cur_price is not None else "N/A"))
-
     strategy = getattr(plan, "position_strategy", None)
     entry = str(getattr(strategy, "entry_plan", "") or "").strip()
     position = str(getattr(strategy, "suggested_position", "") or "").strip()
     risk = str(getattr(strategy, "risk_control", "") or "").strip()
 
     if plan_has_valid_points(plan):
+        # 综合评级行：与技术参考分开标注；依据不足时如实标注，不冒充有效评级。
+        conclusion_obj = getattr(conclusion, "conclusion", None)
+        if investment_available and conclusion_obj:
+            action = str(getattr(conclusion_obj, "action", "") or "").strip() or "观察"
+            rating_bit = (
+                f"评级：{getattr(signal, 'rating', 'N/A')} ｜ 置信度：{getattr(signal, 'confidence', 'N/A')}"
+            )
+        else:
+            action = "观察"
+            rating_bit = "评级：依据不足（综合评级不可用）"
+        action_desc = _PLAN_ACTION_DESC.get(action, "建议观望等待")
+        rows.append(_row("T1-0", "—", "综合评级（非技术参考）", f"{action}（{action_desc}）｜ {rating_bit}"))
+        cur_price = getattr(
+            getattr(getattr(data, "perspective", None), "price_position", None), "current_price", None
+        )
+        rows.append(_row("—", "—", "现价", cur_price if cur_price is not None else "N/A"))
         sniper = plan.sniper_points
         rows.extend([
             _row("T1-L", "空仓/未入场", "首批入场", sniper.ideal_buy),
-            _row("T1-R", "空仓/未入场", "补仓", sniper.secondary_buy),
+            _row("T1-R", "首批成交后", "补仓", sniper.secondary_buy),
             _row("T1-SL", "已持仓（参考）", "止损", sniper.stop_loss),
             _row("T1-S1", "已持仓（参考）", "止盈", sniper.take_profit),
             _row("—", "空仓/未入场", "入场计划（触发与观察纪律）", entry),
@@ -895,6 +897,37 @@ def _valuation_snapshot(fundamental: Any) -> str:
     return "\n".join(lines)
 
 
+def _scenarios_pe_line(scenarios: Any, fundamental: Any) -> str:
+    """情景/估值节 TTM PE 读数行（issue #117 复审）。
+
+    build_scenarios_dim 从阶段 0 共享事实取得的合法 TTM PE（current_pe_ttm）
+    在仅选情景维度时是全文唯一读数（基本面分节随 F1 未选不渲染）——核验表
+    采用读数与估值快照都未承载时在此保留一次，按已知口径标注「阶段 0 快照，
+    未经独立核验」，不声称未生成的独立核验已完成，首屏不加回该字段。
+    与核验表或快照同值同口径时由既有出口承载，不重复；不同数值（不同期间）
+    保留。零值按数值呈现（与估值快照同一纪律）；仅负值沿用既有「亏损不适用」
+    口径，不冒充有效估值倍数。
+    """
+    value = getattr(scenarios, "current_pe_ttm", None)
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return ""
+    if _quality_adopts_same_value(fundamental, "pe_ratio", value):
+        return ""
+    detail = getattr(fundamental, "valuation_detail", None)
+    if isinstance(detail, dict):
+        snapshot_pe = detail.get("pe_ttm")
+        if (
+            isinstance(snapshot_pe, (int, float))
+            and not isinstance(snapshot_pe, bool)
+            and float(snapshot_pe) == float(value)
+        ):
+            return ""
+    cell = f"PE(TTM)：{value:.2f} 倍"
+    if value < 0:
+        cell += "（TTM 净利润为负，市盈率倍数无意义）"
+    return f"- {cell}（阶段 0 快照口径，未经独立核验）"
+
+
 # 情景非估值回退叙事的固定风险段标签；与 scenarios_dim 的回退拼接同一常量形态。
 _SCENARIO_RISK_SEGMENT = "主要风险/反证："
 
@@ -1019,8 +1052,9 @@ def build_view(
     for point in manager.get("thesis_points") or []:
         header = str((point or {}).get("header") or "").strip()
         body = str((point or {}).get("body") or "").strip()
-        if header and header in seen_headers:
-            # 标题也重复 = 同一条目整条复述，整条去重（无独有信息）。
+        # issue #114 复审：标题与正文均无独有信息（正文重复或本就没有正文）
+        # 才整条去重；同名异正文的独有审计附注、同正文异标题的独有标题保留。
+        if header and header in seen_headers and (not body or body in seen_passages):
             continue
         if header:
             seen_headers.add(header)
@@ -1054,6 +1088,28 @@ def build_view(
     # 一份，独有叙述/催化保留（展示层合并，不改 ScenariosDim 载荷）。
     scenarios_narrative = _merge_intel_alert_repeats(scenarios_narrative, intel, scenarios)
 
+    # issue #114 终检：真实缺项评分 warning 自带「评分框架 {版本}：」同源版本头，
+    # 与评分版本行重复——渲染前剥已知同源前缀，保留具体缺口与纪律说明；版本
+    # 不同（旧载荷）或形态不同不剥，六维 warnings 数据载荷不变。
+    scoring_version = str(getattr(six_dim, "scoring_version", "") or "").strip()
+    warning_bits: List[str] = []
+    for warning in getattr(six_dim, "warnings", None) or []:
+        text = str(warning).strip()
+        version_prefix = f"评分框架 {scoring_version}："
+        if scoring_version and text.startswith(version_prefix):
+            text = text[len(version_prefix):].strip()
+        if text:
+            warning_bits.append(text)
+    # issue #117 复审：信号降级原因按实际状态展示——真实 build_signal_dim 有
+    # 机构目标价但缺现价时 degraded「当前价格缺失或无效，无法计算参考价差」，
+    # 首屏与附录不再笼统归为「财务估值或资金依据不完整」、不把占位评级/置信度
+    # 当信号；skipped 区别保留，API 终读总结（传入值）不变。
+    signal_degraded_reason = (
+        _sanitize_reason(getattr(signal, "degraded_reason", None))
+        if getattr(signal, "status", None) == "degraded"
+        else ""
+    )
+
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
@@ -1063,15 +1119,22 @@ def build_view(
         "as_of": as_of,
         "report_id": report_id,
         # 首屏结论限制按实际状态生成（issue #114 审查追加）：仅主动未选信号时
-        # 不误报「依据不完整」；API 终读总结（final_conclusion 传入值）不变。
+        # 不误报「依据不完整」；信号自身降级时复用可安全展示的真实降级原因。
+        # API 终读总结（final_conclusion 传入值）不变。
         "final_conclusion": (
             final_conclusion if investment_available
             else (
                 SIGNAL_NOT_SELECTED_NOTE
                 if getattr(signal, "status", None) == "skipped"
-                else INCOMPLETE_EVIDENCE_NOTE
+                else (
+                    f"信号未完整完成（{signal_degraded_reason}）；综合评级依据不完整，"
+                    "操作建议不可用；有效的独立研究见各维度。"
+                    if signal_degraded_reason
+                    else INCOMPLETE_EVIDENCE_NOTE
+                )
             )
         ),
+        "signal_degraded_reason": signal_degraded_reason,
         "investment_available": investment_available,
         "valuation_label": "机构目标价综合值" if scenarios.valuation_basis == "analyst_consensus" else "期望价值 EV",
         "valuation_price": scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
@@ -1100,6 +1163,8 @@ def build_view(
         ),
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "valuation_snapshot_md": _valuation_snapshot(fundamental),
+        "scenarios_pe_line": _scenarios_pe_line(scenarios, fundamental),
+        "six_dim_warnings": "；".join(warning_bits),
         "event_plans": event_rows,
         "has_pending_verifications": has_pending_verifications,
         "event_plan_follow_note": _event_plan_follow_note(plan),

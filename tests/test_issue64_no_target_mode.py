@@ -861,7 +861,9 @@ def test_no_target_real_orchestration_service_vertical(
         assert neg_dims["signal"]["status"] == "degraded"
         neg_md = negative["markdown"]
         assert "调用额度受限" in neg_md, "真实失败原因渲染可见"
-        assert "财务估值或资金依据不完整" in neg_md, "证据链不完整说明可见"
+        # 首屏回退复用信号真实降级原因（估值依据不足）并说明评级/操作建议不可用
+        assert "信号未完整完成（估值依据不足" in neg_md, "证据链不完整说明可见"
+        assert "综合评级依据不完整" in neg_md, "证据链不完整说明可见"
         assert "无目标价下的资金观察" not in neg_md, "证据链不完整时经理终稿不伪造"
         with TestClient(app) as client:
             data2 = client.get(f"/reports/{rid2}").json()["data"]

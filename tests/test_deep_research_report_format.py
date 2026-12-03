@@ -470,3 +470,42 @@ def test_model_timeout_with_acquired_facts_does_not_claim_source_is_unconnected(
     assert '人民币' in capital and 'choice' in capital and '2026-10-15' in capital
     assert dims['capital'].retained_facts[0] == fact and fact.unit == 'CNY / CNY'
     assert dims['six_dim'].model_dump() == before
+
+
+def test_scenarios_only_keeps_stage0_pe_when_fundamental_skipped():
+    """#117 复审：仅选情景维度时（F1 主动未选，核验表与估值快照都不渲染），
+    build_scenarios_dim 从阶段 0 共享事实取得的合法 TTM PE 在情景/估值节保留
+    一次并按已知口径标注；首屏不加回该字段；F1 完整且核验表承载同值时不重复。"""
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from tests.test_f1_financial_quality import context
+
+    ctx = context({'pe_ratio': 19.19, 'pb_ratio': 2.1})
+    dims = _all_default_dims()
+    dims['fundamental'] = dims['fundamental'].model_copy(update={'status': 'skipped'})
+    dims['scenarios'] = build_scenarios_dim(ctx, current_price=31.0)
+    assert dims['scenarios'].current_pe_ttm == 19.19
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, []))
+    front = md.split('## 一、结论')[0]
+    worldview = md.split('## 三、走势')[1].split('## 四、')[0]
+    assert 'PE(TTM)：19.19 倍（阶段 0 快照口径，未经独立核验）' in worldview
+    assert '19.19 倍' not in front  # 首屏不加回
+    # F1 完整且核验表同值承载时，情景节不重复印（核验表唯一倍数出口）
+    from src.deep_research_dims.fundamental_dim import build_fundamental_dim
+    dims_full = _all_default_dims()
+    dims_full['fundamental'] = build_fundamental_dim(ctx)
+    dims_full['scenarios'] = build_scenarios_dim(ctx, current_price=31.0)
+    md_full = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims_full, []))
+    assert md_full.count('19.19 倍') == 1
+
+
+def test_scenarios_pe_zero_shows_value_negative_keeps_loss_caliber():
+    """#117 既有保护：零 PE 按数值呈现（与估值快照同一纪律），负 PE 沿用
+    「亏损不适用」口径不冒充有效倍数；非数值/缺失不渲染。"""
+    from src.deep_research_dims.render import _scenarios_pe_line
+
+    dims = _all_default_dims()
+    zero = _scenarios_pe_line(dims['scenarios'].model_copy(update={'current_pe_ttm': 0.0}), dims['fundamental'])
+    assert zero == '- PE(TTM)：0.00 倍（阶段 0 快照口径，未经独立核验）'
+    negative = _scenarios_pe_line(dims['scenarios'].model_copy(update={'current_pe_ttm': -3.2}), dims['fundamental'])
+    assert 'PE(TTM)：-3.20 倍（TTM 净利润为负，市盈率倍数无意义）' in negative
+    assert _scenarios_pe_line(dims['scenarios'], dims['fundamental']) == ''  # 默认 None
