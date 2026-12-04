@@ -191,8 +191,9 @@ def _ifind_main_inflow_cumulative(
     # 第十一轮：标准 HTTP 资金流候选仅「开关+个股深研执行上下文+出站资格」
     # 同时成立时参与（与财务/公司快照同一 ``http_financial_participation_
     # active`` 判定）——API 优先，失败/不可靠解析回 MCP 原路径；窗口起止由
-    # **本地完成交易日历**锚定（enddate=expected[0]，盘中未定稿日不进请求
-    # 且解析层丢弃更晚行——不可仅依据非空认定当日已收盘）；非深研/HTTP
+    # **本地完成交易日历**锚定（历史窗口 enddate=expected[0]；当日 T 窗口
+    # MCP 真失败/空响应后的唯一 HTTP 后备直接锚定 expected[1]=T-1，T 日定稿
+    # 未证明不进请求，解析层再防御性丢弃更晚行）；非深研/HTTP
     # 关闭形态保持 MCP 原路径零变化（预算：API 阶段为 MCP 兜底预留份额，
     # 取消照 curl 边界穿透，与 MCP 同语义）。
     series = None
@@ -202,7 +203,9 @@ def _ifind_main_inflow_cumulative(
     # 更长窗口）；HTTP 不参与时保持调用方原 ``deadline``/None 语义。
     _mcp_fallback_deadline = deadline
     from data_provider.ifind_http_daily_adapter import http_financial_participation_active
-    if http_financial_participation_active():
+    # 日历不足 2 个完成交易日时无法锚定 T-1 后备请求：HTTP 整体不参与（不发
+    # 任何出站），落通用 MCP 原路径（该形态下的首次 MCP，窗口按既有缺口披露）。
+    if http_financial_participation_active() and len(expected) >= 2:
         from data_provider.ifind_http_daily_adapter import _finance_api_deadline, ifind_http_main_inflow_series
         from data_provider.base import DataFetchError as _FlowDFE
         from data_provider.cross_source_validator import SourceReadError as _FlowSRE
@@ -257,36 +260,32 @@ def _ifind_main_inflow_cumulative(
                 series = _mcp_raw
                 _adopted_channel = "mcp"
             elif not _stopped_or_exhausted():
-                # MCP 真实失败或空结果（不构成成功）才走 API 既有补充路径。
+                # MCP 真实失败或空结果（不构成成功）才走 API 既有补充路径：
+                # 唯一一次 HTTP 请求直接锚定 T-1（同源同窗口语义，沿用原
+                # 绝对截止）——T 日定稿未经证明（2026-12-04 线上反例：T 请求
+                # 的当日行因定稿未证明整批拒绝，1/5/10 窗口全不可用），请求
+                # 窗口不含 T，解析层再防御性丢弃供应商多给的更晚行；截至
+                # T-1 的 1/5/10 日同源窗口由既有归集层选择与披露
+                # （as_of=T-1 + pending_day + 原错误留存），不跨渠道拼接。
                 api_series = None
                 try:
                     api_series = ifind_http_main_inflow_series(
-                        code, deadline=_flow_deadline, start_iso=expected[-1], end_iso=expected[0],
+                        code, deadline=_flow_deadline, start_iso=expected[-1], end_iso=expected[1],
                     )
                 except _FlowRS:
                     raise
                 except (_FlowSRE, _FlowDFE, TimeoutError) as exc:
                     logger.warning(
-                        "capital flow API 补充不合格/失败（%s: %s）", code,
+                        "capital flow API T-1 候选不合格/失败（%s: %s）", code,
                         getattr(exc, "reason_code", type(exc).__name__))
-                if api_series is not None:
-                    _api_t_value = next(
-                        (value for day, value in api_series if day == expected[0]), None)
-                    if _api_t_value is not None:
-                        # API T 非空（定稿未证明）：整批拒绝，不删 T 行后
-                        # 拼装成合格历史结果。
-                        logger.warning(
-                            "capital flow API %s 当日 T（%s）非空但定稿未证明，整批拒绝",
-                            code, expected[0])
-                        api_series = None
                 if api_series is not None:
                     series = api_series
                     _adopted_channel = "api"
                     if _mcp_failure is not None:
-                        # T null：按既有数据质量语义保留 API T-1 完整窗口，
+                        # T-1 候选取得（实际采纳由窗口归集与消费层确认），
                         # 真实 MCP 失败原因结构化随 errors（不伪装正常）。
                         logger.warning(
-                            "capital flow MCP 失败（%s），保留 API T-1 完整窗口", code)
+                            "capital flow MCP 失败（%s），保留 API T-1 候选窗口", code)
                         result["errors"].append(_mcp_failure)
                 elif _mcp_failure is not None:
                     # 双渠道失败：按失败披露（MCP 真实原因为主；预算耗尽/

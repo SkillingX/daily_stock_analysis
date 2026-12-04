@@ -75,8 +75,8 @@ class _McpStub:
     def install(self, monkeypatch):
         stub = self
 
-        def fake(self_fetcher, code, period, *, deadline):
-            stub.calls.append((code, period, deadline))
+        def fake(self_fetcher, code, period, *, deadline, include_disclosure_dates=True):
+            stub.calls.append((code, period, deadline, include_disclosure_dates))
             entry = stub.script.pop(0)
             if isinstance(entry, Exception):
                 raise entry
@@ -190,8 +190,38 @@ def test_specific_period_fill_same_period_accepted(finance_env, monkeypatch):
 
 
 def test_period_none_fill_keeps_own_period_label(finance_env, monkeypatch):
-    """period=None 主源多期的补缺：protected 语义——MCP 候选携带自身财期
-    真实标注补入（不同财期不混称同一期），消费层按字段自身期处理。"""
+    """period=None 且 API 真多期（逐字段最新合并形态）→ 实际发 ``period=None``
+    多期批：protected 语义——MCP 候选携带自身财期真实标注补入（不同财期不
+    混称同一期），消费层按字段自身期处理；protected 只属于实际多期批。"""
+    from src.config import get_config
+    get_config().enable_ifind_mcp = True
+    api_readings = {
+        "revenue": AnchorReading("ifind", 575.1, period="2026-09-30", period_basis="YTD",
+                                 unit="currency_base", currency="CNY",
+                                 statement_scope="consolidated", adjustment="restated"),
+        # d_only 口径待补的真实形态（scope/adjustment 未证明）→ 进 missing。
+        "gross_margin": AnchorReading("ifind", 25.0, period="2026-06-30", period_basis="YTD",
+                                      unit="percentage_point",
+                                      statement_scope=None, adjustment=None),
+    }
+    monkeypatch.setattr(A, "ifind_http_financial_snapshot_latest",
+                        lambda code, *, deadline: dict(api_readings))
+    mcp = _McpStub([{
+        "gross_margin": AnchorReading("ifind", 91.0, period="2025-12-31"),
+    }])
+    mcp.install(monkeypatch)
+    readings = A.financial_snapshot_with_fallback(
+        CODE, None, deadline=_real_deadline(30),
+        mcp_endpoint="e", mcp_token="t", mcp_timeout=5.0,
+    )
+    assert mcp.calls == [(CODE, None, mcp.calls[0][2], True)], "API 真多期 → 原 period=None 多期请求形态"
+    assert readings["gross_margin"].period == "2025-12-31"  # 自身财期真实标注
+    assert readings["revenue"].period == "2026-09-30"
+
+
+def test_period_none_unique_period_narrow_fill_rejects_wrong_period(finance_env, monkeypatch):
+    """period=None 且 API 唯一期（单期窄批形态）：实际发明确期请求的补缺按
+    mcp_period 拒不同时期候选——派生 2026-09-30 不得填入 2025-12-31。"""
     from src.config import get_config
     get_config().enable_ifind_mcp = True
     monkeypatch.setattr(A, "_http_api_curl_post", lambda *a, **k: (
@@ -204,8 +234,62 @@ def test_period_none_fill_keeps_own_period_label(finance_env, monkeypatch):
         CODE, None, deadline=_real_deadline(30),
         mcp_endpoint="e", mcp_token="t", mcp_timeout=5.0,
     )
-    assert readings["gross_margin"].period == "2025-12-31"  # 自身财期真实标注
+    assert mcp.calls[0][1] == "2026-09-30" and mcp.calls[0][3] is False, "单期窄批形态"
+    assert "gross_margin" not in readings, "窄批错期候选拒绝拼入"
     assert readings["revenue"].period == "2026-09-30"
+
+
+def test_period_none_unique_api_period_swaps_to_narrow_single_fill(finance_env, monkeypatch):
+    """2026-12-04 修订：period=None 且 API 快照全部字段有唯一实际财期时，把
+    现有一次 MCP 补缺请求替换为已验证的无披露日期单期形态（多期批对样本
+    证券 300857 空返回；候选仍按 protected 自身期标注拼入）。"""
+    from src.config import get_config
+    get_config().enable_ifind_mcp = True
+    monkeypatch.setattr(A, "_http_api_curl_post", lambda *a, **k: (
+        200, _payload(values={"gross_margin": None})))
+    mcp = _McpStub([{
+        "gross_margin": AnchorReading("ifind", 91.0, period="2026-09-30"),
+    }])
+    mcp.install(monkeypatch)
+    readings = A.financial_snapshot_with_fallback(
+        CODE, None, deadline=_real_deadline(30),
+        mcp_endpoint="e", mcp_token="t", mcp_timeout=5.0,
+    )
+    assert mcp.calls, "唯一 API 财期时补缺照常执行"
+    assert mcp.calls[0][1] == "2026-09-30", "以 API 唯一实际财期发单期批"
+    assert mcp.calls[0][3] is False, "单期批用已验证的无披露日期形态（披露日缺失不伪造）"
+    assert readings["gross_margin"].value == 91.0
+    assert readings["gross_margin"].period == "2026-09-30"
+
+
+def test_period_none_multi_period_api_keeps_original_multistage_fill(finance_env, monkeypatch):
+    """period=None 且 API 字段期不唯一（逐字段最新合并的真实形态）：保留原
+    ``period=None`` 多期请求（原问句形态）与 protected 各字段自身财期采纳
+    ——零新增请求、形态不变，不把样本证券的多期空返回视为全市场契约。"""
+    from src.config import get_config
+    get_config().enable_ifind_mcp = True
+    api_readings = {
+        "revenue": AnchorReading("ifind", 575.1, period="2026-09-30", period_basis="YTD",
+                                 unit="currency_base", currency="CNY",
+                                 statement_scope="consolidated", adjustment="restated"),
+        "gross_margin": AnchorReading("ifind", 25.0, period="2026-06-30", period_basis="YTD",
+                                      unit="percentage_point",
+                                      statement_scope=None, adjustment=None),  # d_only 口径待补
+    }
+    monkeypatch.setattr(A, "ifind_http_financial_snapshot_latest",
+                        lambda code, *, deadline: dict(api_readings))
+    mcp = _McpStub([{
+        "gross_margin": AnchorReading("ifind", 26.5, period="2026-06-30"),
+    }])
+    mcp.install(monkeypatch)
+    readings = A.financial_snapshot_with_fallback(
+        CODE, None, deadline=_real_deadline(30),
+        mcp_endpoint="e", mcp_token="t", mcp_timeout=5.0,
+    )
+    assert mcp.calls == [(CODE, None, mcp.calls[0][2], True)], \
+        "无唯一 API 财期：保留原 period=None 多期请求形态（原问句）"
+    assert readings["gross_margin"].value == 26.5
+    assert readings["gross_margin"].period == "2026-06-30", "protected 自身财期采纳不变"
 
 
 def test_period_none_latest_disclosed_probe(finance_env, monkeypatch):
@@ -403,8 +487,9 @@ def test_curl_timeout_falls_back_to_mcp(finance_env, monkeypatch):
         mcp_endpoint="e", mcp_token="t", mcp_timeout=5.0,
     )
     assert readings["revenue"].value == 6.0
-    # MCP 收到入口 deadline 原值（总上限不被延长/替换）
-    assert mcp.calls == [(CODE, PERIOD, passed_deadline)]
+    # MCP 收到入口 deadline 原值（总上限不被延长/替换）；具体期契约保持
+    # 既有问句形态（include_disclosure_dates=True，保留已获实际披露日的可能性）
+    assert mcp.calls == [(CODE, PERIOD, passed_deadline, True)]
 
 
 def test_timeout_both_fail_propagates(finance_env, monkeypatch):
@@ -1112,14 +1197,26 @@ def test_d_only_unknown_caliber_kept_unknown_when_mcp_unavailable(finance_env, m
 
 def test_ineligible_mcp_candidate_no_evidence_loss(finance_env, monkeypatch):
     """无资格 MCP 候选（口径同样未知）拼入不丢证据：值保留可追溯、期真实
-    标注（多期形态自身期）、最终按既有资格拒——不伪装、不丢 API 证据链。"""
+    标注（实际多期批的自身期）、最终按既有资格拒——不伪装、不丢 API 证据
+    链；protected 自身期拼入只发生在实际 ``period=None`` 多期批。"""
     from src.config import get_config
     from data_provider.cross_source_validator import AnchorReading, _eligible_current_financial
     from data_provider.ifind_fundamental_adapter import IfindFetcher
     get_config().enable_ifind_mcp = True
-    monkeypatch.setattr(A, "_http_api_curl_post", lambda *a, **k: (200, _payload()))
+    api_readings = {
+        "revenue": AnchorReading("ifind", 123.45, period="2026-09-30", period_basis="YTD",
+                                 unit="currency_base", currency="CNY",
+                                 statement_scope="consolidated", adjustment="restated"),
+        # d_only 口径待补（scope/adjustment 未证明）→ 进 missing；API 期
+        # 跨 2026-09-30/2026-06-30 真多期 → 实际发 period=None 多期批。
+        "roe": AnchorReading("ifind", 55.0, period="2026-06-30", period_basis="YTD",
+                             unit="percentage_point",
+                             statement_scope=None, adjustment=None),
+    }
+    monkeypatch.setattr(A, "ifind_http_financial_snapshot_latest",
+                        lambda code, *, deadline: dict(api_readings))
 
-    def mcp_ineligible(self, code, period, *, deadline):
+    def mcp_ineligible(self, code, period, *, deadline, include_disclosure_dates=True):
         return {"roe": AnchorReading("ifind", 55.0, period="2025-12-31",  # 自身真实期
                                      unit="percentage_point", statement_scope=None, adjustment=None)}
 
@@ -1131,5 +1228,4 @@ def test_ineligible_mcp_candidate_no_evidence_loss(finance_env, monkeypatch):
     assert readings["roe"].value == 55.0 and readings["roe"].period == "2025-12-31"
     assert readings["roe"].normalization_error is None, "拼入候选不带失败标注（补缺成功）"
     assert _eligible_current_financial(readings["roe"], "roe") is False, "无资格候选最终如实拒"
-    for field in ("revenue", "net_profit", "assets", "liabilities"):
-        assert readings[field].value == 123.45, "D+C API 证据不受影响"
+    assert readings["revenue"].value == 123.45, "API 证据不受影响"

@@ -206,7 +206,7 @@ class _McpStub:
     def install(self, monkeypatch):
         stub = self
 
-        def fake(self_fetcher, code, period, *, deadline):
+        def fake(self_fetcher, code, period, *, deadline, include_disclosure_dates=True):
             stub.calls.append((code, period, deadline))
             entry = stub.script.pop(0)
             if isinstance(entry, Exception):
@@ -477,7 +477,7 @@ def test_http_failure_mcp_disabled_with_credentials_zero_mcp_egress(monkeypatch)
 
     monkeypatch.setattr(
         "data_provider.ifind_fundamental_adapter.IfindFetcher.financial_snapshot",
-        lambda self, code, period, *, deadline: {
+        lambda self, code, period, *, deadline, include_disclosure_dates=True: {
             "revenue": _AR("ifind", 123.45, period="2026-09-30", period_basis="YTD",
                            caliber="operating_revenue", unit="currency_base", currency="CNY",
                            disclosed_at="2026-10-31", statement_scope="consolidated",
@@ -1393,7 +1393,7 @@ def test_manager_d_only_all_missing_and_mcp_timeout_keeps_valid_fields(monkeypat
                         lambda *a, **k: (200, _http_payload(values, "600519.SH", "20261031")))
     # MCP 补缺超时（TimeoutError——按既有日志方式留痕，不吞不伪装）。
     monkeypatch.setattr(IfindFetcher, "financial_snapshot",
-                        lambda self, code, period, *, deadline: (_ for _ in ()).throw(TimeoutError("slow")))
+                        lambda self, code, period, *, deadline, include_disclosure_dates=True: (_ for _ in ()).throw(TimeoutError("slow")))
     monkeypatch.setattr(DataFetcherManager, "_get_sector_rankings_with_meta",
                         lambda self, n=5: ([{"name": "stub", "change_pct": 1.0}], [], [], ""))
     _install_choice_native(monkeypatch, "600519.SH")

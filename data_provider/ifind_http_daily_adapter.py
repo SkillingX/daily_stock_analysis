@@ -3040,35 +3040,62 @@ def financial_snapshot_with_fallback(
         or api_readings[f].statement_scope is None or api_readings[f].adjustment is None
     ]
     if missing and mcp_ready:
-        # 补缺财期契约按调用形态区分（第四十轮修正第三十九轮的过宽合并）：
-        # - ``period`` 具体值（Choice 次源/单期契约）：MCP 候选经归一化比较
-        #   **等于请求期才拼**——指定 2026-09-30 不得填入 2025-12-31；
-        # - ``period=None``（主源多期）：protected 语义——MCP 候选携带自身
-        #   财期真实标注补入（不把不同财期混称同一期，消费层按字段自身期
-        #   处理）。无效候选（None/非有限）不占位；渠道标注保持 MCP 原样。
+        # 补缺财期契约按**实际发出的请求形态**判定（第四十轮修正第三十九轮
+        # 的过宽合并；2026-12-04 修订 ``period=None`` 且 API 证据唯一财期时的
+        # 请求形态与拼入门）：
+        # - 实际发明确期批（``period`` 具体值契约——既有单期问句形态不变，
+        #   或 ``period=None`` 且 API 快照全部字段唯一实际财期时的单期窄批）：
+        #   候选经归一化比较**等于请求期才拼**——指定/派生 2026-09-30 不得
+        #   填入 2025-12-31。
+        # - ``period=None`` 且 API 快照全部字段有**唯一实际财期**：多期 MCP
+        #   批次对 300857 当前空返回（2026-12-04 真实探针：无论含不含披露日
+        #   期子查询均 tables=0；12-04 线上报告 MCP 补缺复查未返回可解析表格
+        #   即此因，不视为全市场契约）——把现有一次请求替换为已验证的无披露
+        #   日期单期形态（批内无披露日期就不标注，不伪造）；
+        # - 实际发 ``period=None`` 多期批（API 无唯一财期）：保留原多期请求
+        #   与 protected 各字段自身财期采纳（零新增请求，形态不变）。无效
+        #   候选（None/非有限）不占位；渠道标注保持 MCP 原样。
         mcp_readings: Optional[Dict[str, Any]] = None
+        mcp_period = period
+        if mcp_period is None:
+            _api_period_keys = {_normalized_period_key(r.period) for r in api_readings.values()}
+            _api_period_keys.discard(None)
+            mcp_period = next(iter(_api_period_keys)) if len(_api_period_keys) == 1 else None
         try:
             if mcp_endpoint and mcp_token:
-                mcp_readings = IfindFetcher(mcp_endpoint, mcp_token, mcp_timeout).financial_snapshot(
-                    code, period, deadline=deadline,
-                )
-            api_period_key = (
-                _normalized_period_key(period) if period
-                else _normalized_period_key(next(iter(api_readings.values())).period)
-            )
+                if period is None and mcp_period is not None:
+                    mcp_readings = IfindFetcher(mcp_endpoint, mcp_token, mcp_timeout).financial_snapshot(
+                        code, mcp_period, deadline=deadline, include_disclosure_dates=False,
+                    )
+                else:
+                    # period 具体值保持既有单期问句（保留已获实际披露日的
+                    # 可能性）；period=None 且无唯一 API 财期时保持原多期
+                    # 请求形态（protected 采纳，零新增请求）。
+                    mcp_readings = IfindFetcher(mcp_endpoint, mcp_token, mcp_timeout).financial_snapshot(
+                        code, mcp_period, deadline=deadline,
+                    )
+            # 拒收比较键与实际请求单一依据：同用本次补缺批的明确期
+            # （``mcp_period``）。解析层（``_parse_ifind_response``）以请求
+            # 期为优先但可采纳其他实际期候选（period_mismatch 仅作候选标
+            # 记），错期候选拒收是合并层（本处）责任。
+            api_period_key = _normalized_period_key(mcp_period)
             for field in missing:
-                candidate = mcp_readings.get(field)
+                candidate = mcp_readings.get(field) if mcp_readings is not None else None
                 if candidate is None or candidate.value is None:
                     continue
                 if not math.isfinite(candidate.value):
                     continue  # MCP 候选同样无效则不占位
-                if period:
+                if mcp_period is not None:
+                    # 实际发出明确期的补缺批（具体期契约与 period=None 唯一期
+                    # 派生形态同判）：候选期归一化不等不拼。
                     if _normalized_period_key(candidate.period) != api_period_key:
                         logger.warning(
                             "financial_snapshot %s MCP 补缺候选财期 %s 与请求期 %s 不符，拒绝拼入",
-                            code, candidate.period, period,
+                            code, candidate.period, mcp_period,
                         )
-                        continue  # 具体期契约：归一化不等不拼
+                        continue
+                # 实际发出 period=None 多期批：protected 语义保持——候选携带
+                # 自身财期真实标注补入，消费层按字段自身期处理。
                 logger.info(
                     "financial_snapshot %s 字段 %s 由 MCP 补缺（财期 %s）",
                     code, field, candidate.period,
