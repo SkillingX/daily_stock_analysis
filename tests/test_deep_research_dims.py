@@ -153,6 +153,28 @@ class TestDataDim:
         dim = build_data_dim(_ctx(history=[]))
         assert dim.status == "degraded"
 
+    def test_narrative_labels_historical_close_when_quote_missing(self):
+        """issue #117 复审：缺实时行情时首屏「现价不可用」，DataDim 价格序与
+        叙事不得再用「现价（…）」标注历史收盘——历史事实保留并改标「历史收盘」
+        （与首屏同一 valid_quote_price 边界）；有效报价时保持「现价」字样。"""
+        dim = build_data_dim(_ctx(quote={}))
+        assert dim.status == "ok"
+        closes = _fake_history()[-1]["close"]
+        assert f"历史收盘（{closes:.4f}）" in (dim.narrative or "")
+        assert "现价（" not in (dim.narrative or "")
+        # 技术锚仍是历史收盘事实（透视字段保留），不再冒充现价标签
+        assert dim.perspective.price_position.current_price == closes
+
+    def test_narrative_keeps_current_price_label_with_valid_quote(self):
+        dim = build_data_dim(_ctx(quote={"price": 13.5}))
+        assert "现价（13.5000）" in (dim.narrative or "")
+
+    def test_narrative_labels_historical_close_for_invalid_quote(self):
+        """0/bool/NaN 等无效标量同样不冒充现价（同一 valid_quote_price 边界）。"""
+        dim = build_data_dim(_ctx(quote={"price": 0}))
+        assert "历史收盘（" in (dim.narrative or "")
+        assert "现价（" not in (dim.narrative or "")
+
 
 class TestAtr:
     def test_atr_positive(self):

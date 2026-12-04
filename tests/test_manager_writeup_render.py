@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -811,10 +812,14 @@ class TestSellSideView:
         assert md.count("加权总分") == 1 and md.count("结算验证") == 1
         assert "**加权总分：45.95/100 —— 中性震荡**" in md
         assert "2026-11-04 结算验证" in md
-        # issue #115 审查收敛：旧「三条赚钱路径」节移除，老形态 playbook 保全为待定事项
+        # issue #115 审查收敛：旧「三条赚钱路径」节移除；老形态 playbook 经
+        # 交易指令守卫刨掉动作条款（「右侧介入/持有至年报」不是事件核验），
+        # 独立研究原义条款保留为待定事项（issue #115 复审）
         assert "## 三条赚钱路径" not in md
+        assert "三季报毛利率≥33%右侧介入" not in md
+        assert "持有至年报" not in md
         assert md.count(
-            "| 待定 | 财报验证驱动（路径跟踪事项） | — | 三季报毛利率≥33%右侧介入，持有至年报。看订单变现重估。 |"
+            "| 待定 | 财报验证驱动（路径跟踪事项） | — | 看订单变现重估。 |"
         ) == 1
         # issue #116：一张规则作战计划表承载点位与适用状态，旧两表形态消失
         assert "**按持仓状态的操作决策**" not in md
@@ -1026,8 +1031,8 @@ class _VerificationsLLM:
 
     def __init__(self, dims_have_calendar: bool):
         self.have_calendar = dims_have_calendar
-        self.systems: list = []
-        self.facts: list = []
+        self.systems: list[str] = []
+        self.facts: list[dict[str, Any]] = []
 
     def call_text(self, messages, **kwargs):
         self.systems.append(messages[0]["content"])
@@ -1060,7 +1065,7 @@ class _VerificationsLLM:
         return type("R", (), {"content": json.dumps(payload, ensure_ascii=False)})()
 
 
-def _dims_with_xiechuang_calendar() -> dict:
+def _dims_with_xiechuang_calendar() -> dict[str, Any]:
     """协创数据场景：两个已有日程事件（issue #115 验收场景 2）。"""
     from src.schemas.deep_research_dims import EventPlan
 
@@ -1213,14 +1218,869 @@ class TestPathVerificationsMergeIntoEventTracking:
         # 动作被全拒的路径：合格 playbook 保全为待定事项（不整块丢失）
         assert "| 待定 | 带指令动作的路径（路径跟踪事项） | — | 订单落地后验证收入弹性。 |" in md
 
+    @pytest.mark.parametrize(
+        "playbook, kept, dropped",
+        [
+            # 原定 P1：交易动作及其触发去掉，研究原义保留
+            ("三季报毛利率≥33%右侧介入，持有至年报。看订单变现重估。",
+             "看订单变现重估。", ["右侧介入", "持有至年报"]),
+            # 触发与动作之间的逗号、分号、连接词属于同一条指令；以并列连接词或句读
+            # 隔开的独立核验保留，顺序连接词引出的前置步骤与条件主语随指令去掉
+            ("核验三季报原文；跌破20元，立即退出。", "核验三季报原文。", ["跌破20元", "立即退出"]),
+            ("跌破20元，立即退出；复核年报披露后重估。", "复核年报披露后重估。", ["跌破20元", "立即退出"]),
+            ("核验订单后站稳28元介入，复核年报披露后重估。", "复核年报披露后重估。", ["站稳28元介入", "核验订单后站稳"]),
+            ("核验订单后持有至年报。", "", ["持有至年报", "核验订单后"]),
+            ("站稳28元，立即介入。核验三季报原文。", "核验三季报原文。", ["站稳28元", "立即介入"]),
+            ("核验订单后，若股价站稳28元，介入。", "核验订单。", ["站稳28元", "若股价", "介入"]),
+            ("核验订单兑现且站稳28元介入。", "核验订单兑现。", ["站稳28元", "介入"]),
+            ("核验订单，跌破20元；立即退出。", "核验订单。", ["跌破20元", "立即退出"]),
+            # 无逗号的顺序前置步骤不是独立核验；同一动作的第一次出现是机构持仓研究、
+            # 第二次才是指令（一次扫描找出全部区间）
+            ("核验基金持有至年报的原因，随后持有至明年中报。",
+             "核验基金持有至年报的原因。", ["随后持有至", "明年中报"]),
+            # 指令区间对齐到所在并列子句，两侧由并列连词引出的独立事实保留（持有期限、
+            # 仓位比例仍是同一动作的部分）；连词随被删子句去掉
+            ("跌破20元立即退出以及北美订单尚未验收。", "北美订单尚未验收。", ["立即退出", "以及"]),
+            ("在28元重新建仓以及订单待核对。", "订单待核对。", ["重新建仓"]),
+            ("建议持有至明年中报以及北美订单尚未验收。", "北美订单尚未验收。", ["持有至"]),
+            ("加仓至4%且北美订单尚未验收。", "北美订单尚未验收。", ["加仓至4%"]),
+            ("跌破20元立即退出且北美订单尚未验收且跌破18元立即退出。", "北美订单尚未验收。", ["立即退出"]),
+            # 带价格的机构历史事实不是指令；动作承接前一分句主语的持有描述是研究
+            ("该基金已在28元卖出。", "该基金已在28元卖出。", []),
+            ("公司上季度在28元买入。", "公司上季度在28元买入。", []),
+            ("控股股东在28元重新建仓。", "控股股东在28元重新建仓。", []),
+            ("该基金解禁且持有至年报披露。", "该基金解禁且持有至年报披露。", []),
+            # 动作后的括注逐个按成对括号判定：独有研究保留（含嵌套事实、相邻参数括注的
+            # 任意顺序），只描述已知简短执行参数的随动作去掉，不按前缀吞证据
+            ("跌破20元立即退出（北美订单尚未验收）。", "北美订单尚未验收。", ["立即退出"]),
+            ("在28元重新建仓（北美订单尚未验收）。", "北美订单尚未验收。", ["重新建仓"]),
+            ("跌破20元立即退出（北美订单尚未验收）且年报尚未取得。", "（北美订单尚未验收）且年报尚未取得。", ["立即退出"]),
+            ("立即卖出并清仓（北美订单尚未验收）。", "北美订单尚未验收。", ["立即卖出", "清仓"]),
+            ("立即卖出（在北美交付的订单尚未验收）。", "在北美交付的订单尚未验收。", ["立即卖出"]),
+            ("立即卖出（仅按收盘价）（北美订单尚未验收）。", "北美订单尚未验收。", ["立即卖出", "仅按收盘价"]),
+            ("立即卖出（北美订单尚未验收）（仅按收盘价）。", "北美订单尚未验收。", ["立即卖出", "仅按收盘价"]),
+            ("立即卖出（北美订单尚未验收（抽样单据待获取））。", "北美订单尚未验收（抽样单据待获取）。", ["立即卖出"]),
+            ("立即卖出（按收盘价估算的大宗交易折价已收窄）。", "按收盘价估算的大宗交易折价已收窄。", ["立即卖出"]),
+            ("立即卖出（在28元成交的是基金原有仓位）。", "在28元成交的是基金原有仓位。", ["立即卖出"]),
+            # 串联动作：前一子句从开头起是读者指令时，紧跟并列连词之后、单独看符合现有动作/
+            # 期限结构的下一动作承接同一指令语境；带主语的历史行为不构成指令语境
+            ("北美订单尚未验收，跌破20元立即止损并清仓。", "北美订单尚未验收。", ["立即止损", "清仓"]),
+            ("买入并持有至年报且北美订单尚未验收。", "北美订单尚未验收。", ["持有至年报"]),
+            ("该基金在28元买入并持有至年报。", "该基金在28元买入并持有至年报。", []),
+            # 括注整条移除后不留孤立的连词；全角句点与其他句读共用同一基础常量
+            ("北美订单尚未验收且（立即退出）。", "北美订单尚未验收。", ["立即退出", "且。"]),
+            ("北美订单尚未验收．立即退出。", "北美订单尚未验收。", ["立即退出"]),
+            # 整句切分只在括号外进行：括注里的句读不拆散括注，指令照常清理、事实保留
+            ("北美订单尚未验收（立即卖出。），抽样单据待获取。", "北美订单尚未验收，抽样单据待获取。", ["立即退出"]),
+            ("立即卖出（北美订单尚未验收。抽样单据待获取）。", "北美订单尚未验收。抽样单据待获取。", ["立即退出", "待获取）"]),
+            ("立即卖出（北美订单尚未验收（抽样单据待获取。应在28元卖出））且四季报仍待复核。",
+             "（北美订单尚未验收（抽样单据待获取））且四季报仍待复核。", ["立即卖出", "28元"]),
+            # 读者指令状态只沿相邻连续动作传递：遇到带主语的第三方动作就断开；连词后带
+            # 引导词的动作是明确指令，其后相邻的裸动作与持有期限（可带空格）一并承接
+            ("跌破20元立即退出且该基金已买入并持有至年报。", "该基金已买入并持有至年报。", ["立即退出"]),
+            ("跌破20元立即退出且该基金当日止损并清仓。", "该基金当日止损并清仓。", ["立即退出"]),
+            ("北美订单尚未验收且立即卖出并清仓并持有至2026年 年报披露。", "北美订单尚未验收。", ["立即卖出", "清仓", "持有至"]),
+            # 被核验的是基金/股东等第三方行为的客观事实时不是持有指令（读者自己的前置核验才是）
+            ("核验基金解禁后持有至2026年 年报披露。", "核验基金解禁后持有至2026年 年报披露。", []),
+            ("核验股东减持后持有至年报。", "核验股东减持后持有至年报。", []),
+            # 执行参数括注内的括注是纯时间附注时仍随动作去掉；掺有独有研究时整条算研究
+            ("立即卖出（仅按收盘价（14:55后））（北美订单尚未验收）。", "北美订单尚未验收。", ["立即卖出", "按收盘价", "14:55"]),
+            ("立即卖出（仅按收盘价（北美订单尚未验收））。", "仅按收盘价（北美订单尚未验收）。", ["立即卖出"]),
+            # 括注按最外层成对范围处理：嵌套括注里的父级祈使不漏，括注内描述执行参数的
+            # 从属内容不作为新建议；父句独立研究保留；规则提示条款由表尾统一说明
+            ("总评分50分（立即卖出（执行时段上午））且北美订单尚未验收。", "总评分50分，北美订单尚未验收。", ["立即卖出"]),
+            ("四季报仍待复核（立即退出（仅按收盘价）），北美订单尚未验收。", "四季报仍待复核，北美订单尚未验收。", ["立即退出"]),
+            ("总评分50分（立即卖出全部持仓）且订单仍未验收。", "总评分50分，订单仍未验收。", ["立即卖出", "且订单"]),
+            ("总评分50分（跌破20元立即卖出）且订单仍未验收。", "总评分50分，订单仍未验收。", ["立即卖出", "且订单"]),
+            ("操作条件以本报告规则作战计划为准；核对季度订单。", "核对季度订单。", ["操作条件以"]),
+            # 分隔空格后的核验前导仍引出持有指令
+            ("关税仍未落地， 核验订单后持有至年报。", "关税仍未落地。", ["持有至年报"]),
+            # 无条件执行、明确仓位百分比；issue #39 终局语义：旧稿不承载执行价位
+            ("核验订单落地，随后清仓。", "核验订单落地。", ["清仓"]),
+            ("立即卖出。", "", ["立即卖出"]),
+            ("加仓至4%。", "", ["加仓至4%"]),
+            ("30元买入，跌破35元清仓。", "", ["30元买入", "跌破35元清仓"]),
+            # 交易动词带常见宾语/口令、触发后的「建议」、仓库固定路径语句，与句段起首的
+            # 操作标签/模拟交易点位：动作及伴随触发一起去掉，核验保留（issue #39 终局语义）
+            ("核验三季报原文；跌破20元，立即卖出全部持仓。", "核验三季报原文。", ["跌破20元", "卖出全部持仓"]),
+            ("核验订单；跌破20元，无条件退出。", "核验订单。", ["跌破20元", "无条件退出"]),
+            ("核验订单，跌破20元，执行止损纪律。", "核验订单。", ["跌破20元", "执行止损纪律"]),
+            ("核验订单，跌破20元，建议退出。", "核验订单。", ["跌破20元", "建议退出"]),
+            # 并列连词是触发与动作之间至多一个的连接 token，其后仍可接原有的价位、引导词
+            # 与句读；动作前有第三方主体的仍是研究
+            ("核验订单；跌破20元，并在20元清仓。", "核验订单。", ["跌破20元", "在20元清仓"]),
+            ("核验订单；跌破20元，同时重新建仓。", "核验订单。", ["跌破20元", "重新建仓"]),
+            ("核验订单；跌破20元，并立即清仓。", "核验订单。", ["跌破20元", "立即清仓"]),
+            ("核验股价跌破20元，并且基金是否退出前十大股东。", "核验股价跌破20元，并且基金是否退出前十大股东。", []),
+            ("跌破止损位无条件执行。", "", ["跌破止损位", "无条件执行"]),  # phase_dim 固定语句
+            ("核验三季报原文；首批28元，补仓26元，止损24元，止盈35元。",
+             "核验三季报原文。", ["首批28元", "补仓26元", "止损24元", "止盈35元"]),
+            ("核验新增订单，建议持有至明年中报。", "核验新增订单。", ["持有至明年中报"]),
+            # 研究对象、否定与是否、业务领域描述、陈述主体的历史持仓、买方卖方角色原文保全
+            ("核验基金持有至年报的原因。", "核验基金持有至年报的原因。", []),
+            ("核验解禁后基金持有至年报的意愿。", "核验解禁后基金持有至年报的意愿。", []),
+            ("核验股价跌破20元后基金是否退出前十大股东。", "核验股价跌破20元后基金是否退出前十大股东。", []),
+            ("核验首批交付。", "核验首批交付。", []),
+            ("毛利率跌破28%则不介入，复核年报披露后重估。", "毛利率跌破28%则不介入，复核年报披露后重估。", []),
+            ("公司突破专利壁垒后介入新市场，核验订单落地。", "公司突破专利壁垒后介入新市场，核验订单落地。", []),
+            ("大股东减持至4%。", "大股东减持至4%。", []),
+            ("股东以12.5元买入。", "股东以12.5元买入。", []),
+            ("卖方评级上调至买入，买方调研增加。", "卖方评级上调至买入，买方调研增加。", []),
+            # 公司历史价格（标签不在句段起首）、带主语的持仓历史、数字内的千分位原文保全
+            ("核对公司实际卖出价格：28元，跟踪订单。", "核对公司实际卖出价格：28元，跟踪订单。", []),
+            ("该基金随后持有至年报披露。", "该基金随后持有至年报披露。", []),
+            # 「…后」只在前面是读者自己的核验步骤时才算祈使；第三方主语的事件不算
+            ("该基金解禁后持有至年报披露。", "该基金解禁后持有至年报披露。", []),
+            ("担保敞口为1,500.5万元，建议核验担保期限。", "担保敞口为1,500.5万元，建议核验担保期限。", []),
+        ],
+    )
+    def test_playbook_execution_spans_stripped_research_kept(self, playbook, kept, dropped):
+        """issue #115 复审（三轮）：旧 playbook 是自然语言研究，只按明确执行模式去掉
+        指令区间——触发与动作之间的标点、连接词不断开，被拒句段之外的原文保留；
+        不用结构化动作槽的裸词守卫。真实 build_view→Markdown 断言。"""
+        manager = {**_MANAGER, "money_paths": [{"name": "路径甲", "win_rate": "约50%", "playbook": playbook}]}
+        dims = _dims_with_xiechuang_calendar()
+        md = render_markdown(build_view(
+            "协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], report_id="r117b", manager=manager,
+        ))
+        event_table = md.split("## 三、走势")[1].split("## 四、")[0]
+        rows = [line for line in event_table.split("\n") if "路径甲（路径跟踪事项）" in line]
+        assert rows == ([f"| 待定 | 路径甲（路径跟踪事项） | — | {kept} |"] if kept else [])
+        for text in dropped:
+            assert text not in md
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "跌破20元" + "、" * 22 + "。",
+            "跌破" + "并且" * 22 + "。",
+            "跌破20元" + "，" * 60 + "。",
+            "核验订单后" + "投资者应" * 22 + "核对新公告",
+        ],
+    )
+    def test_trigger_glue_stays_bounded_without_action(self, text):
+        """触发词之后只有重复的连接句读/并列连词/祈使引导词而没有动作时，守卫原文返回且
+        耗时有界：22 个连续「、」/「并且」在重叠分支回归时实测 1.7–2.2 秒，22 个连续
+        「投资者应」在持有粗匹配的重复分支回归时实测 0.7 秒（阈值 1 秒可判失败，又不让
+        回归长时间挂起），当前远低于 0.1 毫秒；纯逗号是新旧共有的连接句读，作为较长对照。"""
+        import time
+
+        from src.deep_research_dims.manager_writeup import research_text
+
+        started = time.perf_counter()
+        assert research_text(text) == (text, False)
+        assert time.perf_counter() - started < 0.5
+
+    @pytest.mark.parametrize(
+        "content, historical, facts",
+        [
+            # 无主体的动作命中从引文开头起归属主体；读者指令之后的动作不再归属
+            ("卖出全部持仓", False, ["卖出全部持仓"]),
+            ("减仓至4%", False, ["减仓至4"]),
+            ("买入300股。合同尚未验收。", False, ["买入"]),
+            ("北美订单尚未验收。立即买入300股。", False, []),
+            ("合同尚未验收，立即买入300股", False, []),
+            ("建议立即退出。合同尚未验收。", False, []),
+            # 触发→动作与明示读者的命中永不归属（嵌套引号操作数、同一句段的并列连词同样）
+            ("若股价跌破20元并立即买入300股", True, []),
+            ("卖出全部持仓及投资者应立即买入300股", True, ["卖出全部持仓"]),
+            ("减持至4%并且投资者应立即清仓", True, ["减持至4"]),
+            ("投资者应立即买入300股。境外订单尚未验收。立即清仓。", True, []),
+            # 谓语链只在主体带历史语境时经已知连接成分续接
+            ("买入300股，随后卖出全部持仓", True, ["买入", "随后卖出全部持仓"]),
+            ("买入300股，随后卖出全部持仓", False, ["买入"]),
+            ("买入300股并随后卖出全部持仓", True, ["买入", "随后卖出全部持仓"]),
+            ("买入300股，卖出全部持仓", True, ["买入"]),
+            ("卖出全部持仓；若跌破20元，立即清仓。", True, ["卖出全部持仓"]),
+            # 模式自身引导词段的显式祈使不归属：持有指令的 lead 命名组（核验前置段之后的
+            # 祈使引导，整串开头重匹配看不到）、价位之后的整段引导（含多 token 与既有
+            # 「重新」修饰）；无显式祈使的副词命中仍归主体（对照）
+            ("核验基金解禁后投资者宜随后持有至年报", True, []),
+            ("核验基金解禁后建议持有至年报", True, []),
+            ("20元建议买入", False, []),
+            ("20元建议立即买入", True, []),
+            ("20元投资者应随后买入", True, []),
+            ("20元建议重新买入", True, []),
+            ("20元买入", False, ["20元买入"]),
+            ("30元重新买入", False, ["30元重新买入"]),
+        ],
+    )
+    def test_actor_quote_predicate_chain_owns_only_its_own_actions(self, content, historical, facts):
+        """机构主体引文的归属以共享候选命中为单位：引文开头承接主体的动作命中是该主体的
+        行为；触发→动作与带明确祈使头的命中是读者指令并终结其后的归属；续接只在主体带
+        历史语境时成立（同一句段的并列连词之后，或下一句段以顺承连接词起头）。"""
+        from src.deep_research_dims.manager_writeup import actor_fact_spans
+
+        assert [content[left:right] for left, right in actor_fact_spans(content, historical)] == facts
+
+    @pytest.mark.parametrize(
+        "text, masked",
+        [
+            ("券商历史评级从“持有”上调为“买入”", "券商历史评级从“▢▢”上调为“▢▢”"),
+            ("券商历史评级由「买入」降至「持有」", "券商历史评级由「▢▢」降至「▢▢」"),
+            ("券商去年将该公司评级下调至“卖出”", "券商去年将该公司评级下调至“▢▢”"),
+            ("评级是“买入”", "评级是“▢▢”"),
+            ("参考券商评级后的操作是“买入”", "参考券商评级后的操作是“买入”"),
+            ("财务风险评分通过后行动为“卖出”", "财务风险评分通过后行动为“卖出”"),
+            ("若业绩超预期则“买入”", "若业绩超预期则“买入”"),
+            # 完整评级槽右边界：槽体整体是一个评级标签才豁免——数量/持仓文字与指令
+            # 操作数不豁免（裸标签后须跳过空白再判分隔/结束）
+            ("评级为“买入300股”", "评级为“买入300股”"),
+            ("评级为买入300股", "评级为买入300股"),
+            ("评级为买入 300股", "评级为买入 300股"),
+            ("券商将历史评级下调至“卖出全部持仓”", "券商将历史评级下调至“卖出全部持仓”"),
+            ("核验券商历史评级由“持有”上调为“买入300股”", "核验券商历史评级由“▢▢”上调为“买入300股”"),
+            ("评级为买入，维持观察", "评级为▢▢，维持观察"),
+            # 槽闭合后的外部右边界（引号槽与裸标签同一判定）：槽尾之后须是结束、分隔
+            # 标点或评级迁移连接词，文字延续（含括号内数量/持仓文字）不是评级引用
+            ("评级为“买入”300股", "评级为“买入”300股"),
+            ("评级为“卖出”全部持仓", "评级为“卖出”全部持仓"),
+            ("评级为买入（300股）", "评级为买入（300股）"),
+            ("评级为“买入”，仍需核对合同", "评级为“▢▢”，仍需核对合同"),
+            ("评级为“买入”（维持评级）", "评级为“▢▢”（维持评级）"),
+            ("评级为“买入”（2025年年报口径），继续核验", "评级为“▢▢”（2025年年报口径），继续核验"),
+            ("评级为“买入”（全部持仓），继续核验", "评级为“买入”（全部持仓），继续核验"),
+            # 括注切段后含已知操作参数段（第一段参数加独立执行片段）不豁免
+            ("评级为“卖出”（全部持仓，分两批）", "评级为“卖出”（全部持仓，分两批）"),
+            ("评级为“买入”（300股，分两批）", "评级为“买入”（300股，分两批）"),
+            # 槽后经已知并列/转折连词独立续接的子句是另一条语句，标签照常豁免；
+            # 连词之后的独立执行动作不属标签，检测照常覆盖；连词之后首个分段仍是
+            # 已知操作参数时槽没有闭合（连接词不能把操作参数转成独立事实）
+            ("券商评级为“买入”且维持原目标价", "券商评级为“▢▢”且维持原目标价"),
+            ("券商评级为“买入”并维持原目标价", "券商评级为“▢▢”并维持原目标价"),
+            ("券商评级为买入且维持原目标价", "券商评级为▢▢且维持原目标价"),
+            ("券商评级为“买入”但下调目标价", "券商评级为“▢▢”但下调目标价"),
+            ("券商评级为“买入”，且维持原目标价", "券商评级为“▢▢”，且维持原目标价"),
+            ("评级为“买入”且立即卖出", "评级为“▢▢”且立即卖出"),
+            ("评级为“卖出”并分两批", "评级为“卖出”并分两批"),
+            ("评级为“卖出”且只按收盘价", "评级为“卖出”且只按收盘价"),
+            ("评级为“卖出”，只按收盘价", "评级为“卖出”，只按收盘价"),
+            ("评级为“卖出”但只按收盘价", "评级为“卖出”但只按收盘价"),
+            ("评级为“卖出”但是分两批", "评级为“卖出”但是分两批"),
+            ("评级为“卖出”（全部持仓并分两批）", "评级为“卖出”（全部持仓并分两批）"),
+            # 真句界之后的文字是新语句：价格事实不附着到前一句的评级槽，标签照常豁免
+            ("券商评级为“买入”。20元，是去年四季度的高点。",
+             "券商评级为“▢▢”。20元，是去年四季度的高点。"),
+        ],
+    )
+    def test_rating_citation_covers_bounded_predicates_and_transitions(self, text, masked):
+        """评级引用遮蔽（情报结构化条目与终读同一助手）：标签前的评级谓语与有界评级迁移
+        两端的标签都是引用；评级语境之外的标签命令与泛称的「…后的操作是」不遮蔽。"""
+        from src.deep_research_dims.manager_writeup import _mask_rating_citations
+
+        assert _mask_rating_citations(text) == masked
+
+    def test_rule_hint_clause_stated_once_in_footer_across_action_sources(self):
+        """复审（六轮补充）：「操作条件以本报告规则作战计划为准」由事件表尾注说明一次——
+        日历预案、经理核验与旧 playbook 三种行动来源只剔同源提示条款，同条独有核验
+        与事件本身保留（协创数据回放中 6 个事件重复该提示）。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        hint = "操作条件以本报告规则作战计划为准"
+        dims = _dims()
+        dims["plan"] = TestRealPlanRuleEntry116()._real_plan(100.0, 95.0, ma20=94.0)
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": [
+            EventPlan(event="财报披露", date="2026-11-20", plans=[f"核对公告原文。{hint}。"]),
+            EventPlan(event="动态复核", date="待定", plans=[hint]),
+        ]})
+        manager = {**_MANAGER, "money_paths": [{
+            "name": "核验路径", "playbook": f"{hint}；核对季度订单。",
+            "verifications": [{"event_ref": 1, "action": f"核验收货金额；{hint}。"}],
+        }]}
+        md = render_markdown(build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=manager))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        rows = [line for line in section.split("\n") if line.startswith("|")]
+        assert all("操作条件以" not in line for line in rows), rows
+        assert section.count("操作条件以报告规则作战计划为准") == 1
+        for item in ("财报披露", "动态复核", "核对公告原文", "核验收货金额", "核对季度订单"):
+            assert item in section, item
+
+    def test_rule_hint_filter_keeps_number_punctuation_and_synonym_merge(self):
+        """复审（七、八轮）：规则提示过滤复用括号/数字安全的分段（半角分号、半角逗号与
+        全角句点同样隔离提示，1,500.5 不被切开）；过滤后补句号的核验动作、同一事件自带的
+        同义预案都按既有比较键归一合并（保留第一条原文），表尾只说明一次。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        hint = "操作条件以本报告规则作战计划为准"
+        dims = _dims()
+        dims["plan"] = TestRealPlanRuleEntry116()._real_plan(100.0, 95.0, ma20=94.0)
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": [
+            EventPlan(event="财报披露", date="2026-11-20", plans=[
+                f"核对公告原文;{hint};复核季报订单。", f"核对收货款1,500.5元,{hint}。",
+                f"核对季报原文．{hint}", "核验收货金额", f"复核收货金额；{hint}。",
+            ]),
+        ]})
+        manager = {**_MANAGER, "money_paths": [{
+            "name": "核验路径", "verifications": [{"event_ref": 1, "action": f"复核收货金额；{hint}。"}],
+        }]}
+        section = render_markdown(build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=manager))
+        section = section.split("## 三、走势")[1].split("## 四、")[0]
+        assert section.count("操作条件以报告规则作战计划为准") == 1 and hint not in section
+        assert section.count("收货金额") == 1
+        for item in ("核对公告原文", "复核季报订单", "核对收货款1,500.5元", "核对季报原文"):
+            assert item in section, item
+
+    @pytest.mark.parametrize("trading", [True, False], ids=["trading", "closed"])
+    def test_event_columns_drop_current_rule_mirror_and_keep_ratings(self, trading):
+        """第十九轮：事件两列在采纳阶段按情报守卫整条拒绝独立指令并披露（含评级引用遮蔽），
+        采纳阶段没有同报告规则上下文；渲染阶段只按 build_view 同一份规则文本去掉与当前
+        报告阶段决策/规则计划同源的原文及依附部分——与经理内容、终读同一入口，独有证据、
+        顺序、日期与已采纳的评级引用逐字保留，不跑第二套通用守卫；规则原文仍由规则作战
+        计划表承载，公开载荷不变。真实 phase builder + _parse_intel → build_view → Markdown。"""
+        from datetime import date
+        from unittest.mock import patch
+
+        from src.agent.deep_research.orchestrator import _parse_intel
+        from src.deep_research_dims import phase_dim
+        from src.deep_research_dims.context import SharedContext
+
+        with (
+            patch.object(phase_dim, "is_market_open", return_value=trading),
+            patch.object(phase_dim, "infer_market_phase", return_value=phase_dim.MarketPhase.INTRADAY),
+            patch.object(phase_dim, "get_effective_trading_date", return_value=date(2026, 11, 20)),
+        ):
+            decision = phase_dim.build_phase_dim(SharedContext("300398", "飞凯材料", "2026-11-20"))
+        plan = TestRealPlanRuleEntry116()._real_plan(100.0, 95.0, ma20=94.0)
+        action, volume = decision.phase.immediate_action, decision.phase.watch_conditions[0]
+        fact, verification, rating = "北美订单仍未验收", "核对实际验收日期", "买入（评级）"
+        parsed, _ = _parse_intel({"event_calendar": [{
+            "event": "订单验收", "date": "2026-11-20",
+            "plans": [f"{verification}；{action}。", volume, rating],
+            "outcomes": [f"{fact}；{action}。", volume, f"{rating}；{action}。"],
+        }]}, 1)
+        # 采纳载荷不变：阶段决策原文与评级原样进入两列
+        assert parsed.event_calendar[0].plans == [f"{verification}；{action}。", volume, rating]
+        assert parsed.event_calendar[0].outcomes == [f"{fact}；{action}。", volume, f"{rating}；{action}。"]
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": parsed.event_calendar})
+        dims["plan"], dims["phase"] = plan, decision
+        view = build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [])
+        md = render_markdown(view)
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        row = next(line for line in section.split("\n") if "订单验收" in line and line.startswith("|"))
+        cells = row.split("|")
+        # 两列去掉当前规则镜像后只留独有证据与评级（逐字），顺序与日期保留
+        assert cells[3].strip() == f"1. {fact}。<br>2. {rating}。"
+        assert cells[4].strip() == f"1. {verification}。<br>2. {rating}"
+        assert "2026-11-20" in row and action not in section and volume not in section
+        # 规则原文仍由规则作战计划表承载；渲染过滤不改写公开载荷
+        assert md.count(plan.position_strategy.entry_plan) == 1
+        assert view["phase"].phase.immediate_action == action
+
+    @pytest.mark.parametrize("plan_state", ["points", "skipped"])
+    def test_event_columns_share_rule_hint_cleanup_with_accurate_footer(self, plan_state):
+        """第二十轮：日历应对预案与可能结果共用同一成文清理——去掉当前规则镜像后同样去掉
+        由表尾说明一次的规则提示，提示随附的独有事实与已采纳的评级逐字保留；表尾按规则
+        计划实际状态如实说明（有效点位指向规则作战计划表，未选如实写未生成），两列不再
+        与表尾各说一遍。真实 _parse_intel → build_view → Markdown。"""
+        from src.agent.deep_research.orchestrator import _parse_intel
+
+        hint = "操作条件以本报告规则作战计划为准"
+        result, verification, rating = "经营现金流较上年增长17%", "核对年报现金流原件", "买入（评级）"
+        parsed, _ = _parse_intel({"event_calendar": [{
+            "event": "年报", "date": "2027-04-30",
+            "outcomes": [hint, f"{result}；{hint}", f"{rating}；{hint}"],
+            "plans": [hint, f"{verification}；{hint}"],
+        }]}, 1)
+        dims = _dims()
+        dims["plan"] = TestRealPlanRuleEntry116()._real_plan(100.0, 95.0, ma20=94.0)
+        if plan_state == "skipped":
+            dims["plan"] = dims["plan"].model_copy(update={"status": "skipped"})
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": parsed.event_calendar})
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, []))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        # 提示条款两列都去掉，只随附的独有事实与评级留下（顺序、日期保留）
+        assert hint not in md
+        row = next(line for line in section.split("\n") if "2027-04-30" in line and line.startswith("|"))
+        cells = row.split("|")
+        assert cells[3].strip() == f"1. {result}。<br>2. {rating}。"
+        assert cells[4].strip() == f"1. {verification}。"
+        # 表尾按规则计划实际状态只说明一次
+        if plan_state == "points":
+            assert section.count("操作条件以报告规则作战计划为准") == 1
+            assert "未选择生成规则计划" not in section
+        else:
+            assert "本报告未选择生成规则计划" in section
+            assert "操作条件以报告规则作战计划为准" not in section
+
+    def test_verification_merges_only_unique_clauses_into_event(self):
+        """复审（第十轮，#115）：并入同一事件的结构化核验与日历预案按句读条款比对——完全
+        重复的条目不再并入（含仅核验动词不同），部分重复只并入剩余独有条款，无重复时原文
+        并入；事件日期与结果不变。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims_with_xiechuang_calendar()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": [
+            EventPlan(event="年报披露", date="2027-04-30", outcomes=["净利润增长"],
+                      plans=["核验年报毛利率方向", "对照年报核对担保余额"]),
+        ]})
+        manager = {**_MANAGER, "money_paths": [{"name": "路径甲", "verifications": [
+            {"event_ref": 1, "action": "核验年报毛利率方向；核对现金流期末附注"},
+            {"event_ref": 1, "action": "复核年报毛利率方向"},
+            {"event_ref": 1, "action": "跟踪年报披露后的分红安排"},
+        ]}]}
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], manager=manager))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        row = next(line for line in section.split("\n") if "年报披露" in line and line.startswith("|"))
+        assert row.split("|")[4].strip().replace("<br>", " ") == (
+            "1. 核验年报毛利率方向 2. 对照年报核对担保余额 3. 核对现金流期末附注。 4. 跟踪年报披露后的分红安排"
+        )
+        assert "| 净利润增长 |" not in section  # 结果列按原渲染（<br> 连接）呈现，此处只确认行未被拆散
+        assert "净利润增长" in row and "2027-04-30" in row
+
+    def test_clause_dedupe_shared_across_calendar_structured_and_playbook(self):
+        """第十一轮：三种事件核验来源共用顺序条款去重——日历自带两条复合动作之间的
+        同义重复、单条结构化核验里的同义重复、结构化已呈现条款在同路径旧 playbook 的
+        部分复述，都只留唯一项；不同日历事件各自保留，原日期与结果不变。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": [
+            EventPlan(event="年报", date="2026-11-20", outcomes=["披露正常"], plans=[
+                "核验年报毛利率方向；核对现金流期末附注", "复核年报毛利率方向",
+            ]),
+            EventPlan(event="交流会", date="2026-11-23", outcomes=["指引不变"],
+                      plans=["核验年报毛利率方向"]),
+        ]})
+        manager = {**_MANAGER, "money_paths": [{"name": "旧路径", "verifications": [
+            {"event_ref": 1, "action": "核验总资产；复核总资产；核对现金流期末附注"},
+        ], "playbook": "复核总资产；核查北美订单验收进度"}]}
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], manager=manager))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        assert section.count("年报毛利率方向") == 2  # 两个日历事件各自保留
+        # 日历与结构化并流、同条同义重复、旧 playbook 部分复述各只留唯一项；
+        # playbook 独有条款（北美订单）保留为待定行
+        assert all(section.count(term) == 1 for term in ("现金流期末附注", "总资产", "北美订单验收进度"))
+        assert "2026-11-20" in section and "披露正常" in section
+
+    def test_conditional_clause_atomic_and_surviving_punctuation(self):
+        """第十一轮复审：三来源共用的比较边界把逗号以内的条件+动作视为一个条款——
+        已有同动作时条件句不被摘掉谓词留成残句，整条原文保留为待定；去重幸存条款
+        自身的终止句读保留（问号不改句号）。第十二轮：种子与候选同一原子入口——
+        同一事件日历与经理都写同一条件版只呈现一次，经理无条件版与日历条件版两种
+        适用情形各自保留；问句条款在末条之前自己的句读不被降成分号。"""
+        from src.schemas.deep_research_dims import EventPlan
+
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": [
+            EventPlan(event="订单评审", date="2026-11-20", outcomes=["按期"],
+                      plans=["若投产顺延，核对订单交期"]),
+        ]})
+        manager = {**_MANAGER, "money_paths": [
+            {"name": "订单跟踪", "verifications": [{"event_ref": 1, "action": "核对订单交期"}]},
+            {"name": "产能条件", "playbook": "若越南工厂投产顺延，核对订单交期"},
+            {"name": "回款复核", "verifications": [{"event_ref": 1, "action": "复核年度营收"}],
+             "playbook": "复核年度营收；是否已完成回款？"},
+            {"name": "同条件并入", "verifications": [
+                {"event_ref": 1, "action": "若投产顺延，核对订单交期"},
+                {"event_ref": 1, "action": "复核年度营收；是否已完成回款？核对客户合同。"},
+            ]},
+        ]}
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [], manager=manager))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        # 条件+动作原子条款与已有「核对订单交期」比较后整体独有：整条保留为待定，不残句
+        assert "若越南工厂投产顺延，核对订单交期" in section
+        assert "若越南工厂投产顺延。" not in md
+        # 幸存条款自己的问号保留，不改写成句号
+        assert "是否已完成回款？" in section
+        assert "是否已完成回款。" not in md
+        # 种子与候选同一原子键：日历条件版与经理相同条件版只一次（不再拆两键重复）；
+        # 经理无条件版与日历条件版各自保留，不被吞掉
+        assert section.count("若投产顺延，核对订单交期") == 1
+        row = next(line for line in section.split("\n") if "订单评审" in line and line.startswith("|"))
+        plans = row.split("|")[4].strip().replace("<br>", " ")
+        assert plans.count("若投产顺延，核对订单交期") == 1
+        assert "核对订单交期" in plans
+        # 问句条款在末条之前保留自己的句读（不被降成分号），独立陈述用分号排版
+        assert "是否已完成回款？核对客户合同。" in plans
+        assert "是否已完成回款；" not in plans
+
+    @pytest.mark.parametrize("source", ["calendar", "structured", "playbook"])
+    def test_conditional_synonym_key_and_rule_hint_breaks_condition_atom(self, source):
+        """第十三轮：条件+动作仍是一个比较单位——条件留在同一个键里，只有条件之后动作
+        开头的已知核验同义动词参与归一（「若投产顺延，核验订单交期」与「若投产顺延，
+        核对订单交期」同一事件只留一次），有条件与无条件各自保留；规则提示在条件原子
+        拼接时按精确形态断开。日历经真实 _parse_intel 采纳后成文，经理结构化核验与
+        旧 playbook 同入口。"""
+        from src.agent.deep_research.orchestrator import _parse_intel
+
+        condition, hint = "若越南工厂投产顺延", "操作条件以本报告规则作战计划为准"
+        verified = f"{condition}，核验订单交期"
+        added = f"{condition}，复核订单交期，{hint}。"
+        pure = f"若工厂交接，{hint}。"
+        plans = [verified] + ([added, pure] if source == "calendar" else [])
+        verifications = [{"event_ref": 1, "action": "核对订单交期"}]
+        path = {"name": "订单跟踪", "verifications": verifications}
+        if source == "structured":
+            verifications += [{"event_ref": 1, "action": added}, {"event_ref": 1, "action": pure}]
+        elif source == "playbook":
+            # 旧 playbook 与本路径已采纳的核验比对（含同条件的另一动词写法）
+            verifications.append({"event_ref": 1, "action": f"{condition}，核对订单交期"})
+            path["playbook"] = added + pure
+        intel, _ = _parse_intel({"event_calendar": [
+            {"event": "订单评审", "date": "2026-11-20", "outcomes": ["按期"], "plans": plans},
+        ]}, 1)
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": intel.event_calendar})
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [],
+                                        manager={**_MANAGER, "money_paths": [path]}))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        # 同条件仅动词不同的动作只留一次；无条件版与条件版两种适用情形各自保留
+        assert section.count(condition) == 1, (source, section)
+        assert section.count("订单交期") == 2, (source, section)
+        assert hint not in section and "若工厂交接" not in section, (source, section)
+
+    @pytest.mark.parametrize("source", ["calendar", "structured", "playbook"])
+    @pytest.mark.parametrize("text, kept", [
+        # 规则提示专有的裸条件随提示一起取掉；已带核验的原子保留完整的条件+动作
+        ("若工厂交接，{hint}。", ""),
+        ("若越南工厂投产顺延，复核回款账期，{hint}。", "若越南工厂投产顺延，复核回款账期。"),
+        # 提示之后另起新条件是独立条款：没有核验的前条件连提示一起删，已带核验的
+        # 前条件照常结束，不把前一个专属提示的条件加给后一条
+        ("若工厂交接，{hint}，若延迟披露，核验订单交期", "若延迟披露，核验订单交期。"),
+        ("若越南工厂投产顺延，复核回款账期，{hint}，若延迟披露，核验订单交期。",
+         "若越南工厂投产顺延，复核回款账期；若延迟披露，核验订单交期。"),
+        # 后续没有新条件且仍是逗号接动作时才继承原条件
+        ("若工厂交接，{hint}，核对订单交期。", "若工厂交接，核对订单交期。"),
+        ("若越南工厂投产顺延，核对订单交期，{hint}，跟踪回款。",
+         "若越南工厂投产顺延，核对订单交期，跟踪回款。"),
+        # 旧 playbook 两段各带提示：第一段保全，第二段的专有条件不串入
+        ("若越南工厂投产顺延，复核回款账期，{hint}。若工厂交接，{hint}。",
+         "若越南工厂投产顺延，复核回款账期。"),
+        # 已带动作的原子遇下一条自己起新条件即结束（无论其前是否跳过提示）：
+        # 首动作承接条件，新条件及其核验是独立条款
+        ("若工厂交接，{hint}，核对公告原文，若延迟披露，核验订单交期。",
+         "若工厂交接，核对公告原文；若延迟披露，核验订单交期。"),
+    ])
+    def test_rule_hint_after_condition_across_action_sources(self, text, kept, source):
+        """第十四轮：规则提示在条件原子拼接时断开——条件后只带提示时两者一起取掉，
+        已带核验的原子保留完整的条件+动作；提示之后另起新条件时是独立条款，后续没有
+        新条件且仍是逗号接动作时才继承原条件。日历、经理结构化核验与旧 playbook 三来源
+        经真实 _parse_intel 采纳与 build_view→Markdown 成文。"""
+        from src.agent.deep_research.orchestrator import _parse_intel
+
+        hint = "操作条件以本报告规则作战计划为准"
+        entry = {"event": "订单评审", "date": "2026-11-20", "outcomes": ["按期"], "plans": []}
+        path = {"name": "订单跟踪", "verifications": []}
+        if source == "calendar":
+            entry["plans"] = [text.format(hint=hint)]
+        elif source == "structured":
+            path["verifications"].append({"event_ref": 1, "action": text.format(hint=hint)})
+        else:
+            path["playbook"] = text.format(hint=hint)
+        intel, _ = _parse_intel({"event_calendar": [entry]}, 1)
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": intel.event_calendar})
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [],
+                                        manager={**_MANAGER, "money_paths": [path]}))
+        if source == "playbook":
+            # 旧 playbook 独占的条款保全为一行待定；全部取掉时不留行
+            rows = [line for line in md.split("\n") if "订单跟踪（路径跟踪事项）" in line]
+            assert rows == ([f"| 待定 | 订单跟踪（路径跟踪事项） | — | {kept} |"] if kept else []), md
+        else:
+            section = md.split("## 三、走势")[1].split("## 四、")[0]
+            row = next(line for line in section.split("\n") if "订单评审" in line and line.startswith("|"))
+            assert row.split("|")[4].strip() == (f"1. {kept}" if kept else "—"), row
+        assert hint not in md
+
+    @pytest.mark.parametrize("after_hint", [True, False], ids=["after-hint", "plain"])
+    @pytest.mark.parametrize("source", ["calendar", "structured", "playbook"])
+    def test_condition_atom_ends_at_next_condition_without_duplicate(self, source, after_hint):
+        """第十五轮：已带动作的原子遇到下一条自己起新条件即结束（无论其前是否跳过
+        规则提示）——新条件及其核验是独立条款，与同一事件已有的同条件核验按同一键
+        比较、不再把后核验重复一遍；没有独立新条件的后续核验照旧并入同一原子。
+        日历、经理结构化核验与旧 playbook 经真实 _parse_intel 采纳与 build_view→Markdown。"""
+        from src.agent.deep_research.orchestrator import _parse_intel
+
+        hint = "操作条件以本报告规则作战计划为准"
+        shown = "若延迟披露，核验订单交期"
+        lead = f"若工厂交接，{hint}，" if after_hint else "若工厂交接，"
+        entry = {"event": "订单评审", "date": "2026-11-20", "outcomes": ["按期"], "plans": [shown]}
+        path = {"name": "订单跟踪", "verifications": []}
+        if source == "calendar":
+            entry["plans"].append(f"{lead}核对公告原文，{shown}。")
+        elif source == "structured":
+            path["verifications"].append({"event_ref": 1, "action": f"{lead}核对公告原文，{shown}。"})
+        else:
+            # 旧 playbook 只与本路径已采纳的核验比对
+            path["verifications"].append({"event_ref": 1, "action": shown})
+            path["playbook"] = f"{lead}核对公告原文，{shown}。"
+        intel, _ = _parse_intel({"event_calendar": [entry]}, 1)
+        dims = _dims()
+        dims["intel"] = dims["intel"].model_copy(update={"event_calendar": intel.event_calendar})
+        md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], dims, [],
+                                        manager={**_MANAGER, "money_paths": [path]}))
+        section = md.split("## 三、走势")[1].split("## 四、")[0]
+        row = next(line for line in section.split("\n") if "订单评审" in line and line.startswith("|"))
+        plans = row.split("|")[4].strip().replace("<br>", " ")
+        # 同一事件已有的同条件核验只出现一次；首动作保留为独立条款（事件行或待定行）
+        assert plans.startswith("1. 若延迟披露，核验订单交期") and md.count(shown) == 1, (source, md)
+        if source == "playbook":
+            assert plans == "1. 若延迟披露，核验订单交期", plans
+            assert "| 待定 | 订单跟踪（路径跟踪事项） | — | 若工厂交接，核对公告原文。 |" in md, md
+        else:
+            assert plans == "1. 若延迟披露，核验订单交期 2. 若工厂交接，核对公告原文。", plans
+            assert "订单跟踪（路径跟踪事项）" not in md
+        assert md.count("若工厂交接，核对公告原文") == 1 and hint not in md
+
+    @pytest.mark.parametrize("text, accepted", [
+        # 主体自己出材料的定语（可带体标记「过」）是读者指令：有无「是否」都拒绝，
+        # 明确祈使与显式投资者引导仍优先
+        ("核验该基金在去年披露过的增持公告后随后继续持有至年报", False),
+        ("核验该基金在去年披露过的增持公告后仍应持有至年报", False),
+        ("核验该基金是否在公司发布的回购公告后投资者需随后持有至年报", False),
+        ("核验该基金在公司发布的回购公告后仍应持有至年报披露", False),
+        # 材料由独立发布方（公司）出具、查的是主体何时持有：有无「是否」都保留
+        ("核验该基金是否在公司发布的回购公告后仍持有至下一次年报披露", True),
+        ("核验该基金在公司发布的回购公告后仍持有至年报披露", True),
+        # 「已」可独立出现；发布者就是主体本身、或只是日期修饰里的机构字面时不算独立
+        ("核验该基金已在去年发布的公告后继续持有至年报", False),
+        ("核验该基金在去年由该基金披露过的增持公告后随后继续持有至年报", False),
+        ("核验该基金在股东大会后发布的公告后继续持有至年报", False),
+        ("核验该基金已在公司发布的回购公告后仍持有至年报披露", True),
+        ("核验该基金在公司去年披露过的回购公告后仍持有至年报披露", True),
+        ("核验该基金在其他股东披露过的公告后仍持有至年报", True),
+        ("核验该基金在其他基金披露过的公告后仍持有至年报", True),
+        # 绑定最终材料的动词：内层时间参照里的发布者不算；外层真实独立发布方保留
+        ("核验该基金在公司发布的回购公告后由该基金披露的增持公告后继续持有至年报", False),
+        ("核验该基金在去年发布的预披露公告后继续持有至年报", False),
+        ("核验该基金在去年公司发布的回购公告后仍持有至年报披露", True),
+        ("核验该基金在公司发布的回购公告后由其他基金披露的增持公告后仍持有至年报披露", True),
+        # 普通日期读完整年月日与 ISO 日期；同一主体在明确日期发布材料后继续持有仍拒绝
+        ("核验该基金在公司2025年3月15日发布的回购公告后仍持有至年报披露", True),
+        ("核验该基金在公司2025-03-15发布的回购公告后仍持有至年报披露", True),
+        ("核验该基金在2025年3月15日由该基金披露的增持公告后继续持有至年报", False),
+    ])
+    def test_material_owner_vs_independent_publisher_across_entrypoints(self, text, accepted):
+        """第十七轮：同一「在/于」构式里区分主体 own 的核验材料与独立发布的时间参照，
+        五个实际入口成对一致——情报预案与可能结果采纳（_parse_intel 两列）、终读结论、
+        经理结构化核验与旧 playbook 经 build_view→Markdown。"""
+        from src.agent.deep_research.orchestrator import _parse_intel
+
+        intel, _ = _parse_intel({"event_calendar": [
+            {"event": "年报", "date": "2026-11-20", "plans": [text], "outcomes": [text]},
+        ]}, 1)
+        assert intel.event_calendar[0].plans == ([text] if accepted else [])
+        assert intel.event_calendar[0].outcomes == ([text] if accepted else [])
+        final = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [],
+                                           final_conclusion=f"{text}。"))
+        conclusion = final.split("## 一、结论")[1].split("## 二、盘面")[0]
+        assert (text in conclusion) is accepted
+        for source in ("verifications", "playbook"):
+            path = {"name": "持有参照复核"}
+            if source == "verifications":
+                path["verifications"] = [{"event_ref": 0, "action": text}]
+            else:
+                path["playbook"] = text
+            md = render_markdown(build_view("协创数据", "300857", "2026-11-28T22:45:00", [], _dims(), [],
+                                            manager={**_MANAGER, "money_paths": [path]}))
+            assert (text in md) is accepted, (source, md)
+
+    def test_verification_action_keeps_strong_guard_on_same_boundary(self):
+        """结构化核验是动作槽：沿用裸词强守卫（保留文本里仍带指令即整条拒绝），并从
+        同一执行指令边界保留独立核验；payload 与事件表同一净化出处。"""
+        manager = {
+            **_MANAGER,
+            "money_paths": [
+                {"name": "混合核验", "verifications": [{"action": "核验三季报原文；跌破20元，立即退出。", "event_ref": 0}]},
+                {"name": "纯指令核验", "verifications": [{"action": "核验订单，跌破20元；立即退出。", "event_ref": 0}]},
+                {"name": "持有指令核验", "verifications": [{"action": "核验新增订单，建议持有至明年中报。", "event_ref": 0}]},
+                {"name": "槽位词核验", "verifications": [{"action": "核验后控制仓位在半仓以内", "event_ref": 0}]},
+            ],
+        }
+        view = build_view(
+            "协创数据", "300857", "2026-11-28T22:45:00", [], _dims_with_xiechuang_calendar(), [],
+            report_id="r117c", manager=manager,
+        )
+        md = render_markdown(view)
+        assert [path["verifications"] for path in view["money_paths"]] == [
+            [{"action": "核验三季报原文。", "event_ref": 0}], [{"action": "核验订单。", "event_ref": 0}],
+            [{"action": "核验新增订单。", "event_ref": 0}], [],
+        ]
+        assert "| 待定 | 混合核验（路径跟踪事项） | — | 核验三季报原文。 |" in md
+        assert "| 待定 | 纯指令核验（路径跟踪事项） | — | 核验订单。 |" in md
+        for text in ("跌破20元", "立即退出", "半仓"):
+            assert text not in md
+
+    @pytest.mark.parametrize(
+        "text, kept, hit",
+        [
+            ("核验心血管介入器械集采进度", "核验心血管介入器械集采进度", False),
+            ("核验基金是否持有至解禁期", "核验基金是否持有至解禁期", False),
+            ("突破后不介入", "突破后不介入", False),
+            ("核验股价跌破20元后基金是否退出前十大股东", "核验股价跌破20元后基金是否退出前十大股东", False),
+            ("券商给予32元买入评级", "券商给予32元买入评级", False),
+            ("连续放量后再介入", "", True),
+            ("回踩28元介入", "", True),
+            ("核验后跌破20元立即退出", "", True),
+            ("跌破止损位无条件执行", "", True),
+            ("核对公司实际卖出价格：28元，跟踪订单", "核对公司实际卖出价格：28元，跟踪订单", False),
+            ("该基金随后持有至年报披露", "该基金随后持有至年报披露", False),
+            # 机构动作研究：动作前有主语，不是句段起首的祈使
+            ("该基金随后清仓", "该基金随后清仓", False),
+            ("该基金解禁后清仓", "该基金解禁后清仓", False),
+            ("大股东增持后卖出", "大股东增持后卖出", False),
+            ("核验订单后持有至年报", "", True),
+            ("核验订单后立即持有至年报", "", True),
+            ("随后持有至明年中报", "", True),
+            ("该基金解禁后持有至年报披露", "该基金解禁后持有至年报披露", False),
+            # 第十一轮复审：明确读者指令优先于事实判断，判断只绑定持有之前的核验
+            # 前置段；「是否」修饰第三方行为不限字数走事实；明确动作与并列承接
+            # 共用同一命中有效性判定，承接的客观核验随指令剥离保留
+            ("核验基金解禁后建议持有至年报", "", True),
+            ("核验公告后建议持有至基金解禁后披露", "", True),
+            ("核验基金解禁后投资者应持有至年报披露", "", True),
+            ("核验基金解禁后发布的公告后继续持有至年报披露", "", True),
+            # 第十二轮：主语锚定——材料开头（公告中…的描述）、「的公告」截断主谓与
+            # 材料化行为同判为指令；真主语「在/于」时间结构直达持有属事实；
+            # 「应当/应该/应」与建议同一限定判定，「仍」只作事实承接标志
+            ("核验公告中基金是否解禁的描述后继续持有至年报披露", "", True),
+            ("核验该基金是否已解禁的公告后继续持有至年报", "", True),
+            ("核验该基金在锁定期结束后仍持有至年报披露",
+             "核验该基金在锁定期结束后仍持有至年报披露", False),
+            ("核验基金解禁后应当持有至年报", "", True),
+            ("核验基金解禁后仍持有至年报", "核验基金解禁后仍持有至年报", False),
+            # 第十三轮：「后」与持有之间的整段引导词是修饰词叠加明确祈使（仍应/仍建议/
+            # 就应当）才是指令；材料只认已知尾名，「公司的锁定期结束后」不截断主谓，
+            # 「大股东」是紧跟核验动词的直接主体
+            ("核验基金解禁后仍应持有至年报", "", True),
+            ("核验基金解禁后仍建议持有至年报", "", True),
+            ("核验基金解禁后就应当持有至年报", "", True),
+            ("核验该基金是否在公司的锁定期结束后持有至年报披露",
+             "核验该基金是否在公司的锁定期结束后持有至年报披露", False),
+            ("核验大股东在锁定期结束后仍持有至年报披露",
+             "核验大股东在锁定期结束后仍持有至年报披露", False),
+            # 第十四轮：显式「投资者」引导（投资者+应/宜/需/要/可）在粗匹配与明确祈使
+            # 判定共用同一段规则，裸「宜/可」不扩大；最后一个「后」之前以已知材料尾名
+            # 收尾即是材料（「最新公告」），期限末尾不是材料
+            ("核验基金解禁后投资者宜持有至年报", "", True),
+            ("核验基金解禁后投资者需持有至年报", "", True),
+            ("核验基金解禁后投资者要持有至年报", "", True),
+            ("核验基金解禁后投资者可持有至年报", "", True),
+            ("核验基金解禁后宜持有至年报", "核验基金解禁后宜持有至年报", False),
+            ("核验该基金是否已解禁的最新公告后继续持有至年报", "", True),
+            # 第十五轮：核验宾语与引导词由命中命名组捕获，引导词「随后」自身含「后」
+            # 不再截断判定；明确主体后的「在/于/是否在/是否于」是主体行为的时间结构
+            # （材料名作时间锚也保留），与「是否已解禁的…公告」核验材料路径区分
+            ("核验该基金是否已解禁的公告后随后继续持有至年报", "", True),
+            ("核验该基金是否已解禁的最新公告后随后继续持有至年报", "", True),
+            ("核验基金是否已解禁后投资者宜随后持有至年报", "", True),
+            ("核验基金解禁后随后持有至年报披露", "核验基金解禁后随后持有至年报披露", False),
+            ("核验该基金是否在公司发布回购公告后持有至年报披露",
+             "核验该基金是否在公司发布回购公告后持有至年报披露", False),
+            ("立即买入并核验该基金是否在公司发布回购公告后持有至年报披露",
+             "核验该基金是否在公司发布回购公告后持有至年报披露", True),
+            # 「在/于」时间结构成对区分：出材料动词加「的」引出材料（主体修饰核验材料）
+            # 是指令；「公司发布最新的回购公告」是公司出材料的事件，是否/非是否两形
+            # 都是主体何时持有的时间从句，不因句中出现「的」而误删
+            ("核验该基金在限售期结束后发布的增持公告后继续持有至年报", "", True),
+            ("核验该基金在去年发布的公告后继续持有至年报", "", True),
+            ("核验该基金是否在公司发布最新的回购公告后持有至年报披露",
+             "核验该基金是否在公司发布最新的回购公告后持有至年报披露", False),
+            ("核验该基金在公司发布最新的回购公告后仍持有至年报披露",
+             "核验该基金在公司发布最新的回购公告后仍持有至年报披露", False),
+            # 第十七轮：同一「在/于」构式里区分主体 own 的材料与独立发布的时间参照——
+            # 出材料动词可带体标记（披露过的）；材料由主体自己出具时有无「是否」都是
+            # 指令，材料由独立发布方（公司）出具时有无「是否」都是主体何时持有的事实；
+            # 明确祈使与显式投资者引导仍优先；「是否已在/于」同样识别
+            ("核验该基金在去年披露过的增持公告后随后继续持有至年报", "", True),
+            ("核验该基金在去年披露过的增持公告后仍应持有至年报", "", True),
+            ("核验该基金是否在公司发布的回购公告后投资者需随后持有至年报", "", True),
+            ("核验该基金在公司发布的回购公告后仍应持有至年报披露", "", True),
+            ("核验该基金是否已在去年发布的公告后继续持有至年报", "", True),
+            ("核验该基金是否在公司发布的回购公告后仍持有至下一次年报披露",
+             "核验该基金是否在公司发布的回购公告后仍持有至下一次年报披露", False),
+            ("核验该基金在公司发布的回购公告后仍持有至年报披露",
+             "核验该基金在公司发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金是否已在公司发布最新的回购公告后持有至年报披露",
+             "核验该基金是否已在公司发布最新的回购公告后持有至年报披露", False),
+            # 「已」可独立出现在「在/于」之前：独立发布方的时间参照保留，主体自出材料仍是指令
+            ("核验该基金已在公司发布的回购公告后仍持有至年报披露",
+             "核验该基金已在公司发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金已在去年发布的公告后继续持有至年报", "", True),
+            # 发布者就是核验主体本身不算独立发布方；带「其他」限定的同类发布者明确不同；
+            # 独立发布方后可带普通时间词
+            ("核验该基金在去年由该基金披露过的增持公告后随后继续持有至年报", "", True),
+            ("核验该基金在其他基金披露过的公告后仍持有至年报",
+             "核验该基金在其他基金披露过的公告后仍持有至年报", False),
+            ("核验该基金在该基金披露过的增持公告后随后继续持有至年报", "", True),
+            ("核验该基金在公司去年披露过的回购公告后仍持有至年报披露",
+             "核验该基金在公司去年披露过的回购公告后仍持有至年报披露", False),
+            # 明确发布者须整体匹配：日期修饰与角色短语里的机构字面不是发布者
+            ("核验该基金在股东大会后发布的公告后继续持有至年报", "", True),
+            ("核验该基金在作为公司股东披露过的增持公告后继续持有至年报", "", True),
+            ("核验该基金在其他股东披露过的公告后仍持有至年报",
+             "核验该基金在其他股东披露过的公告后仍持有至年报", False),
+            # 绑定最终材料的动词：内层时间参照里的发布者不算最终材料的发布者；明确祈使
+            # 仍优先；材料名里的动词（预披露公告）不是另一个定语标记；年月连续的日期
+            ("核验该基金在公司发布的回购公告后由该基金披露的增持公告后继续持有至年报", "", True),
+            ("核验该基金在该基金发布的增持公告后由公司披露的回购公告后仍应持有至年报披露", "", True),
+            ("核验该基金在去年发布的预披露公告后继续持有至年报", "", True),
+            ("核验该基金在去年公司发布的回购公告后仍持有至年报披露",
+             "核验该基金在去年公司发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在公司2025年3月发布的回购公告后仍持有至年报披露",
+             "核验该基金在公司2025年3月发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在该基金发布的增持公告后由公司披露的回购公告后仍持有至年报披露",
+             "核验该基金在该基金发布的增持公告后由公司披露的回购公告后仍持有至年报披露", False),
+            ("核验该基金在公司发布的回购公告后由其他基金披露的增持公告后仍持有至年报披露",
+             "核验该基金在公司发布的回购公告后由其他基金披露的增持公告后仍持有至年报披露", False),
+            # 普通日期按分组件读完整年月日、去年接月日与 ISO 日期；发布方前的完整日期不必
+            # 带「由」；同一主体在明确日期发布材料后继续持有仍是指令，显式祈使优先
+            ("核验该基金在公司2025年3月15日发布的回购公告后仍持有至年报披露",
+             "核验该基金在公司2025年3月15日发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在2025年3月15日公司发布的回购公告后仍持有至年报披露",
+             "核验该基金在2025年3月15日公司发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在公司去年12月15日发布的回购公告后仍持有至年报披露",
+             "核验该基金在公司去年12月15日发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在公司2025-03-15发布的回购公告后仍持有至年报披露",
+             "核验该基金在公司2025-03-15发布的回购公告后仍持有至年报披露", False),
+            ("核验该基金在2025年3月15日由该基金披露的增持公告后继续持有至年报", "", True),
+            ("核验该基金在公司2025年3月15日发布的回购公告后仍应持有至年报披露", "", True),
+            ("核验该基金是否在限制期满后仍持有至年报披露",
+             "核验该基金是否在限制期满后仍持有至年报披露", False),
+            ("核验该基金是否在法定限售股份正式解禁后持有至年报披露",
+             "核验该基金是否在法定限售股份正式解禁后持有至年报披露", False),
+            ("立即买入并核验基金解禁后持有至年报披露", "核验基金解禁后持有至年报披露", True),
+            ("立即买入并核验订单后持有至年报", "", True),
+            # 触发与第一个 token 之间允许空格（真实 builder 的规则文本形态）
+            ("跌破 94.0 立即止损", "", True),
+            ("请立即退出", "", True),
+            ("建议在28元重新建仓", "", True),
+            ("总评分50分（请立即退出）", "总评分50分", True),
+            ("关税仍未落地， 核验订单后持有至年报", "关税仍未落地。", True),
+            ("该基金已在28元卖出", "该基金已在28元卖出", False),
+            ("核验基金解禁后持有至2026年 年报披露", "核验基金解禁后持有至2026年 年报披露", False),
+            ("公司上季度在28元买入", "公司上季度在28元买入", False),
+            ("控股股东在28元重新建仓", "控股股东在28元重新建仓", False),
+            ("订单与加仓至4%", "订单", True),
+            ("北美订单尚未验收．立即退出", "北美订单尚未验收。", True),
+            ("立即卖出（在28元成交的是基金原有仓位）", "在28元成交的是基金原有仓位", True),
+            # 动作后括注按句段切段判定参数：各段全是已知操作参数才随动作整条删除；
+            # 参数段之后跟着独立事实的括注保留证据（剥外层括号）；动作经连接词衔接的
+            # 附属参数只延伸到连续参数前缀——本段另有指令命中时前缀同样消费（同一批
+            # 删除范围完成字符串与区间两个输出），真句界之后的文字是新语句不附着
+            ("建议立即清仓（全部持仓，分两批）。", "", True),
+            ("建议立即清仓（全部持仓，北美订单尚未验收）。", "全部持仓，北美订单尚未验收。", True),
+            ("建议立即卖出并分两批且合同尚未验收。", "合同尚未验收。", True),
+            ("建议立即卖出，只按收盘价且合同尚未验收且建议买入50股。", "合同尚未验收。", True),
+            ("建议立即卖出，。20元，是去年四季度的高点。", "20元，是去年四季度的高点。", True),
+        ],
+    )
+    def test_research_text_execution_boundary(self, text, kept, hit):
+        """终读与旧 playbook 共用的自由文本边界：只认明确执行模式，不以裸词全局匹配。"""
+        from src.deep_research_dims.manager_writeup import research_text
+
+        assert research_text(text) == (kept, hit)
+
 
 class TestEventPlanFollowNoteStates:
     """issue #115 验收 3：表尾按规则计划实际状态说明一次。"""
 
     def _note(self, plan) -> str:
+        from src.deep_research_dims.manager_writeup import plan_has_valid_points
         from src.deep_research_dims.render import _event_plan_follow_note
 
-        return _event_plan_follow_note(plan)
+        return _event_plan_follow_note(plan, plan_has_valid_points(plan))
 
     def test_valid_points_point_to_rule_plan(self):
         from src.schemas.report_schema import SniperPoints
@@ -1768,22 +2628,164 @@ class TestRealPlanRuleEntry116:
         assert "出现报告外重大公告，暂停执行并重检" in md
         assert "不补仓" in md
 
-    def test_atr_eight_bp_equal_entry_and_secondary_falls_to_watch(self):
-        """ATR=0.008、现价=支撑=10 → 首批=补仓=10.0 被严格边界判观察（规格：
-        止损 < 补仓 < 首批），事件表尾注同判。"""
+    def test_atr_eight_bp_equal_entry_and_secondary_stays_valid(self):
+        """ATR=0.008、现价=支撑=10 → 首批=补仓=10.0 不构成违规（本 PR 基线行为：
+        补仓不高于首批即可，与 builder 成文共享判定 plan_has_valid_points 同一
+        谓词），规则表出点位行、事件表尾注指向规则计划而非观察分支。"""
         from src.schemas.deep_research_dims import EventPlan
 
         plan = self._real_plan(10.0, 10.0, amplitude=0.004)
-        assert plan.sniper_points is None
+        sniper = plan.sniper_points
+        assert sniper is not None
+        assert float(sniper.ideal_buy) == float(sniper.secondary_buy) == 10.0
         dims = _dims()
         dims["plan"] = plan
         dims["intel"] = dims["intel"].model_copy(
             update={"event_calendar": [EventPlan(event="年报披露", date="2027-04-30")]}
         )
         md = render_markdown(build_view("fixture", "300260", "2026-10-13", [], dims, [], manager=_MANAGER))
-        assert "回落站稳支撑 10.0 且量比放大" in md
-        assert "| T1-L |" not in md
-        assert "仅有观察条件" in md  # 事件表尾注观察分支
+        assert "| T1-L |" in md
+        assert "仅有观察条件" not in md  # 事件表尾注有有效点位分支
+
+    @pytest.mark.parametrize("support", [95.0, 0.0])  # 有效点位方案 / 无点位观察方案
+    @pytest.mark.parametrize("outlet", ["playbook", "verifications", "final"])
+    def test_rule_builder_text_stays_in_rule_paths(self, outlet, support):
+        """复审（五、六轮）：真实 builder 的规则文本被旧稿、结构化核验或终读复述时，只保留
+        同处的独立核验；规则表照常显示。执行清单按结构化动作槽的同一边界区分：带明确
+        交易语义的条目属于规则表出口，其余（无点位方案的「复核数据源支撑位口径…」）
+        是规则表不显示的研究核验，引用后保留。断言直接取 builder 产出。"""
+        from datetime import date
+
+        from src.deep_research_dims import phase_dim
+        from src.deep_research_dims.context import SharedContext
+        from src.deep_research_dims.manager_writeup import _action_carries_directive
+
+        plan = self._real_plan(100.0, support, ma20=94.0)
+        with (
+            patch.object(phase_dim, "is_market_open", return_value=True),
+            patch.object(phase_dim, "infer_market_phase", return_value=phase_dim.MarketPhase.POSTMARKET),
+            patch.object(phase_dim, "get_effective_trading_date", return_value=date(2026, 11, 20)),
+        ):
+            phase = phase_dim.build_phase_dim(SharedContext("fixture", "fixture", "2026-11-20"))
+        strategy, sniper = plan.position_strategy, plan.sniper_points
+        trade = [item for item in plan.action_checklist if _action_carries_directive(item)]
+        shown = f"{strategy.entry_plan}{strategy.risk_control}"  # 规则表实际展示的规则文本
+        research = [item for item in plan.action_checklist if not _action_carries_directive(item) and item not in shown]
+        assert trade
+        phrases = (
+            *trade, strategy.entry_plan, strategy.risk_control,
+            phase.phase.immediate_action, *phase.phase.watch_conditions,
+        )
+        dims = _dims()
+        dims["plan"], dims["phase"] = plan, phase
+
+        def render(raw):
+            if outlet == "final":
+                return render_markdown(build_view(
+                    "fixture", "300260", "2026-10-13", [], dims, [], final_conclusion=raw,
+                ))
+            key = "playbook" if outlet == "playbook" else "verifications"
+            path = {"name": "季报核验", key: raw if key == "playbook" else [{"action": raw}]}
+            return render_markdown(build_view(
+                "fixture", "300260", "2026-10-13", [], dims, [], manager={**_MANAGER, "money_paths": [path]},
+            ))
+
+        def sections(md):
+            return (
+                md.split("## 一、结论")[1].split("**规则作战计划**")[0],
+                md.split("## 三、走势")[1].split("## 四、")[0],
+            )
+
+        for phrase in phrases:
+            md = render(f"核验季报；{phrase}。")
+            conclusion, event = sections(md)
+            assert "核验季报" in (conclusion if outlet == "final" else event), (outlet, phrase)
+            for section in (conclusion, event):
+                for part in phrase.replace("；", "，").split("，"):
+                    assert not part.strip() or part.strip() not in section, (outlet, phrase, part)
+        for note in research:
+            conclusion, event = sections(render(f"核验季报；{note}。"))
+            assert note in (conclusion if outlet == "final" else event), (outlet, note)
+        # 规则表照常显示：有效点位方案显示规则点位与规则原文，观察方案显示观察条件
+        if sniper is not None:
+            assert f"| T1-L | 空仓/未入场 | 首批入场 | {sniper.ideal_buy} |" in md
+            assert strategy.entry_plan in md and strategy.risk_control in md
+        else:
+            assert "| 观察条件（未形成可执行点位） |" in md
+
+    def test_rule_builder_equivalent_wording_and_trailing_fact(self):
+        """复审（六轮补充）：权威规则文本容忍等价格式（数值旁的单位与句读、≥ 的文字写法），
+        规则区间之后由并列连词引出的独有事实保留；分隔空格后的核验前导仍引出持有指令。"""
+        from datetime import date
+
+        from src.deep_research_dims import phase_dim
+        from src.deep_research_dims.context import SharedContext
+
+        plan = self._real_plan(100.0, 95.0, ma20=94.0)
+        with (
+            patch.object(phase_dim, "is_market_open", return_value=True),
+            patch.object(phase_dim, "infer_market_phase", return_value=phase_dim.MarketPhase.POSTMARKET),
+            patch.object(phase_dim, "get_effective_trading_date", return_value=date(2026, 11, 20)),
+        ):
+            phase = phase_dim.build_phase_dim(SharedContext("fixture", "fixture", "2026-11-20"))
+        dims = _dims()
+        dims["plan"], dims["phase"] = plan, phase
+        sniper, ideal = plan.sniper_points, plan.action_checklist[0]
+        cases = (
+            (f"核验订单；到达 {sniper.take_profit}元，分批止盈至少一半。", "分批止盈至少一半", ("核验订单",)),
+            (f"核验订单；{ideal.replace('至 96.0', '至96.0').replace('≥', '达到')}。", "执行首批买入", ("核验订单",)),
+            (f"到达 {sniper.take_profit} 分批止盈至少一半以及北美订单尚未验收。", "分批止盈至少一半", ("北美订单尚未验收",)),
+            (f"到达 {sniper.take_profit} 分批止盈至少一半（北美订单尚未验收）。", "分批止盈至少一半", ("北美订单尚未验收",)),
+            (f"到达 {sniper.take_profit} 分批止盈至少一半（北美订单尚未验收）。", "分批止盈至少一半", ("北美订单尚未验收",)),
+            (f"核验订单；到达 {int(sniper.take_profit)} 元后分批止盈至少一半；北美订单尚未验收。",
+             "分批止盈至少一半", ("核验订单", "北美订单尚未验收")),
+            ("关税仍未落地， 核验订单后持有至年报。", "持有至年报", ("关税仍未落地",)),
+        )
+        for raw, banned, evidences in cases:
+            # 同一文本同时走终读与旧 playbook 两个出口
+            md = render_markdown(build_view(
+                "fixture", "300260", "2026-10-13", [], dims, [], final_conclusion=raw,
+                manager={**_MANAGER, "money_paths": [{"name": "季报核验", "playbook": raw}]},
+            ))
+            for section in (
+                md.split("## 一、结论")[1].split("**规则作战计划**")[0],
+                md.split("## 三、走势")[1].split("## 四、")[0],
+            ):
+                assert banned not in section, raw
+                for evidence in evidences:
+                    assert section.count(evidence) == 1, (raw, evidence)
+
+
+def test_qualified_writeup_keeps_old_signature_on_rule_boundary():
+    """资格入口单独调用（不传权威规则文本）保持旧签名可用：在入口内求出当前规则文本，
+    旧 playbook 仍从同一执行区间边界净化。"""
+    from src.deep_research_dims.manager_writeup import qualified_manager_writeup
+
+    plan = TestRealPlanRuleEntry116()._real_plan(100.0, 95.0, ma20=94.0)
+    dims = _dims()
+    dims["plan"] = plan
+    manager = {**_MANAGER, "money_paths": [{"name": "季报核验", "playbook": f"核验季报；{plan.action_checklist[0]}。"}]}
+    paths = qualified_manager_writeup(manager, dims)["money_paths"]
+    assert [(path["name"], path["playbook"]) for path in paths] == [("季报核验", "核验季报。")]
+
+
+def test_nonvaluation_prompts_carry_fixed_conclusion_expression():
+    """固定结论表述是提示词与终读声明识别的同一真源：非估值各波次提示词都含该表述。"""
+    from src.deep_research_dims.manager_writeup import OBSERVATION_CONCLUSION
+
+    dims = _dims()
+    dims["scenarios"] = dims["scenarios"].model_copy(
+        update={"status": "ok", "valuation_basis": "none", "target_price": None}
+    )
+    prompts: list[str] = []
+
+    def wave(adapter, system, facts, **kwargs):
+        prompts.append(system)
+        return {}
+
+    with patch("src.deep_research_dims.manager_writeup._call_wave", side_effect=wave):
+        generate_manager_writeup(object(), "fixture", "300260", dims, [])
+    assert prompts and all(OBSERVATION_CONCLUSION in system for system in prompts)
 
 
 class TestMergedPlanRuleTable116:

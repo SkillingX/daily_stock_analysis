@@ -2,7 +2,8 @@
 """S4 作战计划金融不变式契约测试（issue #39）。
 
 同一多头条件买入方案的点位必须处于一致计算语境：
-止损 < 补仓 < 首批 ≤ 现价、止盈 > 首批；无法满足时不输出可执行点位。
+止损 < 补仓 ≤ 首批、止盈 > 首批（首批候选值先与现价取小再四舍五入到两位）；
+无法满足时不输出可执行点位。
 """
 
 from src.deep_research_dims.context import SharedContext
@@ -36,12 +37,32 @@ def _flat_history(price: float, low: float, high: float, days: int = 15) -> list
 
 
 class TestSniperRelations:
-    def test_equal_entry_and_secondary_violates_strict_relation(self):
-        """首批 == 补仓不构成有效方案（规格：止损 < 补仓 < 首批为严格小于）。"""
-        violation = sniper_relation_violation(
-            SniperPoints(ideal_buy=10.0, secondary_buy=10.0, stop_loss=9.9, take_profit=11.0)
-        )
-        assert violation == "首批入场价 10.0 不高于补仓价 10.0"
+    def test_equal_entry_and_secondary_stays_valid(self):
+        """首批 == 补仓不构成违规：补仓价不高于首批即可（本 PR 基线行为，
+        成文共享判定 plan_has_valid_points 复用同一谓词）。"""
+        sniper = SniperPoints(ideal_buy=10.0, secondary_buy=10.0, stop_loss=9.9, take_profit=11.0)
+        assert sniper_relation_violation(sniper) is None
+
+    def test_small_atr_rounded_equal_points_still_form_plan(self):
+        """复审反例回归：现价/支撑 10、小 ATR（0.004）舍入后首批与补仓同为
+        10.0，仍形成可执行计划（首批 10、补仓 10、止损 9.99、止盈 10.01），
+        成文共享判定同视为有效点位；零/非有限/坏价序保护不因此放宽。"""
+        ctx = SharedContext("fixture", "fixture", "2026-10-23")
+        ctx.quote = {"price": 10.0}
+        # 平价日线：ATR = high-low = 0.004（0.5×ATR=0.002 舍入后补仓与首批重合）
+        ctx.history = [
+            {"high": 10.002, "low": 9.998, "close": 10.0} for _ in range(15)
+        ]
+        plan = build_plan_dim(ctx, _payload(10.0, support=10.0), "观察")
+        sniper = plan.sniper_points
+        assert sniper is not None
+        assert sniper_relation_violation(sniper) is None
+        assert (float(sniper.ideal_buy), float(sniper.secondary_buy)) == (10.0, 10.0)
+        assert (float(sniper.stop_loss), float(sniper.take_profit)) == (9.99, 10.01)
+
+        from src.deep_research_dims.manager_writeup import plan_has_valid_points
+
+        assert plan_has_valid_points(plan) is True
 
     def test_pm_counterexample_no_stop_above_buy(self):
         """现价 162.16 / 支撑 128.66 / ATR≈9：不得再出现买入 133 同时止损 148。"""

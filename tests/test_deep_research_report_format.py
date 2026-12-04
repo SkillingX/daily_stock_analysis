@@ -2,6 +2,8 @@
 Run: python -m pytest tests/test_deep_research_report_format.py
 No live model or provider calls; records use the observed production payload shape.
 """
+from typing import Any
+
 import pytest
 from src.deep_research.researchers.ownership import parse
 from src.deep_research_dims.render import build_view, render_markdown, split_dim_sections
@@ -193,11 +195,110 @@ def test_single_judgment_outlet_full_report_with_manager():
     # 结论节承载合格正文：叙事/概括/论点各恰好一次
     assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
     assert '核心论点' in conclusion and md.count('■ **现金流平台。**') == 1
+    # issue #117 复审：终读独有内容保留——风险/核验/论据句进结论节恰好一次，
+    # 评分+行动首句不重印（_FINAL 整串不再原样出现）
+    assert '风险是毛利率回落。关注三季报披露。' in conclusion
+    assert md.count('关注三季报披露') == 1 and md.count('论据是资金与订单') == 1
+    assert _FINAL not in md
     # 评分表总分唯一展示（终读首句总分不再重印）
     assert md.count('加权总分') == 1 and '总评分' not in md
     score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
     assert '**加权总分：50.0/100 —— 中性震荡**' in score_section
     assert md.count('区间标尺') == 1 and md.count('结算验证') == 1
+
+
+def test_final_read_dedupe_keeps_question_modality():
+    """第二十六轮：句子比较键只归一陈述句末的句号/分号——同一字面的问句是另一种语气，
+    不随已展示的陈述句一起去重（经理问句也不会顶掉权威来源陈述）。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion='北美订单尚未验收。北美订单尚未验收？北美订单仍待复核。北美订单仍待复核；'))
+    conclusion = _conclusion_part(md)
+    assert conclusion.count('北美订单尚未验收？') == 1 and conclusion.count('北美订单尚未验收。') == 1
+    assert conclusion.count('北美订单仍待复核') == 1, '句号与分号仍按陈述句等价去重'
+
+
+def test_conclusion_keeps_headline_question_and_comma_qualification():
+    """第二十六轮：结论节正文首句与首屏判断同字面时，只有完整同一陈述句去重（首屏已显示
+    一次）；同字面的问句是另一种语气、逗号后的限定不是句界，都原文保留。"""
+    header = '海外供应的既有订单仍需要逐笔复核'
+    evidence = '南区发货的签收单与客户的质量记录仍应逐项比对。'
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': header})
+    for punctuation, keeps in (('？', True), ('，尤其是合同中的付款条件。', True), ('。', False)):
+        body = header + punctuation + evidence
+        md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                        manager={'section_narratives': {'investment': body}}))
+        conclusion = _conclusion_part(md)
+        assert evidence in conclusion, punctuation
+        assert (body in conclusion) is keeps, punctuation
+        if not keeps:
+            assert header not in conclusion and md.count(header) == 1, '完整同句只在首屏显示一次'
+
+
+def test_title_angle_shares_outlet_with_same_judgment_sentence():
+    """第九轮：已显示的完整标题角度是首屏的判断句——正文叙事、概括、论点正文与终读里
+    与之相同的句子（按句子比较键，只差句号也算相同）共用该出口，正文后续独有解释与
+    论点标题保留；截断标题或相似但不同的正文不算同一句。"""
+    thesis = '前三季度利润增长，先进封装新品订单仍待公告确认'  # 真实样本：判断句含逗号
+    qualifier = '核对年报原文中经营现金流的期末附注'
+    manager = {
+        'title_angle': thesis,
+        'section_narratives': {'investment': f'{thesis}。{qualifier}。'},
+        'executive_summary': f'{thesis}。',
+        'thesis_points': [{'header': '要点', 'body': f'{thesis}。'}],
+    }
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})  # 首屏信号一句话非空
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=f'{thesis}。{qualifier}。', manager=manager))
+    assert md.count(thesis) == 1 and thesis in md.splitlines()[0]  # 只作为标题出现一次
+    assert md.count(_ONE_SENTENCE) == 1  # 信号一句话与标题各自登记、各自只出现一次
+    assert md.count(qualifier) == 1
+    assert '■ **要点。**' in md  # 论点标题保留规则不变
+    # 截断标题：不算同一句，正文判断句与独有限定句各保留一次
+    manager['title_angle'] = '前三季度利润增长'
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=f'{thesis}。{qualifier}。', manager=manager))
+    assert md.splitlines()[0].endswith('前三季度利润增长')
+    assert md.count(thesis) == 1 and md.count(qualifier) == 1
+
+
+def test_title_subtitle_yields_to_same_core_logic_and_partial_passages_keep_unique():
+    """第十轮：标题副题与实际核心逻辑同句（只差句号）时首屏只渲染核心逻辑，独有标题保留；
+    概括与论点正文里的已展示同句按句去掉，多句里的每条独有证据与论点标题保留。"""
+    thesis = '新订单尚未完成验收'
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': f'{thesis}。'})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    manager={'title_angle': thesis}))
+    assert md.splitlines()[0] == '# 样本（300260）深度投研'  # 不改标题字段，只不重复渲染
+    assert md.count(thesis) == 1
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    manager={'title_angle': '新订单验收仍需跟踪'}))
+    assert md.splitlines()[0].endswith('新订单验收仍需跟踪')  # 独有标题保留
+    manager = {
+        'title_angle': thesis,
+        'executive_summary': f'{thesis}。现金流附注待核。',
+        'thesis_points': [{'header': '要点', 'body': f'{thesis}。客户合同待核。'}],
+    }
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [], manager=manager))
+    conclusion = _conclusion_part(md)
+    assert md.count(thesis) == 1
+    assert conclusion.count('现金流附注待核。') == 1 and conclusion.count('客户合同待核。') == 1
+    assert '■ **要点。** 客户合同待核。' in conclusion
+    # 第十一轮：多句标题与核心逻辑同句时首屏只展示核心逻辑，独有后句标题继续显示
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    manager={'title_angle': f'{thesis}。客户验收仍待公告。'}))
+    assert md.splitlines()[0].endswith('客户验收仍待公告。')  # 独有后句在标题位保留
+    assert md.count(thesis) == 1 and md.count('客户验收仍待公告') == 1
+    # 已显示正文里同字论点标题只去标题，独有论点正文保留（同名异正文规则照旧）
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    manager={'title_angle': thesis,
+                                             'thesis_points': [{'header': thesis, 'body': '现金流附注待核。'}]}))
+    assert md.count(thesis) == 1 and md.count('现金流附注待核') == 1
+    assert f'■ **{thesis}' not in md  # 同字标题不再渲染成空标题行
 
 
 def test_single_judgment_outlet_full_report_without_manager():
@@ -211,6 +312,9 @@ def test_single_judgment_outlet_full_report_without_manager():
     assert md.count(_ONE_SENTENCE) == 1 and '核心逻辑：' + _ONE_SENTENCE in front
     assert _ONE_SENTENCE not in conclusion
     assert '总评分50.0分' not in md and '核心论点' not in md
+    # issue #117 复审：无经理稿路径终读独有风险/核验句同样保留（结论节一次）
+    assert '风险是毛利率回落。关注三季报披露。' in conclusion
+    assert _FINAL not in md
     # 结论节仍结构完整：规则回退标题、操作表、评分表（plan 默认无有效点位，
     # issue #116 审查反例 3：买卖脚注与台账编号说明仅在有有效方案时展示）
     assert '规则作战计划' in conclusion and '📌 怎么读这张表' not in conclusion
@@ -232,6 +336,8 @@ def test_single_judgment_outlet_partial_report_note_once():
     conclusion = _conclusion_part(md)
     assert note in front and note not in conclusion
     assert '总评分50.0分' not in md and '## 综合判断' not in md
+    # 降级场景终读独有段不渲染（证据不完整时的结论出口是首屏降级说明）
+    assert '风险是毛利率回落' not in md
     assert md.count('可用维度评分') == 1 and md.count('仅作局部研究参考') == 1
     score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
     assert '**可用维度评分 50.0/100，仅作局部研究参考，不形成完整投资判断。**' in score_section
@@ -365,7 +471,6 @@ def test_front_pe_bit_removed_same_source_multiple_converges_to_fundamental():
     dims['scenarios'] = build_scenarios_dim(ctx, current_price=31.0)
     assert dims['scenarios'].current_pe_ttm == 19.19
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, []))
-    front = md.split('## 一、结论')[0]
     fundamental = split_dim_sections(md)['fundamental']
     assert 'PE(TTM)：19.2 倍' not in md and 'PB：2.1 倍' not in md
     assert md.count('19.19 倍') == 1 and '19.19 倍' in fundamental  # 核验表唯一倍数出口
@@ -521,7 +626,7 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     from src.deep_research_dims.scenarios_dim import build_scenarios_dim
     from src.deep_research_dims.signal_dim import build_signal_dim
 
-    def _builders(quote: dict):
+    def _builders(quote: dict[str, Any]):
         ctx = SharedContext(stock_code='300398', stock_name='飞凯材料', as_of='2026-12-03T15:00:00')
         ctx.quote = quote
         ctx.history = [
@@ -555,13 +660,17 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     assert '机构目标价综合值：**25.0 元**' in front  # 真实机构目标价保留
     assert '信号未完整完成（当前价格缺失或无效，无法计算参考价差）' in front
     # 历史行情证据保留：DataDim 叙述/统计中的收盘仍可见，规则对照行标非现价
+    from src.deep_research_dims.manager_writeup import plan_has_valid_points
     from src.deep_research_dims.render import _rule_plan_table
     from src.schemas.report_schema import SniperPoints, PositionStrategy
     dims['plan'] = dims['plan'].model_copy(update={
         'sniper_points': SniperPoints(ideal_buy=18.0, secondary_buy=17.0, stop_loss=16.0, take_profit=24.0),
         'position_strategy': PositionStrategy(suggested_position='观察', entry_plan='条件买入', risk_control='风控'),
     })
-    table = _rule_plan_table(dims['plan'], data, signal, dims['conclusion'], False, historical_price_row=True)
+    table = _rule_plan_table(
+        dims['plan'], data, signal, dims['conclusion'], False, plan_has_valid_points(dims['plan']),
+        historical_price_row=True,
+    )
     price_row = next(row for row in table if row['item'].startswith('历史收盘参考'))
     assert price_row['detail'] == '20.0'
     # signal 主动未选 + 同输入（真实 builders：quote 空 + 回退收盘 20 + 目标价 25）：
@@ -597,3 +706,277 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     front_ok = md_ok.split('## 一、结论')[0]
     assert '现价：**21.0**' in front_ok and '参考价差：**19.0%**' in front_ok
     assert '历史收盘参考' not in md_ok
+
+
+def test_choice_target_gap_cascade_shown_once_in_worldview_section():
+    """issue #115 复审：Choice 目标价源错误的同一缺口与影响（真 builders：
+    choice 无 targets → 情景/信号同源级联降级）只在「三、走势」保留完整主因
+    与受影响章节一次；首屏核心逻辑与附录信号行按同源匹配剥级联改简短回指，
+    独有原因文本保留；走势未选（skipped）时首屏保留完整主因作真实落点。"""
+    from src.deep_research_dims.context import SharedContext
+    from src.deep_research_dims.scenarios_dim import VALUATION_CASCADE, build_scenarios_dim
+    from src.deep_research_dims.signal_dim import build_signal_dim
+
+    ctx = SharedContext(stock_code='300857', stock_name='协创数据', as_of='2026-11-28T15:00:00')
+    ctx.quote = {'price': 13.0}
+    ctx.history = [
+        {'date': f'2026-11-{1 + i:02d}', 'close': 13.0, 'high': 13.4, 'low': 12.6, 'volume': 1000}
+        for i in range(27)
+    ]
+    ctx.fundamental = {'research': {'source': 'choice', 'as_of': '2026-11-28', 'target_window_days': 180, 'targets': {}}}
+    scenarios = build_scenarios_dim(ctx, current_price=13.0)
+    assert scenarios.status == 'degraded'
+    assert (scenarios.degraded_reason or '').endswith(f'。{VALUATION_CASCADE}')
+    signal = build_signal_dim(
+        ctx,
+        {'status': 'degraded', 'conclusion': {'action': '观察'}},
+        {'status': 'degraded', 'expected_value': None, 'target_price': None,
+         'valuation_basis': scenarios.valuation_basis, 'probability_sum': scenarios.probability_sum},
+    )
+    assert signal.status == 'degraded'
+    assert (signal.degraded_reason or '').endswith(f'。{VALUATION_CASCADE}')
+
+    dims = _all_default_dims()
+    dims['scenarios'], dims['signal'] = scenarios, signal
+    md = render_markdown(build_view('协创数据', '300857', '2026-11-28T15:00:00', [], dims, []))
+    cascade = '主缺口及受影响章节：缺少可追溯目标价'
+    # 完整主因与受影响章节只在走势一处（同源级联精确匹配，非全文字符串替换）
+    assert md.count(cascade) == 1
+    worldview = md.split('## 三、走势')[1].split('## 四、')[0]
+    assert 'Choice 在截至日期的近180日窗口未提供机构目标价' in worldview
+    # 首屏核心逻辑与附录信号行：独有原因保留、级联改简短回指
+    front = md.split('## 一、结论')[0]
+    assert '信号未完整完成（估值依据不足；主缺口与受影响章节见「三、走势」）' in front
+    assert cascade not in front
+    assert '信号：未完整完成（估值依据不足；主缺口与受影响章节见「三、走势」）' in md
+
+    # 走势未选（skipped）：无走势落点时首屏保留完整主因与受影响章节
+    dims_skip = _all_default_dims()
+    dims_skip['scenarios'] = dims_skip['scenarios'].model_copy(update={'status': 'skipped'})
+    dims_skip['signal'] = signal
+    md_skip = render_markdown(build_view('协创数据', '300857', '2026-11-28T15:00:00', [], dims_skip, []))
+    front_skip = md_skip.split('## 一、结论')[0]
+    assert cascade in front_skip
+    assert '估值依据不足。' in front_skip
+
+
+@pytest.mark.parametrize(
+    'final_read, kept, dropped',
+    [
+        # 混合首句：总评分与综合动作按整条子句剥除、独有风险保留；可执行指令及其
+        # 触发条件去掉；两个核验保留
+        ('总评分50分，建议持有，但核心风险是存量订单集中在一个客户。单位毛利稳定。'
+         '建议观察未来订单交付。跌破20元，立即卖出。建议在确认客户名单后复核订单。',
+         ['核心风险是存量订单集中在一个客户。', '单位毛利稳定。', '建议观察未来订单交付。',
+          '建议在确认客户名单后复核订单。'],
+         ['总评分50分', '建议持有', '跌破20元', '立即卖出']),
+        # 动作陈述由 _PLAN_ACTION_DESC 导出：「建议开始分批买入」随总分剥除，独有风险保留
+        ('总评分50分，建议开始分批买入，但核心风险是存量订单集中在一个客户。',
+         ['核心风险是存量订单集中在一个客户。'], ['总评分50分', '建议开始分批买入']),
+        # 不是总评分/综合动作陈述：句中时刻、第三方作主语的建议、带研究宾语的核验
+        # 建议、标签后的研究建议、维度分；总分括注里的研究说明保留（区间标签随总分去掉）
+        ('风险是14时30分的材料只覆盖一家子公司。', ['风险是14时30分的材料只覆盖一家子公司。'], []),
+        ('风险在于供应商建议继续持有库存。', ['风险在于供应商建议继续持有库存。'], []),
+        ('建议观察新订单兑现进度。', ['建议观察新订单兑现进度。'], []),
+        ('操作建议：等待审计公示后复核订单范围。', ['等待审计公示后复核订单范围。'], []),
+        ('情报评分60分。', ['情报评分60分。'], []),
+        ('综合评分50分（量化依据薄弱，毛利率未复核），建议持有。',
+         ['量化依据薄弱，毛利率未复核。'], ['综合评分50分', '建议持有']),
+        ('该股总评分50分（中性震荡），建议持有。最大风险是客户集中。',
+         ['最大风险是客户集中。'], ['总评分50分', '（中性震荡）', '建议持有']),
+        # 风险+行动混合句：只剥明确独立的动作子句
+        ('主要风险来自对单一客户的依赖，建议持有。', ['主要风险来自对单一客户的依赖。'], ['建议持有']),
+        # 明确执行指令连同相连触发与条件主语去掉（含跨分号），相邻研究句段保留
+        ('核心判断偏多，若跌破20元立即退出。', ['核心判断偏多。'], ['跌破20元', '立即退出']),
+        ('如果毛利率企稳，则在28元重新建仓。', [], ['如果毛利率企稳', '重新建仓']),
+        ('核验订单，跌破20元；立即退出。', ['核验订单。'], ['跌破20元', '立即退出']),
+        ('立即卖出。', [], ['立即卖出']),
+        ('建议买入。', [], ['建议买入']),
+        ('加仓至4%。', [], ['加仓至4%']),
+        # 裸动作陈述与声明式动作陈述（整条子句）；固定结论表述「观察与条件跟踪」随声明消耗
+        ('先观望。', [], ['先观望']),
+        ('综合结论：行动保持观察与条件跟踪，下一步关注年报披露与订单落地数据。',
+         ['下一步关注年报披露与订单落地数据。'], ['综合结论', '行动保持观察', '条件跟踪']),
+        # 以完整已知陈述为消耗边界：分离出的余文保全（不靠研究动词白名单），
+        # 括注跟所属声明走，其中的交易指令交由执行指令边界判定
+        ('总评分为50分且订单仍未验收。', ['订单仍未验收。'], ['总评分']),
+        ('行动：观望并建议复核年报订单。', ['建议复核年报订单。'], ['行动：观望']),
+        ('总评分50分（毛利率未复核）且建议持有。', ['毛利率未复核。'], ['总评分50分', '建议持有']),
+        ('总评分50分且建议卖出。', [], ['总评分50分', '建议卖出']),
+        # 括注不是直通出口：括注里的交易指令由同一执行区间入口清理；
+        # 括注证据只在整条陈述确认被消耗后计入，不与原文重复显示
+        ('总评分50分（请立即退出）。', [], ['立即退出']),
+        ('总评分50分（建议在28元重新建仓）。', [], ['重新建仓', '28元']),
+        ('总评分50分（立即卖出全部持仓）且订单仍未验收。', ['订单仍未验收。'], ['立即卖出']),
+        ('总评分50分（跌破20元立即卖出）且订单仍未验收。', ['订单仍未验收。'], ['立即卖出']),
+        # 第二条陈述未整条被消耗：其括注留在原文里，不作为提取证据重复显示
+        ('总评分50分（量化证据弱）且行动：观望（仍无订单）预计延期。',
+         ['量化证据弱', '仍无订单'], []),
+        # 嵌套括注里的父级指令不漏，括注内描述执行参数的从属内容不作为新建议
+        ('总评分50分（立即卖出（执行时段上午））且北美订单尚未验收。', ['北美订单尚未验收。'], ['立即卖出']),
+        ('四季报仍待复核（立即退出（仅按收盘价）），北美订单尚未验收。',
+         ['四季报仍待复核', '北美订单尚未验收'], ['立即退出']),
+        # 整句切分只在括号外进行：括注里的句读不拆散括注；陈述后连续的成对括注一次消费
+        # （区间标签随总分去掉，其余是证据），嵌套括注里的指令不漏、事实保留
+        ('北美订单尚未验收（立即卖出。），抽样单据待获取。',
+         ['北美订单尚未验收', '抽样单据待获取'], ['立即卖出']),
+        ('立即卖出（北美订单尚未验收。抽样单据待获取）。',
+         ['北美订单尚未验收', '抽样单据待获取'], ['立即卖出', '待获取）']),
+        ('立即卖出（北美订单尚未验收（抽样单据待获取。应在28元卖出））且四季报仍待复核。',
+         ['北美订单尚未验收', '抽样单据待获取', '四季报仍待复核'], ['立即卖出', '28元']),
+        ('总评分50分（北美订单尚未验收（抽样单据待获取））且四季报仍待复核。',
+         ['北美订单尚未验收', '抽样单据待获取', '四季报仍待复核'], ['总评分50分']),
+        ('总评分50分（中性震荡）（北美订单尚未验收）', ['北美订单尚未验收'], ['总评分50分', '（中性震荡）']),
+        # 区间标签后紧跟括注且余文只有括注：去掉标签，保留内层独有证据
+        ('总评分50分（中性震荡（抽样单据待获取））且四季报仍待复核。',
+         ['抽样单据待获取', '四季报仍待复核'], ['总评分50分', '中性震荡（']),
+        # 区间标签后是冒号括注（「中性震荡：客户合同待核」）：标签剥除，冒号后独有证据保留
+        ('总评分50分（中性震荡：客户合同待核）。', ['客户合同待核。'], ['总评分50分', '中性震荡：']),
+        # 第十一轮复审：标签后逗号是同一明确语义的低歧义结构分隔符
+        ('总评分50分（中性震荡，客户合同待核）。', ['客户合同待核。'], ['总评分50分', '中性震荡，']),
+        # 区间标签里多个括注与顶层括注共用同一证据连接：自带终止句读（问号）其后
+        # 不叠加分隔符，不出现「？」与「，」的重复标点
+        ('总评分50分（中性震荡（合同是否完成？）（订单尚未验收。））。',
+         ['合同是否完成？', '订单尚未验收。'], ['总评分50分', '中性震荡（', '？，']),
+        # 括注证据自带的问号/句号保真，其后不叠加外壳分隔符；相邻括注之间不重复标点
+        ('总评分50分（客户续约是否完成？）。', ['客户续约是否完成？'], ['总评分50分', '？。']),
+        ('总评分50分（订单尚未验收。）（附注待核）。', ['订单尚未验收。', '附注待核'], ['总评分50分', '。，']),
+        # 剥掉陈述外壳后括注里是多个已展示的完整句：最终输出前逐句比较，各句只出现一次
+        ('北美订单尚未验收。抽样单据待获取。总评分50分（北美订单尚未验收。抽样单据待获取）。',
+         ['北美订单尚未验收。', '抽样单据待获取。'], ['总评分50分']),
+        # 被核验的是第三方行为的客观事实时不是持有指令
+        ('核验基金解禁后持有至2026年 年报披露。', ['核验基金解禁后持有至2026年 年报披露。'], []),
+        ('核验该基金是否于限售解禁后持有至年报披露。', ['核验该基金是否于限售解禁后持有至年报披露。'], []),
+        # 第十一轮：主体只修饰核验材料（公告/研报/增持公告）时余下的持有仍是读者指令
+        ('核验基金公告后持有至年报。', [], ['持有至年报']),
+        ('核对机构研报后持有至年报。', [], ['持有至年报']),
+        ('核验大股东增持公告后继续持有至年报。', [], ['持有至年报']),
+        ('北美订单尚未验收且立即卖出并清仓并持有至2026年 年报披露。', ['北美订单尚未验收'], ['立即卖出', '清仓', '持有至']),
+        ('立即卖出（仅按收盘价（14:55后））（北美订单尚未验收）。', ['北美订单尚未验收'], ['立即卖出', '按收盘价', '14:55']),
+        # 动作后的括注研究保留（相邻执行参数括注任意顺序、嵌套事实）；串联动作承接读者
+        # 指令语境；带主语的历史行为不是指令；全角句点与其他句读同样处理
+        ('跌破20元立即退出（北美订单尚未验收）。', ['北美订单尚未验收。'], ['立即退出']),
+        ('北美订单尚未验收，跌破20元立即止损并清仓。', ['北美订单尚未验收。'], ['止损', '清仓']),
+        ('买入并持有至年报且北美订单尚未验收。', ['北美订单尚未验收。'], ['持有至年报']),
+        ('该基金在28元买入并持有至年报。', ['该基金在28元买入并持有至年报。'], []),
+        # 未改写的句子沿用原句读（全角句点）
+        ('北美订单尚未验收．立即退出。', ['北美订单尚未验收．'], ['立即退出']),
+        ('立即卖出（仅按收盘价）（北美订单尚未验收）。', ['北美订单尚未验收。'], ['立即卖出', '仅按收盘价']),
+        ('立即卖出（北美订单尚未验收（抽样单据待获取））。',
+         ['北美订单尚未验收', '抽样单据待获取'], ['立即卖出']),
+        ('立即卖出（在28元成交的是基金原有仓位）。', ['在28元成交的是基金原有仓位。'], ['立即卖出']),
+        # 带价格的机构历史事实不是指令
+        ('该基金已在28元卖出。', ['该基金已在28元卖出。'], []),
+        ('公司上季度在28元买入。', ['公司上季度在28元买入。'], []),
+        ('控股股东在28元重新建仓。', ['控股股东在28元重新建仓。'], []),
+        # 完整连词「以及/并且」与单字连词同样处理
+        ('总评分为50分以及订单仍未验收。', ['订单仍未验收。'], ['总评分', '以及']),
+        ('总评分50分并且订单仍未验收。', ['订单仍未验收。'], ['总评分', '且订单']),
+        ('总评分为50分以及建议持有。', [], ['总评分', '建议持有']),
+        # 自然语言研究不以裸词拒绝：采购、买方卖方角色、陈述主体的历史持仓
+        ('风险是经销商推迟购买设备，须复核终端订单。', ['风险是经销商推迟购买设备，须复核终端订单。'], []),
+        ('建议复核前五大客户的购买记录。', ['建议复核前五大客户的购买记录。'], []),
+        ('卖方评级上调至买入，买方调研增加。', ['卖方评级上调至买入，买方调研增加。'], []),
+        ('大股东减持至4%。', ['大股东减持至4%。'], []),
+        ('股东以12.5元买入。', ['股东以12.5元买入。'], []),
+        # 总分/动作陈述后的括注是独有证据，只保留括注；声明动作之后只保留以核验动词起首
+        # 的后续研究；并列连词连接的复合陈述与明确同义声明一并去掉
+        ('综合评分50分（量化依据薄弱，毛利率未复核）。', ['量化依据薄弱，毛利率未复核。'], ['综合评分50分']),
+        ('总评分50分，建议持有（毛利率尚未复核）。', ['毛利率尚未复核。'], ['总评分50分', '建议持有']),
+        ('总评分50分，行动建议：持有（前五大客户订单还未验收）。',
+         ['前五大客户订单还未验收。'], ['总评分50分', '行动建议']),
+        ('行动：观望并核验年报订单。', ['核验年报订单。'], ['行动：观望']),
+        ('总得分50分。综合行动为继续持有。', [], ['总得分50分', '继续持有']),
+        ('总评分为50分且建议持有，订单仍未验收。', ['订单仍未验收。'], ['总评分为50分', '建议持有']),
+        # 标点保真：数字内的千分位分隔不因重接而改变
+        ('总评分50分，担保敞口为1,500.5万元。建议核验担保期限。',
+         ['担保敞口为1,500.5万元。建议核验担保期限。'], ['总评分50分', '1，500']),
+        # 交易动词带宾语/口令、触发后的「建议」、固定路径语句、模拟交易点位与「建议持有至」
+        ('核验三季报原文；跌破20元，立即卖出全部持仓。', ['核验三季报原文。'], ['跌破20元', '卖出全部持仓']),
+        ('核验订单；跌破20元，无条件退出。', ['核验订单。'], ['跌破20元', '无条件退出']),
+        ('核验订单，跌破20元，执行止损纪律。', ['核验订单。'], ['跌破20元', '执行止损纪律']),
+        ('核验订单，跌破20元，建议退出。', ['核验订单。'], ['跌破20元', '建议退出']),
+        ('跌破止损位无条件执行。', [], ['跌破止损位', '无条件执行']),
+        ('核验三季报原文；首批28元，补仓26元，止损24元，止盈35元。',
+         ['核验三季报原文。'], ['首批28元', '补仓26元']),
+        ('核验新增订单，建议持有至明年中报。', ['核验新增订单。'], ['持有至明年中报']),
+        # 公司历史价格与带主语的持仓历史是研究
+        ('核对公司实际卖出价格：28元，跟踪订单。', ['核对公司实际卖出价格：28元，跟踪订单。'], []),
+        ('该基金随后持有至年报披露。', ['该基金随后持有至年报披露。'], []),
+        ('该基金解禁后清仓。', ['该基金解禁后清仓。'], []),
+        ('该基金解禁后持有至年报披露。', ['该基金解禁后持有至年报披露。'], []),
+        # 纯研究单句与同次终读重复句
+        ('重要风险是新客户的存量订单集中在一家子公司。', ['重要风险是新客户的存量订单集中在一家子公司。'], []),
+        ('总评分50.0分；建议持有。风险是毛利率回落。风险是毛利率回落。关注三季报披露。',
+         ['风险是毛利率回落。', '关注三季报披露。'], ['总评分', '建议持有']),
+        ('建议在毛利率企稳后观察新订单。', ['建议在毛利率企稳后观察新订单。'], []),
+    ],
+)
+def test_final_read_keeps_research_and_drops_statements_and_directives(final_read, kept, dropped):
+    """issue #114 复审（三轮）：终读是自然语言研究——只认整条子句就是该陈述的总评分
+    /综合动作（由总分词与 _PLAN_ACTION_DESC 导出），明确执行指令只去掉指令区间与
+    相连触发，其余句段保留；同次终读内重复句只保留一次。真实 build_view→Markdown。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=final_read))
+    conclusion = _conclusion_part(md)
+    for text in kept:
+        assert conclusion.count(text) == 1, text
+    for text in dropped:
+        assert text not in md, text
+
+
+@pytest.mark.parametrize('final_read', [
+    # 总分陈述后接转折连词「但」：转折后的对抗事实保留，总分与区间标签不重复输出
+    '总评分50分（中性震荡）但北美订单尚未验收。',
+    '总评分50分但北美订单尚未验收。',
+    # 复杂嵌套括注：外壳标签剥除，不吞中间证据与括注里的独立待核记号
+    '总评分50分（中性震荡（抽样单据待获取）但北美订单尚未验收（待核））。',
+])
+def test_final_read_score_clauses_keep_adversarial_evidence(final_read):
+    """第十一轮：总分/区间陈述的消耗边界延伸到转折连词「但/但是」，括注里被剥掉的
+    只是陈述外壳（总分与区间标签），转折后的对抗事实、抽样证据与待核记号各保留
+    一次。结论节范围断言（评分表固定输出「中性震荡」，不在全文查裸词）。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion=final_read))
+    conclusion = _conclusion_part(md)
+    assert conclusion.count('北美订单尚未验收') == 1, conclusion
+    assert all(text not in conclusion for text in ('中性震荡', '总评分50分')), conclusion
+    # 复杂嵌套括注变体：中间证据与括注里的独立待核记号也各保留一次
+    if '抽样单据待获取' in final_read:
+        assert conclusion.count('抽样单据待获取') == 1 and conclusion.count('待核') == 1, conclusion
+
+
+@pytest.mark.parametrize('final_read', [
+    '总评分50分，单位毛利稳定。 单位毛利稳定；',
+    '总评分50分，单位毛利稳定 。单位毛利稳定。',
+])
+def test_final_read_dedupe_ignores_edge_whitespace_and_terminal_punctuation(final_read):
+    """同一规整的句子只出现一次：去两侧空白、忽略句末标点差异，不做相似度。"""
+    dims = _scored_six_dim(_all_default_dims())
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [], final_conclusion=final_read))
+    conclusion = _conclusion_part(md)
+    assert conclusion.count('单位毛利稳定') == 1
+    assert '总评分50分' not in md
+
+
+@pytest.mark.parametrize('narrative_source', ['manager', 'signal'])
+def test_final_read_dedupes_sentence_wise_against_displayed_content(narrative_source):
+    """已展示的经理/信号叙事与终读同句只出现一次：按句比较（不是句对整段），共用
+    同一个 seen 状态；叙事原段与独有核验照常保留。"""
+    dims = _scored_six_dim(_all_default_dims())
+    dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
+    narrative = '单位毛利稳定。订单交付仍未验收。'
+    manager = {'section_narratives': {'investment': narrative}} if narrative_source == 'manager' else {}
+    if narrative_source == 'signal':
+        dims['signal'] = dims['signal'].model_copy(update={'narrative': narrative})
+    md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
+                                    final_conclusion='总评分50分，建议持有。单位毛利稳定。关注年报披露。',
+                                    manager=manager))
+    conclusion = _conclusion_part(md)
+    assert narrative in conclusion  # 叙事原段保留
+    assert conclusion.count('单位毛利稳定。') == 1
+    assert '关注年报披露。' in conclusion and '总评分50分' not in md

@@ -235,17 +235,22 @@ describe('research presentation', () => {
   it('keeps persisted partial subreports clickable in the body and top chips together', () => {
     const dimLinks = (dim: string) =>
       `📄 本维度详细报告：[查看](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}) ｜ [下载](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}?download=1)`;
-    ready(allDims({ capital: 'degraded' }), 'dual_track', {
-      dimsDegraded: ['capital'],
+    ready(allDims({ capital: 'degraded', technical: 'degraded' }), 'dual_track', {
+      dimsDegraded: ['capital', 'technical'],
       report: {
-        available_dim_reports: ['intel'],
-        markdown: `### 资金面分析\n\n${dimLinks('capital')}\n\n主力资金叙述。\n\n### 消息面详析\n\n${dimLinks('intel')}\n\n要闻正文。`,
+        available_dim_reports: ['intel', 'technical'],
+        markdown: `### 资金面分析\n\n${dimLinks('capital')}\n\n主力资金叙述。\n\n### 技术面分析\n\n${dimLinks('technical')}\n\n缠论结构正文。\n\n### 消息面详析\n\n${dimLinks('intel')}\n\n要闻正文。`,
       },
     });
     const { container } = render(<DeepResearchPage />);
+    // 缺文件降级维度：正文与顶部 chips 都不开放入口，文本证据保留
     expect(container.querySelector('a[href*="dims/capital"]')).toBeNull();
-    expect(container.querySelector('a[href*="dims/intel"]')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: '资金' })).toBeNull();
     expect(container.textContent).toContain('主力资金叙述。');
+    // 已存盘降级产物：正文入口与顶部 chips 同开（同一 available_dim_reports 事实源）
+    expect(container.querySelector('a[href*="dims/technical"]')).toBeTruthy();
+    expect(container.textContent).toContain('缠论结构正文。');
+    expect(screen.getByRole('link', { name: '技术' }).getAttribute('href')).toBe(`/reports/${REPORT_ID}/technical`);
     expect(screen.getByRole('link', { name: '消息' }).getAttribute('href')).toBe(`/reports/${REPORT_ID}/intel`);
   });
 });

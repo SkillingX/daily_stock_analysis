@@ -16,6 +16,10 @@ from src.deep_research_dims.context import SharedContext
 from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE, with_valuation_cascade
 from src.schemas.deep_research_dims import Confidence, Rating, SignalDim
 
+# 合法非估值分支信号回退叙事里的中性观察解释：报告展示层以它为同源键去掉与模板
+# 「范围说明」重复的固定句（载荷文本不变）。
+NEUTRAL_OBSERVATION_NOTE = "该信号表示有效的观察结论，不表示看多或看空；"
+
 
 @ensure(lambda current, target, result: result is None or current is not None and target is not None and current > 0)
 def _upside(current: Optional[float], target: Optional[float]) -> Optional[float]:
@@ -69,7 +73,7 @@ def build_signal_dim(
                 signal_type="非估值观察",
                 one_sentence="无目标价，不提供估值驱动买卖评级与预期收益空间；维持观察与条件跟踪。",
                 narrative=(
-                    f"{NON_VALUATION_SCOPE}该信号表示有效的观察结论，不表示看多或看空；"
+                    f"{NON_VALUATION_SCOPE}{NEUTRAL_OBSERVATION_NOTE}"
                     "独立技术计划仍按其原有证据与守卫执行。"
                 ),
             )

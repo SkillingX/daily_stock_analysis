@@ -43,6 +43,7 @@ from src.deep_research_dims.fundamental_dim import build_fundamental_dim, nonval
 from src.deep_research_dims.manager_writeup import (
     SLOT_DIRECTIVE_PATTERNS,
     SLOT_DIRECTIVE_WORDS,
+    _mask_rating_citations,
     mask_research_role_terms,
 )
 from src.deep_research_dims.sector_dim import build_sector_dim
@@ -60,6 +61,7 @@ from src.schemas.deep_research_dims import (
     ACTIVE_DIM_IDS,
     DIM_IDS,
     DIM_MODELS,
+    TRUNCATION_NOTE,
     DataDim,
     DimEnvelope,
     GuardrailEvent,
@@ -177,7 +179,7 @@ def _bounded(text: Any, limit: int) -> str:
     value = str(text or "")
     if len(value) <= limit:
         return value
-    return value[:limit] + "（内容超长，已截断）"
+    return value[:limit] + TRUNCATION_NOTE
 
 
 # issue #68：情报动作/结果字段只允许研究核验/跟踪动作与事实描述。词表与数字
@@ -186,61 +188,10 @@ def _bounded(text: Any, limit: int) -> str:
 # ——剔除研究语境词、补仓位词与 T1 买卖编号，「增持至4%」类数字调仓指令由
 # 模式拒绝），不再维护平行定义。只用于 plans/outcomes/evidence_items 结构化
 # 条目，不用于事件标题以外的自由叙述（「券商维持增持、目标价29.4」等合法
-# 研报引用保留）。
-# 评级引用豁免与引号风格无关（spec/standards 反例）：评级标签紧邻「评级/
-# 评分/rating」语境（之间只允许至多 4 个引号/标点/空白字符）时按引用豁免——
-# 维持买入评级、“买入”评级、"买入"评级 语义相同。豁免只遮蔽标签本身：同一
-# 文本其他位置的指令（执行"36元买入、仓位3%"）、无评级语境的裸标签
-# （若业绩超预期则"买入"）与非评级交易命令原样接受检测。「核验/若…则」
-# 等前缀不豁免指令。英文评级词（buy/sell 等）不在中文指令词表内，无需豁免。
+# 研报引用保留）。评级引用豁免的遮蔽（_mask_rating_citations）共享真源在
+# manager_writeup：情报结构化条目与终读自然语言同一判定，不各自维护评级语境。
 _PLAN_DIRECTIVE_WORDS = SLOT_DIRECTIVE_WORDS
 _DIRECTIVE_PATTERNS = SLOT_DIRECTIVE_PATTERNS
-_RATING_LABEL_RE = re.compile(
-    "买入|卖出|增持|减持|中性|持有|推荐|看多|看空|回避"
-)
-# 标签与评级语境之间允许的间隔字符：引号/标点/空白（不含其他文字）。
-_RATING_CONTEXT_GAP_CHARS = "\"'“”‘’「」『』()（）[]【】《》、，。；：！？,.;:!?\t \n\r—…·-"
-_RATING_CONTEXT_MAX_GAP = 4
-_MASKED_CHAR = "▢"
-
-
-def _near_rating_context(value: str, start: int, end: int) -> bool:
-    """评级标签出现位置是否紧邻真实评级语境（标签与语境词间只允许间隔字符）。"""
-    cut = end
-    skipped = 0
-    while cut < len(value) and skipped < _RATING_CONTEXT_MAX_GAP and value[cut] in _RATING_CONTEXT_GAP_CHARS:
-        cut += 1
-        skipped += 1
-    tail = value[cut:]
-    if tail.startswith(("评级", "评分")) or tail[:6].lower().startswith("rating"):
-        return True
-    cut = start
-    skipped = 0
-    while cut > 0 and skipped < _RATING_CONTEXT_MAX_GAP and value[cut - 1] in _RATING_CONTEXT_GAP_CHARS:
-        cut -= 1
-        skipped += 1
-    head = value[:cut]
-    return head.endswith(("评级", "评分")) or head[-6:].lower().endswith("rating")
-
-
-def _mask_rating_citations(value: str) -> str:
-    """遮蔽「评级标签紧邻评级语境」的引用字符，供指令检测跳过。
-
-    评级引用是合法研报引用，豁免与引号风格无关；引号本身不是通行证——
-    引号内的指令与无评级语境的裸标签不在豁免范围，原样接受词表与模式检测。
-    """
-    spans = [
-        match.span()
-        for match in _RATING_LABEL_RE.finditer(value)
-        if _near_rating_context(value, match.start(), match.end())
-    ]
-    if not spans:
-        return value
-    masked = list(value)
-    for start, end in spans:
-        for index in range(start, end):
-            masked[index] = _MASKED_CHAR
-    return "".join(masked)
 
 
 def _directive_hit(text: Any) -> str:
@@ -250,12 +201,20 @@ def _directive_hit(text: Any) -> str:
     维持"买入"评级）按评级引用豁免；研究主体术语「买方/卖方」（issue #68
     反例）先行遮蔽——字面含 买/卖 但属研究指称，不构成交易指令。其余全部
     文本（含引号内）走同一词表与模式——引号不是交易指令通行证，术语出现
-    不豁免整句，不增加数字/语句变体解析规则。
+    不豁免整句，不增加数字/语句变体解析规则。事件标题与外部证据条目只用
+    这一层强守卫。
     """
-    value = str(text or "")
-    if not value:
-        return ""
-    masked = mask_research_role_terms(_mask_rating_citations(value))
+    masked = _masked_text(text)
+    return _directive_hit_masked(masked) if masked else ""
+
+
+def _masked_text(text: Any) -> str:
+    """评级引用与研究主体术语一次性遮蔽后的文本（指令检测各层共用）。"""
+    return mask_research_role_terms(_mask_rating_citations(str(text or "")))
+
+
+def _directive_hit_masked(masked: str) -> str:
+    """已遮蔽文本上的词表与数字指令模式检测，返回第一个命中的指令标记。"""
     for word in _PLAN_DIRECTIVE_WORDS:
         if word in masked:
             return word
@@ -264,6 +223,24 @@ def _directive_hit(text: Any) -> str:
         if match:
             return match.group(0)
     return ""
+
+
+def _slot_directive_hit(text: Any) -> str:
+    """事件应对预案与可能结果槽位共用的交易指令判定：先沿用原词表（原有拒绝与诊断
+    不变），再对同一份评级引用/研究术语遮蔽后的文本复用经理模块的明确执行指令判断，
+    兜住「核对公告（立即退出）」「站稳28元立即退出」「核验订单后持有至年报」类上下文；
+    「买入（评级）」等评级引用与原词表同一豁免。同一操作放进结果列与放进预案列同一
+    判定，两列各自的采用/拒绝披露不变。"""
+    from src.deep_research_dims.manager_writeup import research_text
+
+    masked = _masked_text(text)
+    if not masked:
+        return ""
+    hit = _directive_hit_masked(masked)
+    if hit:
+        return hit
+    masked = masked.strip()
+    return "执行指令" if masked and research_text(masked)[1] else ""
 
 
 def _normalize_slot_items(
@@ -379,13 +356,15 @@ def _parse_intel(parsed: Dict[str, Any], steps: int) -> tuple[IntelDim, int]:
         # issue #68：预案槽位只采用研究核验/跟踪动作；结果槽位只采用事实性
         # 可能结果。含独立交易指令（含 T1 买卖编号、仓位/止损类，及「核验」
         # 前缀不豁免的指令）的条目在采用、缓存与派生证据之前拒绝并披露，
-        # 不复制进任何可执行字段。有效事件、结果与合规跟踪动作保留。
+        # 不复制进任何可执行字段。有效事件、结果与合规跟踪动作保留。两列共用
+        # 同一上下文执行检查（_slot_directive_hit），同一操作不因放进结果列而漏出，
+        # 采用/拒绝披露按列各自记录。
         plans: List[str] = []
         rejected_plans = 0
         for position, raw_plan in enumerate(slot_plans[:_PLANS_MAX], start=1):
             if raw_plan is None:
                 continue
-            hit = _directive_hit(raw_plan)
+            hit = _slot_directive_hit(raw_plan)
             if hit:
                 rejected_plans += 1
                 truncation_notes.append(
@@ -399,7 +378,7 @@ def _parse_intel(parsed: Dict[str, Any], steps: int) -> tuple[IntelDim, int]:
         for position, raw_outcome in enumerate(slot_outcomes[:_OUTCOMES_MAX], start=1):
             if raw_outcome is None:
                 continue
-            hit = _directive_hit(raw_outcome)
+            hit = _slot_directive_hit(raw_outcome)
             if hit:
                 rejected_outcomes += 1
                 truncation_notes.append(
@@ -477,8 +456,14 @@ def _generate_final_conclusion(
     """
     import json
     import re
-    from src.deep_research_dims.manager_writeup import INCOMPLETE_EVIDENCE_NOTE, manager_evidence_complete
+    from src.deep_research_dims.manager_writeup import (
+        INCOMPLETE_EVIDENCE_NOTE, manager_evidence_complete,
+    )
 
+    # 业务 fallback 字段沿用稳定值 INCOMPLETE_EVIDENCE_NOTE（协调方预验收反例）：
+    # final_conclusion 是 SSE/longtrack_conclusion 通知的 standalone payload，
+    # 不携带「见三、走势」类报告内回指（通知无报告上下文）；按信号状态细分与
+    # 回指的展示文案只在 report view（render 首屏/附录）生成。
     if not manager_evidence_complete(dims):
         return INCOMPLETE_EVIDENCE_NOTE
 

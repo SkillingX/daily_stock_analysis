@@ -466,8 +466,17 @@ class TestFinalConclusion:
                 return _R()
 
         result = orch.run_dual_track("600519", "贵州茅台", llm_adapter=_Adapter(), force_refresh=True)
+        # 结构化 payload（SSE/longtrack_conclusion 通知 standalone 消费）：稳定
+        # 业务 fallback 值，不含报告内回指、不随信号状态文案漂移、不被模型重写。
+        from src.deep_research_dims.manager_writeup import INCOMPLETE_EVIDENCE_NOTE
+
+        assert result.final_conclusion == INCOMPLETE_EVIDENCE_NOTE
         assert "依据不完整" in result.final_conclusion
-        assert result.final_conclusion in result.markdown
+        assert "见「三、走势」" not in result.final_conclusion
+        # 报告语义：正文首屏按真实状态渲染降级说明（真实原因 + 回指走势），
+        # 模型终读文本不进正文。
+        assert "综合评级依据不完整" in result.markdown
+        assert "主缺口与受影响章节见「三、走势」" in result.markdown
         assert "总评分 50 分" not in result.markdown
         assert "## 一、结论" in result.markdown
         assert captured == {}

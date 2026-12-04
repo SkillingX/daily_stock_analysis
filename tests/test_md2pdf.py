@@ -388,22 +388,30 @@ def test_complex_report_renders(tmp_path):
 
 @skip_no_weasy
 def test_table_row_not_split_across_pages(tmp_path):
-    """表格行不被页边界拆开（tr { break-inside: avoid; }）：每行各单元格同页。
+    """表格行不被页边界拆开（tr { break-inside: avoid; }）：多视觉行的单元格
+    首尾标记同页，长表格仍按行自然续页，不做整表避免分页。
 
-    issue #117 审查（规则表行「补仓 24.81」与「T1-R / 空仓、未入场」被拆到
-    两页）：行级避免分页，长表格仍按行自然续页，不做整表避免分页。
+    issue #117 复审：单视觉行短记录永远不会被行内拆开，杀不掉「删除行级
+    避免样式」的变异；本夹具用复审实测形态——24 个短行垫高页面后接一条
+    单元格内以空格自动换行成长串的行，首尾标记放在同一长单元格的开头与
+    结尾。删除 ``tr { break-inside: avoid; }`` 后该行首尾标记分到两页
+    （本机探针已实测），同页断言因此失败。
     """
     from src.md2pdf import markdown_to_pdf_file
 
-    rows = [f"| 行{i}-甲列 | 行{i}-乙列 | 行{i}-丙列 |" for i in range(1, 61)]
-    markdown = "| 甲 | 乙 | 丙 |\n|---|---|---|\n" + "\n".join(rows) + "\n"
+    rows = [f"| pre{i} | info |" for i in range(1, 25)]
+    long_cell = "ROWLEFTSTART " + "wrapped-data " * 18 + "ROWLEFTEND"
+    rows.append(f"| {long_cell} | ROWRIGHT |")
+    markdown = "| left | right |\n|---|---|\n" + "\n".join(rows) + "\n"
     out = tmp_path / "row-split.pdf"
     assert markdown_to_pdf_file(markdown, str(out)) == str(out)
     pages = [page.extract_text() or "" for page in PdfReader(str(out)).pages]
-    assert len(pages) > 1, "长表格应跨页，否则同页断言无意义"
-    for i in range(1, 61):
-        cells = (f"行{i}-甲列", f"行{i}-乙列", f"行{i}-丙列")
-        holder = [page for page in pages if cells[0] in page]
-        assert len(holder) == 1 and all(cell in holder[0] for cell in cells), (
-            f"第 {i} 行被拆到多页"
-        )
+    assert len(pages) > 1, "长表格应跨页，否则同页断言无意义（整表避免分页）"
+    # 行级避免分页：同一长单元格的首尾标记落在同一页（单视觉行短行无此信号，
+    # 复审形态的多视觉行行在页边界才会暴露行内拆分）
+    flat_pages = [page.replace(" ", "") for page in pages]
+    start_pages = [i for i, page in enumerate(flat_pages) if "ROWLEFTSTART" in page]
+    end_pages = [i for i, page in enumerate(flat_pages) if "ROWLEFTEND" in page]
+    assert start_pages and start_pages == end_pages, (
+        f"长单元格被页边界拆开：首标记在 {start_pages} 页，尾标记在 {end_pages} 页"
+    )

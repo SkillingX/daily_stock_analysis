@@ -37,9 +37,12 @@
 **核心论点**：
 
 {% for t in thesis_points %}
-■ **{{ t.header }}。**{% if t.body %} {{ t.body }}{% endif %}
+{% if t.header %}■ **{{ t.header }}。**{% if t.body %} {{ t.body }}{% endif %}{% elif t.body %}{{ t.body }}{% endif %}
 
 {% endfor %}
+
+{% endif %}
+{% if final_note %}{{ final_note }}
 
 {% endif %}
 {% if plan_rule_table %}
@@ -95,13 +98,11 @@
 
 ## 三、走势：{{ section_title('worldview') }}
 
-{% if section_narrative('worldview') %}{{ section_narrative('worldview') }}
-
-{% elif scenarios_narrative %}{{ scenarios_narrative }}
+{% if scenarios_narrative %}{{ scenarios_narrative }}
 
 {% endif %}
-{% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}
-> ⚠️ **范围说明**：未取得可追溯目标价，本报告采用非估值分析——不提供目标价、预期收益空间或估值驱动买卖评级；信号为中性观察，不代表看多或看空。
+{% if non_valuation %}
+> {{ non_valuation_scope_note }}
 
 {% endif %}
 {{ degraded_note(scenarios) }}
@@ -374,7 +375,7 @@
 {% endif %}
 {% endif %}
 
-{{ degraded_note(s.env) }}
+{{ degraded_note(s.env, valuation_cascade_redirect) }}
 {% endfor %}
 
 ---

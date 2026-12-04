@@ -51,8 +51,14 @@ def _valid_positive(value: Any) -> bool:
 def sniper_relation_violation(sniper: SniperPoints) -> Optional[str]:
     """多头条件买入方案的必要价格关系；返回违规描述或 None（有效）。
 
-    不变式：各点位有限且为正，且止损 < 补仓 < 首批 ≤ 现价锚，止盈 > 首批。
-    无法满足时不输出可执行买入指令，保留观察（issue #39）。
+    不变式：各点位有限且为正，且止损 < 补仓 ≤ 首批、止盈 > 首批。「首批不超过
+    现价」由规则公式对候选值在四舍五入之前约束（min(现价, 支撑 + 0.5×ATR) 后再取
+    两位小数；现价小数位多于两位时显示值可能略高于现价，如 28.006 → 28.01），本
+    谓词没有现价入参，显示资格只看点位内部关系。
+    首批与补仓同价（小 ATR 舍入后重合）不构成违规：补仓价不得高于首批即可，
+    与本 PR 基线及成文共享判定（manager_writeup.plan_has_valid_points 复用本
+    谓词）保持同一行为，不单独扩大策略范围。无法满足时不输出可执行买入指令，
+    保留观察（issue #39）。
     """
     ideal = float(sniper.ideal_buy) if _valid_positive(sniper.ideal_buy) else None
     secondary = float(sniper.secondary_buy) if _valid_positive(sniper.secondary_buy) else None
@@ -60,13 +66,30 @@ def sniper_relation_violation(sniper: SniperPoints) -> Optional[str]:
     take_profit = float(sniper.take_profit) if _valid_positive(sniper.take_profit) else None
     if ideal is None or secondary is None or stop is None or take_profit is None:
         return "点位存在缺失、非正或非有限数值"
-    if ideal <= secondary:
-        return f"首批入场价 {ideal} 不高于补仓价 {secondary}"
+    if ideal < secondary:
+        return f"首批入场价 {ideal} 低于补仓价 {secondary}"
     if secondary <= stop:
         return f"止损 {stop} 不低于补仓价 {secondary}，入场后止损线高于成本"
     if take_profit <= ideal:
         return f"止盈 {take_profit} 不高于首批入场价 {ideal}"
     return None
+
+
+# 规则观察分支固定文案：position_strategy 是自由文本槽位，渲染层对无有效点位的
+# 计划只认这些 builder 产出的固定句（兼容识别与安全重拼由 render 从同一模板
+# 派生），括号内的 violation/support 原值不进正文。
+RELATION_VIOLATION_ENTRY_TEMPLATE = (
+    "当前价格结构未形成可执行买入方案（{violation}）；"
+    "保留观察，触发条件：回落站稳支撑 {anchor} 且量比放大"
+)
+SUPPORT_INVALID_ENTRY_TEMPLATE = (
+    "支撑位数据无效（{support}），本次不形成可执行买入方案；"
+    "保留观察，待支撑数据修复后重估"
+)
+BUILDER_WATCH_RISK_NOTES = (
+    "支撑数据无效时无有效方案锚，不生成买卖指令",
+    "无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+)
 
 
 @ensure(
@@ -87,6 +110,11 @@ def build_plan_dim(
     if not _valid_positive(current):
         return PlanDim(status="degraded", degraded_reason="现价缺失或非法，无法计算点位")
     current = float(current)
+    # 与 DataDim 价格序同一行情口径：无有效实时报价时计算锚是历史收盘，
+    # basis（API 载荷）同步标注，不以历史收盘冒充现价。
+    price_anchor_label = (
+        "现价" if _valid_positive(ctx.quote.get("price")) else "历史收盘"
+    )
 
     # ATR 契约（@ensure > 0）对平价日线（TR=0）或含 NaN 输入会抛 ViolationError，
     # 缺列/类型异常同样在入口转为降级观察，不移除契约本身。
@@ -107,11 +135,8 @@ def build_plan_dim(
             sniper_points=None,
             position_strategy=PositionStrategy(
                 suggested_position="观察",
-                entry_plan=(
-                    f"支撑位数据无效（{support}），本次不形成可执行买入方案；"
-                    f"保留观察，待支撑数据修复后重估"
-                ),
-                risk_control="支撑数据无效时无有效方案锚，不生成买卖指令",
+                entry_plan=SUPPORT_INVALID_ENTRY_TEMPLATE.format(support=support),
+                risk_control=BUILDER_WATCH_RISK_NOTES[0],
             ),
             action_checklist=[
                 "保留观察，不执行买入（未持仓视角；本计划未假设用户持仓）",
@@ -119,7 +144,7 @@ def build_plan_dim(
                 "出现报告外重大公告，暂停执行并重检",
             ],
             atr14=atr,
-            basis=f"ATR14={atr}，支撑={support}（非法值），现价={current}",
+            basis=f"ATR14={atr}，支撑={support}（非法值），{price_anchor_label}={current}",
             narrative=f"支撑位数据无效（{support}），无法形成一致的买入方案，保留观察。",
         )
     ideal = round(min(current, float(support) + 0.5 * atr), 2) if _valid_positive(support) else round(current - atr, 2)
@@ -141,11 +166,10 @@ def build_plan_dim(
             sniper_points=None,
             position_strategy=PositionStrategy(
                 suggested_position="观察",
-                entry_plan=(
-                    f"当前价格结构未形成可执行买入方案（{violation}）；"
-                    f"保留观察，触发条件：回落站稳支撑 {round(float(watch_anchor), 2)} 且量比放大"
+                entry_plan=RELATION_VIOLATION_ENTRY_TEMPLATE.format(
+                    violation=violation, anchor=round(float(watch_anchor), 2)
                 ),
-                risk_control="无有效止损锚，不生成买卖指令；待形成一致价格关系后重估",
+                risk_control=BUILDER_WATCH_RISK_NOTES[1],
             ),
             action_checklist=[
                 "保留观察，不执行买入（未持仓视角；本计划未假设用户持仓）",
@@ -153,7 +177,7 @@ def build_plan_dim(
                 "出现报告外重大公告，暂停执行并重检",
             ],
             atr14=atr,
-            basis=f"ATR14={atr}，支撑={support}，现价={current}；{violation}",
+            basis=f"ATR14={atr}，支撑={support}，{price_anchor_label}={current}；{violation}",
             narrative="当前价格结构无法形成入场、补仓与止损一致的买入方案，保留观察。",
         )
     strategy = PositionStrategy(
@@ -183,6 +207,6 @@ def build_plan_dim(
         position_strategy=strategy,
         action_checklist=checklist,
         atr14=atr,
-        basis=f"ATR14={atr}，支撑={support}，现价={current}",
+        basis=f"ATR14={atr}，支撑={support}，{price_anchor_label}={current}",
         narrative=strategy.risk_control or "",
     )
