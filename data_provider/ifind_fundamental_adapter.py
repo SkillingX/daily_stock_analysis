@@ -1416,16 +1416,22 @@ def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, flo
     """严格逐日主力净流入序列：证券身份、金额单位、日期与冲突校验后才返回。
 
     只接受 证券代码+日期+主力净流入额（单位：元/万元/亿元）形态的行；返回
-    证券与请求证券不符、金额列缺失单位或带量/股、行级币种与人民币冲突、
-    同日金额冲突一律按无效响应拒绝，不静默降级（issue #71 root 反例边界）。
-    周末空白行不产生数据行；金额倍率经既有归一化只换算一次。参数元数据与
-    列头注解互相矛盾的列（如参数回显「元」而列头标「亿元」）由既有
-    unit_conflict 检测整批拒绝——不按优先级吞掉冲突。
+    证券与请求证券不符、金额列缺失单位或带量/股、同日金额冲突一律按无效
+    响应拒绝，不静默降级（issue #71 root 反例边界）。周末空白行不产生数据行；
+    金额倍率经既有归一化只换算一次。列头、指标参数与行级的每个明确单位/币种
+    声明各自按原文精确校验，单元格取共享归一识别的币种：已识别非人民币、
+    单位不明或声明互相矛盾（如参数回显「元」而列头标「亿元」）一律整批
+    拒绝，不把外币或单位不明当人民币，不按优先级吞掉冲突；无币种但明确
+    人民币金额单位（元/万元/亿元）照常接受。
     """
     series: List[Tuple[str, float]] = []
     seen: Dict[str, float] = {}
     matched = False
     rejected_other_security = False
+    # 明确声明按原文精确匹配，不走归一器的模糊标签搜索（「韩元」等一般文本
+    # 不得借词尾蒙混）：金额单位白名单与人民币币种别名白名单。
+    units = {"元", "万元", "亿元"}
+    rmb_currencies = {"人民币", "人民币元", "CNY", "RMB"}
     # issue #71：逐日金额字段按正向身份确认——去单位注解/空白后的实际 bare 必须
     # 精确等于已确认的单日字段「主力净流入额」；近N日/累计等任何其他口径列因此
     # 天然不匹配（root 反例：近5日/近20日主力净流入额曾进入逐日窗口合计），
@@ -1449,33 +1455,50 @@ def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, flo
         date_column = next((h for h in headers if h.strip() == "日期"), None)
         if value_column is None or date_column is None:
             continue
-        annotations = re.findall(r"单位[：:]\s*([^）)；|]+)", value_column)
-        if len({a.strip() for a in annotations}) > 1:
+        # 列头 = 指标名 + 若干「单位/币种：值」声明（括号与四个分隔符 ；;，,
+        # 一致拆分，声明前后空白不计），每个声明逐个校验、不靠首个已识别值：
+        # 金额单位须唯一且为元/万元/亿元，币种须为人民币别名；指标名之外的
+        # 残余文本不可解释即拒绝。
+        pieces = [piece.strip() for piece in re.split(r"[（）()；;|，,]+", value_column) if piece.strip()]
+        tokens = [(match[1], match[2].strip()) for piece in pieces
+                  if (match := re.fullmatch(r"(单位|币种)[：:](.+)", piece))]
+        column_units = {text for kind, text in tokens if kind == "单位"}
+        if (len(tokens) != len(pieces) - 1 or len(column_units) > 1 or not column_units <= units
+                or any(text not in rmb_currencies for kind, text in tokens if kind == "币种")):
             raise SourceReadError("ifind", "invalid_response")
-        annotation = annotations[0] if annotations else None
-        column_unit = annotation.strip() if annotation else None
+        column_unit = next(iter(column_units)) if column_units else None
         bare = re.sub(r"[（(][^()（）]*单位[^()（）]*[）)]", "", value_column).strip()
-        declared = (str(data.indicators_params.get(bare, {}).get("单位") or "").strip() or column_unit or "").strip()
-        if declared not in {"元", "万元", "亿元"}:
-            # 无法证明金额单位（缺单位、量/股、外币计价列）一律拒绝；参数与
-            # 列头声明不一致的「单位」由 _ifind_number→normalize_anchor_value
-            # 的既有 unit_conflict 检测拒绝，不在本层按优先级裁决。
+        params = data.indicators_params.get(bare, {})
+        param_unit = str(params.get("单位") or "").strip()
+        declared = param_unit or column_unit
+        if declared not in units or param_unit and column_unit and param_unit != column_unit:
+            # 无法证明金额单位（缺单位、量/股、外币计价列），或参数与列头声明
+            # 互相矛盾（如参数回显「元」而列头标「亿元」）——不按优先级吞掉冲突。
             raise SourceReadError("ifind", "invalid_response")
-        currency_raw = str(data.indicators_params.get(bare, {}).get("币种") or "").strip()
-        if currency_raw and currency_raw not in {"人民币", "人民币元", "CNY", "RMB"}:
+        currency_raw = str(params.get("币种") or "").strip()
+        if currency_raw and currency_raw not in rmb_currencies:
             raise SourceReadError("ifind", "invalid_response")
         for row in table:
             if not _same_security(row.get("证券代码"), code):
                 rejected_other_security = True
                 continue
-            row_currency = str(row.get("currency") or "").strip()
-            if row_currency and row_currency not in {"人民币", "人民币元", "CNY", "RMB"}:
-                raise SourceReadError("ifind", "invalid_response")
+            # 行级明确声明（空白单元格不算声明）：币种须为人民币别名，单位须为
+            # 与列头/参数一致的单位。
+            for key in ("currency", "币种"):
+                row_currency = str(row.get(key) or "").strip()
+                if row_currency and row_currency not in rmb_currencies:
+                    raise SourceReadError("ifind", "invalid_response")
+            for key in ("unit", "单位"):
+                row_unit = str(row.get(key) or "").strip()
+                if row_unit and row_unit != declared:
+                    raise SourceReadError("ifind", "invalid_response")
             raw_date = normalize_report_period(row.get(date_column))[0]
             if raw_date is None or not str(row.get(value_column, "")).strip():
                 continue
-            value, _unit, _currency, error = _ifind_number(str(row[value_column]), value_column, declared, "main_inflow")
-            if value is None or error:
+            # 已核实且一致的单位直接交给共享归一器（不再重复解释列头原注解）；
+            # 单元格由共享归一识别的币种不得丢弃：非人民币即拒绝。
+            value, _unit, currency, error = _ifind_number(str(row[value_column]), "", declared, "main_inflow")
+            if value is None or error or currency not in (None, "CNY"):
                 raise SourceReadError("ifind", "invalid_response")
             if raw_date in seen and seen[raw_date] != value:
                 raise SourceReadError("ifind", "invalid_response")

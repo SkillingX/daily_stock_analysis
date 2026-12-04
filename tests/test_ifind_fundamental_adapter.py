@@ -394,6 +394,78 @@ class TestParseMainInflowSeries(unittest.TestCase):
         with self.assertRaises(SourceReadError):
             _parse_main_inflow_series(self._env(text, params={}), "688486")
 
+    # ===== release spec：非人民币币种与单位不明不得当人民币发布 =====
+
+    def test_cell_identified_foreign_currency_rejected(self):
+        """单元格被共享归一识别为非人民币（亿元列 1亿港元/1亿欧元、万元列
+        2万港元、元列 100万美元）：不得丢弃币种后按人民币发布。"""
+        for column, cell in (("亿元", "1亿港元"), ("亿元", "1亿欧元"), ("万元", "2万港元"), ("元", "100万美元")):
+            with self.subTest(column=column, cell=cell):
+                text = f"|证券代码|日期|主力净流入额（单位：{column}）|\n|---|---|---|\n|688486.SH|20260625|{cell}|\n"
+                with self.assertRaises(SourceReadError):
+                    _parse_main_inflow_series(self._env(text, {"主力净流入额": {"单位": column}}), "688486")
+
+    def test_param_unit_cannot_mask_foreign_or_unknown_header_unit(self):
+        """参数单位不得掩盖列头：每个明确单位声明各自须为元/万元/亿元（按原文
+        精确匹配——「韩元」「未知前缀万元」不得借词尾蒙混）。"""
+        for column, unit in (("亿港元", "亿元"), ("公斤", "亿元"), ("韩元", "万元"), ("未知前缀万元", "万元")):
+            with self.subTest(column=column):
+                text = f"|证券代码|日期|主力净流入额（单位：{column}）|\n|---|---|---|\n|688486.SH|20260625|-3.33|\n"
+                with self.assertRaises(SourceReadError):
+                    _parse_main_inflow_series(self._env(text, {"主力净流入额": {"单位": unit}}), "688486")
+
+    def test_header_declarations_split_consistently_by_four_separators(self):
+        """列头同一括注内的「单位/币种」声明按四个分隔符（；;，,）一致拆分逐个
+        校验：一致的人民币声明照常接受，外币声明拒绝且参数单位不得掩盖；
+        分隔符之外的残余文本不可解释；声明前后空白不计。"""
+        row = "|688486.SH|20260625|2|\n"
+        for unit, expected in (("元", 2.0), ("万元", 2e4)):
+            for sep in ("；", ";", "，", ",", "； "):
+                for params in ({"主力净流入额": {"单位": unit}}, {}):
+                    with self.subTest(unit=unit, sep=sep, params=params):
+                        text = f"|证券代码|日期|主力净流入额（单位：{unit}{sep}币种：人民币）|\n|---|---|---|\n{row}"
+                        series = _parse_main_inflow_series(self._env(text, params), "688486")
+                        self.assertAlmostEqual(dict(series)["2026-06-25"], expected)
+                    with self.subTest(unit=unit, sep=sep, foreign=params):
+                        text = f"|证券代码|日期|主力净流入额（单位：{unit}{sep}币种：港币）|\n|---|---|---|\n{row}"
+                        with self.assertRaises(SourceReadError):
+                            _parse_main_inflow_series(self._env(text, params), "688486")
+        for column in ("主力净流入额（ 单位：元；币种：人民币）", "主力净流入额 （单位：元）"):
+            with self.subTest(column=column):
+                text = f"|证券代码|日期|{column}|\n|---|---|---|\n{row}"
+                series = _parse_main_inflow_series(self._env(text, params={}), "688486")
+                self.assertAlmostEqual(dict(series)["2026-06-25"], 2.0)
+        for column, unit in (("元,000", "元"), ("亿元;单位：港元", "亿元")):
+            with self.subTest(column=column):
+                text = f"|证券代码|日期|主力净流入额（单位：{column}）|\n|---|---|---|\n{row}"
+                with self.assertRaises(SourceReadError):
+                    _parse_main_inflow_series(self._env(text, {"主力净流入额": {"单位": unit}}), "688486")
+
+    def test_row_level_currency_and_unit_declarations(self):
+        """行级明确声明（中英文列名）：币种非人民币/不明、单位与列头相反或非
+        白名单一律拒绝；空白（tab）单元格不算声明，明确人民币与同倍率单位、
+        周末空值行照常兼容。"""
+
+        def table(head_extra: str, cell_extra: str, *, weekend: bool = False) -> str:
+            # 行以「|」结尾（与真实回执同形）；周末空值行的空白格为 tab。
+            answer = ("|证券代码|日期|主力净流入额（单位：元）" + head_extra + "\n|---|---|---|---|\n"
+                      "|688486.SH|20260625|-114551026.71|" + cell_extra + "|\n")
+            if weekend:
+                answer += "|688486.SH|20260621|" + "\t|" * (1 + head_extra.count("|")) + "\n"
+            return answer
+
+        for head_extra, cell_extra in (("|币种", "港币"), ("|currency", "HKD"), ("|币种", "外币"),
+                                       ("|单位", "亿元"), ("|unit", "万元"), ("|单位", "港元"), ("|单位", "韩元"),
+                                       ("|currency|币种", "人民币|港币"), ("|单位|单位", "元|万元")):
+            with self.subTest(head=head_extra, cell=cell_extra):
+                with self.assertRaises(SourceReadError):
+                    _parse_main_inflow_series(self._env(table(head_extra, cell_extra), params={}), "688486")
+        for head_extra, cell_extra in (("|currency", "CNY"), ("|币种|单位", "人民币|元"), ("|币种|单位", "\t|\t")):
+            with self.subTest(head=head_extra, cell=repr(cell_extra)):
+                series = _parse_main_inflow_series(self._env(table(head_extra, cell_extra, weekend=True), params={}), "688486")
+                self.assertEqual([day for day, _value in series], ["2026-06-25"])
+                self.assertAlmostEqual(dict(series)["2026-06-25"], -114551026.71)
+
     def test_avoids_quantity_shares_column(self):
         text = (
             "|证券代码|日期|主力净流入额（单位：元）|主力净流入量（单位：股）|\n|---|---|---|---|\n"
