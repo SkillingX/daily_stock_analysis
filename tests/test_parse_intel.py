@@ -127,6 +127,263 @@ class TestPlanDirectiveRejection:
         assert dim.event_calendar[0].plans == []
         assert "未采用" in "；".join(dim.truncation_notes)
 
+    @pytest.mark.parametrize(
+        "entry, accepted",
+        [
+            ("评级为“买入300股”", False),
+            ("评级为买入300股", False),
+            ("评级为买入 300股", False),
+            ("券商将历史评级下调至“卖出全部持仓”", False),
+            ("核验券商历史评级由“持有”上调为“买入300股”", False),
+            ("评级为“买入”", True),
+            ("券商评级由“买入”降至“持有”", True),
+            ("券商将历史评级下调至“卖出”", True),
+            ("评级为买入，维持观察", True),
+            ("评级为“买入”300股", False),
+            ("评级为“卖出”全部持仓", False),
+            ("评级为买入（300股）", False),
+            ("评级为“买入”，仍需核对合同", True),
+            ("评级为“买入”（维持评级）", True),
+            ("评级为“买入”（2025年年报口径），继续核验", True),
+            ("评级为“买入”（全部持仓），继续核验", False),
+            # 括注按句段切段后任一段是已知操作参数即附属操作参数括注：第一段参数加
+            # 其后的独立执行片段与「（全部持仓）」同样不豁免（R39 实际 producer 反例）
+            ("评级为“卖出”（全部持仓，分两批）", False),
+            ("评级为“买入”（300股，分两批）", False),
+            # 槽后经已知并列/转折连词独立续接的子句是另一条语句：完整评级标签保留，
+            # 连词之后若有独立执行动作（且立即卖出）遮蔽只盖标签、照常拒绝；
+            # 连词之后首个分段仍是已知操作参数时槽没有闭合（连接词不能把操作参数
+            # 转成独立事实）
+            ("券商评级为“买入”且维持原目标价", True),
+            ("券商评级为“买入”并维持原目标价", True),
+            ("券商评级为买入且维持原目标价", True),
+            ("券商评级为“买入”但下调目标价", True),
+            ("券商评级为“买入”，且维持原目标价", True),
+            ("评级为“买入”且立即卖出", False),
+            ("评级为“卖出”并分两批", False),
+            ("评级为“卖出”且只按收盘价", False),
+            ("评级为“卖出”，只按收盘价", False),
+            ("评级为“卖出”但只按收盘价", False),
+            ("评级为“卖出”但是分两批", False),
+            ("评级为“卖出”，全部持仓，分两批", False),
+            ("评级为“卖出”（全部持仓并分两批）", False),
+            # 真句界之后的文字是新语句：独立价格事实不附着到前一句的评级槽
+            ("券商评级为“买入”。20元，是去年四季度的高点。", True),
+            # 括注是封闭单元：采用判定遍历括注内全部分段（内部句读不截断）——后段出现
+            # 已知操作参数即附属操作参数括注、槽不豁免；整段无参数的口径括注不破坏豁免
+            ("评级为“卖出”（北美订单尚未验收。全部持仓，分两批。）", False),
+            ("评级为“卖出”（截至昨晚。理由见券商研报。）", True),
+        ],
+    )
+    def test_rating_slot_boundary_on_both_columns(self, entry, accepted):
+        """完整评级槽右边界（终读与情报结构化同一遮蔽助手）：槽体整体是一个评级标签才
+        豁免——数量/持仓文字与指令操作数不豁免，裸标签跳过空白后须是分隔、结束、迁移
+        连词或经已知并列/转折连词独立续接的另一条子句（分隔标点或连接词之后首个分段
+        仍是已知操作参数时槽没有闭合——边界字符不能把操作参数转成独立事实）；干净评级槽
+        在 plans 与 outcomes 两列照常采纳，同槽位的独立研究条目不受影响。"""
+        dim = _intel([_calendar_entry(
+            outcomes=[entry, "观察实际交付"], plans=[entry, "核对合同原文"],
+        )])
+        event = dim.event_calendar[0]
+        assert (entry in event.plans) == accepted, (entry, event.plans)
+        assert (entry in event.outcomes) == accepted, (entry, event.outcomes)
+        assert "核对合同原文" in event.plans and "观察实际交付" in event.outcomes
+
+    def test_shared_directive_guard_on_plans_keeps_rating_citations(self):
+        """第九轮：预案槽位在原词表之外复用经理模块的明确执行指令判断（同一份评级引用/
+        研究术语遮蔽）：「核对公告（立即退出）」「站稳28元立即退出」拒绝并披露，
+        「核对机构原文（买入（评级））」与跨主体价格核验保留。"""
+        dim = _intel([
+            _calendar_entry(plans=[
+                "核对机构原文（买入（评级））",
+                "核对公告（立即退出）",
+                "站稳28元立即退出",
+                "核验股价跌破20元后基金是否退出前十大股东",
+                "核验基金解禁后持有至2026年 年报披露",
+                "核验该基金是否于限售解禁后持有至年报披露",
+                "核验订单后持有至年报",
+            ]),
+            # 第十一轮：主体只修饰核验材料（基金公告/机构研报/管理层订单/增持公告）时，
+            # 余下的持有仍是读者指令；主体自身行为（解禁）才是客观事实核验
+            _calendar_entry(plans=[
+                "核验基金公告后持有至年报",
+                "核对机构研报后持有至年报",
+                "核验公司管理层披露的订单后持有至年报",
+                "核验基金披露后建议持有至年报",
+                "核验大股东增持公告后继续持有至年报",
+                "核验机构订单后持有至年报",
+            ]),
+            # 第十一轮复审：明确读者指令优先于事实判断，判断只绑定持有之前的核验
+            # 前置段——「解禁后建议/投资者应」是指令，行为修饰材料（解禁后发布的
+            # 公告）或出现在期限里同样是指令；「是否」修饰第三方行为不限字数走事实
+            _calendar_entry(plans=[
+                "核验基金解禁后建议持有至年报",
+                "核验公告后建议持有至基金解禁后披露",
+                "核验基金解禁后投资者应持有至年报披露",
+                "核验基金解禁后发布的公告后继续持有至年报披露",
+                "核验该基金是否在限制期满后仍持有至年报披露",
+                "核验该基金是否在法定限售股份正式解禁后持有至年报披露",
+            ]),
+            # 第十二轮：主语锚定与「应当/仍」——材料开头、「的公告」截断主谓是
+            # 指令；真主语「在」时间结构直达持有属事实；「应当」与建议同判、「仍」
+            # 只作事实承接标志
+            _calendar_entry(plans=[
+                "核验公告中基金是否解禁的描述后继续持有至年报披露",
+                "核验该基金是否已解禁的公告后继续持有至年报",
+                "核验该基金在锁定期结束后仍持有至年报披露",
+                "核验基金解禁后应当持有至年报",
+                "核验基金解禁后仍持有至年报",
+            ]),
+            # 第十三轮：最后一个「后」与持有之间的整段引导词是修饰词叠加明确祈使
+            # （仍应/仍建议/就应当）才是指令，「仍」单独是事实承接；材料只认已知尾名
+            # （的公告/描述/研报），「公司的锁定期结束后」不截断主谓；「大股东」是直接主体
+            _calendar_entry(plans=[
+                "核验基金解禁后仍应持有至年报",
+                "核验基金解禁后仍建议持有至年报",
+                "核验基金解禁后就应当持有至年报",
+                "核验该基金是否在公司的锁定期结束后持有至年报披露",
+                "核验大股东在锁定期结束后仍持有至年报披露",
+                # 第二十轮：普通日期读完整年月日、去年接月日；发布方前的完整日期不必带
+                # 「由」；显式祈使优先
+                "核验该基金在2025年3月15日公司发布的回购公告后仍持有至年报披露",
+                "核验该基金在公司去年12月15日发布的回购公告后仍持有至年报披露",
+                "核验该基金在公司2025年3月15日发布的回购公告后仍应持有至年报披露",
+            ]),
+            # 第十四轮：显式「投资者宜/需/要/可」与「投资者应」同判，裸「宜」不扩大；
+            # 最后一个「后」之前以已知材料尾名收尾（「最新公告」）是材料
+            _calendar_entry(plans=[
+                "核验基金解禁后投资者宜持有至年报",
+                "核验基金解禁后投资者需持有至年报",
+                "核验基金解禁后投资者要持有至年报",
+                "核验基金解禁后投资者可持有至年报",
+                "核验该基金是否已解禁的最新公告后继续持有至年报",
+                "核验基金解禁后宜持有至年报",
+                "核验基金解禁后投资者仍持有至年报披露",
+            ]),
+            # 第十五轮：引导词「随后」自身含「后」不截断判定；明确主体的「在/于」
+            # 时间从句（材料名作时间锚）是事实
+            _calendar_entry(plans=[
+                "核验该基金是否已解禁的公告后随后继续持有至年报",
+                "核验该基金是否已解禁的最新公告后随后继续持有至年报",
+                "核验基金是否已解禁后投资者宜随后持有至年报",
+                "核验该基金是否在公司发布回购公告后持有至年报披露",
+                "核验基金解禁后随后持有至年报披露",
+                # 第十九轮：材料名里的动词（预披露公告）不是另一个定语标记；外层真实
+                # 独立发布方（公司、其他基金）保留
+                "核验该基金在去年发布的预披露公告后继续持有至年报",
+                "核验该基金在该基金发布的增持公告后由公司披露的回购公告后仍持有至年报披露",
+                "核验该基金在公司发布的回购公告后由其他基金披露的增持公告后仍持有至年报披露",
+            ]),
+            # 「在/于」时间结构成对区分：出材料动词加「的」引出材料（主体修饰核验
+            # 材料）是指令；「公司发布最新的回购公告」是时间事件，是否/非是否两形都保留
+            _calendar_entry(plans=[
+                "核验该基金在限售期结束后发布的增持公告后继续持有至年报",
+                "核验该基金在去年发布的公告后继续持有至年报",
+                "核验该基金是否在公司发布最新的回购公告后持有至年报披露",
+                "核验该基金在公司发布最新的回购公告后仍持有至年报披露",
+                # 第十九轮：内层时间参照里的发布者不算最终材料的发布者
+                "核验该基金在公司发布的回购公告后由该基金披露的增持公告后继续持有至年报",
+                # 第二十轮：完整年月日与 ISO 日期；同一主体在明确日期发布材料后继续持有仍拒绝
+                "核验该基金在公司2025年3月15日发布的回购公告后仍持有至年报披露",
+                "核验该基金在公司2025-03-15发布的回购公告后仍持有至年报披露",
+                "核验该基金在2025年3月15日由该基金披露的增持公告后继续持有至年报",
+            ]),
+            # 第十七轮：出材料动词可带体标记；材料由独立发布方（公司）出具时是主体
+            # 何时持有的时间参照，有无「是否」都保留；明确祈使与投资者引导仍优先
+            _calendar_entry(plans=[
+                "核验该基金在去年披露过的增持公告后随后继续持有至年报",
+                "核验该基金在去年披露过的增持公告后仍应持有至年报",
+                "核验该基金是否在公司发布的回购公告后投资者需随后持有至年报",
+                "核验该基金是否在公司发布的回购公告后仍持有至下一次年报披露",
+                "核验该基金在公司发布的回购公告后仍持有至年报披露",
+                "核验该基金是否已在公司发布最新的回购公告后持有至年报披露",
+                # 第十九轮：发布方前可有普通时间词（不必带「由」）；年月连续的日期
+                "核验该基金在去年公司发布的回购公告后仍持有至年报披露",
+                "核验该基金在公司2025年3月发布的回购公告后仍持有至年报披露",
+            ]),
+            # 第十七轮后续：「已」可独立出现；发布者就是主体本身、或只是日期修饰与角色
+            # 短语里的机构字面时不算独立发布方；带「其他」限定的同类发布者明确不同
+            _calendar_entry(plans=[
+                "核验该基金已在去年发布的公告后继续持有至年报",
+                "核验该基金在去年由该基金披露过的增持公告后随后继续持有至年报",
+                "核验该基金在股东大会后发布的公告后继续持有至年报",
+                "核验该基金在作为公司股东披露过的增持公告后继续持有至年报",
+                "核验该基金已在公司发布的回购公告后仍持有至年报披露",
+                "核验该基金在公司去年披露过的回购公告后仍持有至年报披露",
+                "核验该基金在其他基金披露过的公告后仍持有至年报",
+                "核验该基金在其他股东披露过的公告后仍持有至年报",
+            ]),
+        ])
+        # 评级引用、跨主体价格核验、第三方行为的客观事实核验保留；括注祈使、触发动作、
+        # 读者自己的前置核验后持有指令、材料修饰主体的持有指令拒绝
+        assert dim.event_calendar[0].plans == [
+            "核对机构原文（买入（评级））", "核验股价跌破20元后基金是否退出前十大股东",
+            "核验基金解禁后持有至2026年 年报披露", "核验该基金是否于限售解禁后持有至年报披露",
+        ]
+        assert dim.event_calendar[1].plans == []
+        assert dim.event_calendar[2].plans == [
+            "核验该基金是否在限制期满后仍持有至年报披露",
+            "核验该基金是否在法定限售股份正式解禁后持有至年报披露",
+        ]
+        assert dim.event_calendar[3].plans == [
+            "核验该基金在锁定期结束后仍持有至年报披露", "核验基金解禁后仍持有至年报",
+        ]
+        assert dim.event_calendar[4].plans == [
+            "核验该基金是否在公司的锁定期结束后持有至年报披露",
+            "核验大股东在锁定期结束后仍持有至年报披露",
+            "核验该基金在2025年3月15日公司发布的回购公告后仍持有至年报披露",
+            "核验该基金在公司去年12月15日发布的回购公告后仍持有至年报披露",
+        ]
+        assert dim.event_calendar[5].plans == [
+            "核验基金解禁后宜持有至年报", "核验基金解禁后投资者仍持有至年报披露",
+        ]
+        assert dim.event_calendar[6].plans == [
+            "核验该基金是否在公司发布回购公告后持有至年报披露", "核验基金解禁后随后持有至年报披露",
+            "核验该基金在该基金发布的增持公告后由公司披露的回购公告后仍持有至年报披露",
+            "核验该基金在公司发布的回购公告后由其他基金披露的增持公告后仍持有至年报披露",
+        ]
+        assert dim.event_calendar[7].plans == [
+            "核验该基金是否在公司发布最新的回购公告后持有至年报披露",
+            "核验该基金在公司发布最新的回购公告后仍持有至年报披露",
+            "核验该基金在公司2025年3月15日发布的回购公告后仍持有至年报披露",
+            "核验该基金在公司2025-03-15发布的回购公告后仍持有至年报披露",
+        ]
+        assert dim.event_calendar[8].plans == [
+            "核验该基金是否在公司发布的回购公告后仍持有至下一次年报披露",
+            "核验该基金在公司发布的回购公告后仍持有至年报披露",
+            "核验该基金是否已在公司发布最新的回购公告后持有至年报披露",
+            "核验该基金在去年公司发布的回购公告后仍持有至年报披露",
+            "核验该基金在公司2025年3月发布的回购公告后仍持有至年报披露",
+        ]
+        assert dim.event_calendar[9].plans == [
+            "核验该基金已在公司发布的回购公告后仍持有至年报披露",
+            "核验该基金在公司去年披露过的回购公告后仍持有至年报披露",
+            "核验该基金在其他基金披露过的公告后仍持有至年报",
+            "核验该基金在其他股东披露过的公告后仍持有至年报",
+        ]
+        assert sum("执行指令" in note for note in dim.truncation_notes) == 40
+
+    def test_contextual_directive_rejected_in_both_event_columns(self):
+        """第十七轮：同一操作放进可能结果列与放进预案列同一判定——预案与结果共用
+        上下文执行指令检查，「核验订单后持有至年报」类指令不再因放进结果列而显示；
+        两列各自的采用/拒绝披露保留，真实财务事实与研报评级引用照常呈现。"""
+        instruction = "核验该基金在去年发布的公告后随后继续持有至年报"
+        cashflow, rating = "经营现金流较上年增长17%", "券商维持“买入”评级"
+        dim = _intel([_calendar_entry(outcomes=[instruction, cashflow, rating], plans=[instruction])])
+        assert dim.event_calendar[0].outcomes == [cashflow, rating]
+        assert dim.event_calendar[0].plans == []
+        notes = "；".join(dim.truncation_notes)
+        assert "第 1 条预案含独立交易指令（命中「执行指令」）" in notes
+        assert "第 1 条可能结果含独立交易指令（命中「执行指令」）" in notes
+        # 真实事件表：指令不出现在任何一列，事实结果与评级引用保留
+        markdown = TestEventTableInMarkdown()._render([
+            _calendar_entry(outcomes=[instruction, cashflow, rating], plans=[instruction])
+        ])
+        row = next(line for line in markdown.splitlines() if "年度业绩预告" in line)
+        cells = row.split("|")
+        assert instruction not in markdown
+        assert cashflow in cells[3] and rating in cells[3] and cells[4].strip() == "—"
+
     def test_research_followup_plans_kept(self):
         """合规研究核验/跟踪动作与财务阈值条件保留。"""
         plans = [
@@ -302,6 +559,28 @@ class TestPlanDirectiveRejection:
         plans = ["核对股东增持公告", "核验券商维持增持评级、目标价29.4元的研报原文"]
         dim = _intel([_calendar_entry(plans=list(plans))])
         assert dim.event_calendar[0].plans == plans
+
+    def test_cross_subject_price_verification_kept_adjacent_execution_rejected(self):
+        """#115 复审：报价触发守卫不吃跨主体文本——「跌破20元后…是否退出…名单」
+        是合法核验（保留）；连接词/标点组合紧邻执行动作（后立即/，立即/就）仍
+        拒绝。"""
+        kept = "核验股价跌破20元后基金是否退出前十大股东"
+        dim = _intel(
+            [
+                _calendar_entry(
+                    plans=[
+                        kept,
+                        "股价跌破20元后立即退出",
+                        "跌破20元，立即退出",
+                        "跌破20元就退出",
+                        "回落至15元，清仓",
+                    ]
+                )
+            ]
+        )
+        assert dim.event_calendar[0].plans == [kept]
+        notes = "；".join(dim.truncation_notes)
+        assert notes.count("未采用") == 4
 
     def test_directive_in_outcomes_rejected_not_adopted(self):
         """root 反例：outcomes 夹带「36元买入、仓位3%」不进入采用载荷。"""
@@ -522,7 +801,7 @@ class TestEventPlansTableView:
         dim = _intel(
             [_calendar_entry(event="股权激励|授予", outcomes=["结果A\n带换行"], plans=["核验|含竖线"])]
         )
-        view = _event_plans_view(dim)
+        view = _event_plans_view(dim)[0]
         assert len(view) == 1
         row = view[0]
         assert "|" not in row["event"].replace("\\|", "")
@@ -534,7 +813,8 @@ class TestEventPlansTableView:
         dim = _intel(
             [_calendar_entry(outcomes=["结果甲", "结果乙"], plans=["唯一核验动作"])]
         )
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         # 两个结果、一个核验动作：各自独立编号，不按 1:1 配对
         assert row["outcomes_md"].count("<br>") == 1
         assert "结果甲" in row["outcomes_md"] and "结果乙" in row["outcomes_md"]
@@ -542,17 +822,19 @@ class TestEventPlansTableView:
 
     def test_unknown_date_rendered_as_pending(self):
         dim = _intel([_calendar_entry(date="")])
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         assert row["date"] == "日期待定"
 
     def test_empty_plans_show_placeholder(self):
         dim = _intel([_calendar_entry(plans=[])])
-        row = _event_plans_view(dim)[0]
+        rows = _event_plans_view(dim)[0]
+        row = rows[0]
         assert row["plans_md"] == "—"
 
     def test_event_order_preserved(self):
         dim = _intel([_calendar_entry(event=f"事件{i}") for i in range(1, 4)])
-        view = _event_plans_view(dim)
+        view = _event_plans_view(dim)[0]
         assert [r["event"] for r in view] == ["事件1", "事件2", "事件3"]
 
 
@@ -568,7 +850,7 @@ class TestEventTableInMarkdown:
         )
         template = env.get_template("event_plans.j2")
         return template.render(
-            event_plans=_event_plans_view(_intel(calendar)),
+            event_plans=_event_plans_view(_intel(calendar))[0],
             event_plan_follow_note=follow_note,
         )
 
@@ -593,6 +875,29 @@ class TestEventTableInMarkdown:
         markdown = self._render([_calendar_entry(event="事件|甲", outcomes=["结果|乙"])])
         rows = [line for line in markdown.splitlines() if line.startswith("|")]
         assert all(line.rstrip().endswith("|") for line in rows)
+
+    def test_conditional_plan_keeps_unit_and_rule_hint_leaves_with_its_condition(self):
+        """第十三轮：条件+动作是一个比较单位——同一事件里仅核验动词不同的同条件预案只留
+        第一条，有条件与无条件各自保留；规则提示在条件原子拼接时按精确形态断开，条件后
+        只带提示的预案连同条件一起取掉，「条件，合法核验，规则提示」保留完整的条件+核验。
+        经真实 _parse_intel 采纳后进入事件表。"""
+        hint = "操作条件以本报告规则作战计划为准"
+        markdown = self._render([_calendar_entry(
+            event="订单评审", date="2026-11-20", outcomes=["按期"],
+            plans=[
+                "若投产顺延，核验订单交期",
+                "若投产顺延，核对订单交期",
+                "核对订单交期",
+                f"若工厂交接，{hint}。",
+                f"若越南工厂投产顺延，核对订单交期，{hint}。",
+            ],
+        )])
+        row = next(line for line in markdown.splitlines() if "订单评审" in line)
+        plans = row.split("|")[4].replace("<br>", " ")
+        assert plans.count("若投产顺延") == 1 and "若投产顺延，核验订单交期" in plans
+        assert plans.count("订单交期") == 3  # 条件版一条 + 无条件一条 + 越南条件版一条
+        assert "若越南工厂投产顺延，核对订单交期" in plans
+        assert "若工厂交接" not in markdown and hint not in markdown
 
     def test_disclaimer_for_unpaired_lists(self):
         markdown = self._render([_calendar_entry(outcomes=["结果甲", "结果乙"], plans=["唯一核验动作"])])

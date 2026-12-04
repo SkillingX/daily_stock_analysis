@@ -2,57 +2,20 @@
 {% if report_id %}📄 本维度详细报告：[查看](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ dim_id }}) ｜ [下载](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ dim_id }}?download=1){% endif %}
 {%- endmacro -%}
 {#- v2 卖方笔记体：首屏投资更新页 + 六段正文；<!-- dim:{id} --> 切分标记不动 -#}
-{#- 行尾紧跟块标签会被 trim_blocks 吃掉换行，PE/52周 段预拼为变量、行尾用变量收口 -#}
-{% set pe_bit -%}{% if scenarios.current_pe_ttm is not none %}{% if scenarios.current_pe_ttm > 0 %} ｜ PE(TTM)：{{ scenarios.current_pe_ttm|round(1) }} 倍{% elif fundamental.valuation_detail.pb %} ｜ PE：亏损不适用 ｜ PB：{{ fundamental.valuation_detail.pb|round(1) }} 倍{% else %} ｜ PE：亏损不适用{% endif %}{% endif %}{% endset -%}
+{#- 行尾紧跟块标签会被 trim_blocks 吃掉换行，52周 段预拼为变量、行尾用变量收口 -#}
 {% set range_bit -%}{% if data.distance_from_52w_high_pct is not none %} ｜ 距 52 周高点：{{ data.distance_from_52w_high_pct }}%{% endif %}{% endset -%}
-{% set valuation_basis_bit -%}{% if scenarios.valuation_basis != 'none' %}（{{ scenarios.valuation_basis }} 口径{% if scenarios.current_pe_ttm %}，PE(TTM)={{ scenarios.current_pe_ttm|round(1) }} 倍{% endif %}）{% endif %}{% endset -%}
+{% set valuation_basis_bit -%}{% if scenarios.valuation_basis != 'none' %}（{{ scenarios.valuation_basis }} 口径）{% endif %}{% endset -%}
 # {{ stock_name }}（{{ stock_code }}）深度投研{% if title_angle %}：{{ title_angle }}{% endif %}
 
-> 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）｜ 评分框架 {{ six_dim.scoring_version }}
-> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ 现价：**{{ current_price or 'N/A' }}**{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ 置信度：{{ signal.confidence }}{{ range_bit }}{{ pe_bit }}
+> 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
+> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ {% if current_price_unavailable %}现价：**不可用（实时行情未取得，历史收盘不冒充现价）**{% else %}现价：**{{ current_price or 'N/A' }}**{% endif %}{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ {% if signal.status == 'skipped' %}置信度：不可用（未选信号）{% elif signal.status == 'degraded' %}置信度：不可用（信号未完整完成）{% else %}置信度：{{ signal.confidence }}{% endif %}{{ range_bit }}
 > 核心逻辑：{{ signal.one_sentence if investment_available else final_conclusion }}
 > 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
 > 本报告为模拟盘研究记录，不构成投资建议
 
-{% if executive_summary %}
-## 内容概括
-
-{{ executive_summary }}
-{% endif %}
-
-{% if thesis_points %}
-## 三条核心判断
-
-{% for t in thesis_points %}
-■ **{{ t.header }}。** {{ t.body }}
-{% endfor %}
-{% endif %}
-
-## 评分区间
-
-{% if investment_available %}
-**总评分 {{ score_band.score }}/100 —— {{ score_band.band }}**（区间标尺：0–30 强烈看空 ｜ 30–45 观望偏空 ｜ 45–60 中性震荡 ｜ 60–75 偏多 ｜ 75+ 强烈看多）
-{% else %}
-**可用维度评分 {{ score_band.score }}/100，仅作局部研究参考，不形成完整投资判断。**
-{% endif %}
-
-本评分已写入模拟盘存档，{{ score_band.settlement }} 结算验证——用真实涨跌回放「评分高低 ↔ 未来收益」的相关性，持续校准权重。
-
-{% if money_paths %}
-## 三条赚钱路径（按确定性排序）
-
-{% for p in money_paths %}
-{{ loop.index }}. **{{ p.name }}**{% if p.win_rate %}（胜率 {{ p.win_rate }}）{% endif %}：{{ p.playbook }}
-{% endfor %}
-{% endif %}
-
-## 财务快照（最新披露期）
-
-{{ fin_snapshot }}
-
 ## 目录
 
-1. 结论：现在买什么、什么时候买
+1. 结论：投资判断
 2. 盘面：当下价格在反映什么
 3. 走势：三种世界观与钥匙事件
 4. 风险矩阵：什么会打掉上面的判断
@@ -64,51 +27,35 @@
 
 ## 一、结论：{{ section_title('investment') }}
 
-{{ (section_narrative('investment') or signal.narrative or signal.one_sentence) if investment_available else final_conclusion }}
+{% if investment_narrative %}{{ investment_narrative }}
 
-{% set action = conclusion.conclusion.action if investment_available and conclusion.conclusion else '观察' %}
-{% set action_desc = {'建仓':'建议开始分批买入','加仓':'建议增加持仓','持有':'建议维持现有持仓','减仓':'建议降低持仓','止损':'建议止损离场','观察':'建议观望等待'}[action] %}
-{% set cur_price = data.perspective.price_position.current_price if data.perspective and data.perspective.price_position else None %}
-{% set ideal_buy = plan.sniper_points.ideal_buy if plan.sniper_points else None %}
-{% set secondary_buy = plan.sniper_points.secondary_buy if plan.sniper_points else None %}
-{% set stop_loss = plan.sniper_points.stop_loss if plan.sniper_points else None %}
-{% set take_profit = plan.sniper_points.take_profit if plan.sniper_points else None %}
-{% set position = plan.position_strategy.suggested_position if plan.position_strategy else None %}
-{% set entry = plan.position_strategy.entry_plan if plan.position_strategy else None %}
-{% set risk = plan.position_strategy.risk_control if plan.position_strategy else None %}
+{% endif %}
+{% if executive_summary %}{{ executive_summary }}
 
-**独立技术点位与模拟记录（非综合买卖建议）**——以下点位来自价格、支撑阻力与技术规则，不能替代财务估值或因综合结论不可用而被视为推荐。台账编号：T1-0 基准 ｜ T1-L 左侧参考 ｜ T1-R 右侧参考 ｜ T1-S1 止盈参考 ｜ T1-SL 止损参考。
+{% endif %}
+{% if thesis_points %}
+**核心论点**：
 
-| 编号 | 项 | 指令 |
-|------|----|------|
-| T1-0 | 动作 | {{ action }}（{{ action_desc }}） ｜ 评级：{{ signal.rating }} ｜ 置信度：{{ signal.confidence }} |
-| — | 现价 | {{ cur_price if cur_price is not none else 'N/A' }} |
-| T1-L | 理想买价 | {{ ideal_buy if ideal_buy is not none else 'N/A' }} |
-| T1-R | 二次买价 | {{ secondary_buy if secondary_buy is not none else 'N/A' }} |
-| T1-SL | 止损 | {{ stop_loss if stop_loss is not none else 'N/A' }} |
-| T1-S1 | 止盈 | {{ take_profit if take_profit is not none else 'N/A' }} |
-| — | 仓位建议 | {{ position if position is not none else 'N/A' }} |
-| — | 入场计划 | {{ entry if entry is not none else 'N/A' }} |
-| — | 失效/风控 | {{ risk if risk is not none else (phase.phase.watch_conditions | join('；') if phase.phase and phase.phase.watch_conditions else 'N/A') }} |
+{% for t in thesis_points %}
+{% if t.header %}■ **{{ t.header }}。**{% if t.body %} {{ t.body }}{% endif %}{% elif t.body %}{{ t.body }}{% endif %}
 
-{% if decision_matrix %}
-**按持仓状态的操作决策**（同一价格，不同仓位状态动作不同）：
-
-| 你的状态 | 操作指令 | 价格区间 | 理由与条件 |
-|---------|---------|---------|-----------|
-{% for r in decision_matrix %}
-| {{ r.persona }} | {{ r.action }} | {{ r.price_range or '—' }} | {{ r.rationale or '—' }} |
 {% endfor %}
-{% endif %}
-
-{% if investment_available %}
-{% if final_conclusion %}{{ final_conclusion }}
-
-{% else %}{{ signal.one_sentence }}
 
 {% endif %}
+{% if final_note %}{{ final_note }}
+
 {% endif %}
-📌 怎么读这张表：理想买价是「深度回调后才考虑买入」的参考价，不是按现价追高的建议；若现价明显高于理想买价，说明当前赔率不足、以观察为主。止损是跌破后无条件离场的纪律线，止盈是到达后分批兑现的目标线。
+{% if plan_rule_table %}
+**规则作战计划**（点位与操作条件均来自本报告规则计算，技术参考与综合评级分开标注{% if plan_rule_has_points %}，不能替代财务估值或因综合结论不可用而被视为推荐。台账编号：T1-0 基准 ｜ T1-L 左侧参考 ｜ T1-R 右侧参考 ｜ T1-S1 止盈参考 ｜ T1-SL 止损参考{% endif %}）：
+
+| 编号 | 适用状态 | 项 | 点位/说明 |
+|------|---------|----|----------|
+{% for r in plan_rule_table %}
+| {{ r.id }} | {{ r.scope }} | {{ r.item }} | {{ r.detail }} |
+{% endfor %}
+
+{% if plan_rule_has_points %}📌 怎么读这张表：首批入场价是「深度回调后才考虑买入」的参考价，不是按现价追高的建议；若现价明显高于首批入场价，说明当前赔率不足、以观察为主。止损是跌破后无条件离场的纪律线，止盈是到达后分批兑现的目标线。
+{% endif %}{% endif %}
 
 ---
 
@@ -151,16 +98,17 @@
 
 ## 三、走势：{{ section_title('worldview') }}
 
-{% if section_narrative('worldview') %}{{ section_narrative('worldview') }}
-
-{% elif scenarios.narrative %}{{ scenarios.narrative }}
+{% if scenarios_narrative %}{{ scenarios_narrative }}
 
 {% endif %}
-{% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}
-> ⚠️ **范围说明**：未取得可追溯目标价，本报告采用非估值分析——不提供目标价、预期收益空间或估值驱动买卖评级；信号为中性观察，不代表看多或看空。
+{% if non_valuation %}
+> {{ non_valuation_scope_note }}
 
 {% endif %}
 {{ degraded_note(scenarios) }}
+{% if scenarios_pe_line %}
+{{ scenarios_pe_line }}
+{% endif %}
 {% if scenarios.analyst_target %}
 | 机构目标价综合值 | 机构目标价最低值 | 机构目标价最高值 | 截至日期 | 统计窗口 |
 |---|---|---|---|---|
@@ -230,12 +178,10 @@
 | {{ r.risk }} | {{ r.impact }} | {{ r.trigger or '—' }} |
 {% endfor %}
 
-📌 怎么读这张表：没有「概率高中低」的虚标——每条风险的份量由触发阈值决定，阈值一到，上文的判断自动作废、按操作日志的风控线执行。
+📌 怎么读这张表：没有「概率高中低」的虚标——每条风险的份量由触发阈值决定，阈值一到，先复核上文结论是否还成立；交易执行条件不在本表，以报告规则作战计划为准。
 {% else %}
 {% if intel.intelligence and intel.intelligence.risk_alerts %}
-{% for a in intel.intelligence.risk_alerts %}
-- {{ a }}
-{% endfor %}
+- 本报告未生成风险矩阵：原始风险资料保留在「消息面详析」节（风险警报 {{ intel.intelligence.risk_alerts|length }} 条）及其子报告，逐条原文与证据在消息面可查。
 {% else %}
 - （情报维度未产出风险条目，本节为占位）
 {% endif %}
@@ -246,7 +192,13 @@
 ## 五、评分表：六维加权
 
 {{ degraded_note(six_dim) }}
-**加权总分：{{ six_dim.framework.dimension_total }}/100**（{{ six_dim.scoring_version }}，单一评分源：本表 = 投资结论的量化输入）
+{% if investment_available %}
+**加权总分：{{ score_band.score }}/100 —— {{ score_band.band }}**（区间标尺：0–30 强烈看空 ｜ 30–45 观望偏空 ｜ 45–60 中性震荡 ｜ 60–75 偏多 ｜ 75+ 强烈看多；{{ six_dim.scoring_version }}，单一评分源：本表 = 投资结论的量化输入）
+{% else %}
+**可用维度评分 {{ score_band.score }}/100，仅作局部研究参考，不形成完整投资判断。**（{{ six_dim.scoring_version }}）
+{% endif %}
+
+本评分已写入模拟盘存档，{{ score_band.settlement }} 结算验证——用真实涨跌回放「评分高低 ↔ 未来收益」的相关性，偏离即迭代权重。
 
 | 维度 | 权重 | 得分 | 一句话 |
 |------|------|------|--------|
@@ -263,9 +215,9 @@
 **宏观指标**：
 {{ ind_macro }}
 {% endif %}
-{% if six_dim.warnings %}
+{% if six_dim_warnings %}
 
-**评分声明**：{{ six_dim.warnings|join('；') }}。本评分已写入评分日志，将持续回放验证"评分与未来涨跌的正相关性"，偏离即迭代权重。
+**评分声明**：{{ six_dim_warnings }}。
 {% endif %}
 
 ---
@@ -318,8 +270,8 @@
 财务安全：
 {{ s.env.financial_safety | cn }}
 {% endif %}
-{%- if s.env.valuation_detail %}
-- 估值：{{ s.env.valuation_detail.assessment }}
+{%- if valuation_snapshot_md %}
+{{ valuation_snapshot_md }}
 {% endif %}
 {%- if s.env.data_gaps %}
 - 数据缺口：{{ s.env.data_gaps|join('、') }}（按纪律记中性分）
@@ -423,23 +375,12 @@
 {% endif %}
 {% endif %}
 
-{{ degraded_note(s.env) }}
+{{ degraded_note(s.env, valuation_cascade_redirect) }}
 {% endfor %}
 
 ---
 
 ## 附录
-
-### 子报告下载索引（每维度独立详版）
-{% if report_id %}
-| 维度 | 查看 | 下载 |
-|------|------|------|
-{% for s in dim_sections %}
-| {{ s.label }}（{{ s.id }}） | [/查看](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ s.id }}) | [/下载](/api/v1/deep-research/reports/{{ report_id }}/dims/{{ s.id }}?download=1) |
-{% endfor %}
-{% else %}
-（报告 id 缺失，索引不可用）
-{% endif %}
 
 ### 术语速查
 
@@ -451,7 +392,13 @@
 - 财务健康分：ROE、毛利率、营收增长、净利增长、估值五组件的可得均值（0-100），无可用组件时不评分。
 
 ### 交易参考（择时类内容，非本报告重点）
+{% if signal.status == 'skipped' %}
+- 信号：本次未选择生成信号维度
+{% elif signal.status == 'degraded' %}
+- 信号：未完整完成（{{ signal_degraded_reason or '依据不足' }}），不提供评级与置信度参考；机构目标价等估值依据见情景与估值节
+{% else %}
 - 信号：{{ signal.rating }} ｜ {{ signal.confidence }} ｜ 期望值 {{ signal.expected_value or 'N/A' }}
+{% endif %}
 {% if phase.phase %}
 - 窗口：{{ phase.phase.action_window }} ｜ 下次检查：{{ phase.phase.next_check_time }}
 {% endif %}
@@ -463,7 +410,7 @@
 {% endif %}
 
 ### 运行元信息（可复现审计）
-- 引擎：dual_track ｜ 评分框架：{{ six_dim.scoring_version }} ｜ 生成时间：{{ as_of }}
+- 引擎：dual_track ｜ 生成时间：{{ as_of }}
 - 护栏触发：{{ guardrail_events|length }} 条 ｜ 报告 id：{{ report_id or 'N/A' }}
 
 ### 护栏事件表

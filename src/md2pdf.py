@@ -140,6 +140,9 @@ td, th {{
   word-break: break-word;
 }}
 th {{ background-color: #f0f0f0; font-weight: bold; }}
+/* 行不跨页拆分（issue #117 审查：规则表行被页边界拆开）；仅行级避免，
+   不做整表避免分页，长表格仍按行自然续页 */
+tr {{ break-inside: avoid; }}
 /* 代码 / 引用 / 列表 */
 pre {{
   background-color: #f6f8fa;

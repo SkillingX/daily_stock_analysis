@@ -62,7 +62,11 @@ _SOURCE_LABEL_DIMS = frozenset({
 
 # issue #68：情报契约收敛（行情依据 + 事件预案为研究核验动作）只影响 intel
 # 维度；旧 intel 缓存按本版本失效重算，其他维度缓存与搜索资料缓存不受影响。
-INTEL_CONTRACT_VERSION = 2
+# issue #115 复审：报价触发/执行动作守卫边界升级（紧邻连接词组合），旧版本
+# 缓存可能携带当前采用边界应拒绝的执行语句，按版本再失效一次。
+# issue #115 复审后续：事件可能结果与应对预案同用上下文执行指令检查，旧版本
+# 缓存可能携带当前采用边界应拒绝的结果条目，按版本再失效一次。
+INTEL_CONTRACT_VERSION = 4
 _INTEL_CONTRACT_DIMS = frozenset({"intel"})
 
 CACHEABLE_DIMS = frozenset(DIM_TTL_HOURS)

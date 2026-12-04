@@ -226,7 +226,11 @@ def test_scenarios_valid_target_keeps_existing_ok_path() -> None:
 
 
 def _conclusion_signal_chain(research: Optional[Dict[str, Any]] = None, evidence: Optional[Dict[str, Any]] = None):
-    """真实构建链：scenarios（含贝叶斯/六维真实结构）→ conclusion → signal。"""
+    """真实构建链：scenarios（含贝叶斯/六维真实结构）→ conclusion → signal。夹具只有 28 根
+    固定日线，六维周线样本不足时的有界历史补取用确定性空结果钉住（不向供应商出站），
+    周线数据缺失的真实分支与评分保持不变。"""
+    from unittest.mock import patch
+
     from src.deep_research_dims.bayesian_dim import build_bayesian_dim
     from src.deep_research_dims.conclusion_dim import build_conclusion_dim
     from src.deep_research_dims.signal_dim import build_signal_dim
@@ -237,7 +241,8 @@ def _conclusion_signal_chain(research: Optional[Dict[str, Any]] = None, evidence
         {"date": f"2026-09-{day:02d}", "open": 10, "high": 11, "low": 9, "close": 10.0 + day * 0.05, "volume": 1000}
         for day in range(1, 29)
     ]
-    six_dim = build_six_dim(ctx, {}, None)
+    with patch("src.services.history_loader.load_history_df", return_value=(None, "fixture")):
+        six_dim = build_six_dim(ctx, {}, None)
     bayesian = build_bayesian_dim(six_dim.model_dump(), [])
     scenarios = build_scenarios_dim(ctx, 20.0, evidence if evidence is not None else _evidence_pack(), None)
     conclusion = build_conclusion_dim(ctx, six_dim.model_dump(), bayesian.model_dump(), scenarios.model_dump())
@@ -282,6 +287,860 @@ def test_chain_degraded_when_six_dim_has_no_usable_framework() -> None:
     assert conclusion.status == "degraded", conclusion.degraded_reason
     signal = build_signal_dim(ctx, conclusion.model_dump(), scenarios.model_dump())
     assert signal.status == "degraded", "结论降级时信号不得单独 ok"
+
+
+def _render_report(scenarios, conclusion, signal, manager=None, final_conclusion: str = "", intel=None):
+    """真实构建链的三项装入其余默认维度，经 build_view→Markdown 成文（新报告展示层）。"""
+    from src.deep_research_dims.render import build_view, render_markdown
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims.update(scenarios=scenarios, conclusion=conclusion, signal=signal)
+    if intel is not None:
+        dims["intel"] = intel
+    view = build_view(
+        "飞凯材料", "300398", "2026-10-29T15:00:00", [], dims, [],
+        manager=manager or {}, final_conclusion=final_conclusion,
+    )
+    return view, render_markdown(view)
+
+
+def _conclusion_section(markdown: str) -> str:
+    return markdown.split("## 一、结论", 1)[1].split("**规则作战计划**", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "source, reason",
+    [
+        ("ifind", "iFinD 主源深度研究不查询机构目标价（截至 2026-10-29）"),
+        ("choice", "Choice 在截至 2026-10-29 的近180日窗口无可追溯机构目标价"),
+    ],
+)
+def test_non_valuation_scope_stated_once_in_new_report(source: str, reason: str) -> None:
+    """非估值报告的范围说明只醒目出现一次：结论信号回退与走势情景回退里逐字重复的固定范围句、
+    中性观察解释与情景尾句在展示层以原常量为同源键去掉，只留各自的独有内容（iFinD 未查询 /
+    Choice 窗口无覆盖的来源理由、催化、独立技术计划说明）；首屏短口径与维度载荷原文不变。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE, QUALITATIVE_SCENARIOS_TAIL
+    from src.deep_research_dims.signal_dim import NEUTRAL_OBSERVATION_NOTE
+
+    research = (
+        {"source": "ifind", "as_of": "2026-10-29", "errors": []}
+        if source == "ifind" else _choice_target_research()
+    )
+    scenarios, conclusion, signal = _conclusion_signal_chain(research)
+    view, markdown = _render_report(scenarios, conclusion, signal)
+    assert markdown.count("未取得可追溯目标价") == markdown.count(NON_VALUATION_SCOPE) == 1
+    assert (
+        f"> ⚠️ **范围说明**：{NON_VALUATION_SCOPE}信号为中性观察，不代表看多或看空。" in markdown
+    ), "完整范围说明与一次中性观察解释由走势节醒目承载"
+    assert markdown.count("不代表看多或看空") + markdown.count("不表示看多或看空") == 1
+    assert QUALITATIVE_SCENARIOS_TAIL not in markdown
+    # 回退叙事只留独有内容
+    assert f"{reason}。" in markdown, "来源理由保留"
+    assert "后续观察/催化" in markdown and "年报披露（2027-04）" in markdown, "催化保留"
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "独立技术计划说明保留"
+    assert "估值口径：**非估值分析（无目标价，不提供收益空间）**" in markdown, "首屏短口径保留"
+    # 维度载荷原文逐字不变
+    assert signal.narrative == (
+        f"{NON_VALUATION_SCOPE}{NEUTRAL_OBSERVATION_NOTE}独立技术计划仍按其原有证据与守卫执行。"
+    )
+    assert scenarios.narrative.startswith(f"{NON_VALUATION_SCOPE}{reason}{QUALITATIVE_SCENARIOS_TAIL}")
+
+
+def test_manager_scope_restatement_merges_with_authoritative_fallbacks() -> None:
+    """经理稿在投资叙事与世界观叙事里复述固定范围句并带独有判断时：两个出口先精确清理，
+    再与本来会渲染的权威回退按完整同句合并——来源主因、催化与独立技术说明不被顶掉，经理
+    独有判断照常展示，范围说明仍只有模板一处，经理字段本身不被改写。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    investment = f"{NON_VALUATION_SCOPE}独有结论：订单回暖驱动观察。"
+    worldview = f"{NON_VALUATION_SCOPE}独有催化：客户合同落地。"
+    manager = {"section_narratives": {"investment": investment, "worldview": worldview}}
+    view, markdown = _render_report(scenarios, conclusion, signal, manager)
+    assert markdown.count(NON_VALUATION_SCOPE) == markdown.count("未取得可追溯目标价") == 1
+    assert "独有结论：订单回暖驱动观察。" in markdown and "独有催化：客户合同落地。" in markdown
+    assert "近180日窗口无可追溯机构目标价。" in markdown, "情景回退的来源主因仍在"
+    assert "后续观察/催化" in markdown, "催化仍在"
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "信号回退的独立技术说明仍在"
+    assert manager["section_narratives"] == {"investment": investment, "worldview": worldview}, "经理字段未被改写"
+    narrative = view["investment_narrative"]
+    assert narrative.index("独有结论：订单回暖驱动观察。") < narrative.index("独立技术计划仍按其原有证据与守卫执行。")
+
+
+def test_manager_paragraph_with_scope_twice_around_unique_fact_kept() -> None:
+    """同一段落里固定范围句出现两次、中间夹一条独有事实：守卫按已知固定句的全部出现让行
+    （其余正文没有交易词则整块保留），展示层两次都去掉，只留独有事实与权威回退。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    investment = f"{NON_VALUATION_SCOPE}独有结论：订单回暖驱动观察。{NON_VALUATION_SCOPE}"
+    view, markdown = _render_report(scenarios, conclusion, signal, {"section_narratives": {"investment": investment}})
+    assert "独有结论：订单回暖驱动观察。" in markdown, "整块未被裸词守卫丢弃"
+    assert markdown.count(NON_VALUATION_SCOPE) == 1
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown
+
+
+@pytest.mark.parametrize("kind", ["scope", "tail-only", "plain-label", "template-label"])
+def test_manager_paragraph_without_unique_content_falls_back(kind: str) -> None:
+    """经理出口清理后没有任何完整句（只复述范围、只抄情景尾句、带模板标签的范围句）时
+    视为空：回到权威回退，不留孤立句号或标签残片。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE, QUALITATIVE_SCENARIOS_TAIL
+
+    text = {
+        "scope": NON_VALUATION_SCOPE,
+        "tail-only": QUALITATIVE_SCENARIOS_TAIL,
+        "plain-label": f"范围说明：{NON_VALUATION_SCOPE}",
+        "template-label": f"⚠️ **范围说明**：{NON_VALUATION_SCOPE}",
+    }[kind]
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    _, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {"investment": text, "worldview": text},
+    })
+    assert markdown.count("未取得可追溯目标价") == 1
+    assert "近180日窗口无可追溯机构目标价。" in markdown and "后续观察/催化" in markdown
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown
+    assert "范围说明" not in _conclusion_section(markdown), "经理出口不留模板标签残片"
+
+
+def test_scope_cleanup_only_tidies_removed_positions() -> None:
+    """固定句清理只整理移除的位置：不相干证据句的句读与换行逐字不动。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    evidence = "前句证据保留原样 。\n第二行含，逗号与分号；\n"
+    investment = f"{evidence}{NON_VALUATION_SCOPE}独有结论：订单回暖驱动观察。"
+    view, _ = _render_report(scenarios, conclusion, signal, {"section_narratives": {"investment": investment}})
+    assert view["investment_narrative"].startswith(f"{evidence}独有结论：订单回暖驱动观察。")
+
+
+def test_non_valuation_manager_without_restatement_merges_authoritative_fallback() -> None:
+    """合法非估值分支经理稿只给独有判断、没有复述范围时，仍与权威回退合并：iFinD/Choice
+    来源主因、催化与独立技术说明都在，经理重复的独有判断只展示一次。"""
+    research = {"source": "ifind", "as_of": "2026-10-29", "errors": []}
+    scenarios, conclusion, signal = _conclusion_signal_chain(research)
+    view, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {
+            "investment": "南区已完成现场检验。" * 3,
+            "worldview": "冷链认证仍等正式处理。" * 3,
+        },
+    })
+    assert markdown.count("南区已完成现场检验。") == 1 and markdown.count("冷链认证仍等正式处理。") == 1
+    assert "iFinD 主源深度研究不查询机构目标价（截至 2026-10-29）。" in markdown, "来源主因仍在"
+    assert "后续观察/催化" in markdown and "年报披露（2027-04）" in markdown, "催化仍在"
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "独立技术说明仍在"
+    assert markdown.count("未取得可追溯目标价") == 1
+    narrative = view["scenarios_narrative"]
+    assert narrative.index("冷链认证仍等正式处理。") < narrative.index("iFinD 主源深度研究不查询机构目标价")
+
+
+def test_valid_valuation_keeps_manager_first_without_fallback() -> None:
+    """有效估值的报告沿用经理优先：经理叙事原样展示，不并入本不会渲染的回退叙事。"""
+    research = _choice_target_research(
+        targets={"RATINGTARGETPRICE": 25.0, "RATINGTARGETPRICEMIN": 22.0, "RATINGTARGETPRICEMAX": 28.0}
+    )
+    scenarios, conclusion, signal = _conclusion_signal_chain(research)
+    assert scenarios.valuation_basis == "analyst_consensus" and signal.status == "ok"
+    investment = "独有经理判断：订单回暖驱动观察。"
+    worldview = "独有经理世界观：客户合同落地是钥匙事件。"
+    view, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {"investment": investment, "worldview": worldview},
+    })
+    assert view["investment_narrative"] == investment and view["scenarios_narrative"] == worldview
+    assert "未取得可追溯目标价" not in markdown, "估值报告没有范围说明"
+
+
+def test_manager_copy_of_scenario_risk_text_deduped_in_trend() -> None:
+    """经理世界观逐字复制情景回退全文（含与消息面同源的风险段）再加独有判断时：在最终
+    选中的走势文本上做同源去重——同源风险段位于独有句之前也整段匹配，独有风险与经理独有
+    句保留。"""
+    from src.schemas.deep_research_dims import DIM_MODELS
+    from src.schemas.report_schema import Intelligence
+
+    shared, independent = "上游原料价格波动", "客户集中度较高"
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    intel = DIM_MODELS["intel"]().model_copy(update={"intelligence": Intelligence(risk_alerts=[shared])})
+    unique = "独有经理世界观：冷链认证仍等正式处理。"
+    view, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {"worldview": scenarios.narrative + unique},
+    }, intel=intel)
+    assert markdown.count(shared) == 1, "与消息面同源的风险原文只留消息面一份"
+    assert markdown.count(independent) == 1 and markdown.count(unique) == 1
+    assert markdown.count("近180日窗口无可追溯机构目标价。") == 1
+    assert markdown.count("后续观察/催化") == 1 and markdown.count("未取得可追溯目标价") == 1
+
+
+def _final_read_from_model(dims_source, response: str) -> str:
+    """真实终读生成入口（_generate_final_conclusion）：模型原样返回给定响应。"""
+    from types import SimpleNamespace
+
+    from src.agent.deep_research.orchestrator import _generate_final_conclusion
+
+    model = SimpleNamespace(call_text=lambda *args, **kwargs: SimpleNamespace(content=response))
+    scenarios, conclusion, signal = dims_source
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims.update(scenarios=scenarios, conclusion=conclusion, signal=signal)
+    final = _generate_final_conclusion(model, "飞凯材料", "300398", dims, [])
+    assert final == response, "raw 终读载荷不变"
+    return final
+
+
+def test_final_read_shows_fixed_scope_once_and_keeps_unique_sentences() -> None:
+    """真实终读里带固定范围句与模板中性观察句时只在展示层各去掉重复：独有终读句保留、
+    范围说明与中性观察解释仍只有模板一处；传入的终读总结与视图原样透传字段不变。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    response = (
+        f"{NON_VALUATION_SCOPE}信号为中性观察，不代表看多或看空。四季报仍待复核。区域扩产依赖实际签约。"
+    )
+    final = _final_read_from_model((scenarios, conclusion, signal), response)
+    view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    assert markdown.count("未取得可追溯目标价") == 1
+    assert markdown.count("不代表看多或看空") == 1, "模板中性观察解释只出现一次"
+    assert markdown.count("四季报仍待复核。") == 1 and markdown.count("区域扩产依赖实际签约。") == 1
+    assert view["final_conclusion"] == final, "视图原样透传的终读字段（SSE/API 同源）不变"
+    assert "四季报仍待复核。区域扩产依赖实际签约。" in view["final_note"]
+    assert NON_VALUATION_SCOPE not in view["final_note"]
+
+
+@pytest.mark.parametrize("action", ["立即退出。", "立即卖出。", "建议清仓。"])
+def test_final_read_guard_sees_raw_sentence_boundaries(action: str) -> None:
+    """终读守卫看未改写的原始句界：独有研究句后紧跟固定范围句再接指令时，指令仍是独立
+    一句被守卫拦截（不因先删范围句粘回上一句而漏出）；清理在守卫之后按句做，前后研究句
+    各留住原本句界，raw 终读不变。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    response = f"全年收入有待复核\n{NON_VALUATION_SCOPE}{action}省内订单仍需公告核验。"
+    final = _final_read_from_model((scenarios, conclusion, signal), response)
+    view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    assert markdown.count("未取得可追溯目标价") == 1
+    assert action not in markdown and action[:-1] not in markdown
+    assert "全年收入有待复核。省内订单仍需公告核验。" in view["final_note"], "前后研究句各留住原本句界"
+    assert markdown.count("全年收入有待复核") == 1 and markdown.count("省内订单仍需公告核验") == 1
+    assert view["final_conclusion"] == final == response
+
+
+def test_manager_scope_reuse_keeps_trade_words_other_slots_and_valued_branch_guarded() -> None:
+    """固定范围句的让行不放宽守卫：同一出口正文另有真实交易动作词仍整块拒绝（回退到信号
+    叙事）；其它经理槽位与已估值分支沿用原裸词守卫，逐字含「买卖评级」的固定句照旧被拒。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    _, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {"investment": f"{NON_VALUATION_SCOPE}跌破20元立即卖出。"},
+        "executive_summary": f"{NON_VALUATION_SCOPE}独有概括。",
+    })
+    assert "跌破20元" not in markdown and "卖出" not in markdown
+    assert "独有概括" not in markdown, "其它经理槽位不放行逐字固定句"
+    assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "被拒的投资叙事回退到信号叙事"
+    assert markdown.count(NON_VALUATION_SCOPE) == 1
+
+    research = _choice_target_research(
+        targets={"RATINGTARGETPRICE": 25.0, "RATINGTARGETPRICEMIN": 22.0, "RATINGTARGETPRICEMAX": 28.0}
+    )
+    scenarios, conclusion, signal = _conclusion_signal_chain(research)
+    assert scenarios.valuation_basis == "analyst_consensus"
+    _, markdown = _render_report(scenarios, conclusion, signal, {
+        "section_narratives": {"investment": f"{NON_VALUATION_SCOPE}已估值分支的经理叙事。"},
+    })
+    assert "未取得可追溯目标价" not in markdown, "已估值分支不放行逐字固定句，也没有范围说明"
+    assert "已估值分支的经理叙事" not in markdown
+
+
+def _real_producer_report(calendar, risk_alerts, manager=None):
+    """真实 producer 链：事件日历/风险警报 → _qualitative_evidence_pack → build_scenarios_dim，
+    其余维度取默认，经 build_view 成文。返回 (view, markdown, scenarios)。"""
+    from src.deep_research_dims.render import build_view, render_markdown
+
+    dims = _real_producer_dims(calendar, risk_alerts)
+    view = build_view("飞凯材料", "300398", "2026-10-29T15:00:00", [], dims, [], manager=manager or {})
+    return view, render_markdown(view), dims["scenarios"]
+
+
+def _trend(markdown: str) -> str:
+    return markdown.split("## 三、走势", 1)[1].split("## 四、", 1)[0]
+
+
+def test_calendar_catalyst_keeps_single_outlet_between_trend_and_event_table(tmp_path) -> None:
+    """producer 按日历原始事件/日期生成的催化与事件表同源：事件行已展示完整实质日期（含上游
+    只截掉固定截断提示的日期）与待定事件（日期未知）时催化只在事件表一份；日期正文或括号
+    被守卫截断的催化保留在走势；独立催化与同名不同时间的催化不受影响。Markdown 与 PDF 同源。"""
+    import re
+
+    from pypdf import PdfReader
+
+    from src.md2pdf import markdown_to_pdf_file
+    from src.schemas.deep_research_dims import TRUNCATION_NOTE
+
+    truncated_core = "预计2027年4月28日前披露且需以公告为准"[:24]
+    unclosed = "未知(按A股规则需在2027年4月30日"
+    # 同源三形态：完整短日期、上游末尾截断提示、待定事件
+    _, markdown, scenarios = _real_producer_report(
+        [("年度业绩预告", "2027-01-31"), ("年度报告披露", truncated_core + TRUNCATION_NOTE), ("新产品验证", "")],
+        ["上游原料价格波动"],
+    )
+    assert "后续观察/催化" not in _trend(markdown), "三个同源催化都只在事件表"
+    assert markdown.count("2027-01-31") == 1 and markdown.count("日期待定") == 1
+    assert markdown.count(truncated_core) == 1, "上游截断的实质日期只留事件表一份"
+    assert "年度业绩预告（2027-01-31）" in scenarios.narrative, "原始载荷不变"
+    # 日期正文/括号会被守卫截掉的事件：催化保留在走势；经理稿里的独立催化与同名不同时间
+    # 的催化不受影响；同源日期仍只留事件表一份
+    independent = "独有催化：年度业绩预告（2027-02-15）与客户合同落地。"
+    _, markdown, _ = _real_producer_report(
+        [("限售股解禁", unclosed), ("年度业绩预告", "2027-01-31")],
+        ["上游原料价格波动"],
+        manager={"section_narratives": {"worldview": independent}},
+    )
+    trend = _trend(markdown)
+    assert f"限售股解禁（{unclosed}）" in trend and "| 未知 |" in markdown
+    assert independent in trend
+    assert "年度业绩预告（2027-01-31）" not in trend and markdown.count("2027-01-31") == 1, "同源日期只留事件表一份"
+    # PDF 与 Markdown 同源
+    out = tmp_path / "report.pdf"
+    assert markdown_to_pdf_file(markdown, str(out))
+    pdf_text = re.sub(r"\s+", "", "".join(page.extract_text() or "" for page in PdfReader(str(out)).pages))
+    assert pdf_text.count("2027-01-31") == 1 and "按A股规则需在2027年4月30日" in pdf_text
+
+
+def _manager_worldview_report(dims, worldview):
+    """真实 Wave B 入口（generate_manager_writeup）产出含给定世界观叙事的经理稿后成文。"""
+    from unittest.mock import patch
+
+    from src.deep_research_dims.manager_writeup import generate_manager_writeup
+    from src.deep_research_dims.render import build_view, render_markdown
+
+    def call_wave(adapter, system, facts, *, wave):
+        return {"section_narratives": {"worldview": worldview}} if wave == "wave_b_main_sections" else {}
+
+    with patch("src.deep_research_dims.manager_writeup._call_wave", call_wave):
+        manager = generate_manager_writeup(object(), "飞凯材料", "300398", dims, [])
+    view = build_view("飞凯材料", "300398", "2026-10-29T15:00:00", [], dims, [], manager=manager)
+    return view, render_markdown(view)
+
+
+def _real_producer_dims(calendar, risk_alerts):
+    from src.agent.deep_research.orchestrator import _qualitative_evidence_pack
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS, EventPlan
+    from src.schemas.report_schema import Intelligence
+
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims["intel"] = dims["intel"].model_copy(update={
+        "event_calendar": [EventPlan(event=event, date=date, outcomes=[], plans=[]) for event, date in calendar],
+        "intelligence": Intelligence(risk_alerts=risk_alerts),
+    })
+    pack = _qualitative_evidence_pack(dims)
+    assert pack.get("catalysts"), "真实 producer 从日历生成催化"
+    dims["scenarios"] = build_scenarios_dim(_ctx(), 20.0, pack, None)
+    assert dims["scenarios"].status == "ok" and dims["scenarios"].valuation_basis == "none"
+    return dims
+
+
+@pytest.mark.parametrize("position", ["first-line", "after-newline", "inline-between-facts"])
+def test_manager_copy_of_catalyst_block_consolidated_with_boundaries_kept(position: str) -> None:
+    """经理世界观逐字复制 builder 的完整催化块：在首行、换行之后或 builder 的句间位置都
+    与事件表同源消重；行内嵌在两句事实之间时保留原块句界，两侧事实不粘连。块外的研究
+    文句、换行与日期口径逐字保留。"""
+    dims = _real_producer_dims([("年度业绩预告", "2027-01-31")], ["上游原料价格波动"])
+    block = f"后续观察/催化：{'；'.join(dims['scenarios'].scenarios.catalysts)}。"
+    unique_before, unique_after = "前一笔订单仍待核验", "后一笔订单已验收。"
+    worldview = {
+        "first-line": f"{block}\n{unique_after}\n末行独有说明。",
+        "after-newline": f"{unique_before}。\n{block}\n{unique_after}",
+        "inline-between-facts": f"{unique_before} {block}{unique_after}",
+    }[position]
+    view, markdown = _manager_worldview_report(dims, worldview)
+    trend = markdown.split("## 三、走势", 1)[1].split("## 四、", 1)[0]
+    assert "后续观察/催化" not in trend, "整块同源催化只在事件表"
+    assert markdown.count("2027-01-31") == 1
+    narrative = view["scenarios_narrative"]
+    if position == "inline-between-facts":
+        assert f"{unique_before}。{unique_after}" in narrative, "行内复述去掉后保留原块句界"
+    elif position == "after-newline":
+        assert f"{unique_before}。\n\n{unique_after}" in narrative, "块外两句与换行逐字保留"
+    else:
+        assert narrative.startswith(unique_after), "首行块去掉后从下一条独有句开始"
+    assert "末行独有说明。" not in worldview or "末行独有说明。" in narrative
+
+
+def test_manager_single_calendar_catalyst_restated_only_dropped_when_same_source() -> None:
+    """经理稿单独逐字复述一个完整「事件（日期）」句：与事件行已展示的信息完全同源时只留
+    事件表；日期不同（同名不同时间）或带独有判断的句子保留。"""
+    dims = _real_producer_dims([("年度业绩预告", "2027-01-31"), ("限售股解禁", "未知(按A股规则")], [])
+    worldview = (
+        "年度业绩预告（2027-01-31）。年度业绩预告（2027-02-15）。"
+        "年度报告披露（2027-01-31）尚需结合原件复核。限售股解禁（未知(按A股规则）。独有判断：冷链认证待处理。"
+    )
+    view, markdown = _manager_worldview_report(dims, worldview)
+    narrative = view["scenarios_narrative"]
+    assert "年度业绩预告（2027-01-31）。" not in narrative, "同源事件日期只留事件表"
+    assert markdown.count("年度业绩预告（2027-01-31）") == 0
+    assert "年度业绩预告（2027-02-15）。" in narrative, "同名不同时间保留"
+    assert "年度报告披露（2027-01-31）尚需结合原件复核。" in narrative, "含独有判断的句子保留"
+    assert "限售股解禁（未知(按A股规则）。" in narrative, "事件行会截掉日期正文的句子保留"
+    assert "独有判断：冷链认证待处理。" in narrative
+
+
+def test_risk_restatement_kept_unless_whole_alert_quoted_standalone() -> None:
+    """风险只在完整同源时归位消息面：经理稿完整逐字、独立成句的整条警报（多句警报整条
+    连续出现）去掉；单个片段、与警报同字面但分属不同事实的句子不能证明同源，保留；
+    builder 风险段里只去掉与警报精确相同的整条，多句的独立结构化条目整体保留。"""
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+    from src.schemas.report_schema import Intelligence
+    from src.schemas.value_scenarios import ValueScenarios
+
+    alert = "客户集中度走高。现金流承压"
+    structured = "资金面观察：大宗交易折价收窄。有两项证据。第二句仍属同一条目"
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims["intel"] = dims["intel"].model_copy(update={
+        "intelligence": Intelligence(risk_alerts=[alert, "恢复时间暂不明确"]),
+    })
+    dims["scenarios"] = dims["scenarios"].model_copy(update={
+        "status": "ok", "valuation_basis": "none",
+        "scenarios": ValueScenarios(risks=[alert, structured, "恢复时间暂不明确"]),
+        "narrative": f"主要风险/反证：{alert}；{structured}；恢复时间暂不明确。",
+    })
+    unique = "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。"
+    other_fact = "欧洲维修产线进度落后于计划，恢复时间暂不明确。"
+    cases = {
+        "whole": (alert + "。", False),
+        "fragment": ("现金流承压。", True),
+        "same-words-other-fact": (other_fact, True),
+    }
+    for name, (quote, kept) in cases.items():
+        view, markdown = _manager_worldview_report(dims, unique + quote)
+        trend = markdown.split("## 三、走势", 1)[1].split("## 四、", 1)[0]
+        assert unique in trend and structured in trend, name
+        if name == "whole":
+            assert markdown.count("现金流承压") == 1 and markdown.count("客户集中度走高") == 1, "整条警报只在消息面一份"
+        elif name == "fragment":
+            assert "现金流承压。" in trend, "单个片段不能证明同源，保留"
+        else:
+            assert other_fact in trend, "同字面不同事实保留"
+    # builder 风险段：只去掉与警报精确相同的整条；多句结构化条目整体保留
+    view, markdown = _manager_worldview_report(dims, unique)
+    trend = markdown.split("## 三、走势", 1)[1].split("## 四、", 1)[0]
+    assert "客户集中度走高" not in trend and "现金流承压" not in trend
+    assert structured in trend and "恢复时间暂不明确" not in trend
+    assert "恢复时间暂不明确" in markdown, "警报原文仍在消息面"
+
+
+def test_structured_risk_block_stays_atomic_in_trend_merge() -> None:
+    """情景回退里按原始条目重建的 builder 块（催化块、风险段）作为原子单位参与走势合并：
+    风险段里多句的原始条目（如资金面观察）不会被经理稿里恰好同字面的句子拆掉；经理稿
+    逐字复制整段情景回退时块只保留一份；两类独有内容都在。"""
+    from src.agent.deep_research.orchestrator import _qualitative_evidence_pack
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+    from src.schemas.report_schema import Intelligence
+
+    evidence = "项目风险已有两项明确证据。海外交付延迟。北区应收周转延长。"
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims["capital"] = dims["capital"].model_copy(update={"narrative": evidence})
+    dims["intel"] = dims["intel"].model_copy(update={
+        "event_calendar": [],
+        "intelligence": Intelligence(risk_alerts=["关税披露原件尚未提供"]),
+    })
+    pack = _qualitative_evidence_pack(dims)
+    assert any(evidence in risk for risk in pack["risks"]), "真实 producer 把资金面观察整条放进风险段"
+    dims["scenarios"] = build_scenarios_dim(_ctx(), 20.0, pack, None)
+    assert dims["scenarios"].status == "ok" and dims["scenarios"].valuation_basis == "none"
+    # 与消息面警报精确相同的首条已归位消息面；资金面观察整条（含内部两句）留在风险段
+    structured = "资金面观察：" + evidence
+    projected_block = "主要风险/反证：" + structured + "。"
+
+    # 经理稿另述欧洲供应商、恰好用了同一句「海外交付延迟。」：结构化条目与经理句都保留
+    unique = "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。"
+    manager_text = unique + "欧洲供应商方面需单独核对。海外交付延迟。"
+    view, _ = _manager_worldview_report(dims, manager_text)
+    assert manager_text in view["scenarios_narrative"] and "关税披露原件尚未提供" not in view["scenarios_narrative"]
+    assert view["scenarios_narrative"].startswith(manager_text), "块原样接在自由正文之后"
+    assert view["scenarios_narrative"].endswith(projected_block), "风险段整块原样一份，内部两句未被拆掉"
+    # 经理稿逐字复制整段情景回退：块只保留一份
+    view, _ = _manager_worldview_report(dims, dims["scenarios"].narrative + unique)
+    assert view["scenarios_narrative"].count(structured) == 1 and unique in view["scenarios_narrative"]
+
+
+@pytest.mark.parametrize("alert", ["上游原料价格波动", "上游原料价格波动。", "上游原料价格波动。"])
+def test_alert_punctuation_variants_consolidate_whole_entry_without_empty_labels(alert: str) -> None:
+    """警报末尾带句号（或整条警报以句号收尾）时与风险段条目仍按同一比较键归位：整条从块里
+    去掉、块内其余条目完整、不生成空标签，也不会因标点差异漏摘而被分句拆开。"""
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+    from src.schemas.report_schema import Intelligence
+    from src.schemas.value_scenarios import ValueScenarios
+
+    independent = "独立风险措辞：原料价格上行；交付周期拉长"
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims["intel"] = dims["intel"].model_copy(update={"intelligence": Intelligence(risk_alerts=[alert])})
+    dims["scenarios"] = dims["scenarios"].model_copy(update={
+        "status": "ok", "valuation_basis": "none",
+        "scenarios": ValueScenarios(risks=["上游原料价格波动", independent], catalysts=[]),
+        "narrative": f"主要风险/反证：上游原料价格波动；{independent}。",
+    })
+    view, markdown = _manager_worldview_report(dims, "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。")
+    narrative = view["scenarios_narrative"]
+    assert narrative.endswith(f"主要风险/反证：{independent}。"), "块内其余条目完整，无空标签"
+    assert markdown.count("上游原料价格波动") == 1 and "主要风险/反证：。" not in narrative
+    # 风险段全部同源时不留空标签
+    dims["scenarios"] = dims["scenarios"].model_copy(update={
+        "scenarios": ValueScenarios(risks=["上游原料价格波动"], catalysts=[]),
+        "narrative": "主要风险/反证：上游原料价格波动。",
+    })
+    view, markdown = _manager_worldview_report(dims, "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。")
+    assert "主要风险/反证" not in view["scenarios_narrative"] and markdown.count("上游原料价格波动") == 1
+
+
+def test_free_quotes_keep_question_modality_and_parenthetical_attribution() -> None:
+    """同字面的逐字事实须同用途、同语气才归位：「事件（日期）？」问句、多句警报里任一句换成
+    问号、带归属的括注引用（「旧核验草案中标注（…）」）都保留，不留空括注；经理对来源
+    主因的问句不顶掉情景回退里的权威陈述。"""
+    from src.deep_research_dims.scenarios_dim import catalyst_segment
+
+    unique = "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。"
+    dims = _real_producer_dims([("年度业绩预告", "2027-01-31")], ["国内订单未达到年报披露目标。恢复时间暂不明确"])
+    block = catalyst_segment(dims["scenarios"].scenarios.catalysts)
+    reason = "Choice 在截至 2026-10-29 的近180日窗口无可追溯机构目标价"  # 该构建链的权威来源陈述
+    cases = {
+        "dated question": unique + "年度业绩预告（2027-01-31）？公司仍未确认该时间。",
+        "attribution in parentheses": f"旧核验草案中标注（{block}）但日期尚未经公司确认。{unique}",
+        "interior question of multi-sentence alert": unique + "国内订单未达到年报披露目标？恢复时间暂不明确。",
+        "manager question about provider reason": unique + reason + "？请以来源最新公告为准。",
+    }
+    for name, worldview in cases.items():
+        view, markdown = _manager_worldview_report(dims, worldview)
+        narrative = view["scenarios_narrative"]
+        assert worldview in narrative, (name, narrative)
+        assert "（。）" not in narrative and "（）" not in narrative, name
+        if name == "manager question about provider reason":
+            assert reason + "。" in narrative, "权威来源陈述不被经理问句顶掉"
+    # 对照：同字面的陈述句仍归位各自唯一出口
+    view, markdown = _manager_worldview_report(dims, unique + "年度业绩预告（2027-01-31）。")
+    assert "年度业绩预告（2027-01-31）。" not in view["scenarios_narrative"]
+    view, markdown = _manager_worldview_report(dims, unique + "国内订单未达到年报披露目标。恢复时间暂不明确。")
+    assert "国内订单未达到年报披露目标" not in view["scenarios_narrative"]
+
+
+def test_raw_risk_entry_with_trailing_space_is_rebuilt_whole() -> None:
+    """资金面叙事按 160 字裁切、条目末尾留空白时：风险段按已采纳条目原文还原整块（去空白
+    只用于和警报比较的键）——与消息面精确相同的整条归位、多句条目整体保留且只一份。"""
+    from src.agent.deep_research.orchestrator import _qualitative_evidence_pack
+    from src.deep_research_dims.scenarios_dim import build_scenarios_dim
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+    from src.schemas.report_schema import Intelligence
+
+    alert = "关税披露原件尚未提供"
+    notes = "项目风险已有两项明确证据。海外交付延迟。北区应收周转延长。"
+    clip = notes + ("核对上游报价及公开交付单。" * 20)[:159 - len(notes)] + " "
+    assert len(clip) == 160 and clip.endswith(" ")
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims["capital"] = dims["capital"].model_copy(update={"narrative": clip + "这段超出展示上限"})
+    dims["intel"] = dims["intel"].model_copy(update={
+        "event_calendar": [], "intelligence": Intelligence(risk_alerts=[alert]),
+    })
+    pack = _qualitative_evidence_pack(dims)
+    dims["scenarios"] = build_scenarios_dim(_ctx(), 20.0, pack, None)
+    assert any(risk.endswith(" ") for risk in dims["scenarios"].scenarios.risks), "真实 producer 的条目带末尾空白"
+    unique = "独有经理判断：冷链认证仍等正式处理，并须与客户出具的质量证明逐项对照。"
+    view, markdown = _manager_worldview_report(dims, unique + "欧洲项目须单独核验。海外交付延迟。")
+    assert markdown.count(alert) == 1, "同源整条只在消息面一份"
+    assert notes in view["scenarios_narrative"] and "欧洲项目须单独核验。海外交付延迟。" in view["scenarios_narrative"]
+    assert view["scenarios_narrative"].count(notes) == 1, "多句条目整体保留且只一份"
+
+
+@pytest.mark.parametrize("opening, closing", [("“", "”"), ("「", "」")])
+def test_attributed_quotations_survive_single_outlet_cleanup(opening: str, closing: str) -> None:
+    """带归属的引文（“…”/「…」）是独有材料：经理稿与终读里括在引号内的催化块、范围句，以及
+    跨句引文里的多句警报与事件日期都原样保留，引号内不会被删空；引号外独立重复的范围句
+    仍只留模板一处；旧稿里引用的来源句不顶掉当前的权威来源陈述。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE, catalyst_segment
+
+    dims = _real_producer_dims([("年度业绩预告", "2027-01-31")], ["国内订单未达到年报披露目标。恢复时间暂不明确"])
+    block = catalyst_segment(dims["scenarios"].scenarios.catalysts)
+    quoted_block = f"旧核验草案中标注{opening}{block}{closing}但日期尚未经公司确认。"
+    quoted_scope = f"供应商旧方案曾写道{opening}{NON_VALUATION_SCOPE}{closing}新版本口径待核验。"
+    meridian = "北区返工记录仍需核对正式原件。"
+    view, markdown = _manager_worldview_report(dims, quoted_block + quoted_scope + NON_VALUATION_SCOPE + meridian)
+    narrative = view["scenarios_narrative"]
+    assert quoted_block in narrative and quoted_scope in narrative and meridian in narrative
+    # 引文里带归属的一份保留；引号外独立重复的范围句去掉；醒目提示框只有模板一处
+    assert narrative.count(NON_VALUATION_SCOPE) == 1
+    assert markdown.count(NON_VALUATION_SCOPE) == 2 and markdown.count("> ⚠️ **范围说明**：") == 1
+
+    final_quote = f"上次的旧方案曾写道{opening}旧设备另行核验。{NON_VALUATION_SCOPE}{closing}新版本仍待核验。"
+    final = _final_read_from_model(
+        (dims["scenarios"], dims["conclusion"], dims["signal"]), final_quote + NON_VALUATION_SCOPE + meridian
+    )
+    view, _ = _render_report(dims["scenarios"], dims["conclusion"], dims["signal"], final_conclusion=final)
+    assert final_quote in view["final_note"] and meridian in view["final_note"]
+    assert view["final_note"].count(NON_VALUATION_SCOPE) == 1, "终读里引号外的独立重复范围句仍去掉"
+
+    for phrase in ("国内订单未达到年报披露目标。恢复时间暂不明确", "年度业绩预告（2027-01-31）"):
+        worldview = f"旧核验草案记录：{opening}欧洲项目须单独核验。{phrase}。该草案尚未正式发布。{closing}"
+        view, _ = _manager_worldview_report(dims, worldview)
+        assert worldview in view["scenarios_narrative"], "跨句引文里的多句警报与事件日期保留"
+
+    reason = "Choice 在截至 2026-10-29 的近180日窗口无可追溯机构目标价。"
+    worldview = f"旧核验草案记录：{opening}欧洲项目须单独核验。{reason}该草案尚未正式发布。{closing}"
+    view, _ = _manager_worldview_report(dims, worldview)
+    assert worldview in view["scenarios_narrative"] and view["scenarios_narrative"].count(reason) == 2
+
+
+def test_final_read_keeps_attributed_history_after_trade_guard() -> None:
+    """终读引文先过原句守卫、再按归属保留：旧草案引文里的历史评分是被引用的证据，不被
+    展示层的评分陈述剥除；引文内紧邻的交易动作照常被守卫去掉，其后的固定范围句原样保留
+    （范围说明仍只在模板提示框一处）；引号外的普通报告文本照常走展示清理，raw 终读不变。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    outside = "本次维持独立评估。"
+    cases = {
+        "attributed historical score": ("总评分为48分。", "总评分为48分。"),
+        "guard removes adjacent action": ("建议退出，" + NON_VALUATION_SCOPE, NON_VALUATION_SCOPE),
+    }
+    for name, (middle, needed) in cases.items():
+        response = "旧评估草案记载：“海外订单仍待核验。" + middle + "正式公告次日补发。”" + outside
+        final = _final_read_from_model((scenarios, conclusion, signal), response)
+        view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+        assert needed + "正式公告次日补发。”" in view["final_note"], name
+        assert "建议退出" not in view["final_note"] and outside in view["final_note"], name
+        assert view["final_conclusion"] == response
+        assert markdown.count("> ⚠️ **范围说明**：") == 1
+
+    # 经理稿与终读各有一段开头相同的旧来源引文、内部事实不同：两段都原样保留，
+    # 同一开头不让一方顶掉另一方，独有事实不会被改写成缺少来源引号的本次判断
+    from unittest.mock import patch
+
+    from src.deep_research_dims.manager_writeup import generate_manager_writeup
+    from src.deep_research_dims.render import build_view
+    from src.schemas.deep_research_dims import DIM_IDS, DIM_MODELS
+
+    dims = {key: DIM_MODELS[key]() for key in DIM_IDS}
+    dims.update(scenarios=scenarios, conclusion=conclusion, signal=signal)
+    stem = "旧方案曾写道“欧洲设备须另行核验。"
+    manager_quote = stem + "北区当年的保养合同尚待公司确认。”"
+    final_quote = stem + "新产线的验收签字须另行对照。”"
+
+    def call_wave(adapter, system, facts, *, wave):
+        return {"section_narratives": {"investment": manager_quote}} if wave == "wave_b_main_sections" else {}
+
+    with patch("src.deep_research_dims.manager_writeup._call_wave", call_wave):
+        manager = generate_manager_writeup(object(), "飞凯材料", "300398", dims, [])
+    final = _final_read_from_model((scenarios, conclusion, signal), final_quote)
+    view = build_view(
+        "飞凯材料", "300398", "2026-10-29T15:00:00", [], dims, [], manager=manager, final_conclusion=final
+    )
+    assert manager_quote in view["investment_narrative"] and final_quote in view["final_note"]
+    # 引号之后的独立完整句照常去重
+    repeated = final_quote + "北美订单仍待逐笔核验。北美订单仍待逐笔核验。"
+    final = _final_read_from_model((scenarios, conclusion, signal), repeated)
+    view = build_view("飞凯材料", "300398", "2026-10-29T15:00:00", [], dims, [], final_conclusion=final)
+    assert final_quote in view["final_note"] and view["final_note"].count("北美订单仍待逐笔核验。") == 1
+
+
+@pytest.mark.parametrize(
+    "raw, expected_quote, phrase, count",
+    [
+        pytest.param(
+            "旧评估草案记载：“海外订单仍待核验。”北美订单待核验。北美订单待核验。后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。”", "北美订单待核验。", 1, id="duplicate-after-quote"),
+        pytest.param(
+            "旧评估草案记载：“海外订单仍待核验。”{scope}后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。”", "{scope}", 0, id="current-scope-after-quote"),
+        pytest.param(
+            "总评分为47.39分，旧评估草案记载：“海外订单仍待核验。正式公告次日补发。”后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。正式公告次日补发。”", "总评分为47.39分", 0,
+            id="outside-score-before-quote"),
+        pytest.param(
+            "观察与条件跟踪，旧评估草案记载：“海外订单仍待核验。正式公告次日补发。”后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。正式公告次日补发。”", "观察与条件跟踪", 0,
+            id="outside-stance-before-quote"),
+        pytest.param(
+            "旧评估草案记载：“海外订单仍待核验。建议退出”。后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。”", "建议退出", 0, id="guarded-action-keeps-closing-quote"),
+        pytest.param(
+            "旧评估草案记载：“海外订单仍待核验。”立即买入300股。后续继续核验。",
+            "旧评估草案记载：“海外订单仍待核验。”", "立即买入", 0, id="current-action-after-quote"),
+        # 第三十轮：引文首句的指令、引号内留空白后的指令、引号后带空白的当前评分
+        pytest.param(
+            "旧草案记载：“立即买入300股。合同仍待确认。”后续继续核验。",
+            "旧草案记载：“合同仍待确认。”", "立即买入", 0, id="first-quote-sentence-guarded"),
+        pytest.param(
+            "旧草案记载：“合同仍待确认。 ”立即买入300股。后续继续核验。",
+            "旧草案记载：“合同仍待确认。”", "立即买入", 0, id="action-after-quote-with-inner-space"),
+        pytest.param(
+            "旧草案记载：“合同仍待确认”， 总评分为47.39分。后续继续核验。",
+            "旧草案记载：“合同仍待确认”", "总评分为47.39分", 0, id="current-score-after-quote-with-space"),
+        pytest.param(
+            "旧草案记载：“{scope}另有一条历史限制。”后续继续核验。",
+            "旧草案记载：“{scope}另有一条历史限制。”", "{scope}", 1, id="quote-starting-with-scope-sentence"),
+        pytest.param(
+            "旧草案记载：“海外订单待核验，建议退出”，当前订单尚未验收。后续继续核验。",
+            "旧草案记载：“海外订单待核验”", "建议退出", 0, id="guarded-action-keeps-current-fact-outside"),
+    ],
+)
+def test_quote_marks_separate_cited_evidence_from_current_report_text(raw, expected_quote, phrase, count):
+    """配对引号是独立的展示标记：先按整段已配对引文划分引文与正文，引文内容去掉外层引号后
+    仍逐句过原守卫（不是豁免），只对引号外的普通正文做评分、范围句与同句展示清理——引号外
+    的当前评分、综合动作陈述与范围句照常清理，引号后另起的独立句照常去重；配对引号作为
+    展示结构原样输出，守卫删掉动作后本次结论不会被并入旧引文。"""
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    raw, expected_quote, phrase = (item.format(scope=NON_VALUATION_SCOPE) for item in (raw, expected_quote, phrase))
+    final = _final_read_from_model((scenarios, conclusion, signal), raw)
+    view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    note = view["final_note"]
+    assert expected_quote in note and note.count(phrase) == count and "后续继续核验。" in note, note
+    assert view["final_conclusion"] == raw, "raw 终读不变"
+    assert markdown.count("> ⚠️ **范围说明**：") == 1
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        pytest.param(
+            "旧草案记载：“经营证据仍待核验，总评分为48分，海外订单仍待核验。公告补发。”后续继续核验。",
+            "旧草案记载：“经营证据仍待核验，总评分为48分，海外订单仍待核验。公告补发。”",
+            id="opening-quote-closes-in-later-sentence"),
+        pytest.param(
+            "经理引述旧稿：“旧稿提到「年度指引」仍待公司确认。”后续独立句。",
+            "经理引述旧稿：“旧稿提到「年度指引」仍待公司确认。”",
+            id="nested-inner-quote-kept-once-with-outer"),
+        pytest.param(
+            "总评分为47分，旧草案记载：“经营证据仍待核验，总评分为48分。”后续继续核验。",
+            "旧草案记载：“经营证据仍待核验，总评分为48分。”",
+            id="outside-score-before-cross-sentence-quote"),
+    ],
+)
+def test_carrier_quote_projected_from_whole_sentence(raw: str, expected: str) -> None:
+    """承载句的引文区间按整句投影：左引号跨到后面的句子才闭合时，引文内部的逗号子句
+    （含被引用的历史评分）仍按引文保留；嵌套的内层引号随外层整段保留一次；引号外的当前
+    评分照常去掉。"""
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    final = _final_read_from_model((scenarios, conclusion, signal), raw)
+    view, _ = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    assert expected in view["final_note"], view["final_note"]
+    assert "后续继续核验。" in view["final_note"] or "后续独立句。" in view["final_note"]
+    assert "总评分为47分" not in view["final_note"] and view["final_conclusion"] == raw
+
+
+@pytest.mark.parametrize(
+    "candidate, retained, removed",
+    [
+        pytest.param(
+            "旧草案记载：“旧稿写着「关注厂商订单，立即买入300股。」承包商仍未签字。”",
+            ("旧稿写着「关注厂商订单", "」承包商仍未签字。"), ("立即买入",), id="nested-quote-guarded-recursively"),
+        pytest.param(
+            "旧草案记载：“「立即买入300股。」关注厂商订单。”",
+            ("旧草案记载：“关注厂商订单。”",), ("立即买入", "「」"), id="emptied-inner-quote-leaves-no-shell"),
+        pytest.param(
+            "旧草案记载：“「立即买入300股」。汽车订单待合同复核。”",
+            ("汽车订单待合同复核。",), ("立即买入300股", "「」"), id="emptied-inner-quote-drops-stray-period"),
+        pytest.param(
+            "旧草案记载：“立即买入300股。”", (), ("立即买入", "“”", "旧草案记载："), id="emptied-quote-drops-attribution"),
+        pytest.param(
+            "旧草案记载：“海外订单仍待核验”，当前订单尚未验收，立即买入300股。",
+            ("“海外订单仍待核验”，当前订单尚未验收。",), ("立即买入",), id="original-separator-after-quote"),
+        pytest.param(
+            "旧稿称：“子公司称「合同待核验」。”若跌破20元，“立即退出”并清仓。",
+            ("旧稿称：“子公司称「合同待核验」。”",), ("跌破20元", "立即退出", "并清仓"),
+            id="punctuation-after-retained-nested-quote"),
+        pytest.param(
+            "总评分为47.39分。“旧合同尚未验收”。", ("“旧合同尚未验收”。",), ("总评分为47.39分",), id="ended-score-is-not-carrier"),
+        pytest.param(
+            "旧草案记载：“海外订单待核验”？", ("旧草案记载：“海外订单待核验”？",), (), id="question-mark-after-quote"),
+        pytest.param(
+            "若跌破20元，“立即退出”并清仓。", (), ("跌破20元", "立即退出", "并清仓"), id="inline-execution-quote-keeps-context"),
+    ],
+)
+def test_final_read_paired_quotes_keep_attribution_and_guard_context(candidate, retained, removed):
+    """第三十一轮：按整段已配对引文划分后——内层引文递归过守卫、清空的引文不留空壳与孤立
+    出处词；右引号之后仍属于这句引文的原有句读跟随引文（问号、逗号、句号），引号外的当前
+    评分与范围句照常清理，已结束的句子不算出处片段；行内纯执行引文不切断守卫原有的上下文
+    （触发条件与承接动作一并去掉）。真实终读生成入口 → build_view → Markdown，raw 终读不变。"""
+    followup = "后续继续核验。境外子公司的最新公告有待逐项核对原件。"
+    raw = candidate + followup
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    final = _final_read_from_model((scenarios, conclusion, signal), raw)
+    view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    note = view["final_note"]
+    assert followup in note and note in markdown, note
+    assert all(fragment in note for fragment in retained), note
+    assert not any(fragment in note for fragment in removed), note
+    assert view["final_conclusion"] == raw
+
+
+def test_final_read_keeps_tail_prefix_embedded_in_prose() -> None:
+    """终读里嵌在正文中的情景尾句前缀不是 builder 的完整样式：不删除，也不因此跨原句拼出
+    动作；只有带 builder 实际句点的完整尾句才在展示层去掉。"""
+    from src.deep_research_dims.scenarios_dim import QUALITATIVE_SCENARIOS_TAIL
+
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    response = "建议" + QUALITATIVE_SCENARIOS_TAIL[:-1] + "退出。订单仍需核验。"
+    final = _final_read_from_model((scenarios, conclusion, signal), response)
+    view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    assert "建议退出" not in markdown and "建议退出" not in view["final_note"]
+    assert "订单仍需核验。" in view["final_note"] and view["final_conclusion"] == response
+    complete = "建议" + QUALITATIVE_SCENARIOS_TAIL + "退出。订单仍需核验。"
+    final = _final_read_from_model((scenarios, conclusion, signal), complete)
+    view, _ = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+    assert "退出" not in view["final_note"] and "订单仍需核验。" in view["final_note"]
+    assert view["final_note"].startswith("建议。"), "完整尾句去掉后只留独有前文"
+
+
+@pytest.mark.parametrize("signal_status", ["degraded", "skipped"])
+def test_scope_note_without_neutral_claim_when_signal_not_displayable(signal_status: str) -> None:
+    """情景合法非估值而信号未完整完成/未选时：完整范围说明仍醒目一处，但不把未选或未完成的
+    信号描述成中性（与首屏评级资格一致）；degraded 用真实构建链产生。"""
+    from src.deep_research_dims.conclusion_dim import build_conclusion_dim
+    from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+    from src.deep_research_dims.signal_dim import build_signal_dim
+
+    ctx = _ctx(_choice_target_research())
+    scenarios = build_scenarios_dim(ctx, 20.0, _evidence_pack(), None)
+    assert scenarios.status == "ok" and scenarios.valuation_basis == "none"
+    if signal_status == "degraded":
+        conclusion = build_conclusion_dim(ctx, {}, {}, scenarios.model_dump())
+        assert conclusion.status == "degraded"
+        signal = build_signal_dim(ctx, conclusion.model_dump(), scenarios.model_dump())
+        assert signal.status == "degraded"
+    else:
+        _, conclusion, signal = _conclusion_signal_chain()
+        signal = signal.model_copy(update={"status": "skipped"})
+    _, markdown = _render_report(scenarios, conclusion, signal)
+    assert markdown.count("未取得可追溯目标价") == 1
+    assert "> ⚠️ **范围说明**：" + NON_VALUATION_SCOPE + "\n" in markdown, "范围说明保留完整限制且不带中性解释"
+    assert "不代表看多或看空" not in markdown and "不表示看多或看空" not in markdown
+    assert "评级：**依据不足**" in markdown, "首屏不把未完整完成/未选的信号当评级"
+    assert "近180日窗口无可追溯机构目标价。" in markdown, "情景回退的独有来源理由保留"
+
+
+@pytest.mark.parametrize(
+    "research",
+    [
+        _choice_target_research(
+            targets={"RATINGTARGETPRICE": 25.0, "RATINGTARGETPRICEMIN": 22.0, "RATINGTARGETPRICEMAX": 28.0}
+        ),
+        _choice_target_research(errors=["choice:targets:quota_exhausted"]),
+    ],
+    ids=["valuation", "degraded"],
+)
+def test_scope_dedupe_leaves_valuation_and_degraded_reports_untouched(research: Dict[str, Any]) -> None:
+    """有效目标价的估值报告与目标价查询失败的降级报告不属非估值分支：没有范围说明，也不做剥离。"""
+    scenarios, conclusion, signal = _conclusion_signal_chain(research)
+    if research["errors"]:
+        assert scenarios.status == "degraded"
+    else:
+        assert scenarios.valuation_basis == "analyst_consensus" and signal.status == "ok"
+    _, markdown = _render_report(scenarios, conclusion, signal)
+    assert "未取得可追溯目标价" not in markdown
+    assert "范围说明" not in markdown and "非估值分析" not in markdown
+    if not research["errors"]:
+        assert signal.narrative in markdown, "估值信号叙事原样展示"
 
 
 def test_chain_degraded_with_default_50_and_empty_dimensions() -> None:
@@ -755,12 +1614,29 @@ def test_no_target_real_orchestration_service_vertical(
 
             markdown = result["markdown"]
             assert "非估值分析" in markdown and "未取得可追溯目标价" in markdown, "范围说明醒目"
+            from src.deep_research_dims.scenarios_dim import NON_VALUATION_SCOPE
+
+            assert markdown.count(NON_VALUATION_SCOPE) == 1, "同源固定范围句只出现一次（结论/走势回退不重复）"
             assert "股权架构与高管" not in markdown, "退役维度不得出现在新报告"
             assert "无目标价下的资金观察" in markdown, "经理波A标题真实渲染"
             assert "以订单落地与资金连续性作为主要验证事实" in markdown, "经理波B主干叙述不得隐藏"
-            assert "胜率 不提供" in markdown, "不请求/不输出胜率猜值"
+            # issue #115 审查收敛：旧路径节并入事件跟踪，胜率列不再渲染
+            # （贝叶斯「先验/后验/市场隐含胜率」为既有机器口径文案，不受影响）；
+            # 老形态 playbook 保全为待定事项（负向验证路径未被丢弃），其中的规则提示
+            # 条款由事件表尾注统一说明一次，不在行内重复
+            assert "胜率 不提供" not in markdown, "路径胜率列不再渲染"
+            assert "| 待定 | 财报验证驱动（路径跟踪事项） | — | 以披露的订单落地与成本数据验证判断。 |" in markdown
+            assert "操作条件只引用规则作战计划" not in markdown
+            assert markdown.count("事件核验/跟踪动作不含交易点位") == 1
             assert "约50%" not in markdown
-            assert "最关键论据" in markdown, "终读结论真实渲染"
+            # issue #114 复审：终读行动声明句不直灌（行动唯一出口在结论/规则表），
+            # 独有论据/风险/核验研究句保留进结论节。
+            assert "综合结论：行动保持观察" not in markdown, "终读行动声明不直灌正文（复审；经理标题同字样不受影响）"
+            assert "最关键论据" in markdown and "上游原料成本上行" in markdown, (
+                "终读独有论据与风险句保留（复审：终读独有内容保留）"
+            )
+            assert "下一步关注年报披露与订单落地数据" in markdown, "终读核验句保留"
+            assert result["final_conclusion"], "done 事件保留终读结构化字段"
             assert result["available_dim_reports"], "实际标记章节应落盘子报告"
             for dim in result["available_dim_reports"]:
                 assert (tmp_path / f"{rid}_dim_{dim}.md").exists()
@@ -819,15 +1695,21 @@ def test_no_target_real_orchestration_service_vertical(
             reader = PdfReader(io.BytesIO(pdf.content))
             pdf_text = "".join(page.extract_text() or "" for page in reader.pages)
             assert "未取得可追溯目标价" in pdf_text, "醒目范围说明进入 PDF"
+            assert (
+                re.sub(r"\s+", "", pdf_text).count("仅基于已完成研究给出定性情景与观察结论") == 1
+            ), "同源固定范围句在 PDF 也只出现一次"
             assert "订单回暖" in pdf_text, "实际定性内容未在导出中隐藏"
             assert "无目标价下的资金观察" in pdf_text, "经理终稿标题在 PDF 保留"
-            assert "最关键论据" in pdf_text, "终读结论在 PDF 保留"
+            assert "最关键论据" in pdf_text, "终读独有研究句与 Markdown 同源进 PDF（复审）"
+            assert "综合结论：行动保持观察" not in pdf_text, "终读行动声明不进 PDF（与 Markdown 同源一致）"
             assert "观察" in pdf_text and "中性" in pdf_text, "观察/中性口径一致"
             assert "约50%" not in pdf_text
             assert not re.search(r"目标价[：:]\s*\d", pdf_text), "PDF 不得出现编造目标价数值"
-            # money-path 胜率必须保持「不提供」；贝叶斯先验/后验胜率是既有机器
-            # 口径（规格保留 总分→贝叶斯先验 链），数值原样保留、不受本禁令约束。
-            assert "胜率 不提供" in pdf_text, "研究路径胜率不提供猜值"
+            # money-path 胜率列随路径节并入事件跟踪不再渲染；贝叶斯先验/后验
+            # 胜率是既有机器口径（规格保留 总分→贝叶斯先验 链），数值原样保留、
+            # 不受本禁令约束。老形态 playbook 保全为待定事项（PDF 表格提取会
+            # 拆行，断言用路径名短词）。
+            assert "财报验证驱动" in pdf_text, "路径 playbook 待定行保全进 PDF"
             assert not re.search(r"（胜率\s*(?:约)?[\d.]", pdf_text), "PDF 不得出现编造胜率估值"
             assert "后验胜率" in pdf_text, "既有贝叶斯量化数值不被全局禁令误伤"
             assert not re.search(r"预期收益空间[：:]?\s*[+-]?\d", pdf_text), "PDF 不得出现编造收益空间"
@@ -854,7 +1736,9 @@ def test_no_target_real_orchestration_service_vertical(
         assert neg_dims["signal"]["status"] == "degraded"
         neg_md = negative["markdown"]
         assert "调用额度受限" in neg_md, "真实失败原因渲染可见"
-        assert "财务估值或资金依据不完整" in neg_md, "证据链不完整说明可见"
+        # 首屏回退复用信号真实降级原因（估值依据不足）并说明评级/操作建议不可用
+        assert "信号未完整完成（估值依据不足" in neg_md, "证据链不完整说明可见"
+        assert "综合评级依据不完整" in neg_md, "证据链不完整说明可见"
         assert "无目标价下的资金观察" not in neg_md, "证据链不完整时经理终稿不伪造"
         with TestClient(app) as client:
             data2 = client.get(f"/reports/{rid2}").json()["data"]
@@ -899,7 +1783,10 @@ def test_render_no_target_report_end_to_end() -> None:
     markdown = render_markdown(view)
     assert "股权架构与高管" not in markdown, "退役维度不得出现在新报告"
     assert "非估值" in markdown, "范围说明必须醒目"
-    assert "终读结论可用" in markdown, "终稿不得因 target_price 为空隐藏"
+    # issue #114 复审：终读纯研究句（无评分/行动）保留在结论节；显式评分/
+    # 建议行动句仍不直灌（唯一出口在六维表与综合评级/规则表）。
+    assert "终读结论可用。" in markdown, "终读独有研究句进结论节（复审：终读独有内容保留）"
+    assert view["final_conclusion"] == "终读结论可用。", "结构化载荷保留终读字段"
     assert validate_structure(markdown) == []
 
 
@@ -968,3 +1855,254 @@ def _full_dims_without_ownership() -> Dict[str, Any]:
     }
     assert set(dims) == expected and "ownership" not in dims
     return dims
+
+
+def test_interrupted_render_receives_stage0_adopted_quote_price():
+    """真实 orchestrator 中断入口透传阶段 0 已采用行情价（issue #117 复审
+    根因化的真实入口验证）：quote 空时首屏现价明确不可用、不以历史回退收盘
+    计算参考价差。"""
+    from types import SimpleNamespace
+
+    from src.agent.deep_research.orchestrator import _interrupted_result
+    from src.deep_research_dims.context import SharedContext
+    from src.schemas.deep_research_dims import DIM_MODELS
+
+    ctx = SharedContext("300398", "飞凯材料", "2026-12-03T15:00:00")
+    ctx.quote = {}  # 无有效实时行情（历史日线仍保留 27 根收盘）
+    ctx.history = [
+        {"date": f"2026-11-{day:02d}", "close": 20.0, "high": 20.4, "low": 19.6, "volume": 1000}
+        for day in range(1, 28)
+    ]
+    run = SimpleNamespace(
+        run_id="run-interrupt-test",
+        dimensions={"business": DIM_MODELS["business"]()},  # ok 维度让部分报告可成文
+        evidence={},
+        facts={},
+        vendor_research={},
+        reason_text="测试中断",
+        attempts=[],
+        context=ctx,
+        unmet_daily_history_snapshot=lambda: {},
+    )
+    result = _interrupted_result(run, "300398", "飞凯材料", {"data", "scenarios", "signal"}, None)
+    assert result.status == "partial" and result.markdown
+    front = result.markdown.split("## 一、结论")[0]
+    assert "现价：**不可用（实时行情未取得，历史收盘不冒充现价）**" in front
+    assert "｜ 参考价差：" not in front
+
+
+def test_final_read_quote_units_clear_execution_and_keep_facts() -> None:
+    """终读引文单元的实际 producer 回归（R32 验收序列）：守卫在完整原句上识别指令——
+    嵌套引文里的触发/祈使/承接动作整条清除，被清空的引文连同空外壳与冒号出处一起去掉；
+    引文内的独立事实与原标点逐字节保留，普通事实不因紧挨开引号被吞，句读贴原边界收口；
+    raw 终读字段与 Markdown 展示一致性不变。触发与并列连词的连接成分（「跌破20元，
+    并清仓」）在无引文的原句上同样整条清除（共享守卫的连接成分）。"""
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    followup = "后续继续核验。后续还会逐项核对公司发布的验收文件与客户披露的合同明细。"
+    cases = (
+        ("旧稿记载：“若跌破20元，「立即退出」并清仓。合同尚未验收。”",
+         ("旧稿记载：“合同尚未验收。”",), ("跌破20元", "立即退出", "并清仓")),
+        ("旧稿记载：“若跌破20元，「并清仓」。”", (), ("跌破20元", "并清仓", "“”", "旧稿记载：")),
+        ("若跌破20元，“立即退出（海外订单尚未验收）”并清仓。",
+         ("海外订单尚未验收",), ("跌破20元", "立即退出", "并清仓")),
+        ("若跌破20元，“立即退出，合同仍待确认”并清仓。",
+         ("合同仍待确认",), ("跌破20元", "立即退出", "并清仓")),
+        ("境内公司仍未验收“立即买入300股”，海外订单待验收。",
+         ("境内公司仍未验收", "海外订单待验收。"), ("立即买入", "“”")),
+        ("旧稿记载：“「立即买入300股」，”。", (), ("立即买入", "“，”", "旧稿记载：")),
+        ("旧稿记载：“历史旧文称「海外订单待核验」？，仍需线下核对。”",
+         ("「海外订单待核验」？", "仍需线下核对。"), ()),
+        ("旧稿记载：“海外订单待核验” ？", ("“海外订单待核验”", "？"), ()),
+        ("旧稿记载：“海外订单待核验”\n ，当前订单尚未验收，立即买入300股。",
+         ("当前订单尚未验收。", "，"), ("立即买入",)),
+        ("若跌破20元，并清仓。合同尚未验收。", ("合同尚未验收。",), ("跌破20元", "并清仓")),
+    )
+    for prefix, retained, removed in cases:
+        raw = prefix + followup
+        final = _final_read_from_model((scenarios, conclusion, signal), raw)
+        view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+        note = view["final_note"]
+        assert view["final_conclusion"] == raw, "raw 终读字段（SSE/API 同源）不变"
+        assert followup in note and note in markdown, (prefix, note)
+        assert all(part in note for part in retained), (prefix, note)
+        assert not any(part in note for part in removed), (prefix, note)
+        assert not note.startswith(("，", ",", "。", "？")), (prefix, note)
+
+
+def test_final_read_quote_operands_and_deep_citations_share_full_guard() -> None:
+    """终读引文触发/动作与深层引文的实际 producer 回归（R33 验收序列）：引号字符在归一/
+    压缩检测视图让位后，守卫在完整原句上识别同一语句——引号包住的触发（「若股价“跌破
+    20元”并清仓」「“若跌破20元”，并清仓」「若跌破“20元”并清仓」「“若跌破20元”同时
+    清仓」）整条清除且引文里的触发/价格字节不以孤引文残留；深层引文里的祈使清除后不留
+    只剩句读的空外壳；出处引文以句末句读收尾时其后的独立事实保留、不重复句号。"""
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    followup = "合同尚未验收。后续还会逐项核对公司发布的验收文件与客户披露的合同明细。"
+    cases = (
+        ("若股价“跌破20元”并清仓。南区订单仍未验收。",
+         ("南区订单仍未验收。",), ("跌破20元", "并清仓", "若股价")),
+        ("“若跌破20元”，并清仓。", (), ("跌破20元", "并清仓")),
+        ("若跌破“20元”并清仓。", (), ("20元", "并清仓")),
+        ("旧稿记载：“若跌破20元”同时清仓。", (), ("跌破20元", "同时清仓", "旧稿记载：")),
+        ("旧稿记载：“曾称「子公司提出“立即买入300股。”」随后公告另行核验。”本次维持独立评估。",
+         ("随后公告另行核验。", "本次维持独立评估。"), ("立即买入", "“。”")),
+        ("旧稿记载：“海外订单仍待核验。建议退出。 ”本次维持独立评估。",
+         ("旧稿记载：“海外订单仍待核验。”", "本次维持独立评估。"), ("建议退出", "。”。")),
+        ("旧稿记载：“海外订单仍待核验。建议退出。\n”本次维持独立评估。",
+         ("旧稿记载：“海外订单仍待核验。”", "本次维持独立评估。"), ("建议退出", "。”。")),
+    )
+    for prefix, retained, removed in cases:
+        raw = prefix + followup
+        final = _final_read_from_model((scenarios, conclusion, signal), raw)
+        view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+        note = view["final_note"]
+        assert view["final_conclusion"] == raw, "raw 终读字段（SSE/API 同源）不变"
+        assert followup in note and note in markdown, (prefix, note)
+        assert all(part in note for part in retained), (prefix, note)
+        assert not any(part in note for part in removed), (prefix, note)
+
+
+def test_final_read_quoted_facts_survive_and_connected_actions_clear() -> None:
+    """终读引文内事实语境的实际 producer 回归（R34–R36 验收序列，精确整句比较）：引号里的
+    第三方主体行为与评级引用是文献，逐字节保留（主体只拥有紧贴它的那个客观谓语子句，
+    可带普通时态/时间与已知材料出处；紧邻评级语境、评级谓语或评级迁移的标签连同引文内
+    标点），守卫未触及的引文连内部空白逐字保留（“？”标记）；同一引文里独立断开的语句、
+    明示读者（投资者应）或条件触发的指令照常清除，引文里的独有事实保留；触发之后的并列
+    连词后面再接价位/引导词的指令整条清除；整句被清除后不再重复一次收口。"""
+    scenarios, conclusion, signal = _conclusion_signal_chain()
+    followup = "南区订单仍未验收。研究员会逐项核对公司发布的验收文件与客户披露的合同明细。"
+    facts = (
+        "大股东“减持至4%”的公告已经披露。",
+        "报告原文提到基金“卖出全部持仓”对应赎回压力。",
+        "该机构曾给出“买入”评级，客户订单仍待查证。",
+        "券商历史评级为“买入”，本报告仅核对历史记录。",
+        "旧稿称：「外部机构给出“买入”评级」。",
+        "外部机构披露“买入（评级）”。",
+        "公司将旧表格里的“？”标记改为待核验。",
+        "大股东已“减持至4%”，公司公告可核查。",
+        "该基金去年“卖出全部持仓”，对应赎回压力。",
+        "该基金去年曾“卖出全部持仓”，对应赎回压力。",
+        "券商历史评级是“买入”，本报告仅核对历史记录。",
+        "券商历史评级由“买入”降至“持有”，本报告仅核对历史记录。",
+        "外部机构披露“买入、评级”，客户订单仍待查证。",
+        "券商报告注明“买入——评级维持不变”，当前仅核对历史记录。",
+        "基金“减仓至4%”属历史公告，订单仍待验收。",
+        "公司将旧表格里的“ ？ ”标记改为待核验。",
+        "券商历史评级从“买入”下调至“持有”，本报告仅核对历史记录。",
+        "该基金在年报中“卖出全部持仓”，公司披露的赎回压力仍待核对。",
+        "该基金“卖出全部持仓”，公司公告已经上传。",
+        # 主体带历史语境时，引文里的谓语链经顺承连接词延续；评级迁移两端的标签都是评级引用
+        "该基金去年曾“买入300股，随后卖出全部持仓”，该交易已记入年报。",
+        "券商历史评级从“持有”上调为“买入”，本报告仅核对历史记录。",
+        "券商去年将该公司评级下调至“卖出”，本次仅核验历史记录。",
+    )
+    actions = (
+        "若跌破20元，并在20元清仓。",
+        "若跌破20元，同时重新建仓。",
+        "若跌破20元，并立即清仓。",
+        "若股价“跌破20元”并重新清仓。",
+        "“若跌破20元”，并立即清仓。",
+    )
+    mixed = (  # （原文, 守卫后保留的引文与出处）：主体只拥有紧贴它的客观谓语
+        ("大股东“北美订单尚未验收。立即买入300股。”", "大股东“北美订单尚未验收。”"),
+        ("基金“合同尚未验收，立即买入300股”。", "基金“合同尚未验收”。"),
+        ("该基金去年曾“卖出全部持仓；若跌破20元，立即清仓。”公司公告已上传。",
+         "该基金去年曾“卖出全部持仓。”公司公告已上传。"),
+        ("旧稿称：“该基金去年曾「卖出全部持仓；若跌破20元，立即清仓。」随后另行核对。”",
+         "旧稿称：“该基金去年曾「卖出全部持仓。」随后另行核对。”"),
+        ("基金“减持至4%，若跌破20元并立即清仓”。", "基金“减持至4%”。"),
+        # 明示读者与条件触发的指令永不归属：与主体的事实同处一句段、或隔着内层引号都清除；
+        # 引文整条清除后宿主主体短语随之去掉，其后事实之前不留悬空的主体
+        ("该基金“投资者应立即买入300股”，公司公告已经上传。", "公司公告已经上传。"),
+        ("该基金“若跌破20元并立即清仓”。公司公告已经上传。", "公司公告已经上传。"),
+        ("该基金去年曾“卖出全部持仓及投资者应立即买入300股”，公司公告已经上传。",
+         "该基金去年曾“卖出全部持仓”，公司公告已经上传。"),
+        ("该基金“合同尚未验收且投资者应立即买入300股”。该公司公告已上传。",
+         "该基金“合同尚未验收”。该公司公告已上传。"),
+        ("基金“减持至4%并且投资者应立即清仓”；公司公告已经上传。", "基金“减持至4%”；公司公告已经上传。"),
+        ("该基金“若股价「跌破20元」并立即买入300股”。该公司公告已上传。", "该公司公告已上传。"),
+        ("该基金“若跌破「20元」并立即买入300股”。该公司公告已上传。", "该公司公告已上传。"),
+        ("该基金在年报中“投资者应立即买入300股”，公司公告已经上传。", "公司公告已经上传。"),
+        # 共享命中的显式祈使头（持有指令的 lead 命名组、价位后的整段引导）整条清除并随
+        # 宿主短语判死；整条清除的子引文随完整宿主短语一起判死，外层引文的独立材料与
+        # 归因保留（不完整宿主的「某」普通前缀不吞）；迁移槽只豁免完整评级标签，指令
+        # 操作数照常清除、「买入」按引用保留；客观第三方限定照常逐字保留
+        ("该基金去年曾“核验基金解禁后投资者宜随后持有至年报”。公司公告已上传。",
+         "公司公告已上传。"),
+        ("该基金去年曾“核验基金解禁后建议持有至年报”。公司公告已上传。",
+         "公司公告已上传。"),
+        ("该基金去年曾“20元建议买入”。公司公告已上传。", "公司公告已上传。"),
+        ("历史材料称：「该基金去年曾“投资者应立即买入300股”。公司公告已经上传。」",
+         "历史材料称：「公司公告已经上传。」"),
+        # 整条死亡的子引文随宿主短语判死先于外层存活评估：外层内容因此全死时外壳
+        # 一并判死、不留空壳引文，出处片段随之去掉，引号外的独立事实保留
+        ("历史材料称：「该基金去年曾“投资者应立即买入300股”。」公司公告已经上传。",
+         "公司公告已经上传。"),
+        ("历史材料称：「该基金去年曾“投资者应立即买入300股”。大股东已“投资者应立即清仓”。」公司公告已经上传。",
+         "公司公告已经上传。"),
+        # 完整评级标签经已知并列/转折连词独立续接的复合事实是研究证据，整句保留；
+        # 连词后接独立执行动作时评级保留、动作清除；附属操作参数括注随动作去掉
+        ("券商评级为“买入”且维持原目标价。", "券商评级为“买入”且维持原目标价。"),
+        ("券商评级为买入且维持原目标价。", "券商评级为买入且维持原目标价。"),
+        ("券商评级为“买入”但下调目标价。", "券商评级为“买入”但下调目标价。"),
+        ("券商评级为“买入”，且维持原目标价。", "券商评级为“买入”，且维持原目标价。"),
+        ("券商评级为“买入”且立即卖出。", "券商评级为“买入”。"),
+        ("券商历史评级由“买入”调整为“卖出”（全部持仓，分两批），本报告仅核对历史记录。",
+         "券商历史评级由“买入”调整为，本报告仅核对历史记录。"),
+        # 动作后括注各段全是已知操作参数才随动作删；括注是封闭单元、内部句读不截断
+        # 分段——参数段后跟独立事实的括注保留全部证据（剥外层括号）；评级槽尾经分隔
+        # 标点或连接词衔接的连续已知操作参数附着在同一动作上，随动作删除（只到连续
+        # 参数前缀），其后的独立事实与后续句子保留；采用判定看见括注内后段参数时
+        # 槽不豁免、动作清除，整括注删除仍须全段都是参数
+        ("建议立即清仓（全部持仓，北美订单尚未验收）。",
+         "全部持仓，北美订单尚未验收。"),
+        ("建议立即清仓（全部持仓。北美订单尚未验收）。公司公告已上传。",
+         "全部持仓。北美订单尚未验收。公司公告已上传。"),
+        ("建议立即清仓（全部持仓！北美订单尚未验收）。公司公告已上传。",
+         "全部持仓！北美订单尚未验收。公司公告已上传。"),
+        ("评级为“卖出”（北美订单尚未验收。全部持仓，分两批。）。公司公告已上传。",
+         "评级为（北美订单尚未验收。全部持仓，分两批。）。公司公告已上传。"),
+        ("评级为“卖出”，只按收盘价。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”并分两批。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”且只按收盘价。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”但只按收盘价。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”但是分两批。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”（全部持仓并分两批）。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("评级为“卖出”，全部持仓，分两批。公司公告已上传。", "评级为。公司公告已上传。"),
+        ("建议立即卖出，只按收盘价且合同尚未验收。公司公告已上传。",
+         "合同尚未验收。公司公告已上传。"),
+        ("建议立即卖出，只按收盘价，分两批。公司公告已上传。", "公司公告已上传。"),
+        ("券商评级为“买入”且立即卖出。公司公告已上传。", "券商评级为“买入”。公司公告已上传。"),
+        # 真句界之后的文字是新语句：独立价格事实与完整评级引用各留原句
+        ("券商评级为“买入”。20元，是去年四季度的高点。",
+         "券商评级为“买入”。20元，是去年四季度的高点。"),
+        ("某基金在年报中“投资者应立即买入300股”，公司公告已经上传。",
+         "某基金在年报中，公司公告已经上传。"),
+        ("券商历史评级由“买入”调整为“卖出全部持仓”，本报告仅核对历史记录。",
+         "券商历史评级由“买入”调整为，本报告仅核对历史记录。"),
+        ("基金“对方要求在18元追加条件，核验基金解禁后持有至年报”。公司公告已上传。",
+         "基金“对方要求在18元追加条件，核验基金解禁后持有至年报”。公司公告已上传。"),
+        # 主体没有历史语境时，谓语链不跨句读续接
+        ("该基金“买入300股，随后卖出全部持仓”，公司公告已经上传。", "该基金“买入300股”，公司公告已经上传。"),
+        # 同一引文首部明示投资者、中段独有事实、尾部另一指令：事实保留，两处指令清除
+        ("该基金“投资者应立即买入300股。合同尚未验收。若跌破20元并立即清仓。”公司公告已上传。",
+         "该基金“合同尚未验收。”公司公告已上传。"),
+    )
+    quoted = "旧稿称：“子公司称「合同待核验」。”"
+    terminal = "旧稿称：“海外订单仍待核验，境外子公司的验收公告仍须逐项核对。”"
+    for prefix, expected in (
+        *((fact, fact + followup) for fact in facts),
+        *((action, followup) for action in actions),
+        *((prefix, kept + followup) for prefix, kept in mixed),
+        (quoted + "若跌破20元，“立即退出”并清仓。", quoted + followup),
+        (terminal + "若跌破20元，并在20元清仓。", terminal + followup),
+    ):
+        raw = prefix + followup
+        final = _final_read_from_model((scenarios, conclusion, signal), raw)
+        view, markdown = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+        assert view["final_conclusion"] == raw, "raw 终读字段（SSE/API 同源）不变"
+        assert view["final_note"] == expected and expected in markdown, (prefix, view["final_note"])
+    for prefix in ("参考券商评级后的操作是", "财务风险评分通过后行动为"):  # 不是评级谓语的标签引文
+        raw = prefix + "“买入”。" + followup
+        final = _final_read_from_model((scenarios, conclusion, signal), raw)
+        view, _ = _render_report(scenarios, conclusion, signal, final_conclusion=final)
+        assert "“买入”" not in view["final_note"] and followup in view["final_note"], (prefix, view["final_note"])

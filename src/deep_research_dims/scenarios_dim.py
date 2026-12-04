@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import json
 from datetime import date
 from pydantic import ValidationError
@@ -26,6 +26,25 @@ NON_VALUATION_SCOPE = (
     "未取得可追溯目标价，本报告采用非估值分析：仅基于已完成研究给出定性情景与"
     "观察结论，不提供目标价、预期收益空间或估值驱动买卖评级。"
 )
+
+
+# 合法非估值分支情景回退叙事的固定尾句（builder 的完整样式，含句点）：范围含义已由
+# 报告「范围说明」承载，展示层只以这整个样式为同源键去掉重复尾句——嵌在正文里的
+# 前缀不动，不会跨原句拼出动作；载荷文本不变。
+QUALITATIVE_SCENARIOS_TAIL = "；以下为基于已完成研究的定性情景与观察条件。"
+
+
+def catalyst_segment(catalysts: Sequence[str]) -> str:
+    """情景回退叙事的催化块「后续观察/催化：A；B。」（取前三条原文）：builder 与报告展示层的
+    同源投影共用这一份格式，没有条目时为空串。"""
+    return f"后续观察/催化：{'；'.join(catalysts[:3])}。" if catalysts else ""
+
+
+def risk_segment(risks: Sequence[str]) -> str:
+    """情景回退叙事的风险段「主要风险/反证：A；B。」（取前三条，条目原文不动——上游 160 字
+    裁切可能留下末尾空白，还原整块要用原文）：builder 与报告展示层的同源投影共用这一份
+    格式，没有条目时为空串。"""
+    return f"主要风险/反证：{'；'.join(risks[:3])}。" if risks else ""
 
 
 def with_valuation_cascade(reason: str) -> str:
@@ -137,7 +156,7 @@ def build_scenarios_dim(
             reason = (
                 f"{NON_VALUATION_SCOPE}iFinD 主源深度研究不查询机构目标价"
                 + (f"（截至 {research.get('as_of')}）" if research.get("as_of") else "")
-                + "；以下为基于已完成研究的定性情景与观察条件。"
+                + QUALITATIVE_SCENARIOS_TAIL
             )
     elif research.get("source") == "choice":
         reason = "Choice 在截至日期的近180日窗口未提供机构目标价；不以现价倍数或模型猜测补齐"
@@ -198,7 +217,7 @@ def build_scenarios_dim(
                 if qualitative_no_coverage:
                     reason = (
                         f"{NON_VALUATION_SCOPE}Choice 在截至 {research.get('as_of') or '查询日'} 的近180日"
-                        "窗口无可追溯机构目标价；以下为基于已完成研究的定性情景与观察条件。"
+                        f"窗口无可追溯机构目标价{QUALITATIVE_SCENARIOS_TAIL}"
                     )
     if reference is None and not qualitative_no_coverage:
         return ScenariosDim(
@@ -224,8 +243,8 @@ def build_scenarios_dim(
         risks = scenarios.risks or []
         narrative = (
             f"{reason}"
-            + (f" 后续观察/催化：{'；'.join(str(c) for c in catalysts[:3])}。" if catalysts else "")
-            + (f" 主要风险/反证：{'；'.join(str(r) for r in risks[:3])}。" if risks else "")
+            + (f" {catalyst_segment(catalysts)}" if catalysts else "")
+            + (f" {risk_segment(risks)}" if risks else "")
         )
     return ScenariosDim(
         status="ok",
