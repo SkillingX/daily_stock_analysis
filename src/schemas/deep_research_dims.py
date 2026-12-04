@@ -90,6 +90,10 @@ DIM_IDS: tuple[str, ...] = (
 # 生 skipped 占位，也不进入完成分母。
 RETIRED_DIM_IDS: tuple[str, ...] = ("ownership",)
 
+# 采纳边界的有界截断提示（orchestrator._bounded 追加）：不是日期或事实正文；渲染层
+# 判定事件行是否已展示完整实质日期时把它排除在外。
+TRUNCATION_NOTE = "（内容超长，已截断）"
+
 ACTIVE_DIM_IDS: tuple[str, ...] = tuple(
     dim for dim in DIM_IDS if dim not in RETIRED_DIM_IDS
 )

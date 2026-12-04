@@ -148,4 +148,109 @@ describe('research presentation', () => {
     // 历史 19 项 payload（含 ownership degraded）按 19 口径给出可靠计数
     expect(screen.getByText('本次研究：正常 18 项 · 未完整完成 1 项 · 主动未选 0 项')).toBeTruthy();
   });
+
+  it('unlinks only the unavailable subreport entries of the current report, keeping mixed-line siblings and inline evidence', () => {
+    const dimLinks = (dim: string) =>
+      `[查看](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}) ｜ [下载](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}?download=1)`;
+    ready(allDims({ capital: 'degraded' }), 'dual_track', {
+      dimsDegraded: ['capital'],
+      report: {
+        available_dim_reports: ['intel'],
+        markdown: [
+          `同源入口：${dimLinks('capital')} ｜ 另见 [公司公告](https://example.com/report) 与 ${dimLinks('intel')}`,
+          '',
+          '```html',
+          dimLinks('capital'),
+          '```',
+          '',
+          '路径：`/api/v1/deep-research/reports/300260_202610151900/dims/capital`',
+        ].join('\n'),
+      },
+    });
+    const { container } = render(<DeepResearchPage />);
+    // 同一行：缺失 capital 变纯文本（子节点保留），有效 intel 与真实外链仍可点击
+    const links = [...container.querySelectorAll('a')];
+    expect(links.some((a) => (a.getAttribute('href') || '').includes('dims/capital'))).toBe(false);
+    expect(links.some((a) => (a.getAttribute('href') || '').includes('dims/intel'))).toBe(true);
+    expect(links.some((a) => a.getAttribute('href') === 'https://example.com/report')).toBe(true);
+    // 纯文本子节点保留查看/下载文字与其它内容
+    const plain = [...container.querySelectorAll('span')].filter((s) => !s.closest('a'));
+    expect(plain.some((s) => s.textContent === '查看')).toBe(true);
+    expect(plain.some((s) => s.textContent === '下载')).toBe(true);
+    // 代码块与行内代码不受影响（链接语法在代码里不是锚点）
+    expect(container.querySelector('code')?.textContent).toContain('dims/capital');
+    expect(container.textContent).toContain('路径：');
+    // 顶部入口：同一清单，只列实际产物
+    expect(screen.queryByRole('link', { name: '资金' })).toBeNull();
+    expect(screen.getByRole('link', { name: '消息' })).toBeTruthy();
+  });
+
+  it('unlinks every current-report subreport entry when nothing was persisted but keeps the text evidence', () => {
+    ready(allDims({}), 'dual_track', {
+      dimsDegraded: [],
+      report: {
+        available_dim_reports: [],
+        markdown: `### 资金面分析\n\n📄 本维度详细报告：[查看](/api/v1/deep-research/reports/${REPORT_ID}/dims/capital) ｜ [下载](/api/v1/deep-research/reports/${REPORT_ID}/dims/capital?download=1)\n\n叙述正文与 \`关键读数\`。`,
+      },
+    });
+    const { container } = render(<DeepResearchPage />);
+    expect(container.querySelectorAll('a[href*="dims/"]').length).toBe(0);
+    expect(container.textContent).toContain('本维度详细报告');
+    expect(container.textContent).toContain('叙述正文');
+    expect(screen.queryByText('子报告：')).toBeNull();
+  });
+
+  it('treats a missing availability list like the top rule and never lets current dim links through', () => {
+    ready(allDims({}), 'dual_track', {
+      dimsDegraded: [],
+      report: {
+        markdown: `📄 本维度详细报告：[查看](/api/v1/deep-research/reports/${REPORT_ID}/dims/capital)\n\n正文。`,
+      },
+    });
+    const { container } = render(<DeepResearchPage />);
+    expect(container.querySelectorAll('a[href*="dims/"]').length).toBe(0);
+    expect(container.textContent).toContain('查看');
+    expect(container.textContent).toContain('正文。');
+  });
+
+  it('keeps links of other reports and external hosts even when they share the dim path shape', () => {
+    ready(allDims({}), 'dual_track', {
+      dimsDegraded: [],
+      report: {
+        available_dim_reports: [],
+        markdown: [
+          `历史引用：[旧报告资金](/api/v1/deep-research/reports/600519_202501011200/dims/capital)`,
+          `外部镜像：[镜像](https://mirror.example.com/api/v1/deep-research/reports/${REPORT_ID}/dims/capital)`,
+          `非生成路径：[变体](/api/v1/deep-research/reports/${REPORT_ID}/dims/capital/extra)`,
+        ].join('\n'),
+      },
+    });
+    const { container } = render(<DeepResearchPage />);
+    const hrefs = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+    expect(hrefs).toContain('/api/v1/deep-research/reports/600519_202501011200/dims/capital');
+    expect(hrefs).toContain(`https://mirror.example.com/api/v1/deep-research/reports/${REPORT_ID}/dims/capital`);
+    expect(hrefs).toContain(`/api/v1/deep-research/reports/${REPORT_ID}/dims/capital/extra`);
+  });
+
+  it('keeps persisted partial subreports clickable in the body and top chips together', () => {
+    const dimLinks = (dim: string) =>
+      `📄 本维度详细报告：[查看](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}) ｜ [下载](/api/v1/deep-research/reports/${REPORT_ID}/dims/${dim}?download=1)`;
+    ready(allDims({ capital: 'degraded', technical: 'degraded' }), 'dual_track', {
+      dimsDegraded: ['capital', 'technical'],
+      report: {
+        available_dim_reports: ['intel', 'technical'],
+        markdown: `### 资金面分析\n\n${dimLinks('capital')}\n\n主力资金叙述。\n\n### 技术面分析\n\n${dimLinks('technical')}\n\n缠论结构正文。\n\n### 消息面详析\n\n${dimLinks('intel')}\n\n要闻正文。`,
+      },
+    });
+    const { container } = render(<DeepResearchPage />);
+    // 缺文件降级维度：正文与顶部 chips 都不开放入口，文本证据保留
+    expect(container.querySelector('a[href*="dims/capital"]')).toBeNull();
+    expect(screen.queryByRole('link', { name: '资金' })).toBeNull();
+    expect(container.textContent).toContain('主力资金叙述。');
+    // 已存盘降级产物：正文入口与顶部 chips 同开（同一 available_dim_reports 事实源）
+    expect(container.querySelector('a[href*="dims/technical"]')).toBeTruthy();
+    expect(container.textContent).toContain('缠论结构正文。');
+    expect(screen.getByRole('link', { name: '技术' }).getAttribute('href')).toBe(`/reports/${REPORT_ID}/technical`);
+    expect(screen.getByRole('link', { name: '消息' }).getAttribute('href')).toBe(`/reports/${REPORT_ID}/intel`);
+  });
 });

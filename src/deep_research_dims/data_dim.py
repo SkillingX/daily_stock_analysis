@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from data_provider.ifind_fundamental_adapter import ConceptMembership
 from src.deep_research_dims.context import SharedContext
+from src.deep_research_dims.dim_cache import valid_quote_price
 from src.schemas.deep_research_dims import DataDim
 from src.schemas.report_schema import (
     DataPerspective,
@@ -141,7 +142,13 @@ def build_data_dim(ctx: SharedContext) -> DataDim:
             **provenance,
         )
 
-    current = ctx.quote.get("price") or closes[-1]
+    # 行情口径（issue #117 复审）：有效实时报价才标「现价」；缺失或无效时以
+    # 历史收盘作技术锚，价格序与叙事同步改标「历史收盘」（与首屏「现价不可用」、
+    # 结论规则表「历史收盘参考」共用同一 valid_quote_price 边界），不用历史
+    # 收盘冒充现价；日线来源已在盘面「日线窗口」行与 provenance 注明。
+    has_live_quote = valid_quote_price(ctx.quote.get("price"))
+    current = ctx.quote.get("price") if has_live_quote else closes[-1]
+    price_label = "现价" if has_live_quote else "历史收盘"
     ma5, ma10, ma20, ma250 = _ma(closes, 5), _ma(closes, 10), _ma(closes, 20), _ma(closes, 250)
     bias = round((current - ma5) / ma5 * 100, 2) if ma5 else None
     support, resistance = _support_resistance(ctx.history)
@@ -154,7 +161,7 @@ def build_data_dim(ctx: SharedContext) -> DataDim:
 
     alignment = _ma_alignment(closes)
     assert ma5 is not None and ma10 is not None and ma20 is not None
-    price_levels = sorted((("现价", current), ("MA5", ma5), ("MA10", ma10), ("MA20", ma20)), key=lambda item: item[1])
+    price_levels = sorted(((price_label, current), ("MA5", ma5), ("MA10", ma10), ("MA20", ma20)), key=lambda item: item[1])
     price_order = ""
     for index, (name, value) in enumerate(price_levels):
         if index:
