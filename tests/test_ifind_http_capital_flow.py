@@ -11,10 +11,13 @@
   区 anchor 不误判历史日）：**T 日窗口 MCP 优先**（至多一次）——MCP 非空
   序列（含全 null/不完整形态）一律交原归一/窗口聚合披露缺口、零 API；MCP
   真实失败或空结果才走 API 既有补充路径（末位 API 用已分配剩余截止、不再
-  内部预留）：T null 保留 API T-1 完整窗（pending + 真实错误），T 非空
-  （定稿未证明）整批拒绝不删行拼装；预算只在路由层分配一次（首尝试沿用
-  有界比例预留思路为末位候选留正剩余）；历史日 API 优先（四证券×20 交易
-  日双源对照背书照常采纳，失败/不合格回 MCP）；
+  内部预留）：唯一一次请求直接锚定 **T-1 同源窗口**（enddate=expected[1]，
+  T 日定稿未经证明不进请求——2026-12-04 线上反例：T 请求的当日行因定稿未
+  证明整批拒绝，1/5/10 窗口全不可用），供应商多给的 T 行由解析层丢弃，
+  截至截至日的窗口语义（as_of + pending_day + 真实错误留存）由既有归集层
+  承载；预算只在路由层分配一次（首尝试沿用有界比例预留思路为末位候选留
+  正剩余）；历史日 API 优先（四证券×20 交易日双源对照背书照常采纳，失败/
+  不合格回 MCP）；
 - 不可解释形态（errorcode≠0/错股/长度不一致/bool/文本/非有限/同日冲突/
   空序列/全 null/窗口内全 null 而窗口外旧日非空）整体拒绝回 MCP；资格外
   出站即拒；取消穿透零 MCP；API 超时回退 MCP 正剩余预算；停止/预算耗尽
@@ -188,18 +191,28 @@ def test_deep_api_today_t_nonnull_discards_api_mcp_full_window(monkeypatch, capl
 
 
 def test_deep_api_today_t_nonnull_mcp_fail_disclosed(monkeypatch):
-    """当日 T 非空 + MCP 失败：不采信未定稿 API 值，按缺口披露（原失败语义）。"""
+    """当日 MCP 失败 → 唯一 HTTP 后备请求锚定 T-1（enddate=expected[1]）；
+    供应商多给的 T 非空行（未定稿形态）由解析层丢弃，不删行拼装、不整批
+    拒绝：截至 T-1 的同源完整窗口照常采用（partial + 真实 MCP 失败原因）。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.core.research_run import ResearchRun
 
     expected = _expected(NOW_JUST_CLOSED)
-    api_values = [555.0, *_anchor_for(expected)[1:]]
+    api_values = [555.0, *_anchor_for(expected)[1:]]  # 响应含 T 非空（多给）
     env = _Env(monkeypatch, reply=_flow_payload(expected, api_values),
                mcp_error=SourceReadError("ifind", "timeout"))
     with ResearchRun(120).bind():
         result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
-    assert env.mcp_calls and result["status"] == "failed"
-    assert "ifind:timeout" in result["errors"] and result["main_net_inflow"] is None
+    assert env.outbound_order == ["mcp", "api"], "MCP 优先：真实失败后才 API 补充"
+    assert len(env.curl_calls) == 1
+    assert env.curl_calls[0]["body"]["startdate"] == expected[-1].replace("-", "")
+    assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", ""), \
+        "唯一 HTTP 后备明确请求 T-1 同源窗口（T 日定稿未证明不进请求）"
+    assert result["as_of_date"] == expected[1], "T-1 锚定完整窗口"
+    assert result["main_net_inflow"] == pytest.approx(1.0)
+    assert result["daily_series"][0]["date"] == expected[1], "T 行被解析层丢弃，未拼入"
+    assert result["coverage"]["pending_day"] == {"expected_date": expected[0], "observed": False}
+    assert "ifind:timeout" in result["errors"] and result["status"] == "partial"
 
 
 def test_deep_api_today_t_null_mcp_has_t_prefers_mcp(monkeypatch):
@@ -221,8 +234,8 @@ def test_deep_api_today_t_null_mcp_has_t_prefers_mcp(monkeypatch):
 
 
 def test_deep_api_today_t_null_mcp_fail_keeps_api_t1(monkeypatch):
-    """当日 T=null + MCP 真实失败：按既有数据质量语义保留 API 的 T-1 完整
-    窗口（pending_day 披露，不把 T-1 伪装为 T）。"""
+    """当日 T=null + MCP 真实失败：唯一 HTTP 后备锚定 T-1（enddate 断言），
+    保留 T-1 完整窗口（pending_day 披露，不把 T-1 伪装为 T）。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.core.research_run import ResearchRun
 
@@ -233,6 +246,9 @@ def test_deep_api_today_t_null_mcp_fail_keeps_api_t1(monkeypatch):
     with ResearchRun(120).bind():
         result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
     assert env.mcp_calls, "先 MCP"
+    assert len(env.curl_calls) == 1
+    assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", ""), \
+        "唯一 HTTP 后备明确请求 T-1 同源窗口"
     assert result["as_of_date"] == expected[1], "T-1（API 完整窗口）"
     assert result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"] == {"expected_date": expected[0], "observed": False}
@@ -493,9 +509,10 @@ def test_deep_api_expected_all_null_with_weekend_nonnull_rejects(monkeypatch):
 
 
 def test_deep_api_today_t_nonnull_mcp_empty_exactly_once_partial(monkeypatch):
-    """当日 T 非空 + MCP 空序列：MCP **恰好一次**（不依赖底层 single_fetch
-    假定包装层零额外调用），MCP 空后走 API 补充路径；API T 非空（未定稿）
-    整批拒绝——空结果按原契约窗口全缺 partial 披露，不二次调用、不伪装。"""
+    """当日 MCP 空序列：MCP **恰好一次**（不依赖底层 single_fetch 假定包装
+    层零额外调用），空后唯一 HTTP 后备锚定 T-1（enddate 断言）；供应商多给
+    的 T 非空行（未定稿形态）由解析层丢弃，截至 T-1 同源完整窗口照常采用
+    ——不二次调用、不删行拼装、不虚构失败原因。"""
     from src.core.research_run import ResearchRun
 
     expected = _expected(NOW_JUST_CLOSED)
@@ -506,9 +523,13 @@ def test_deep_api_today_t_nonnull_mcp_empty_exactly_once_partial(monkeypatch):
         result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
     assert len(env.mcp_calls) == 1, "MCP 恰好一次（空结果不触发通用分支二次调用）"
     assert env.outbound_order == ["mcp", "api"], "MCP 优先：空结果后才 API 补充"
-    assert result["status"] == "partial"
-    assert result["main_net_inflow"] is None
-    assert all(f"ifind:window_{n}_incomplete" in result["errors"] for n in (1, 5, 10))
+    assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", ""), \
+        "唯一 HTTP 后备明确请求 T-1 同源窗口"
+    assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
+    assert result["daily_series"][0]["date"] == expected[1], "T 行被解析层丢弃，未拼入"
+    assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
+    assert result["status"] == "ok"
+    assert not any(e.startswith("ifind:") for e in result["errors"])
 
 
 # ===== T 日窗口 MCP 优先：非空不完整形态零 API、原聚合披露（审查 R2 反例） =====
@@ -567,8 +588,8 @@ def test_deep_api_today_t_mcp_nonempty_middle_gap_no_window_shift_zero_api(monke
 # ===== T 日窗口 MCP 优先：失败/空后 API 补充路径（真实失败原因与 pending 不丢） =====
 
 def test_deep_api_today_t_mcp_fail_api_supplement_t_null_keeps_t1(monkeypatch):
-    """T 日 MCP 真实失败 + API T null：API 补充路径保留 T-1 完整窗
-    （pending + 真实 MCP 失败原因结构化随 errors，不伪装正常）。"""
+    """T 日 MCP 真实失败 + API T null：唯一 HTTP 后备锚定 T-1（enddate 断言），
+    保留 T-1 完整窗（pending + 真实 MCP 失败原因结构化随 errors，不伪装正常）。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.core.research_run import ResearchRun
 
@@ -580,6 +601,8 @@ def test_deep_api_today_t_mcp_fail_api_supplement_t_null_keeps_t1(monkeypatch):
         result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
     assert env.outbound_order == ["mcp", "api"], "MCP 优先：真实失败后才 API 补充"
     assert len(env.mcp_calls) == 1
+    assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", ""), \
+        "唯一 HTTP 后备明确请求 T-1 同源窗口"
     assert result["as_of_date"] == expected[1], "T-1（API 完整窗口）"
     assert result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"] == {"expected_date": expected[0], "observed": False}
@@ -587,28 +610,9 @@ def test_deep_api_today_t_mcp_fail_api_supplement_t_null_keeps_t1(monkeypatch):
     assert result["status"] == "partial"
 
 
-def test_deep_api_today_t_mcp_fail_api_t_nonnull_whole_batch_rejected(monkeypatch):
-    """T 日 MCP 失败 + API T 非空（未定稿）：整批拒绝——不删 T 行后拼装成
-    合格历史结果，failed + 真实 MCP 失败原因。"""
-    from data_provider.cross_source_validator import SourceReadError
-    from src.core.research_run import ResearchRun
-
-    expected = _expected(NOW_JUST_CLOSED)
-    api_values = [555.0, *_anchor_for(expected)[1:]]
-    env = _Env(monkeypatch, reply=_flow_payload(expected, api_values),
-               mcp_error=SourceReadError("ifind", "timeout"))
-    with ResearchRun(120).bind():
-        result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
-    assert env.outbound_order == ["mcp", "api"]
-    assert result["status"] == "failed"
-    assert "ifind:timeout" in result["errors"]
-    assert result["main_net_inflow"] is None
-    assert result["daily_series"] == [], "不删 T 行拼装历史窗口"
-
-
 def test_deep_api_today_t_mcp_empty_api_supplement_t_null_keeps_t1(monkeypatch):
-    """T 日 MCP 空序列（不构成成功）→ API 补充：T null 保留 T-1 + pending，
-    空序列不虚构失败原因。"""
+    """T 日 MCP 空序列（不构成成功）→ API 补充（enddate 锚定 T-1 断言）：
+    T null 保留 T-1 + pending，空序列不虚构失败原因。"""
     from src.core.research_run import ResearchRun
 
     expected = _expected(NOW_JUST_CLOSED)
@@ -617,6 +621,7 @@ def test_deep_api_today_t_mcp_empty_api_supplement_t_null_keeps_t1(monkeypatch):
     with ResearchRun(120).bind():
         result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
     assert env.outbound_order == ["mcp", "api"]
+    assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", "")
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
     assert result["status"] == "ok"
@@ -773,6 +778,28 @@ def test_deep_api_today_t_stop_after_mcp_fail_no_api_outbound(monkeypatch):
     assert env.outbound_order == ["mcp"], "停止后不发后备出站"
     assert env.curl_calls == []
     assert result["status"] == "failed" and "ifind:timeout" in result["errors"]
+
+
+def test_deep_api_short_calendar_no_http_outbound(monkeypatch):
+    """完成交易日历不足 2 日：无法锚定 T-1 后备请求——HTTP 整体不参与
+    （零 HTTP、不产生 IndexError），落通用 MCP 原路径（该形态首次 MCP），
+    窗口按既有缺口披露（5/10 日窗不足如实 incomplete）。"""
+    from datetime import date as _date
+    from src.core.research_run import ResearchRun
+    import src.core.trading_calendar as TC
+
+    expected = _expected(NOW_JUST_CLOSED)
+    env = _Env(monkeypatch, reply=_flow_payload(expected, _anchor_for(expected)))
+    _sync_mcp(env, expected)
+    short = [_date.fromisoformat(expected[0])]
+    monkeypatch.setattr(TC, "recent_completed_trading_sessions",
+                        lambda market, count, *, current_time=None: list(short))
+    with ResearchRun(120).bind():
+        result = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
+    assert env.curl_calls == [], "短日历零 HTTP 出站"
+    assert len(env.mcp_calls) == 1, "MCP 原路径恰好一次"
+    assert result["as_of_date"] == expected[0] and result["main_net_inflow"] == pytest.approx(-200.0)
+    assert "ifind:window_5_incomplete" in result["errors"], "单日历窗口按既有缺口披露"
 
 
 # ===== 底层候选/采纳日志语义 =====

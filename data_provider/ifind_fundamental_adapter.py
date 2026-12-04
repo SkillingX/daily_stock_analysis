@@ -1114,11 +1114,22 @@ class IfindFetcher:
             raise SourceReadError("ifind", "invalid_response")
         return payload
 
-    def financial_snapshot(self, code: str, period: str | None, *, deadline: float) -> dict[str, AnchorReading]:
+    def financial_snapshot(
+        self, code: str, period: str | None, *, deadline: float,
+        include_disclosure_dates: bool = True,
+    ) -> dict[str, AnchorReading]:
         from data_provider.choice_adapter import ChoiceAdapter
         today = date.today()
         target = f"报告期{period}" if period else f"查询{date(today.year - 1, today.month, 1)}至{today}每个报告期"
-        query = f"{ChoiceAdapter.stock_code(code)} {target}的营业收入、归属于母公司所有者净利润、加权ROE、销售毛利率、营业收入同比增长率、归母净利润同比增长率、资产总计、负债合计，合并报表（调整）。结果每行列出证券代码、实际报告期，未披露期不输出；同时查询各期定期报告实际披露日期。明确单位、币种、报表类型、调整口径；无数据请保留空值，不推算。"
+        # ``include_disclosure_dates=False``（2026-12-04 真实探针 300857）：单期
+        # 批含「同时查询各期定期报告实际披露日期」子句时供应商整批空返回
+        # （tables=0，12-04 深研报告 MCP 补缺同因）——仅深研标准 HTTP 补缺
+        # 路径以该形态发批；披露日期不在批内就不标注（disclosed_at=None，
+        # 不伪造）。默认 True 保持既有问句逐字不变（其他调用点保留已获实际
+        # 披露日的可能性）；多期批（period=None）当前供应商空返回，形态保持
+        # 原样并按整批失败如实披露。
+        disclosure_clause = "同时查询各期定期报告实际披露日期。" if include_disclosure_dates else ""
+        query = f"{ChoiceAdapter.stock_code(code)} {target}的营业收入、归属于母公司所有者净利润、加权ROE、销售毛利率、营业收入同比增长率、归母净利润同比增长率、资产总计、负债合计，合并报表（调整）。结果每行列出证券代码、实际报告期，未披露期不输出；{disclosure_clause}明确单位、币种、报表类型、调整口径；无数据请保留空值，不推算。"
         data = self.query("get_stock_financials", query, deadline=deadline)
         raw = json.dumps({"code": 1, "data": data.model_dump()}, ensure_ascii=False)
         readings = {}
@@ -1404,10 +1415,12 @@ class IfindFetcher:
 def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, float]]:
     """严格逐日主力净流入序列：证券身份、金额单位、日期与冲突校验后才返回。
 
-    只接受 证券代码+日期+主力净流入额（单位：元） 形态的行；返回证券与请求
-    证券不符、金额列缺失单位或带量/股、行级币种与人民币冲突、同日金额冲突
-    一律按无效响应拒绝，不静默降级（issue #71 root 反例边界）。周末空白行
-    不产生数据行；金额倍率（万/亿）经既有归一化只换算一次。
+    只接受 证券代码+日期+主力净流入额（单位：元/万元/亿元）形态的行；返回
+    证券与请求证券不符、金额列缺失单位或带量/股、行级币种与人民币冲突、
+    同日金额冲突一律按无效响应拒绝，不静默降级（issue #71 root 反例边界）。
+    周末空白行不产生数据行；金额倍率经既有归一化只换算一次。参数元数据与
+    列头注解互相矛盾的列（如参数回显「元」而列头标「亿元」）由既有
+    unit_conflict 检测整批拒绝——不按优先级吞掉冲突。
     """
     series: List[Tuple[str, float]] = []
     seen: Dict[str, float] = {}
@@ -1425,17 +1438,28 @@ def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, flo
         if "证券代码" not in headers:
             # 无证券身份列的表不能证明行归属：整体拒绝，不挑行采用
             raise SourceReadError("ifind", "invalid_response")
-        value_column = next((h for h in headers
-                             if re.sub(r"[（(][^()（）]*单位[^()（）]*[）)]", "", h).strip() == daily_field_identity), None)
+        # 2026-12-04 审查补充：扩大单位接受后保留歧义拒绝——同一表内多个同
+        # 逻辑金额列（不同单位标注）或单列带不同单位注解都不可解释为唯一金
+        # 额列，整批拒绝（不落入首匹配误计）。
+        value_columns = [h for h in headers
+                         if re.sub(r"[（(][^()（）]*单位[^()（）]*[）)]", "", h).strip() == daily_field_identity]
+        if len(value_columns) > 1:
+            raise SourceReadError("ifind", "invalid_response")
+        value_column = value_columns[0] if value_columns else None
         date_column = next((h for h in headers if h.strip() == "日期"), None)
         if value_column is None or date_column is None:
             continue
-        annotation = re.search(r"单位[：:]\s*([^）)；|]+)", value_column)
-        column_unit = annotation[1].strip() if annotation else None
+        annotations = re.findall(r"单位[：:]\s*([^）)；|]+)", value_column)
+        if len({a.strip() for a in annotations}) > 1:
+            raise SourceReadError("ifind", "invalid_response")
+        annotation = annotations[0] if annotations else None
+        column_unit = annotation.strip() if annotation else None
         bare = re.sub(r"[（(][^()（）]*单位[^()（）]*[）)]", "", value_column).strip()
         declared = (str(data.indicators_params.get(bare, {}).get("单位") or "").strip() or column_unit or "").strip()
-        if declared != "元":
-            # 无法证明金额单位（缺单位、量/股、外币计价列）一律拒绝
+        if declared not in {"元", "万元", "亿元"}:
+            # 无法证明金额单位（缺单位、量/股、外币计价列）一律拒绝；参数与
+            # 列头声明不一致的「单位」由 _ifind_number→normalize_anchor_value
+            # 的既有 unit_conflict 检测拒绝，不在本层按优先级裁决。
             raise SourceReadError("ifind", "invalid_response")
         currency_raw = str(data.indicators_params.get(bare, {}).get("币种") or "").strip()
         if currency_raw and currency_raw not in {"人民币", "人民币元", "CNY", "RMB"}:

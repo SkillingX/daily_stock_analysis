@@ -334,6 +334,66 @@ class TestParseMainInflowSeries(unittest.TestCase):
         series = _parse_main_inflow_series(self._env(text), "688486")
         self.assertEqual(len(series), 2)
 
+    # ===== 2026-12-04 线上反例（脱敏）：供应商逐日表列头标注「单位：亿元」=====
+
+    _YI_TABLE = (
+        "|证券代码|证券简称|日期|主力净流入额（单位：亿元）|\n"
+        "|---|---|---|---|\n"
+        "|688486.SH|龙迅股份|20261204|-3.3318|\n"
+        "|688486.SH|龙迅股份|20261203|0.0000|\n"
+        "|688486.SH|龙迅股份|20261202|1.2619|\n"
+    )
+
+    def test_yi_column_annotated_without_param_unit_scaled_once(self):
+        """列头「单位：亿元」且参数不回显单位：一次换算成元；0 与负值保留。"""
+        series = _parse_main_inflow_series(self._env(self._YI_TABLE, params={}), "688486")
+        values = dict(series)
+        self.assertAlmostEqual(values["2026-12-04"], -3.3318e8)
+        self.assertEqual(values["2026-12-03"], 0.0)
+        self.assertAlmostEqual(values["2026-12-02"], 1.2619e8)
+
+    def test_yi_column_with_consistent_param_unit_scaled_once(self):
+        """参数与列头一致声明「亿元」：同样一次换算。"""
+        params = {"主力净流入额": {"单位": "亿元"}}
+        series = _parse_main_inflow_series(self._env(self._YI_TABLE, params), "688486")
+        self.assertAlmostEqual(dict(series)["2026-12-02"], 1.2619e8)
+
+    def test_yi_column_with_param_yuan_conflict_rejected(self):
+        """线上实际形态（脱敏）：参数回显「元」而列头标注「亿元」——既有
+        unit_conflict 边界整批拒绝，不按优先级吞掉冲突。"""
+        with self.assertRaises(SourceReadError):
+            _parse_main_inflow_series(self._env(self._YI_TABLE), "688486")
+
+    def test_wan_column_annotated_scaled_once(self):
+        """列头「单位：万元」且参数不回显单位：一次换算成元。"""
+        text = self._YI_TABLE.replace("主力净流入额（单位：亿元）", "主力净流入额（单位：万元）")
+        series = _parse_main_inflow_series(self._env(text, params={}), "688486")
+        self.assertAlmostEqual(dict(series)["2026-12-02"], 1.2619e4)
+
+    def test_yi_column_misdetected_cumulative_header_still_rejected(self):
+        """伪装累计列（近5日主力净流入额）不因单位放宽而进入逐日窗口。"""
+        text = self._YI_TABLE.replace("主力净流入额（单位：亿元）", "近5日主力净流入额（单位：亿元）")
+        with self.assertRaises(SourceReadError):
+            _parse_main_inflow_series(self._env(text, params={}), "688486")
+
+    def test_duplicate_identity_columns_rejected(self):
+        """同一表内两个同逻辑金额列（亿元/元标注并存）：不可解释为唯一金额
+        列，整批拒绝——不落入首匹配误计（2026-12-04 审查反例）。"""
+        text = (
+            "|证券代码|日期|主力净流入额（单位：亿元）|主力净流入额（单位：元）|\n"
+            "|---|---|---|---|\n"
+            "|688486.SH|20260625|-2.0|-200000000|\n"
+        )
+        with self.assertRaises(SourceReadError):
+            _parse_main_inflow_series(self._env(text, params={}), "688486")
+
+    def test_column_with_conflicting_unit_annotations_rejected(self):
+        """单列带不同单位注解：无法证明唯一金额量纲，整批拒绝。"""
+        text = self._YI_TABLE.replace(
+            "主力净流入额（单位：亿元）", "主力净流入额（单位：亿元）（单位：元）")
+        with self.assertRaises(SourceReadError):
+            _parse_main_inflow_series(self._env(text, params={}), "688486")
+
     def test_avoids_quantity_shares_column(self):
         text = (
             "|证券代码|日期|主力净流入额（单位：元）|主力净流入量（单位：股）|\n|---|---|---|---|\n"
