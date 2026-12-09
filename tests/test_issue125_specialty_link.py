@@ -512,6 +512,7 @@ class TestAdoptedValuationReuse:
                   pb_cal: str = "MRQ", mv_cal: str = "total_market_cap",
                   source: str = "choice", with_pe: bool = True,
                   with_pb: bool = True, with_mv: bool = True,
+                  mv_unqualified: bool = False,
                   growth_field: bool = False) -> Dict[str, Any]:
         from data_provider.cross_source_validator import AnchorReading, adopted_field_record
 
@@ -530,10 +531,16 @@ class TestAdoptedValuationReuse:
         if with_mv:
             # market_cap 是 stage-0 结果的正规 MV 值键
             snap["market_cap"] = 2.1e12
-            # Money anchor 要求币种标记（Choice _adopt 对 currency_base 同设 CNY）
-            snap["field_meta"]["total_mv"] = adopted_field_record(
-                "total_mv", AnchorReading(source, 2.1e12, caliber=mv_cal, unit="currency_base",
-                                          currency="CNY", observed_at=when))
+            if mv_unqualified:
+                # 解码成功但输入资格不合格（unit 不符 + stale）——不得省批/采信
+                snap["field_meta"]["total_mv"] = adopted_field_record(
+                    "total_mv", AnchorReading(source, 123.0, caliber="total_market_cap",
+                                              unit="multiple", is_stale=True, observed_at=when))
+            else:
+                # Money anchor 要求币种标记（Choice _adopt 对 currency_base 同设 CNY）
+                snap["field_meta"]["total_mv"] = adopted_field_record(
+                    "total_mv", AnchorReading(source, 2.1e12, caliber=mv_cal, unit="currency_base",
+                                              currency="CNY", observed_at=when))
         if growth_field:
             # 仅深研来源资格的快照字段（越界反例）：独立财务不得采用
             snap["revenue_growth"] = 12.5
@@ -553,6 +560,13 @@ class TestAdoptedValuationReuse:
         assert "cross_validation" not in adopted and "errors" not in adopted
         assert "growth" not in adopted  # 快照其余部分不随估值复用越界
         assert _adopted_valuation_fields(self._snapshot(with_mv=False)) is None
+
+    def test_unqualified_mv_reading_does_not_skip_the_batch(self):
+        """MV 解码成功但输入资格不合格（unit 不符 + is_stale）→ 不省批、
+        不采信（与 PE/PB 同一资格入口，防止越界值经复用进快照/缓存）。"""
+        from src.services.financial_analysis_service import _adopted_valuation_fields
+
+        assert _adopted_valuation_fields(self._snapshot(mv_unqualified=True)) is None
 
     def test_non_today_observation_not_reusable(self):
         from src.services.financial_analysis_service import _adopted_valuation_fields
@@ -598,7 +612,8 @@ class TestAdoptedValuationReuse:
 # ---------------------------------------------------------------------------
 
 class TestRealFundamentalOutboundBoundary:
-    def _raw_context(self, observed_at: str | None = None, growth_gone: bool = False) -> Dict[str, Any]:
+    def _raw_context(self, observed_at: str | None = None, growth_gone: bool = False,
+                     mv_unqualified: bool = False) -> Dict[str, Any]:
         """manager.get_fundamental_context 的真实聚合形态（Choice 主源）。"""
         from data_provider.cross_source_validator import AnchorReading, adopted_field_record
 
@@ -607,6 +622,16 @@ class TestRealFundamentalOutboundBoundary:
             "pe_ratio": adopted_field_record("pe_ratio", AnchorReading("choice", 19.09, caliber="TTM", unit="multiple", observed_at=when)),
             "pb_ratio": adopted_field_record("pb_ratio", AnchorReading("choice", 6.19, caliber="MRQ", unit="multiple", observed_at=when)),
         }
+        if mv_unqualified:
+            # 复审真实反例：native 值 999，但其采纳记录解码自不合格读数
+            # （unit=multiple + is_stale → rule_eligible=False）
+            valuation_meta["total_mv"] = adopted_field_record(
+                "total_mv", AnchorReading("choice", 123.0, caliber="total_market_cap",
+                                          unit="multiple", is_stale=True, observed_at=when))
+        else:
+            valuation_meta["total_mv"] = adopted_field_record(
+                "total_mv", AnchorReading("choice", 999.0, caliber="total_market_cap",
+                                          unit="currency_base", currency="CNY", observed_at=when))
         growth_data = {} if growth_gone else {
             "revenue": 1.5e10, "net_profit": 8.6e10, "roe": 30.5,
             "gross_margin": 91.2, "revenue_growth": 12.5, "net_profit_yoy": -1.9,
@@ -614,7 +639,7 @@ class TestRealFundamentalOutboundBoundary:
         return {
             "stock_name": "贵州茅台", "source": "choice", "errors": [],
             "valuation": {"status": "ok", "errors": [],
-                          "data": {"pe_ratio": 19.09, "pb_ratio": 6.19, "total_mv": 2.1e12},
+                          "data": {"pe_ratio": 19.09, "pb_ratio": 6.19, "total_mv": 999.0},
                           "field_meta": valuation_meta},
             "growth": {"status": "ok", "errors": [], "data": growth_data,
                        "field_meta": {} if growth_gone else {
@@ -624,12 +649,15 @@ class TestRealFundamentalOutboundBoundary:
             "research": {}, "cross_validation": None,
         }
 
-    def _run_generate(self, monkeypatch, tmp_path, adopted_valuation, observed_counts):
+    def _run_generate(self, monkeypatch, tmp_path, adopted_valuation, observed_counts,
+                      raw_override: Dict[str, Any] | None = None,
+                      saved_snapshots: list | None = None):
         """真实 generate_report（choice 分支全链）：聚合出站单点计数。"""
         import src.config as config_mod
         from data_provider.cross_source_validator import AnchorReading, adopted_field_record
         from src.agent.tools import data_tools
         from src.deep_research_dims import context as context_mod
+        from src.deep_research_dims import dim_cache
         from src.services import financial_analysis_service as svc
 
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / "financial_analysis")
@@ -646,11 +674,17 @@ class TestRealFundamentalOutboundBoundary:
         monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code, **kwargs: None)
         monkeypatch.setattr(config_mod.get_config(), "data_source_profile", "choice", raising=False)
         # 快照缓存不在被测范围：强制真实聚合路径（_safe_fundamental 经函数内
-        # import 从 dim_cache 取这两个名字）
+        # import 从 dim_cache 取这两个名字）；save_snapshot 捕获以核对缓存不
+        # 被越界值污染
         from src.deep_research_dims import dim_cache
 
         monkeypatch.setattr(dim_cache, "load_snapshot", lambda *a, **k: None)
-        monkeypatch.setattr(dim_cache, "save_snapshot", lambda *a, **k: None)
+
+        def _capture_save(key, payload):
+            if saved_snapshots is not None:
+                saved_snapshots.append(dict(payload or {}))
+
+        monkeypatch.setattr(dim_cache, "save_snapshot", _capture_save)
 
         real_ctx = context_mod.SharedContext("600519", "贵州茅台", datetime.now().isoformat())
 
@@ -663,7 +697,7 @@ class TestRealFundamentalOutboundBoundary:
                     return self._raw
 
             manager = _Manager()
-            manager._raw = self._raw_context()
+            manager._raw = raw_override if raw_override is not None else self._raw_context()
             return manager
 
         monkeypatch.setattr(data_tools, "_get_fetcher_manager", _counting_manager)
@@ -711,6 +745,29 @@ class TestRealFundamentalOutboundBoundary:
         assert observed.get("omits") == [()]  # 观测日不等价：批次照查
         assert out["report_id"]
 
+    def test_unqualified_mv_does_not_skip_batch_or_pollute_snapshot(self, financial_env, monkeypatch, tmp_path):
+        """复审真实反例：候选快照的 MV 记录解码自不合格读数（123/unit
+        multiple/is_stale，native 真实值 999）→ 整批照查（omits 空），聚合
+        结果与 24h 快照缓存取 native 值 999，123 不经复用越界写入。"""
+        from tests.test_issue125_specialty_link import TestAdoptedValuationReuse
+
+        observed: Dict[str, Any] = {"aggregations": 0, "omits": []}
+        saved: list = []
+        raw = self._raw_context(mv_unqualified=True)
+        candidate = TestAdoptedValuationReuse()._snapshot()
+        # 候选里是被污染过的 123（record 元数据与标量自洽但资格不合格）
+        candidate["market_cap"] = 123.0
+        out = self._run_generate(monkeypatch, tmp_path, candidate, observed,
+                                 raw_override=raw, saved_snapshots=saved)
+        assert observed["omits"] == [()]  # 无资格 MV：原估值批次照查
+        valuation = out["analysis"]["valuation"]
+        assert valuation["pe_ttm"] == 19.09 and valuation["pb"] == 6.19
+        # 聚合 native 值 999 生效，候选 123 不经复用污染正规键/缓存
+        assert out["analysis"].get("snapshot_market_cap") in (None, 999.0)
+        assert saved, "聚合完成应写 24h 快照缓存"
+        for saved_payload in saved:
+            assert saved_payload.get("market_cap") == 999.0
+
 
 # ---------------------------------------------------------------------------
 # Choice 估值批次的省批边界（issue #125 复审）：真 spawn + 真 pipe 的 fake SDK，
@@ -757,3 +814,46 @@ class TestChoiceValuationBatchOmit:
         assert "PETTM" in joined
         assert out["valuation"].get("pe_ratio") == 10.0
         assert out["valuation"].get("pb_ratio") == 2.0
+
+
+# ---------------------------------------------------------------------------
+# 窄截止竞态：future 已完成但越过专项绝对截止 → 采纳口复核不采纳
+# （issue #125 定点复审；不改共有 wait_for 的其他调用方语义）
+# ---------------------------------------------------------------------------
+
+class TestAdoptionDeadlineRecheck:
+    def test_completed_future_past_specialty_deadline_is_not_adopted(self, monkeypatch):
+        """确定性反例：future 已完成但复核时刻已越过专项窗口（run 剩余进收尾
+        余量）——返回「预算超时」gap、不进 run 采纳；共有 wait_for 的其他
+        调用方语义不变（本测试仅替换本实例的等待实现以确定性复现竞态）。"""
+        import time as _time
+
+        import src.agent.deep_research.orchestrator as orch
+        import src.services.sector_analysis_service as sector_svc
+        from src.core.research_run import ResearchRun
+
+        run = ResearchRun(30.4)  # window = remaining - 30 = 0.4s
+
+        class _DoneExecutor:
+            def submit(self, fn, *args, **kwargs):
+                from concurrent.futures import Future
+
+                fut: Future = Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        monkeypatch.setattr(orch, "_SPECIALTY_LINK_EXECUTOR", _DoneExecutor())
+
+        def _fake_ensure(code, name, run=None, **kwargs):
+            # 板块自身期限先耗尽（收尾余量内）：复核时刻 remaining ≤ reserve
+            run.deadline = _time.monotonic() + 29.5
+            return {"status": "generated", "report_id": "sa_202612090900"}
+
+        monkeypatch.setattr(sector_svc, "ensure_specialty_for_deep_research", _fake_ensure)
+        status = orch._link_specialty("sector", "600519", "样本", False, run)
+        assert status["status"] == "not_generated"
+        assert "预算超时" in status["reason"]
+        # ensure 的 generated 结果未进 run 采纳（快照是超时 gap）
+        snapshot = run.specialty_snapshot("sector")
+        assert snapshot["status"] == "not_generated"
+        assert not snapshot.get("report_id")

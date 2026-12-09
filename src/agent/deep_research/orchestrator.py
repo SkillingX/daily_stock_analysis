@@ -1294,6 +1294,18 @@ def _link_specialty(
         except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
             logger.warning("[DualTrack] %s专项关联失败: %s", label, exc)
             status = {"status": "not_generated", "reason": f"{label}专项生成或存档失败"}
+        # 采纳口按专项窗口复核（issue #125 定点复审）：``wait_for`` 先查
+        # future.done()——正文校验刚过专项截止、编排轮询尚未醒时返回值可能
+        # 越过边界（板块自身期限也在父窗口内）。窗口耗尽等价于 run 剩余已
+        # 进收尾余量（window = remaining - 收尾余量的同一专项绝对截止）——
+        # 用 run 自身时钟复核，已完成的越界结果同样不采纳；已发布主稿与
+        # 在途跟踪不受影响。
+        if run.remaining() <= SPECIALTY_CLOSING_RESERVE_SECONDS:
+            ensure_future.cancel()  # 已完成则 no-op
+            gap = {"status": "not_generated", "reason": f"{label}专项预算超时，未生成"}
+            run.record_specialty_gap(kind, gap)
+            logger.warning("[DualTrack] %s专项结果晚于专项截止，本轮不采纳", label)
+            return gap
     else:
         # 无父预算上下文（非深研直调路径）：保持同步调用，行为不变。
         try:

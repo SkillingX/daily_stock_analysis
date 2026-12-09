@@ -171,3 +171,27 @@ describe('fixed report param routing', () => {
     });
   });
 });
+
+describe('fixed report 404 fallback', () => {
+  it('a 404 on another id clears the previously loaded fixed body', async () => {
+    // 预置现存正文：固定入口 A 已加载，历史里的 B 已被删除（404）——
+    // 旧 A 的 Markdown/下载入口不得残留（提示与「已回到模块默认视图」一致）
+    getMock.mockImplementation((url: string) => {
+      if (url === HISTORY_URL) {
+        return Promise.resolve({ data: { success: true, data: [{ id: ID_B, stock_code: '600519', stock_name: '贵州茅台', created_at: '2026-11-05T12:00:00' }], total: 1 } });
+      }
+      if (url.endsWith(ID_A)) return Promise.resolve(detailOf(ID_A, 'A 正文'));
+      return Promise.reject(axiosError(404));
+    });
+    renderAt(`/sector-analysis?report=${ID_A}`);
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('A 正文'));
+    fireEvent.click(screen.getByRole('button', { name: /历史报告/ }));
+    const historyButtons = await screen.findAllByText('贵州茅台');
+    fireEvent.click(historyButtons[0]); // 选已删除的 B
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('该版本已删除或不可用，已回到板块分析模块');
+    });
+    expect(screen.queryByTestId('report-markdown')).toBeNull(); // 旧 A 正文已清
+    expect(screen.queryByText('A 正文')).not.toBeInTheDocument();
+  });
+});

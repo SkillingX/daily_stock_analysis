@@ -68,8 +68,11 @@ export function useFixedReportParam(options: FixedReportHandlers): {
     } catch (e: unknown) {
       if (seq !== choiceSeq.current) return;
       if (isAxiosError(e) && e.response?.status === 404) {
-        // 深研关联的版本已删除或不可读：回到模块默认视图，保留历史入口
+        // 深研关联的版本已删除或不可读：清掉过时正文（含旧固定版本的
+        // Markdown/下载入口），回到模块默认视图，保留历史入口；提示与
+        // 实际视图一致（issue #125 定点复审）。
         onError(`该版本已删除或不可用，已回到${moduleLabel}模块；可从历史列表选择其他版本或重新生成。`);
+        onMissing();
         lastRequested.current = null;
         setSearchParams({}, { replace: true });
       } else {

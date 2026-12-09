@@ -1033,10 +1033,12 @@ def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     from datetime import date as _date
 
-    from data_provider.cross_source_validator import normalize_report_period
+    from data_provider.cross_source_validator import (
+        normalize_report_period,
+        reading_from_field_record,
+        reading_input_reasons,
+    )
     from src.deep_research_dims.fundamental_dim import financial_field_quality
-
-    from data_provider.cross_source_validator import reading_from_field_record
 
     snap = fund or {}
     field_meta = snap.get("field_meta") or {}
@@ -1045,7 +1047,10 @@ def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     adopted: Dict[str, Any] = {"field_meta": {}}
     # 值键与 stage-0 结果形态一致（market_cap 是 MV 的正规结果键）。
     # PE/PB 走 _FUNDAMENTAL_FIELDS 映射的 quality 路径；MV 无该映射（正规键
-    # market_cap），从正规键标量 + canonical 元数据经同一解码守卫重建读数。
+    # market_cap），从正规键标量 + canonical 元数据经同一解码守卫重建读数，
+    # 并经同一资格入口（``reading_input_reasons``——单位/币种/时效/口径的
+    # 规则合格判定）复核：解码成功不等于规则可用，不合格（如 unit 不符、
+    # is_stale）整批照查，不把越界值写进快照或缓存。
     checks = [
         ("pe_ratio", "pe_ttm", "TTM", True),
         ("pb_ratio", "pb", "MRQ", True),
@@ -1057,6 +1062,8 @@ def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             reading = quality.reading if quality.rule_eligible else None
         else:
             reading = reading_from_field_record(snap.get(key), field_meta.get(field))
+            if reading is not None and reading_input_reasons(reading, field):
+                reading = None  # 输入资格不合格（同一规则入口，与 PE/PB 同口径）
         if reading is None or reading.value is None:
             return None
         if str(getattr(reading, "source", "") or "").lower() != "choice":
@@ -1178,7 +1185,12 @@ def generate_report(
                 _adopted_valuation_fields(adopted_valuation)
                 if adopted_valuation is not None else None
             )
-            ctx.fundamental = _safe_fundamental(code, ctx, adopted_valuation=adopted_fields)
+            if adopted_fields is not None:
+                # 仅真有合格估值字段才传新增关键字；无采用快照/资格不确认时
+                # 保持原有两参数调用（既有两参 seam 的替换与 mock 不受影响）。
+                ctx.fundamental = _safe_fundamental(code, ctx, adopted_valuation=adopted_fields)
+            else:
+                ctx.fundamental = _safe_fundamental(code, ctx)
             if name == code:
                 name = str(ctx.fundamental.get("stock_name") or code)
         else:
