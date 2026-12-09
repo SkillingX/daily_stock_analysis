@@ -115,6 +115,12 @@ function describeError(err: unknown, fallback: string): string {
   return `${fallback}：${parsed.message}`;
 }
 
+// 深研固定版本入口的非 404 错误 formatter：模块级定义一次（引用稳定——
+// 内联箭头会在每次渲染产生新身份，令 handleSelect/effect 随渲染重建，
+// 真实 BrowserRouter 的过渡渲染会就旧 URL 重复打开并竞态清掉 404 提示，
+// issue #125 最终验收反例）。
+const formatDetailLoadError = (e: unknown) => describeError(e, '报告详情打开失败');
+
 export default function SectorAnalysisPage() {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<{ code: string; name?: string } | null>(null);
@@ -162,7 +168,7 @@ export default function SectorAnalysisPage() {
     onError: setError,
     // 非 404 读取失败复用页面既有 API 错误解析（服务端 500 的具体存档原因
     // ——如「存档文件缺失/不可读」——与网络错误/版本删除保持不同文案）
-    formatLoadError: (e: unknown) => describeError(e, '报告详情打开失败'),
+    formatLoadError: formatDetailLoadError,
   });
 
   const handleGenerate = useCallback(async () => {
