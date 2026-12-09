@@ -142,6 +142,15 @@ def test_refresh_reaches_a_separate_validator_clients_stale_raw_cache(refresh_in
 
 def test_two_concurrent_refreshes_keep_distinct_files_and_creation_order(refresh_inputs: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     # Delay A at the real save boundary; B is created later but saves first.
+    # 强刷合法绕过业务维度缓存——本用例断言的是并发写盘/SQLite 创建顺序，与
+    # 业务模型无关：用 fixture 预置的同一业务样本在确定性 seam 上回放，不进
+    # 真实模型路由（即使并行测试留下当前 channel/配置），fixture 里的业务
+    # 缓存字节与回放语义测试不受影响。
+    cached_business = {"dim": "business", "status": "ok",
+                       "business_model": {"说明": "cached业务画像"},
+                       "narrative": "cached业务画像"}
+    monkeypatch.setattr(svc, "_research_dim",
+                        lambda dim_id, code, name, **kwargs: dict(cached_business))
     db = get_db()
     save = db.save_fundamentals_report
     a_started, b_saved = Event(), Event()
