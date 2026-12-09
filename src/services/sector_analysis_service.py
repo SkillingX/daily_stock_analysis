@@ -7728,6 +7728,12 @@ def ensure_specialty_for_deep_research(
         read_report_body(record)  # 正文实际可读才给链接（与详情读取同一口径）
     except (ReportBodyMissing, UnicodeDecodeError):
         return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    if time.monotonic() > deadline:
+        # 板块自身绝对截止复核（issue #125 定点复审）：DB/正文尾段超过板块
+        # 自身期限（generate_report 内部边界只覆盖到存档前）时，晚到链接不
+        # 进本轮；存档按独立档案规则保留，后续主报告照常交付。
+        logger.warning("[SectorAnalysis] 深研联动板块专项在板块截止后完成，本轮不采纳: %s", normalized)
+        return {"status": "not_generated", "reason": "板块专项预算超时，未生成"}
     return {
         "status": "generated",
         "report_id": rid,

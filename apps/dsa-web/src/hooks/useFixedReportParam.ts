@@ -93,13 +93,19 @@ export function useFixedReportParam(options: FixedReportHandlers): {
   const requestedReport = searchParams.get('report');
   useEffect(() => {
     if (requestedReport === lastRequested.current) return;
+    const previous = lastRequested.current;
     lastRequested.current = requestedReport;
     // URL 每次变化（含清参/浏览器返回）都是新意图：在途旧请求全部失效
     beginChoice();
     if (requestedReport && pattern.test(requestedReport)) {
       void handleSelect(requestedReport);
+    } else if (!requestedReport && previous) {
+      // 浏览器 Back/外部清参回裸模块：清掉已渲染的旧固定正文（含其下载
+      // 入口）。内部清参（生成成功/历史选择/404）已在更新 URL 前把基准
+      // 同步成 null，不会进此分支，刚产生/刚选择的内容不受影响。
+      onMissing();
     }
-  }, [requestedReport, pattern, beginChoice, handleSelect]);
+  }, [requestedReport, pattern, beginChoice, handleSelect, onMissing]);
 
   return { beginChoice, currentChoice, clearFixedReport, handleSelect, searchParams, setSearchParams };
 }

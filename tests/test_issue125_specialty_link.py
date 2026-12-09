@@ -568,6 +568,44 @@ class TestAdoptedValuationReuse:
 
         assert _adopted_valuation_fields(self._snapshot(mv_unqualified=True)) is None
 
+    @staticmethod
+    def _mv_canonical_variant(quality_status: str, rule_eligible: bool) -> Dict[str, Any]:
+        """单看内在条件正常（unit/币种/时间合格）但 canonical 元数据资格
+        未确立的 MV 快照（复审反例形态）。"""
+        from data_provider.cross_source_validator import AnchorReading, adopted_field_record
+
+        when = datetime.now().date().isoformat()
+        snap: Dict[str, Any] = {
+            "pe_ttm": 19.09, "pb": 6.19, "market_cap": 2.1e12,
+            "field_meta": {
+                "pe_ratio": adopted_field_record(
+                    "pe_ratio", AnchorReading("choice", 19.09, caliber="TTM", unit="multiple", observed_at=when)),
+                "pb_ratio": adopted_field_record(
+                    "pb_ratio", AnchorReading("choice", 6.19, caliber="MRQ", unit="multiple", observed_at=when)),
+            },
+        }
+        record = adopted_field_record(
+            "total_mv", AnchorReading("choice", 2.1e12, caliber="total_market_cap",
+                                      unit="currency_base", currency="CNY", observed_at=when),
+        )
+        record["quality"] = {"status": quality_status}
+        record["rule_eligible"] = rule_eligible
+        snap["field_meta"]["total_mv"] = record
+        return snap
+
+    def test_mv_canonical_conflict_or_ineligible_does_not_skip_the_batch(self):
+        """canonical 元数据 quality=conflict 或 rule_eligible=False 的 MV——
+        内在条件单看正常也不省批（跨源矛盾未确立解决不采信）。"""
+        from src.services.financial_analysis_service import _adopted_valuation_fields
+
+        assert _adopted_valuation_fields(
+            self._mv_canonical_variant("conflict", rule_eligible=True)) is None
+        assert _adopted_valuation_fields(
+            self._mv_canonical_variant("unverified", rule_eligible=False)) is None
+        # 规则标志明确合格的正向 canonical 证据不受影响（合格省批保持）
+        assert _adopted_valuation_fields(
+            self._mv_canonical_variant("unverified", rule_eligible=True)) is not None
+
     def test_non_today_observation_not_reusable(self):
         from src.services.financial_analysis_service import _adopted_valuation_fields
 
@@ -857,3 +895,76 @@ class TestAdoptionDeadlineRecheck:
         snapshot = run.specialty_snapshot("sector")
         assert snapshot["status"] == "not_generated"
         assert not snapshot.get("report_id")
+
+
+# ---------------------------------------------------------------------------
+# 板块 ensure 的自身期限复核（issue #125 定点复审）：真 _link_specialty →
+# 真板块 ensure，仅 stub storage/generator；DB/正文尾段超过板块自身截止
+# （仍早于父截止）时晚到链接不进本轮。
+# ---------------------------------------------------------------------------
+
+class TestSectorOwnDeadlineRecheck:
+    def test_tail_over_own_deadline_is_not_linked_even_within_parent_window(
+        self, sector_env, monkeypatch, tmp_path,
+    ):
+        """父 90s、板块自身 0.05s：生成 0.03s 完成、查库+正文尾段 0.08s——
+        越过板块自身截止（未越父窗口）→ 本轮不关联（「预算超时」缺口），
+        存档按独立档案规则保留在模块历史。"""
+        import time as _time
+
+        import src.config as config_mod
+        from src.agent.deep_research import orchestrator as orch
+        from src.services import sector_analysis_service as svc
+
+        monkeypatch.setattr(type(config_mod.get_config()), "sector_analysis_report_timeout_seconds",
+                            property(lambda self: 0.05))
+        monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / "sector_analysis")
+
+        saved: Dict[str, Dict[str, Any]] = {}
+
+        real_db = get_db()
+
+        class _FakeDb:
+            def __getattr__(self, name):
+                return getattr(real_db, name)  # 其余方法委托真实 DB（fixture 清理不受影响）
+
+            def save_sector_analysis_report(self, record, deadline=None):
+                saved[record["id"]] = dict(record)
+                return True
+
+            def get_sector_analysis_report(self, rid):
+                return saved.get(rid)
+
+        monkeypatch.setattr("src.storage.get_db", lambda: _FakeDb())
+
+        def _stub_generate(code, name):
+            # 真实生成在板块自身边界内完成并存档（stub 只省上游出站）
+            _time.sleep(0.03)
+            rid = f"sa_20261209090001_{int(_time.monotonic() * 1e6) % 10**16}"
+            md_path = svc.get_report_dir() / f"{rid}.md"
+            md_path.write_text("# 板块正文\n", encoding="utf-8")
+            saved[rid] = {"id": rid, "stock_code": code, "stock_name": name,
+                          "md_path": str(md_path), "sector_score": None,
+                          "analysis_json": "{}"}
+            return {"status": "success", "report_id": rid}
+
+        monkeypatch.setattr(svc, "generate_report", _stub_generate)
+        real_read = svc.read_report_body
+
+        def _slow_read(record):
+            _time.sleep(0.08)  # DB/正文尾段超过板块自身截止
+            return real_read(record)
+
+        monkeypatch.setattr(svc, "read_report_body", _slow_read)
+
+        from src.core.research_run import ResearchRun
+
+        run = ResearchRun(90.0)  # 父 90s：closing reserve 后父窗口远未耗尽
+        status = orch._link_specialty("sector", "600519", "样本", False, run)
+        assert status["status"] == "not_generated"
+        assert "板块专项预算超时" in status["reason"]
+        # 本轮未采纳；晚到存档保留在独立入口历史
+        assert run.specialty_snapshot("sector")["status"] == "not_generated"
+        assert len(saved) == 1  # 存档保留（独立档案规则）
+        detail = _FakeDb().get_sector_analysis_report(next(iter(saved)))
+        assert detail is not None and detail["md_path"]

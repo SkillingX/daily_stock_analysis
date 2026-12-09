@@ -1061,9 +1061,18 @@ def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             quality = financial_field_quality(snap, field)
             reading = quality.reading if quality.rule_eligible else None
         else:
-            reading = reading_from_field_record(snap.get(key), field_meta.get(field))
+            record = field_meta.get(field)
+            reading = reading_from_field_record(snap.get(key), record)
             if reading is not None and reading_input_reasons(reading, field):
-                reading = None  # 输入资格不合格（同一规则入口，与 PE/PB 同口径）
+                reading = None  # 内在资格不合格（同一规则入口，与 PE/PB 同口径）
+            # canonical 元数据的既定资格结果同样拒绝：质量冲突（conflict）或
+            # 采纳记录已判 rule_eligible=False 的 MV 不允许省批/采信——单看
+            # 单位/币种/时间正常不代表已解决的跨源矛盾已消除。
+            if reading is not None and isinstance(record, dict):
+                if (record.get("quality") or {}).get("status") == "conflict":
+                    return None
+                if record.get("rule_eligible") is not True:
+                    return None
         if reading is None or reading.value is None:
             return None
         if str(getattr(reading, "source", "") or "").lower() != "choice":

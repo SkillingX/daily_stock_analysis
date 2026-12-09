@@ -195,3 +195,27 @@ describe('fixed report 404 fallback', () => {
     expect(screen.queryByText('A 正文')).not.toBeInTheDocument();
   });
 });
+
+describe('browser back from a rendered fixed version', () => {
+  it('clears the already-rendered body when returning to the bare module', async () => {
+    // 已渲染固定 A（GET 完成、正文在页），Back 到无 report 的裸模块——
+    // 旧 A 正文与其下载入口不得残留
+    renderAt(`/sector-analysis?report=${ID_A}`);
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('A 正文'));
+    fireEvent.click(screen.getByText('nav-clear')); // 浏览器 Back：URL 回裸模块
+    await waitFor(() => {
+      expect(screen.queryByTestId('report-markdown')).toBeNull();
+    });
+    expect(screen.queryByText('A 正文')).not.toBeInTheDocument();
+  });
+
+  it('an internally-triggered param clear keeps the freshly loaded report', async () => {
+    // 内部清参（历史选择 B）同步基准后清 URL——刚选择的 B 不被误清
+    renderAt(`/sector-analysis?report=${ID_A}`);
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('A 正文'));
+    fireEvent.click(screen.getByRole('button', { name: /历史报告/ }));
+    const historyButtons = await screen.findAllByText('贵州茅台');
+    fireEvent.click(historyButtons[0]); // 历史选择 B（内部清参）
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('B 正文'));
+  });
+});
