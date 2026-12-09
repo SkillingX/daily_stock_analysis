@@ -420,7 +420,7 @@ class TestSectorArchiveIdentity:
         """板块 claim：仅剩记录的候选被确定性跳过（首个真实候选与已存档 ID
         相同），guard 清理预占文件后给后续候选；旧记录不被改动。"""
         base = "sa_202612091200"
-        rid = f"{base}_11"  # 新分配器真实形态（16 位内随机后缀）
+        rid = f"{base}11"  # 生产分配器真实形态（无下划线，17 位内随机后缀）
         md_path = sector_env.get_report_dir() / f"{rid}.md"
         md_path.write_text("旧正文", encoding="utf-8")
         get_db().save_sector_analysis_report({
@@ -432,15 +432,19 @@ class TestSectorArchiveIdentity:
         claimed = sector_env._claim_report_file(base)
         assert claimed is not None
         new_rid, _ = claimed
-        assert new_rid == f"{base}_12"  # 首候选被 guard 跳过、次候选分配
+        assert new_rid == f"{base}12"  # 首候选被 guard 跳过、次候选分配
         assert get_db().get_sector_analysis_report(rid)["md_path"] == str(md_path)
         # 首候选的预占文件已清理
-        assert not (sector_env.get_report_dir() / f"{base}_11.md").exists()
+        assert not (sector_env.get_report_dir() / f"{base}11.md").exists()
+        # 生产生成 ID 被 dev 既有白名单直接接受（回滚兼容）
+        import re
+
+        assert re.fullmatch(r"sa_\d{12}([a-hx]|\d+)?", new_rid)
 
     def test_claim_cleans_reserved_file_when_db_lookup_raises(self, sector_env, monkeypatch):
         """查库抛错：预占空文件清理后原样上抛，不留孤儿。"""
         base = "sa_202612091200"
-        monkeypatch.setattr(sector_env, "uuid4", _SeqUuid([7]))
+        monkeypatch.setattr(sector_env, "uuid4", _SeqUuid([7]))  # 候选 sa_...<7>
 
         real = get_db()
 
@@ -454,7 +458,7 @@ class TestSectorArchiveIdentity:
         monkeypatch.setattr("src.storage.get_db", lambda: _BoomDb())
         with pytest.raises(RuntimeError, match="db down"):
             sector_env._claim_report_file(base)
-        assert not (sector_env.get_report_dir() / f"{base}_7.md").exists()
+        assert not (sector_env.get_report_dir() / f"{base}7.md").exists()
 
     def test_new_sector_id_fits_max_length_contract(self, sector_env):
         """随机后缀 ID 满足既有 max_length=32 与端点 pattern（响应可校验）。"""

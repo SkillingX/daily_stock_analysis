@@ -160,6 +160,9 @@ export default function SectorAnalysisPage() {
     onLoaded,
     onMissing,
     onError: setError,
+    // 非 404 读取失败复用页面既有 API 错误解析（服务端 500 的具体存档原因
+    // ——如「存档文件缺失/不可读」——与网络错误/版本删除保持不同文案）
+    formatLoadError: (e: unknown) => describeError(e, '报告详情打开失败'),
   });
 
   const handleGenerate = useCallback(async () => {

@@ -14,8 +14,13 @@ export interface FixedReportHandlers {
   onLoaded: (id: string, markdown: string, data: Record<string, unknown>) => void;
   /** 打开失败回到模块默认视图（清当前正文；404 额外清 URL 参数）。 */
   onMissing: () => void;
-  /** 失败文案落点（各页既有 setError）。 */
-  onError: (message: string) => void;
+  /** 失败文案落点（各页既有 setError）；传 null 清掉旧错误提示。 */
+  onError: (message: string | null) => void;
+  /**
+   * 非 404 读取失败的可选文案格式化（各页既有 API 错误解析/业务文案——
+   * 如板块服务端 500 的「存档文件缺失/不可读」具体原因）；缺省用通用文案。
+   */
+  formatLoadError?: (error: unknown) => string;
 }
 
 /**
@@ -39,7 +44,7 @@ export function useFixedReportParam(options: FixedReportHandlers): {
   searchParams: URLSearchParams;
   setSearchParams: (next: Record<string, string>, opts?: { replace?: boolean }) => void;
 } {
-  const { pattern, apiPath, moduleLabel, onLoaded, onMissing, onError } = options;
+  const { pattern, apiPath, moduleLabel, onLoaded, onMissing, onError, formatLoadError } = options;
   const [searchParams, setSearchParams] = useSearchParams();
   // URL 请求驱动的固定版本打开：只按 URL 变化加载；同步更新的基准不重复计意图。
   const lastRequested = useRef<string | null>(null);
@@ -59,6 +64,9 @@ export function useFixedReportParam(options: FixedReportHandlers): {
       setSearchParams({}, { replace: true });
     }
     const seq = beginChoice();
+    // 新有效选择开始：错误提示的所有权移交给本次选择（旧 404/失败提示清掉，
+    // 迟到请求经 seq 守卫不得影响新正文与新提示）
+    onError(null);
     try {
       const res = await apiClient.get<{ data: { markdown: string } }>(
         `/api/v1/${apiPath}/reports/${id}`,
@@ -76,12 +84,15 @@ export function useFixedReportParam(options: FixedReportHandlers): {
         lastRequested.current = null;
         setSearchParams({}, { replace: true });
       } else {
-        // 服务/网络故障：保留 URL 供重试，同样清掉正文回到默认视图
-        onError(e instanceof Error ? `报告读取失败：${e.message}；可从历史列表重新选择。` : '报告读取失败，可从历史列表重新选择。');
+        // 服务/网络故障：保留 URL 供重试，同样清掉正文回到默认视图；文案
+        // 复用页面既有 API 错误解析（如板块服务端 500 的具体存档原因）
+        onError(formatLoadError
+          ? formatLoadError(e)
+          : e instanceof Error ? `报告读取失败：${e.message}；可从历史列表重新选择。` : '报告读取失败，可从历史列表重新选择。');
         onMissing();
       }
     }
-  }, [apiPath, beginChoice, moduleLabel, onLoaded, onMissing, onError, searchParams, setSearchParams]);
+  }, [apiPath, beginChoice, moduleLabel, onLoaded, onMissing, onError, formatLoadError, searchParams, setSearchParams]);
 
   const clearFixedReport = useCallback(() => {
     if (searchParams.get('report')) {

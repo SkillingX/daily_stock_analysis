@@ -30,9 +30,9 @@ const HISTORY_URL = '/api/v1/sector-analysis/reports';
 const ID_A = 'sa_202611010900';
 const ID_B = 'sa_202611051200';
 
-function axiosError(status: number): Error & { response?: unknown; isAxiosError?: boolean } {
+function axiosError(status: number, data: unknown = {}): Error & { response?: unknown; isAxiosError?: boolean } {
   const err = new Error(`Request failed with status code ${status}`) as Error & { response?: unknown; isAxiosError?: boolean };
-  err.response = { status, data: {} };
+  err.response = { status, data };
   err.isAxiosError = true;
   return err;
 }
@@ -142,14 +142,16 @@ describe('fixed report param routing', () => {
   it('distinguishes 404 (missing version) from server failure on fixed open', async () => {
     getMock.mockImplementation((url: string) => {
       if (url === HISTORY_URL) return Promise.resolve({ data: { success: true, data: [], total: 0 } });
-      if (url.endsWith(ID_A)) return Promise.reject(axiosError(500));
+      if (url.endsWith(ID_A)) return Promise.reject(axiosError(500, { error: 'http_error', message: '内部错误' }));
       return Promise.reject(axiosError(404));
     });
     renderAt(`/sector-analysis?report=${ID_A}`);
-    // 服务故障：提示读取失败（不冒充版本已删除），URL 保留供重试
+    // 服务故障：经页面既有 API 错误解析展示服务端原文（不冒充版本已删除），
+    // URL 保留供重试
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('报告读取失败');
+      expect(screen.getByRole('alert')).toHaveTextContent('报告详情打开失败：内部错误');
     });
+    expect(screen.getByRole('alert')).not.toHaveTextContent('该版本已删除或不可用');
   });
 
   it('a stale generation failure cannot override a newer selection', async () => {
@@ -157,18 +159,57 @@ describe('fixed report param routing', () => {
     postMock.mockReturnValue(new Promise((_done, reject) => { rejectPost = reject; }));
     getMock.mockImplementation((url: string) => {
       if (url === HISTORY_URL) return Promise.resolve({ data: { success: true, data: [], total: 0 } });
+      if (url.endsWith(ID_A)) return Promise.resolve(detailOf(ID_A, 'A 正文'));
       return Promise.reject(axiosError(404));
     });
     renderAt('/sector-analysis');
     fireEvent.click(screen.getByText('mock-select-stock'));
     fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
-    // 生成在途时用户切换选择意图（新意图使旧生成回调过期）
-    fireEvent.click(screen.getByText('nav-clear'));
+    // 生成在途时经真实有效导航切换意图（深研固定入口 A）：新意图使旧生成
+    // 回调过期；等待旧请求结算后核对实际所有权（A 正文渲染、失败提示不覆盖）
+    fireEvent.click(screen.getByText('nav-a'));
     rejectPost(new Error('boom'));
-    await waitFor(() => {
-      const alertText = screen.queryByRole('alert')?.textContent ?? '';
-      expect(alertText).not.toContain('生成失败');
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('A 正文'));
+    const alertText = screen.queryByRole('alert')?.textContent ?? '';
+    expect(alertText).not.toContain('生成失败');
+  });
+});
+
+describe('fixed report error recovery', () => {
+  it('a later readable history selection clears the stale 404 message', async () => {
+    // 复审反例：404 提示残留——先打开已删除版本（提示出现），再选可读的
+    // 同股另一版本：正文/下载换成新档且旧提示被新选择的所有权清掉
+    getMock.mockImplementation((url: string) => {
+      if (url === HISTORY_URL) {
+        return Promise.resolve({ data: { success: true, data: [{ id: ID_B, stock_code: '600519', stock_name: '贵州茅台', created_at: '2026-11-05T12:00:00' }], total: 1 } });
+      }
+      if (url.endsWith(ID_B)) return Promise.resolve(detailOf(ID_B, 'B 正文'));
+      return Promise.reject(axiosError(404));
     });
+    renderAt(`/sector-analysis?report=${ID_A}`); // A 已删除 → 404
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('该版本已删除或不可用，已回到板块分析模块');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /历史报告/ }));
+    const historyButtons = await screen.findAllByText('贵州茅台');
+    fireEvent.click(historyButtons[0]); // 选可读的 B
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('B 正文'));
+    // 旧 404 提示随新有效选择清除（不与 B 正文并存）
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('a server 500 keeps the concrete archive reason distinct from deletion', async () => {
+    // 真实错误信封：板块 500 的 message 写明存档缺失/不可读——文案与
+    // 版本删除（404）不同
+    getMock.mockImplementation((url: string) => {
+      if (url === HISTORY_URL) return Promise.resolve({ data: { success: true, data: [], total: 0 } });
+      return Promise.reject(axiosError(500, { error: 'http_error', message: '报告存档文件缺失或不可读（存档不完整），详情不可用；可尝试直接下载或删除该记录' }));
+    });
+    renderAt(`/sector-analysis?report=${ID_A}`);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('报告详情打开失败：报告存档文件缺失或不可读（存档不完整）');
+    });
+    expect(screen.getByRole('alert')).not.toHaveTextContent('该版本已删除或不可用');
   });
 });
 

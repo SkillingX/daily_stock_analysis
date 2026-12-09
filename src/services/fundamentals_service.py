@@ -320,6 +320,19 @@ def ensure_specialty_for_deep_research(
         # 采纳链接只在记录真实在库时给出：二次查库被并发删除（或记录从未
         # 落库）时不得用空时间照常给链接（issue #124 复审）。
         return {"status": "not_generated", "reason": "专项存档记录已不可用"}
+    try:
+        # 链接前复核正文实际可读（issue #125 定点复审，与财务/板块同一契约）：
+        # 并发删除留 DB 行时不关联无法访问的档。独立生成的同日返回沿用其
+        # 第一次读到的正文（generate_fundamentals_report 内既有契约，不变）。
+        read_report_body(record)
+    except (ReportBodyMissing, UnicodeDecodeError, OSError, ValueError, KeyError):
+        return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    if monotonic() > deadline:
+        # 基本面自身绝对截止复核（与财务/板块同一末端）：二次查库/读取尾段
+        # 越过自身截止（仍早于父截止）时，晚到档不进本轮；存档按独立档案
+        # 规则保留在模块历史。
+        logger.warning("[Fundamentals] 深研联动基本面专项在自身截止后完成，本轮不采纳: %s", normalized)
+        return {"status": "not_generated", "reason": "基本面专项预算超时，未生成"}
     return {
         "status": "linked" if result.get("status") == "already_exists" else "generated",
         "report_id": str(rid),

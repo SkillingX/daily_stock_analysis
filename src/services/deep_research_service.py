@@ -701,6 +701,14 @@ class DeepResearchService:
         sections = split_dim_sections(markdown)
         report_dir = get_deep_research_dir()
         movable_fully_written = True
+        # 截断防护（issue #125 定点复审）：``split_dim_sections`` 遇内容值内
+        # 一行 ``## `` 会提前结束 section——标记块被切走时子稿只承载原文前
+        # 半段，发布主文却删完整标记块，两份皆丢。按「成功写出的子稿确实
+        # 承载原文全部起止标记」决定是否删（含标记段未落入任何 section 的
+        # 情形）；正常两份都写全时主报告照常去重、不重复。
+        total_begins = markdown.count(_MOVABLE_PROFILE_BEGIN)
+        total_ends = markdown.count(_MOVABLE_PROFILE_END)
+        carried_begins = carried_ends = 0
         for dim_id, section_md in sections.items():
             carries_moved = _MOVABLE_PROFILE_BEGIN in section_md
             body = section_md.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
@@ -719,8 +727,17 @@ class DeepResearchService:
                 logger.warning(
                     "[DeepResearch] 写维度子报告失败 %s/%s: %s", report_id, dim_id, exc
                 )
+            if written:
+                carried_begins += section_md.count(_MOVABLE_PROFILE_BEGIN)
+                carried_ends += section_md.count(_MOVABLE_PROFILE_END)
             if carries_moved:
                 movable_fully_written = movable_fully_written and written
+        if total_begins and (carried_begins != total_begins or carried_ends != total_ends):
+            logger.warning(
+                "[DeepResearch] 维度子报告未承载全部待移标记块（截断或未捕获），"
+                "发布主文保留完整明细: %s", report_id,
+            )
+            movable_fully_written = False
         return movable_fully_written
 
     def _dim_report_path(self, report_id: str, dim_id: str) -> Optional[Path]:

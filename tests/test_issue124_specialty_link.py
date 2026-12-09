@@ -144,7 +144,7 @@ class TestEnsureSpecialtyIsolation:
         return ResearchRun(timeout)
 
     def test_specialty_runs_with_independent_context_and_restores_parent(
-        self, fundamentals_env, monkeypatch
+        self, fundamentals_env, monkeypatch, tmp_path
     ):
         """活跃深研上下文内：专项内 current_research 清空（独立 provider scope），
         深研身份谓词为 False，父截止减收尾余量进 request_deadline，离开后父
@@ -170,11 +170,17 @@ class TestEnsureSpecialtyIsolation:
             return {"report_id": "fd_202612090900_7", "status": "success"}
 
         monkeypatch.setattr(svc, "generate_fundamentals_report", _spy_generate)
-        # 桩 generate 不真实写档：链接查询按新契约（无记录不给链接）需命中记录。
-        monkeypatch.setattr(
-            get_db(), "get_fundamentals_report",
-            lambda rid: {"created_at": "2026-12-09T09:00:00"} if rid == "fd_202612090900_7" else None,
-        )
+        # 桩 generate 不真实写档：链接查询按新契约（无记录不给链接）需命中记录，
+        # 且链接前正文复核要求真实可读路径（tmp_path 预置可读正文）。
+        body_path = tmp_path / "fd_202612090900_7.md"
+        body_path.write_text("# 基本面正文\n", encoding="utf-8")
+
+        def _lookup_report(rid):
+            if rid != "fd_202612090900_7":
+                return None
+            return {"created_at": "2026-12-09T09:00:00", "md_path": str(body_path)}
+
+        monkeypatch.setattr(get_db(), "get_fundamentals_report", _lookup_report)
         with run.bind():
             outer_token = request_deadline.set(outer_deadline)
             try:
@@ -275,6 +281,67 @@ class TestEnsureSpecialtyIsolation:
 # ---------------------------------------------------------------------------
 # Seam 3：独立生成同日复用（资格 + 可读正文，单处谓词）
 # ---------------------------------------------------------------------------
+
+    def test_link_rejected_when_body_vanished_before_lookup(
+        self, fundamentals_env, monkeypatch, tmp_path
+    ):
+        """存档后正文被删（仅剩 DB 行）→ 链接前正文复核拒绝关联（与财务/
+        板块同一末端契约）。"""
+        from src.core.research_run import ResearchRun
+        from src.services import fundamentals_service as svc
+
+        run = self._make_run(60.0)
+        body_path = tmp_path / "fd_vanished.md"
+        body_path.write_text("# 正文\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            svc, "generate_fundamentals_report",
+            lambda *a, **k: {"report_id": "fd_vanished", "status": "success"},
+        )
+        monkeypatch.setattr(
+            get_db(), "get_fundamentals_report",
+            lambda rid: {"created_at": "2026-12-09T09:00:00", "md_path": str(body_path)}
+            if rid == "fd_vanished" else None,
+        )
+        body_path.unlink()  # 存档后正文删除（仅剩 DB 行）
+        out = svc.ensure_specialty_for_deep_research("600519", "贵州茅台", run=run)
+        assert out["status"] == "not_generated"
+        assert "正文不可读" in out["reason"]
+
+    def test_link_rejected_when_tail_passes_own_deadline(
+        self, fundamentals_env, monkeypatch, tmp_path
+    ):
+        """二次查库/读取尾段越过基本面自身截止（仍早于父截止）→ 晚到档
+        不进本轮（与财务/板块同一末端契约）。"""
+        import time as _time
+
+        from src.core.research_run import ResearchRun
+        from src.services import fundamentals_service as svc
+
+        run = self._make_run(31.0)  # deadline = 进入 + 1s（收尾余量后窗口 1s）
+        body_path = tmp_path / "fd_late.md"
+        body_path.write_text("# 正文\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            svc, "generate_fundamentals_report",
+            lambda *a, **k: {"report_id": "fd_late", "status": "success"},
+        )
+        monkeypatch.setattr(
+            get_db(), "get_fundamentals_report",
+            lambda rid: {"created_at": "2026-12-09T09:00:00", "md_path": str(body_path)}
+            if rid == "fd_late" else None,
+        )
+        real_read = svc.read_report_body
+
+        def _slow_read(record):
+            _time.sleep(1.2)  # 尾段越过 1s 自身窗口
+            return real_read(record)
+
+        monkeypatch.setattr(svc, "read_report_body", _slow_read)
+        out = svc.ensure_specialty_for_deep_research("600519", "贵州茅台", run=run)
+        assert out["status"] == "not_generated"
+        assert "基本面专项预算超时" in out["reason"]
+
 
 class TestSameDayReuse:
     def _stub_generation(self, monkeypatch, svc):
@@ -914,3 +981,83 @@ class TestInterruptedWriteupSnapshot:
         snap = run.interrupted_writeup_snapshot()
         assert snap["final_conclusion"] == "首次结论"  # 首次采纳冻结，晚到不替换
         assert snap["manager_writeup"] == {"title_angle": "a"}
+
+
+# ---------------------------------------------------------------------------
+# 维度子档截断防护（issue #125 定点复审）：内容值内一行 `## ` 让
+# split_dim_sections 提前截断 section——标记块未完整承载时发布主文保留全部
+# 明细，正常两份写全时照常去重。
+# ---------------------------------------------------------------------------
+
+class TestDimSubreportTruncationGuard:
+    def _rendered_with_heading_inside_marker(self) -> str:
+        """真实 build_view/render_markdown：业务值含 `## 二级标题` 行，
+        该行落在 dsa-mv 标记块内部（截断源）。"""
+        from src.deep_research_dims.render import build_view, render_markdown
+        from src.schemas.deep_research_dims import parse_dim
+
+        def dim(dim_id: str, **extra: Any):
+            status = extra.pop("status", "ok")
+            return parse_dim(dim_id, _payload(status, dim=dim_id, **extra))
+
+        dims = {
+            "signal": dim("signal", rating="中性", confidence="中"),
+            "data": dim("data"), "intel": dim("intel"), "plan": dim("plan"),
+            "phase": dim("phase"), "history": dim("history"), "six_dim": dim("six_dim"),
+            "bayesian": dim("bayesian"), "conclusion": dim("conclusion"),
+            "supply_chain": dim("supply_chain"), "scenarios": dim("scenarios"),
+            "fundamental": dim("fundamental", health_score=72.0),
+            "business": dim("business", business_model={"经营模式": "证据 A\n## 二级标题\n本轮唯一证据 B"},
+                            main_products={"产品": "测试产品"},
+                            competitive_position={"行业地位": "行业前列"}),
+            "sector": dim("sector"), "technical": dim("technical"), "capital": dim("capital"),
+            "sentiment": dim("sentiment"), "us_china": dim("us_china"),
+        }
+        view = build_view(
+            "贵州茅台", "600519", "2026-12-09T12:00:00", [], dims, [],
+            report_id="600519_202612091200",
+            fund_specialty={"status": "generated", "report_id": "fd_202612090900", "created_at": "x"},
+            financial_specialty={"status": "generated", "report_id": "fa_20261209090000_1", "created_at": "x"},
+        )
+        return render_markdown(view)
+
+    def test_truncated_marker_block_keeps_full_main(self, monkeypatch, tmp_path):
+        """子稿因 `## ` 截断只承载标记块前半段 → 不删主文标记块（证据 B 在
+        发布主文保留）；子报告文件本身仍写成功（部分内容可定位）。"""
+        from src.deep_research_dims.render import split_movable_business_profile
+        from src.services.deep_research_service import DeepResearchService
+
+        md = self._rendered_with_heading_inside_marker()
+        assert md.count("<!-- dsa-mv:begin -->") == 2
+        monkeypatch.setattr(
+            __import__("src.services.deep_research_service", fromlist=["get_deep_research_dir"]),
+            "get_deep_research_dir", lambda: tmp_path,
+        )
+        service = DeepResearchService.__new__(DeepResearchService)  # 无状态方法
+        ok = service._write_dim_reports("600519_202612091200", md, "贵州茅台", "600519")
+        # 截断：END 未落入任何 section → 未承载全部标记块 → 主文不删
+        # （服务层据此发布完整文 markdown_dim，发布主文保留全部明细）
+        assert ok is False
+        biz_text = (tmp_path / "600519_202612091200_dim_business.md").read_text(encoding="utf-8")
+        assert "证据 A" in biz_text and "本轮唯一证据 B" not in biz_text  # 子稿确实截断
+        _main, full = split_movable_business_profile(md)
+        assert "本轮唯一证据 B" in full  # 回退发布用的完整文保留全部明细
+
+    def test_full_subreports_keep_normal_dedup(self, monkeypatch, tmp_path):
+        """无 `## ` 截断的正常渲染：两份都写全 → 主文照常去重（不重复）。"""
+        from src.deep_research_dims.render import split_movable_business_profile
+        from src.services.deep_research_service import DeepResearchService
+
+        md = _render_view(
+            {"status": "generated", "report_id": "fd_202612090900", "created_at": "x"},
+        )
+        monkeypatch.setattr(
+            __import__("src.services.deep_research_service", fromlist=["get_deep_research_dir"]),
+            "get_deep_research_dir", lambda: tmp_path,
+        )
+        service = DeepResearchService.__new__(DeepResearchService)
+        ok = service._write_dim_reports("600519_202612091200", md, "贵州茅台", "600519")
+        assert ok is True
+        main, full = split_movable_business_profile(md)
+        assert "测试模式" not in main  # 正常去重照常
+        assert "测试模式" in full

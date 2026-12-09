@@ -1229,9 +1229,11 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
 
     创建成功者独占该 ID 与文件：同分钟并发请求不会共享同一文件
     （先 exists 后 write 的竞态会让失败方 unlink 掉成功方的存档）。
-    后缀用 16 位随机数（issue #125，对齐基本面既有存档边界；仍在既有
-    ``max_length=32`` ID 契约内）：删除（DB 行与文件同删）后随即生成拿到
-    全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」
+    后缀用 17 位随机数**直接接在分钟级时间之后**（`sa_{YYYYMMDDHHMM}{n}`，
+    issue #125 定点复审：无额外下划线——dev 既有白名单（12 位时间后接
+    纯数字/字母后缀）直接接受，回滚后旧接口仍可读/删新档；
+    总长仍在 ``max_length=32`` 内）：删除（DB 行与文件同删）后随即生成
+    拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」
     （DB 行在而文件不在）经查库跳过，不在其上覆盖重建。随机后缀极小概率
     冲突由循环重试兜底（不是无碰撞保证），耗尽返回 None。
     只清理本函数返回路径的文件——失败方 unlink 的是自己独占创建的文件。
@@ -1240,7 +1242,7 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
 
     dir_ = get_report_dir()
     for _ in range(0, 100):
-        candidate = f"{base}_{uuid4().int % 10**16}"
+        candidate = f"{base}{uuid4().int % 10**17}"
         path = dir_ / f"{candidate}.md"
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
