@@ -39,7 +39,7 @@ export default function FinancialAnalysisPage() {
     },
     [],
   );
-  const { beginChoice, currentChoice, handleSelect, searchParams, setSearchParams } = useFixedReportParam({
+  const { beginChoice, currentChoice, clearFixedReport, handleSelect } = useFixedReportParam({
     pattern: REPORT_ID_PATTERN,
     apiPath: 'financial-analysis',
     moduleLabel: '财务分析',
@@ -64,18 +64,19 @@ export default function FinancialAnalysisPage() {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
         // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
         // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
-        if (searchParams.get('report')) setSearchParams({}, { replace: true });
+        clearFixedReport();
         await loadHistory();
       } else {
         setError('报告落库失败，请重试');
       }
     } catch (e: unknown) {
+      if (seq !== currentChoice()) return; // 旧生成的失败提示不盖较新的选择
       setError(e instanceof Error ? e.message : '生成失败');
     } finally {
       setGenerating(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory, beginChoice, currentChoice, searchParams, setSearchParams]);
+  }, [selected, loadHistory, beginChoice, currentChoice, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/financial-analysis/reports/${id}`);

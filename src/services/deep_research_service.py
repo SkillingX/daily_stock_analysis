@@ -39,6 +39,11 @@ _SPECIALTY_LINK_RE = re.compile(
     r"|financial-analysis\?report=fa_\d{14}(?:_\d+)?"
     r"|sector-analysis\?report=sa_\d{12}(?:_\d+|[a-hx]|\d+)?))\)"
 )
+# 链接文字中的版本号（issue #125 复审：新模板版本号在链接外的 code 内、
+# 历史报告版本号在链接文字内——降级时精确保留一次）。
+_SPECIALTY_ID_IN_TEXT_RE = re.compile(
+    r"(?:fd_\d{12}(?:_\d+)?|fa_\d{14}(?:_\d+)?|sa_\d{12}(?:_\d+|[a-hx]|\d+)?)"
+)
 
 
 def _resolve_specialty_pdf_links(markdown: str) -> str:
@@ -62,9 +67,20 @@ def _resolve_specialty_pdf_links(markdown: str) -> str:
         return _SPECIALTY_LINK_RE.sub(lambda m: f"[{m.group(1)}]({base}{m.group(2)})", markdown)
     if base:
         logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
-    return _SPECIALTY_LINK_RE.sub(
-        lambda m: f"`{m.group(2).rsplit('=', 1)[-1]}` 查看正文", markdown,
-    )
+
+    def _degrade_specialty_link(match: "re.Match[str]") -> str:
+        """剥链接保留版本文字（版本号精确保留一次）：新模板版本号在链接外
+        的 code 内，只保留「查看正文」；历史链接文字含版本号 → 提取并 code 化
+        （markdown2 不吃 code 内下划线，pdftotext 可得完整版本号）。"""
+        text = match.group(1)
+        id_match = _SPECIALTY_ID_IN_TEXT_RE.search(text)
+        if id_match is None:
+            return "查看正文"
+        id_value = id_match.group(0)
+        rest = text.replace(id_value, "", 1).replace("查看正文", "").strip()
+        return f"`{id_value}` 查看正文" if not rest else f"`{id_value}` {rest}".strip()
+
+    return _SPECIALTY_LINK_RE.sub(_degrade_specialty_link, markdown)
 
 # ── 报告级日缓存（同一天内同一股票不重复生成报告，内容完全一致）────────────────
 # key格式：{code}:{date}，date = YYYYMMDD，按自然日缓存，次日自动失效
@@ -399,9 +415,10 @@ class DeepResearchService:
         markdown = result.markdown or ""
         if markdown and run is not None and run.stop_reason:
             markdown = f"> 本次研究结束原因：{run.reason_text}。已取得的有效资料保留如下。\n\n" + markdown
-        # 可见拆分（issue #124）：发布主文与维度子报告由同一渲染派生——模板
-        # 只标记待移动的业务详文；子报告写成后才发布去重主文，子报告未写成
-        # （legacy 引擎/写失败）时主文保留全部明细（不丢证据）。
+        # 可见拆分（issue #124/#125）：发布主文与维度子报告由同一渲染派生——
+        # 模板只标记待移动的详文（业务/财务）；承载待移内容的子档全部写成
+        # 后才发布去重主文，任一子档未写成（legacy 引擎/写失败）时主文保留
+        # 全部明细（不丢证据）。
         from src.deep_research_dims.render import split_movable_business_profile
 
         markdown_main, markdown_dim = split_movable_business_profile(markdown)
@@ -410,10 +427,11 @@ class DeepResearchService:
         if markdown_dim:
             # 先写维度子报告（dim_<id>.md，单维度查看/下载用）；主文写失败时
             # 清掉刚写的全部子文件（含业务子文件本身未成的情况），保持
-            # 「无报告记录则无子报告文件」的既有边界。
+            # 「无报告记录则无子报告文件」的既有边界。写入判定用原带标记文
+            # （issue #125 复审：完整文已剥标记，承载判定读原文）。
             dim_attempted = dims_payload is not None
             dim_reports_ok = dim_attempted and self._write_dim_reports(
-                report_id, markdown_dim, name, code
+                report_id, markdown, name, code
             )
             published = markdown_main if dim_reports_ok else markdown_dim
             try:
@@ -664,33 +682,46 @@ class DeepResearchService:
     def _write_dim_reports(
         self, report_id: str, markdown: str, stock_name: str, stock_code: str
     ) -> bool:
-        """把整份报告按章节锚点切成维度子报告落盘；返回业务子报告是否写成。
+        """把整份报告按章节锚点切成维度子报告落盘；返回待移详文是否全部有子档承载。
 
-        业务子报告承载可拆分的业务详文（issue #124 可见拆分）：未写成时发布
-        主文保留全部明细（派生见 ``split_movable_business_profile``）。
+        ``markdown`` 是**原带待移标记**（``dsa-mv:begin``）的渲染文（issue
+        #125 复审：``split_movable_business_profile`` 的完整文已剥标记，判定
+        必须读原文）：含标记的章节（业务详文、财务详文）由对应维度子报告承
+        载明细，产出子稿时剥标记（子稿=完整文）。**承载待移内容的子档只要
+        一个未能发布**，发布主文就保留全部明细（不丢任何证据）；无标记段
+        （未关联/未完成/历史渲染）时两份等同，返回 True。
         """
-        from src.deep_research_dims.render import build_dim_report, split_dim_sections
+        from src.deep_research_dims.render import (
+            _MOVABLE_PROFILE_BEGIN,
+            _MOVABLE_PROFILE_END,
+            build_dim_report,
+            split_dim_sections,
+        )
 
         sections = split_dim_sections(markdown)
         report_dir = get_deep_research_dir()
-        business_written = False
+        movable_fully_written = True
         for dim_id, section_md in sections.items():
+            carries_moved = _MOVABLE_PROFILE_BEGIN in section_md
+            body = section_md.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
+            written = False
             try:
                 content = build_dim_report(
-                    dim_id, section_md, stock_name, stock_code,
+                    dim_id, body, stock_name, stock_code,
                     datetime.now().isoformat(timespec="seconds"),
                     report_id=report_id,
                 )
                 (report_dir / f"{report_id}_dim_{dim_id}.md").write_text(
                     content, encoding="utf-8"
                 )
-                if dim_id == "business":
-                    business_written = True
+                written = True
             except (OSError, KeyError) as exc:
                 logger.warning(
                     "[DeepResearch] 写维度子报告失败 %s/%s: %s", report_id, dim_id, exc
                 )
-        return business_written
+            if carries_moved:
+                movable_fully_written = movable_fully_written and written
+        return movable_fully_written
 
     def _dim_report_path(self, report_id: str, dim_id: str) -> Optional[Path]:
         """返回维度子报告路径（文件必须存在）。"""

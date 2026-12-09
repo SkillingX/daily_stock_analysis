@@ -19,31 +19,45 @@ export interface FixedReportHandlers {
 }
 
 /**
- * 深研报告关联的固定版本入口（issue #124/#125，三个专项模块共用同一行为）：
+ * 深研报告关联的固定版本入口（issue #124/#125，三个专项模块共用同一行为）。
  * URL ?report={id} 变化时直达该版本；未登录由全局守卫回跳，登录后仍回到本页
  * 同一版本。404（版本已删除或不可读）提示并回到模块默认视图；其他读取失败
- * 清掉正文回到默认视图，URL 保留供重试。
+ * 清掉正文回到默认视图。
+ *
+ * 选择意图与 URL 变化收敛到同一入口（issue #125 复审）：URL 每次变化（含
+ * 清参/浏览器返回）都是一次新的选择意图，在途的旧请求结果全部失效——慢的
+ * 旧 GET/404 不能盖掉已显示的新结果；历史选择把 URL 清到普通模块态并同步
+ * 意图基准，刷新后落到当前显示的报告或模块默认视图，不回到遗留固定版本。
  */
 export function useFixedReportParam(options: FixedReportHandlers): {
   beginChoice: () => number;
   /** 当前最新选择意图序号：完成结果只有匹配最新意图才可写入页面内容。 */
   currentChoice: () => number;
+  /** 清掉 URL 的固定版本参数并同步意图基准（生成成功后调用，避免刷新落回旧固定入口）。 */
+  clearFixedReport: () => void;
   handleSelect: (id: string) => Promise<void>;
   searchParams: URLSearchParams;
   setSearchParams: (next: Record<string, string>, opts?: { replace?: boolean }) => void;
 } {
   const { pattern, apiPath, moduleLabel, onLoaded, onMissing, onError } = options;
   const [searchParams, setSearchParams] = useSearchParams();
-  // URL 请求驱动的固定版本打开：只按 URL 变化加载（选择历史/独立生成不回跳旧版）。
+  // URL 请求驱动的固定版本打开：只按 URL 变化加载；同步更新的基准不重复计意图。
   const lastRequested = useRef<string | null>(null);
-  // 选择意图序号（issue #124）：URL 请求、历史选择、生成都算一次选择意图，
-  // 开始时递增；只有最新意图的完成结果可写入当前内容——慢的旧 GET/404 不能
-  // 盖掉已显示的新结果，慢的生成完成不能覆盖 URL 已指向的其他版本。
+  // 选择意图序号：URL 请求/清参、历史选择、生成都算一次选择意图，开始时
+  // 递增；只有最新意图的完成结果可写入当前内容。
   const choiceSeq = useRef(0);
   const beginChoice = useCallback(() => ++choiceSeq.current, []);
   const currentChoice = useCallback(() => choiceSeq.current, []);
 
   const handleSelect = useCallback(async (id: string) => {
+    // URL 与显示一致（issue #125 复审）：从固定页选择其他版本时清掉遗留
+    // report 参数（刷新落到当前显示版本或普通模块态，不回到遗留固定入口）；
+    // 基准同步在清参前完成，这次清参不额外计意图。
+    const urlReport = searchParams.get('report');
+    if (urlReport && urlReport !== id) {
+      lastRequested.current = null;
+      setSearchParams({}, { replace: true });
+    }
     const seq = beginChoice();
     try {
       const res = await apiClient.get<{ data: { markdown: string } }>(
@@ -56,22 +70,33 @@ export function useFixedReportParam(options: FixedReportHandlers): {
       if (isAxiosError(e) && e.response?.status === 404) {
         // 深研关联的版本已删除或不可读：回到模块默认视图，保留历史入口
         onError(`该版本已删除或不可用，已回到${moduleLabel}模块；可从历史列表选择其他版本或重新生成。`);
+        lastRequested.current = null;
+        setSearchParams({}, { replace: true });
       } else {
+        // 服务/网络故障：保留 URL 供重试，同样清掉正文回到默认视图
         onError(e instanceof Error ? `报告读取失败：${e.message}；可从历史列表重新选择。` : '报告读取失败，可从历史列表重新选择。');
+        onMissing();
       }
-      onMissing();
-      if (isAxiosError(e) && e.response?.status === 404) setSearchParams({}, { replace: true });
     }
-  }, [apiPath, beginChoice, moduleLabel, onLoaded, onMissing, onError, setSearchParams]);
+  }, [apiPath, beginChoice, moduleLabel, onLoaded, onMissing, onError, searchParams, setSearchParams]);
+
+  const clearFixedReport = useCallback(() => {
+    if (searchParams.get('report')) {
+      lastRequested.current = null;
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const requestedReport = searchParams.get('report');
   useEffect(() => {
     if (requestedReport === lastRequested.current) return;
     lastRequested.current = requestedReport;
+    // URL 每次变化（含清参/浏览器返回）都是新意图：在途旧请求全部失效
+    beginChoice();
     if (requestedReport && pattern.test(requestedReport)) {
       void handleSelect(requestedReport);
     }
-  }, [requestedReport, pattern, handleSelect]);
+  }, [requestedReport, pattern, beginChoice, handleSelect]);
 
-  return { beginChoice, currentChoice, handleSelect, searchParams, setSearchParams };
+  return { beginChoice, currentChoice, clearFixedReport, handleSelect, searchParams, setSearchParams };
 }

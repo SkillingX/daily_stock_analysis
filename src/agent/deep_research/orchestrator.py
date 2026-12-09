@@ -1200,17 +1200,31 @@ def _fund_specialty_admitted(report_id: Optional[str], dims_filter: Optional[set
     return resolved is None or resolved == set(ACTIVE_DIM_IDS)
 
 
+# 深研联动专项的有界等待线程池（issue #125 复审）：进程级共享、不在请求
+# 路径上 shutdown/join——专项在窗口内等待，超时后线程独立收尾（存档按独立
+# 入口规则保留），主报告按专项截止退让、不被慢专项挡住主稿收尾。
+_SPECIALTY_LINK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="specialty-link")
+
+
 def _link_specialty(
     kind: str, stock_code: str, stock_name: str, force_refresh: bool, run: Optional[ResearchRun],
 ) -> Dict[str, Any]:
     """关联同股一个专项（issue #124/#125：fund/financial/sector 共用边界）。
 
     复用/生成/取消边界全部收敛在各自 ``ensure_specialty_for_deep_research``；
-    ResearchStopped 不吞（专项执行给主研留收尾，冻结路径接管）；其余单项
-    失败不拖垮主报告交付。返回状态采纳进 run（锁内首次采纳），中断报告经
-    快照如实呈现；晚到结果不替换已采纳状态。
+    执行经 ``ResearchRun.wait_for`` 有界等待——专项窗口（父截止减收尾余量）
+    到期即退让：主报告继续成文，专项线程沿已有限制（request_deadline/父
+    取消回调）独立收尾，晚到存档仅按独立档案规则出现。ResearchStopped 不
+    吞（专项执行给主研留收尾，冻结路径接管）；其余单项失败不拖垮主报告
+    交付。返回状态采纳进 run（锁内首次采纳），中断报告经快照如实呈现；
+    晚到结果不替换已采纳状态。
     """
-    from src.core.research_run import ResearchStopped
+    from concurrent.futures import Future  # noqa: F401 - 类型标注用途
+    from src.core.research_run import (
+        SPECIALTY_CLOSING_RESERVE_SECONDS,
+        FutureTimeout,
+        ResearchStopped,
+    )
     from src.services.financial_analysis_service import (
         ensure_specialty_for_deep_research as _ensure_financial,
     )
@@ -1231,24 +1245,72 @@ def _link_specialty(
     kwargs: Dict[str, Any] = {} if kind == "sector" else {"force_refresh": force_refresh}
     if run is not None:
         run.check()  # 取消/预算边界：停止后不派发，冻结路径接管
-    try:
-        status = ensure(stock_code, stock_name, run=run, **kwargs)
-    except ResearchStopped:
-        raise  # 主研收尾：停止沿冻结路径成文，不伪装成正常交付
-    except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
-        logger.warning("[DualTrack] %s专项关联失败: %s", label, exc)
-        status = {"status": "not_generated", "reason": f"{label}专项生成或存档失败"}
+        # 专项窗口（父截止减收尾余量）耗尽即退让，零预算不入队（避免池积压
+        # 过期任务）。
+        window = max(0.0, run.remaining() - SPECIALTY_CLOSING_RESERVE_SECONDS)
+        if window <= 0:
+            gap = {"status": "not_generated", "reason": f"剩余预算优先保留主研收尾，{label}专项未启动"}
+            run.record_specialty_gap(kind, gap)
+            return gap
+        # 与研究员同款：copy_context 携带原有请求截止上下文进线程（ensure 的
+        # 独立身份 scope 在线程内局部清除深研身份），future 经 run.track 登记
+        # 在途——父 run clean/取消与下一轮同键研究不误判，完成自动退出跟踪。
+        ensure_future = _SPECIALTY_LINK_EXECUTOR.submit(
+            copy_context().run, ensure, stock_code, stock_name, run=run, **kwargs
+        )
+        run.track(ensure_future)
+
+        def _log_unconsumed(finished: "Future") -> None:
+            if finished.cancelled():
+                return  # 窗口退让/取消时主动放弃的未开始任务不记异常
+            exc = finished.exception()
+            if exc is not None and not isinstance(exc, ResearchStopped):
+                logger.warning("[DualTrack] %s专项晚到收尾异常: %s", label, exc)
+
+        ensure_future.add_done_callback(_log_unconsumed)
+        status: Dict[str, Any]
+        try:
+            status = dict(run.wait_for(ensure_future, timeout=window))
+        except ResearchStopped:
+            # ResearchStopped 是 TimeoutError 子类，必须先于窗口超时匹配：
+            # 专项线程内的父停止不是预算耗尽。已尝试而未采纳（issue #125
+            # 复审）：冻结报告经 run 快照如实呈现「未生成」缺口（#123）。
+            ensure_future.cancel()
+            run.record_specialty_gap(kind, {
+                "status": "not_generated",
+                "reason": f"研究已停止，{label}专项未完成，可在{label}分析模块单独生成",
+            })
+            raise  # 主研收尾：停止沿冻结路径成文，不伪装成正常交付
+        except FutureTimeout:
+            # 专项窗口退让（issue #125 复审）：先返回主报告；未开始的 future
+            # cancel，已在途的沿已有限制（request_deadline/父取消回调）独立
+            # 收尾，存档按独立档案规则保留；冻结报告经 gap 如实呈现「未生成」
+            # （#123）。
+            ensure_future.cancel()
+            gap = {"status": "not_generated", "reason": f"{label}专项预算超时，未生成"}
+            run.record_specialty_gap(kind, gap)
+            logger.warning("[DualTrack] %s专项窗口退让，主报告继续成文", label)
+            return gap
+        except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
+            logger.warning("[DualTrack] %s专项关联失败: %s", label, exc)
+            status = {"status": "not_generated", "reason": f"{label}专项生成或存档失败"}
+    else:
+        # 无父预算上下文（非深研直调路径）：保持同步调用，行为不变。
+        try:
+            status = ensure(stock_code, stock_name, run=run, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
+            logger.warning("[DualTrack] %s专项关联失败: %s", label, exc)
+            status = {"status": "not_generated", "reason": f"{label}专项生成或存档失败"}
     if run is not None:
         # 锁内拒绝（采纳前已取消/终态/预算耗尽）→ 本轮不采纳（晚到不关联）：
         # 主报告如实显示未采纳；专项存档本身保留（独立入口可正常复用）。
         adopted = run.adopt_specialty(kind, status)
         if adopted is None:
-            status = {
-                "status": "not_generated",
-                "reason": f"研究已停止，专项完成但未及采纳，可在{label}分析模块查看",
-            }
+            reason = f"研究已停止，专项完成但未及采纳，可在{label}分析模块查看"
+            run.record_specialty_gap(kind, {"status": "not_generated", "reason": reason})
+            status = {"status": "not_generated", "reason": reason}
         else:
-            status = adopted
+            status = dict(adopted)
     return status
 
 

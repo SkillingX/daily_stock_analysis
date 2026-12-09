@@ -84,7 +84,9 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
     ``complete`` 报告——来源资格切换（HTTP 开关/凭据/证券资格变化）不误用
     旧报告；部分报告、旧版本报告不命中，普通生成按当前输入重新取数。
     复用候选须有可读正文（issue #125）：记录在而文件缺失/空白的候选跳过、
-    走生成（深研联动与独立去重同一谓词，单处共用）。
+    走生成（深研联动与独立去重同一谓词，单处共用）。资格检查的**同一次
+    实际读取**随候选带回（``record["markdown"]``）——调用方不再二次打开
+    同一路径，并发删除或文件变差不会返回非空 ID 配空正文假成功。
     """
     today = datetime.now().date().isoformat()[:10]
     try:
@@ -113,13 +115,26 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
                     if analysis.get("completeness") != "complete":
                         return None
                     try:
-                        read_report_body(full)
+                        full["markdown"] = read_report_body(full)
                     except (ReportBodyMissing, UnicodeDecodeError):
                         continue
                     return full
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def _same_day_reuse_result(code: str, existing: Dict[str, Any]) -> Dict[str, Any]:
+    """同日复用响应（单处构造，issue #125）：正文来自资格检查的同一次读取，
+    不再二次打开同一路径（并发删除不产生非空 ID 配空正文假成功）。"""
+    return {
+        "report_id": existing["id"],
+        "stock_code": code,
+        "stock_name": existing.get("stock_name") or code,
+        "status": "already_exists",
+        "markdown": existing.get("markdown") or "",
+        "analysis": json.loads(existing.get("analysis_json") or "{}"),
+    }
 
 
 def _try_acquire_dedup_lock(code: str) -> bool:
@@ -140,10 +155,11 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     """原子独占创建报告文件，返回 (报告 id, 路径)；占用满返回 ``None``。
 
     O_CREAT|O_EXCL 独占 ID 与文件（issue #125 对齐基本面/板块既有存档边界）：
-    同秒并发不共享文件；后缀用 8 位随机数——删除（DB 行与文件同删）后随即
-    生成必然拿到新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的
+    同秒并发不共享文件；后缀用 14 位随机数——删除（DB 行与文件同删）后随即
+    生成拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的
     旧 ID」（DB 行在）经查库跳过，不在其上覆盖重建。后缀长度约束在既有
-    ``max_length=32`` ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。
+    ``max_length=32`` ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。随机后缀
+    极小概率冲突由循环重试兜底（不是无碰撞保证），耗尽返回 ``None``。
     """
     import os
 
@@ -151,7 +167,7 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
 
     dir_ = get_report_dir()
     for _ in range(0, 100):
-        rid = f"{base}_{uuid4().int % 100_000_000}"
+        rid = f"{base}_{uuid4().int % 10**14}"
         path = dir_ / f"{rid}.md"
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -1001,41 +1017,66 @@ def _raw_code_valid(raw_code: Any) -> bool:
     return isinstance(raw_code, str) and len(raw_code) > 0
 
 
-def _adopted_valuation_reusable(fund: Dict[str, Any]) -> bool:
-    """本轮深研已采纳估值快照的窄复用资格（issue #125，专项流程内判定）。
+def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """本轮深研已采纳估值快照的窄复用（issue #125，专项流程内判定）。
 
     仅当 PE（TTM）与 PB（MRQ）两项都能确认：读数可用且规则合格、实际观测
     时间是**今天**（同日观测；与 ``_reading_observed_at`` 同一归一化口径——
     canonical 日期/真实时间戳，财期标签（basis 非 unknown）不算观测日）、
-    口径明确 TTM/MRQ、同一真实 Choice 来源身份——任何一项不满足（含单源
-    资格不明/实际时间不明）返回 False，专项走现有 ``_safe_fundamental``
-    取数。年报序列与季报不受影响（仍单独取，不为复用已存档报告改另一套
-    规则）。
+    口径明确、同一真实 Choice 来源身份。资格确认后**只返回这三项
+    估值事实**的最小 dict——快照其余部分（cross_validation/errors/增长等）
+    可能携带仅深研来源资格的数据（如 iFinD HTTP 仅深研的增长快照），独立
+    财务 false-scope 不应调用或采用；六字段验证快照与来源错误随独立聚合
+    口径（``_safe_fundamental``）正常取得。任一项不满足（含单源资格不明/
+    实际时间不明）返回 ``None``，专项照常走现有取数。年报序列与季报不受
+    影响（仍单独取，不为复用已存档报告改另一套规则）。
     """
     from datetime import date as _date
 
     from data_provider.cross_source_validator import normalize_report_period
     from src.deep_research_dims.fundamental_dim import financial_field_quality
 
+    from data_provider.cross_source_validator import reading_from_field_record
+
     snap = fund or {}
-    for field, expected_caliber in (("pe_ratio", "TTM"), ("pb_ratio", "MRQ")):
-        quality = financial_field_quality(snap, field)
-        reading = quality.reading if quality.rule_eligible else None
+    field_meta = snap.get("field_meta") or {}
+    # Choice 估值批次（PETTM/PB/MV）一次 CSS 查询同批取得——三项全部确证
+    # 才能省去整批出站；缺任一项（如 MV）则整批照查、全部走独立聚合口径。
+    adopted: Dict[str, Any] = {"field_meta": {}}
+    # 值键与 stage-0 结果形态一致（market_cap 是 MV 的正规结果键）。
+    # PE/PB 走 _FUNDAMENTAL_FIELDS 映射的 quality 路径；MV 无该映射（正规键
+    # market_cap），从正规键标量 + canonical 元数据经同一解码守卫重建读数。
+    checks = [
+        ("pe_ratio", "pe_ttm", "TTM", True),
+        ("pb_ratio", "pb", "MRQ", True),
+        ("total_mv", "market_cap", "total_market_cap", False),
+    ]
+    for field, key, expected_caliber, via_quality in checks:
+        if via_quality:
+            quality = financial_field_quality(snap, field)
+            reading = quality.reading if quality.rule_eligible else None
+        else:
+            reading = reading_from_field_record(snap.get(key), field_meta.get(field))
         if reading is None or reading.value is None:
-            return False
+            return None
         if str(getattr(reading, "source", "") or "").lower() != "choice":
-            return False
-        if str(getattr(reading, "caliber", "") or "").upper() != expected_caliber:
-            return False
+            return None
+        if str(getattr(reading, "caliber", "") or "") != expected_caliber:
+            return None  # 口径精确匹配（TTM/MRQ/total_market_cap，不做大小写改写）
         observed = getattr(reading, "observed_at", None)
         if not observed:
-            return False
+            return None
         normalized, basis = normalize_report_period(observed)
         if normalized is None or basis != "unknown":
-            return False  # 财期标签不是实际观测日（与 _reading_observed_at 同口径）
+            return None  # 财期标签不是实际观测日（与 _reading_observed_at 同口径）
         if normalized != _date.today().isoformat():
-            return False
-    return True
+            return None
+        record = field_meta.get(field)
+        if not isinstance(record, dict) or record.get("value") != snap.get(key):
+            return None  # 元数据与标量不一致（reading_from_field_record 同一守卫）
+        adopted[key] = snap[key]
+        adopted["field_meta"][field] = record
+    return adopted
 
 
 @require(
@@ -1098,37 +1139,15 @@ def generate_report(
         if force_refresh:
             raise FinancialReportInProgressError("该股票的财务报告正在生成，请完成后再刷新")
         existing = _same_day_dedup_report(code)
-        if existing is not None:
-            try:
-                md = Path(existing["md_path"]).read_text(encoding="utf-8")
-            except OSError:
-                md = ""
-            return {
-                "report_id": existing["id"],
-                "stock_code": code,
-                "stock_name": existing.get("stock_name") or code,
-                "status": "already_exists",
-                "markdown": md,
-                "analysis": json.loads(existing.get("analysis_json") or "{}"),
-            }
-        raise FinancialReportInProgressError("该股票的财务报告正在生成，请完成后再重试")
+        if existing is None:
+            raise FinancialReportInProgressError("该股票的财务报告正在生成，请完成后再重试")
+        return _same_day_reuse_result(code, existing)
 
     try:
-        # 当天已生成过则直接返回已有报告
+        # 当天已生成过则直接返回已有报告（正文来自候选资格检查的同一次读取）
         existing = None if force_refresh else _same_day_dedup_report(code)
         if existing is not None:
-            try:
-                md = Path(existing["md_path"]).read_text(encoding="utf-8")
-            except OSError:
-                md = ""
-            return {
-                "report_id": existing["id"],
-                "stock_code": code,
-                "stock_name": existing.get("stock_name") or code,
-                "status": "already_exists",
-                "markdown": md,
-                "analysis": json.loads(existing.get("analysis_json") or "{}"),
-            }
+            return _same_day_reuse_result(code, existing)
 
         from src.config import get_config
         if not name:
@@ -1150,13 +1169,16 @@ def generate_report(
             # issue #73：财务专项报告无深研 run——聚合层按真实深研身份判定后保持
             # 既有完整聚合（Choice 补充/目标价/公司）与原 false-scope 副作用不变。
             # issue #125 同轮事实复用：资格谓词（专项流程内判定）确认快照估值
-            # 等价（同证券调用方、同日观测、TTM/MRQ 口径、可用读数、同一真实
-            # Choice 来源身份）时直接采用本轮已采纳快照，估值不重复出站；
-            # 不等价/资格不明照常 _safe_fundamental。年报/季报仍单独取。
-            if adopted_valuation is not None and _adopted_valuation_reusable(adopted_valuation):
-                ctx.fundamental = adopted_valuation
-            else:
-                ctx.fundamental = _safe_fundamental(code, ctx)
+            # 等价（同证券调用方、同日观测、口径明确、可用读数、同一真实 Choice
+            # 来源身份）时，独立聚合按既有 omit 语义省去 Choice 估值批次出站，
+            # 快照三项注入估值位；**其余数据照常独立聚合**（六字段核验、来源
+            # 错误、增长与公司资料不因复用缺失，也不采用仅深研来源资格的快照
+            # 部分）。不等价/资格不明照常取数。年报/季报仍单独取。
+            adopted_fields = (
+                _adopted_valuation_fields(adopted_valuation)
+                if adopted_valuation is not None else None
+            )
+            ctx.fundamental = _safe_fundamental(code, ctx, adopted_valuation=adopted_fields)
             if name == code:
                 name = str(ctx.fundamental.get("stock_name") or code)
         else:
@@ -1289,6 +1311,12 @@ def ensure_specialty_for_deep_research(
                 normalized, name, force_refresh=force_refresh,
                 adopted_valuation=adopted_valuation,
             )
+            # 专项截止边界（issue #125 复审）：生成（含 DB/scoring/读取尾段）
+            # 在专项截止后完成、但仍早于父 run 截止时，晚到产物不进本轮——
+            # 存档按独立档案规则保留，主稿收尾余量不被吞掉。
+            if monotonic() > deadline:
+                logger.warning("[FinAnalysis] 深研联动财务专项在专项截止后完成，本轮不采纳: %s", normalized)
+                return {"status": "not_generated", "reason": "财务专项预算超时，未生成"}
     except FinancialReportInProgressError:
         return {"status": "not_generated", "reason": "财务专项正在独立生成，本轮未关联"}
     except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
@@ -1306,6 +1334,8 @@ def ensure_specialty_for_deep_research(
         read_report_body(record)  # 正文实际可读才给链接（同日候选同一口径）
     except (ReportBodyMissing, UnicodeDecodeError):
         return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    if monotonic() > deadline:
+        return {"status": "not_generated", "reason": "财务专项预算超时，未生成"}
     return {
         "status": "linked" if result.get("status") == "already_exists" else "generated",
         "report_id": str(rid),

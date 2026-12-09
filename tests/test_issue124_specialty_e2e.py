@@ -440,7 +440,9 @@ class TestCancelledRunBoundary:
         assert rows == []  # 已取消轮次不落任何专项产物
         assert done["status"] == "partial"
         assert done.get("end_reason") == "cancelled"
-        assert "基本面专项报告" not in done["markdown"]  # 未采纳 → 不显示专项行
+        # 已尝试而未采纳 → 冻结报告如实呈现「未生成」缺口（issue #125 复审
+        # 按 #123 标记，不退化为无行）
+        assert "📊 基本面专项报告：**未生成**（研究已停止，基本面专项未完成，可在基本面分析模块单独生成）" in done["markdown"]
         assert "测试模式" in done["markdown"]  # 业务明细保留在主报告
 
     def test_accepted_specialty_visible_in_cancelled_partial_report(

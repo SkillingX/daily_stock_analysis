@@ -4,6 +4,7 @@
 
 import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 
 const postMock = vi.hoisted(() => vi.fn());
 const getMock = vi.hoisted(() => vi.fn());
@@ -40,12 +41,22 @@ vi.mock('../../components/report/ReportMarkdownBody', () => ({
 
 import SectorAnalysisPage from '../SectorAnalysisPage';
 
+// 页面 hook（useFixedReportParam → useSearchParams）需要 Router context
+function renderPage(initialEntries?: string[]) {
+  return render(
+    <MemoryRouter initialEntries={initialEntries}>
+      <SectorAnalysisPage />
+    </MemoryRouter>,
+  );
+}
+
 const HISTORY_URL = '/api/v1/sector-analysis/reports';
 const GENERATE_URL = `/api/v1/sector-analysis/generate?stock_code=${encodeURIComponent('600519')}&stock_name=${encodeURIComponent('贵州茅台')}`;
 
-function axiosError(status: number, data: unknown, code?: string): Error & { response?: unknown; code?: string } {
-  const err = new Error(`Request failed with status code ${status}`) as Error & { response?: unknown; code?: string };
+function axiosError(status: number, data: unknown, code?: string): Error & { response?: unknown; code?: string; isAxiosError?: boolean } {
+  const err = new Error(`Request failed with status code ${status}`) as Error & { response?: unknown; code?: string; isAxiosError?: boolean };
   err.response = { status, data };
+  err.isAxiosError = true; // axios 类型守卫（isAxiosError）按该标记识别
   if (code) err.code = code;
   return err;
 }
@@ -76,7 +87,7 @@ describe('SectorAnalysisPage', () => {
   });
 
   it('展示历史列表：旧记录显示综合分，新记录不显示', async () => {
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(HISTORY_URL));
     await waitFor(() => {
       expect(screen.getByText(/61\.5分/)).toBeInTheDocument();
@@ -86,7 +97,7 @@ describe('SectorAnalysisPage', () => {
 
   it('历史加载失败时显示可见错误', async () => {
     getMock.mockRejectedValue(axiosError(500, { error: 'http_error', message: '服务器内部错误' }));
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/历史报告加载失败/);
     });
@@ -97,7 +108,7 @@ describe('SectorAnalysisPage', () => {
       data: { report_id: 'sa_202611051300', stock_code: '600519', stock_name: '贵州茅台',
               markdown: '# 新报告正文', analysis: { payload_version: 2 } },
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await selectStock();
     fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
     await waitFor(() => expect(postMock).toHaveBeenCalledWith(GENERATE_URL, undefined, { timeout: 330000 }));
@@ -110,7 +121,7 @@ describe('SectorAnalysisPage', () => {
   it('生成中防重复提交：按钮禁用且只发一次请求', async () => {
     let resolvePost: (v: unknown) => void = () => {};
     postMock.mockReturnValue(new Promise((resolve) => { resolvePost = resolve; }));
-    render(<SectorAnalysisPage />);
+    renderPage();
     await selectStock();
     const button = screen.getByRole('button', { name: /生成报告|生成中/ });
     fireEvent.click(button);
@@ -125,7 +136,7 @@ describe('SectorAnalysisPage', () => {
 
   it('保存失败（500）显示服务端消息，不假装成功', async () => {
     postMock.mockRejectedValue(axiosError(500, { error: 'http_error', message: '报告已生成但保存失败，未存档；请重试' }));
-    render(<SectorAnalysisPage />);
+    renderPage();
     await selectStock();
     fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
     await waitFor(() => {
@@ -136,7 +147,7 @@ describe('SectorAnalysisPage', () => {
 
   it('前端等待超时（330s 上限）给出历史回看提示，不混同为处理失败', async () => {
     postMock.mockRejectedValue(axiosError(0, null, 'ECONNABORTED'));
-    render(<SectorAnalysisPage />);
+    renderPage();
     await selectStock();
     fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
     await waitFor(() => {
@@ -146,7 +157,7 @@ describe('SectorAnalysisPage', () => {
   });
 
   it('移动端提供历史入口：切换后历史可见', async () => {
-    render(<SectorAnalysisPage />);
+    renderPage();
     const toggle = screen.getByRole('button', { name: /历史报告/ });
     expect(toggle).toBeInTheDocument(); // md:hidden 移动端入口
     fireEvent.click(toggle);
@@ -160,17 +171,18 @@ describe('SectorAnalysisPage', () => {
       if (url === HISTORY_URL) return Promise.resolve({ data: { success: true, data: [legacyItem], total: 1 } });
       return Promise.reject(axiosError(404, { error: 'http_error', message: '报告不存在' }));
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getByText('贵州茅台')).toBeInTheDocument());
     fireEvent.click(screen.getByText('贵州茅台'));
+    // issue #125：版本不存在（404）按固定版本口径提示并回模块默认视图
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('报告不存在');
+      expect(screen.getByRole('alert')).toHaveTextContent('该版本已删除或不可用，已回到板块分析模块');
     });
   });
 
   it('删除失败显示可见错误且不刷新列表', async () => {
     deleteMock.mockRejectedValue(axiosError(500, { error: 'http_error', message: '删除失败：服务器内部错误' }));
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByRole('button', { name: '删除' })[0]);
     await waitFor(() => {
@@ -185,7 +197,7 @@ describe('SectorAnalysisPage', () => {
       if (url === HISTORY_URL) return Promise.resolve({ data: { success: true, data: [legacyItem], total: 1 } });
       return Promise.resolve({ data: { success: true, data: { ...legacyItem, markdown: '# 旧报告', analysis_json: null } } });
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getByText('贵州茅台')).toBeInTheDocument());
     fireEvent.click(screen.getByText('贵州茅台'));
     await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('# 旧报告'));
@@ -210,7 +222,7 @@ describe('SectorAnalysisPage', () => {
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
     try {
-      render(<SectorAnalysisPage />);
+      renderPage();
       await selectStock();
       fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
       await waitFor(() => expect(screen.getByTestId('report-markdown')).toBeInTheDocument());
@@ -248,7 +260,7 @@ describe('SectorAnalysisPage', () => {
     const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     const createSpy = vi.spyOn(URL, 'createObjectURL');
     try {
-      render(<SectorAnalysisPage />);
+      renderPage();
       await selectStock();
       fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
       await waitFor(() => expect(screen.getByTestId('report-markdown')).toBeInTheDocument());
@@ -277,7 +289,7 @@ describe('SectorAnalysisPage', () => {
     });
     const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     try {
-      render(<SectorAnalysisPage />);
+      renderPage();
       await selectStock();
       fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
       await waitFor(() => expect(screen.getByTestId('report-markdown')).toBeInTheDocument());
@@ -298,7 +310,7 @@ describe('SectorAnalysisPage', () => {
       data: { success: true, deleted: legacyItem.id,
               file_cleanup: 'failed', message: '记录已删除，但存档文件清理失败（文件可能残留，可手动删除）' },
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByRole('button', { name: '删除' })[0]);
     await waitFor(() => {
@@ -308,7 +320,7 @@ describe('SectorAnalysisPage', () => {
   });
 
   it('历史删除控件默认可见（触屏/小屏不依赖 hover），桌面 sm+ 保留悬停浮现', async () => {
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getAllByRole('button', { name: '删除' }).length).toBeGreaterThan(0));
     for (const button of screen.getAllByRole('button', { name: '删除' })) {
       // 无前缀 opacity-0 会让 390px 触屏无删除入口（第二轮浏览器反例：computed opacity 0）
@@ -330,7 +342,7 @@ describe('SectorAnalysisPage', () => {
                                       observation_date: '2026-11-19', gaps: [] },
               } },
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await selectStock();
     fireEvent.click(screen.getByRole('button', { name: /生成报告/ }));
     await waitFor(() => {
@@ -348,7 +360,7 @@ describe('SectorAnalysisPage', () => {
         analysis_json: { payload_version: 3,
           sector_l2_identity: { status: 'missing', gaps: ['二级归属未取得'] } } } } });
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getAllByText('贵州茅台').length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByText('贵州茅台')[0]);
     await waitFor(() => {
@@ -365,7 +377,7 @@ describe('SectorAnalysisPage', () => {
       return Promise.resolve({ data: { data: { markdown: '# 旧存档报告', stock_name: '贵州茅台',
         analysis_json: { payload_version: 2 } } } });
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(screen.getAllByText('贵州茅台').length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByText('贵州茅台')[0]);
     await waitFor(() => {
@@ -448,7 +460,7 @@ describe('SectorAnalysisPage 复审二轮', () => {
   });
 
   it('resets trend window state when switching between history reports', async () => {
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(HISTORY_URL));
     // 打开报告 A：默认 20 日窗口
     fireEvent.click(screen.getByText('贵州茅台'));
@@ -468,7 +480,7 @@ describe('SectorAnalysisPage 复审二轮', () => {
   });
 
   it('strips duplicated Markdown first-screen section when structured screen exists', async () => {
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(HISTORY_URL));
     fireEvent.click(screen.getByText('贵州茅台'));
     await waitFor(() => expect(screen.getByText('报告速览')).toBeTruthy());
@@ -495,7 +507,7 @@ describe('SectorAnalysisPage 复审二轮', () => {
       }
       return Promise.reject(axiosError(404, { error: 'not_found' }));
     });
-    render(<SectorAnalysisPage />);
+    renderPage();
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(HISTORY_URL));
     fireEvent.click(screen.getByText('贵州茅台'));
     await waitFor(() => expect(getMock).toHaveBeenCalledWith(

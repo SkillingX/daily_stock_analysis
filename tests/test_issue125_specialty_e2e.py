@@ -39,17 +39,50 @@ import uvicorn
 from tests.test_issue124_specialty_e2e import _done, _post_full_sse, _sse_events
 from tests.test_sector_analysis_schemas import _valid_payload
 
+# fixture 会把 `_safe_fundamental` 换成零出站替身；同轮估值测试恢复真实实现
+# （import 时的引用先于任何 patch）。
+from src.deep_research_dims import context as _context_for_real
+
+_REAL_SAFE_FUNDAMENTAL = _context_for_real._safe_fundamental
+
 _FD_RE = re.compile(r"/fundamentals\?report=(fd_\d{12}(?:_\d+)?)")
 _FA_RE = re.compile(r"/financial-analysis\?report=(fa_\d{14}(?:_\d+)?)")
 _SA_RE = re.compile(r"/sector-analysis\?report=(sa_\d{12}(?:_\d+|[a-hx]|\d+)?)")
 
 
 def _full_dim_payloads() -> Dict[str, Dict[str, Any]]:
-    """18 维最小可渲染 payload；fundamental 带健康分详文（财务可移动段非空）。"""
+    """18 维最小可渲染 payload；fundamental 带健康分详文与**固定数值/财期/
+    来源的财务核验**（正向断言增强，issue #125 复审）；sector 带非占位行业
+    基率及依据。"""
     from tests.test_issue124_specialty_e2e import _full_dim_payloads as _base
 
     payloads = _base()
     payloads["fundamental"]["health_score"] = 72.0
+
+    def _field(value: float, source: str, observed_at: str) -> Dict[str, Any]:
+        return {
+            "reading": {"source": source, "value": value, "caliber": "TTM",
+                        "unit": "multiple", "observed_at": observed_at,
+                        "period": "2026-12-09", "period_basis": "unknown"},
+            "quality": {"status": "unverified"},
+            "rule_eligible": True,
+        }
+
+    payloads["fundamental"]["data_quality"] = {
+        "state": "complete", "obtained_count": 6, "rule_usable_count": 6,
+        "health_components": 5, "warnings": [],
+        "fields": {
+            "pe_ratio": _field(19.09, "choice", "2026-12-09"),
+            "pb_ratio": _field(6.19, "choice", "2026-12-09"),
+            "roe": {"reading": {"source": "choice", "value": 30.5, "caliber": "unknown",
+                                "unit": "percentage_point", "observed_at": "2026-12-09",
+                                "period": "2026-09-30", "period_basis": "unknown"},
+                    "quality": {"status": "unverified"}, "rule_eligible": True},
+        },
+    }
+    payloads["sector"]["base_rate"] = 0.55
+    payloads["sector"]["base_rate_basis"] = "industry_base_rate:白酒（表 v1.0，21 个行业）"
+    payloads["sector"]["sector_hint"] = "白酒"
     return payloads
 
 
@@ -168,7 +201,7 @@ def specialty_http(
     monkeypatch.setattr(financial_service, "_fetch_annual_series", _fake_annual)
     monkeypatch.setattr(financial_service, "_fetch_quarterly_current",
                         lambda code, **kwargs: None)
-    monkeypatch.setattr(context_mod, "_safe_fundamental", lambda code, ctx: {})
+    monkeypatch.setattr(context_mod, "_safe_fundamental", lambda code, ctx, adopted_valuation=None: {})
 
     def _fake_score(series, fund, quarterly=None):
         from src.config import get_config
@@ -279,10 +312,13 @@ class TestThreeSpecialtiesLinked:
             published = _deep_report_markdown(base, str(report_id))
             # 财务详文（健康分）从发布主文去除（财务专项已关联 + 维度正常完成）
             assert "**72.0/100**" not in published
-            # 本轮口径证据保留主报告：核验语义（无质量证据的未核验注记）、
-            # 行业基率行与三专项入口段
-            assert "财务数据未核验" in published
-            assert "行业基率" in published
+            # 本轮口径证据保留主报告（正向断言，issue #125 复审）：财务核验
+            # 固定数值/财期/来源 + 非占位行业基率及依据 + 三专项入口段
+            assert "取得 6/6" in published
+            assert "19.09" in published and "6.19" in published
+            assert "choice" in published and "2026-12-09" in published
+            assert "行业基率：0.55" in published
+            assert "industry_base_rate:白酒" in published
             assert "财务专项报告" in published
             assert "板块专项报告" in published
             # 维度子报告保留详文（完整文派生）
@@ -347,15 +383,70 @@ class TestSectorBudgetTimeout:
             monkeypatch.setattr(sector_service, "compose_report", _compose_stop_then_slow)
             done = _full_sse(client)
             monkeypatch.setattr(sector_service, "compose_report", real_compose)
-            # run 停止 → 真实 wrapper 冻结渲染（partial）：已采纳的基本面/财务状态
-            # 经 run 快照如实呈现；板块完成在采纳后、锁内拒绝 → 本轮无板块状态
+            # run 停止 → 真实 wrapper 冻结渲染（partial）：已采纳的基本面/财务
+            # 状态经 run 快照如实呈现；板块（慢生成中被取消）按等待时点如实
+            # 呈现「未生成」缺口（#123，已尝试不退化为无行）——「未及采纳」
+            # （完成在先）或「未完成」（窗口内未等到）均为真实终态
             assert done["status"] == "partial"
             markdown = done["markdown"]
-            assert "📊 板块专项报告" not in markdown
+            assert "📊 板块专项报告：**未生成**（研究已停止，板块专项" in markdown
+            assert ("未及采纳" in markdown) or ("未完成" in markdown)
             assert _FD_RE.search(markdown) and _FA_RE.search(markdown)
             # 板块存档本身保留（独立入口可见）
             sectors = client.get("/api/v1/sector-analysis/reports", params={"stock_code": "600519"}).json()
             assert sectors["total"] == 1
+
+
+class TestFinancialBudgetBoundary:
+    def test_late_scoring_tail_over_specialty_deadline_keeps_main_report(
+        self, specialty_http: Tuple[str, Dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """真实等待反例（issue #125 复审）：评分托段晚于专项截止（父截止-收尾
+        余量）但早于父截止——晚到存档按独立档案规则保留，本轮不关联，主报
+        告照常完成且无晚到财务链接；先完成的基本面仍可查看。"""
+        from src.config import get_config
+        from src.services import financial_analysis_service as financial_service
+
+        # 父预算 33s → 专项窗口 = 父截止 - 30s 收尾余量 ≈ 3s
+        monkeypatch.setattr(type(get_config()), "deep_research_timeout_seconds",
+                            property(lambda self: 33.0))
+        base, observed = specialty_http
+        with httpx.Client(base_url=base, timeout=60, trust_env=False) as client:
+            fd = _generate(client, "fundamentals", stock_code="600519", stock_name="样本")["report_id"]
+            sectors_before = client.get("/api/v1/sector-analysis/reports").json()["total"]
+
+            real_score = financial_service._score_dims
+            started = time.monotonic()
+
+            def _slow_score(*args: Any, **kwargs: Any):
+                time.sleep(3.5)  # 超过 ~3s 专项窗口（评分托底晚到）
+                return real_score(*args, **kwargs)
+
+            monkeypatch.setattr(financial_service, "_score_dims", _slow_score)
+            done = _full_sse(client)
+            elapsed = time.monotonic() - started
+            monkeypatch.setattr(financial_service, "_score_dims", real_score)
+            assert done["status"] == "success"
+            markdown = done["markdown"]
+            # 无晚到财务链接；财务显示未生成（预算超时）
+            assert _FA_RE.findall(markdown) == []
+            assert "📊 财务专项报告：**未生成**" in markdown
+            assert "财务专项预算超时" in markdown
+            # 先完成的基本面链接仍可查看
+            assert _FD_RE.findall(markdown) == [fd]
+            detail = client.get(f"/api/v1/fundamentals/reports/{fd}")
+            assert detail.status_code == 200
+            # 晚到存档按独立档案规则保留（财务历史可见，本轮未关联）
+            financials = client.get(
+                "/api/v1/financial-analysis/reports", params={"stock_code": "600519"},
+            ).json()
+            assert financials["total"] == 1
+            # 主报告在专项窗口附近返回（不是等满父预算）
+            assert elapsed < 10.0
+            # 板块窗口已被财务晚到消耗（剩余 < 收尾余量）：收尾余量保护下
+            # 专项不启动，板块历史无新增
+            assert client.get("/api/v1/sector-analysis/reports").json()["total"] == sectors_before
+            assert "剩余预算优先保留主研收尾" in markdown
 
 
 class TestFinancialEligibility:
@@ -443,51 +534,78 @@ class TestFinancialEligibility:
 
 
 class TestSameRunValuationReuse:
-    def test_same_run_valuation_reuse_cuts_fundamental_outbound(
+    def test_same_run_valuation_reuse_omits_choice_valuation_batch(
         self, specialty_http: Tuple[str, Dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """同轮估值两项窄复用（issue #125）：等价快照（同证券/同日观测/TTM/MRQ
-        口径/同一真实 Choice 来源）→ 财务专项内 `_safe_fundamental` 出站 0；
-        不等价反例（观测日非同日）仍出站 1；年报序列两轮都单独取。"""
+        """同轮估值批次窄复用（issue #125）：等价快照（同证券/同日观测/口径/
+        同一真实 Choice 来源，含 MV 整批）→ 财务专项内 `_safe_fundamental`
+        真实执行、聚合请求带 omit=(PETTM,PB,MV)（省估值批次出站）；不等价
+        反例（观测日非同日）omit 为空、批次照查；年报序列两轮都单独取。"""
         from datetime import date
 
         from data_provider.cross_source_validator import AnchorReading, adopted_field_record
-        from src.deep_research_dims import context as context_mod
+        from src.deep_research_dims import dim_cache
         from src.services import deep_research_service as service
 
         base, observed = specialty_http
 
         def snapshot(observed_at: str | None = None) -> Dict[str, Any]:
             when = observed_at or date.today().isoformat()
-            # 键名与 stage-0 `_safe_fundamental` 产物一致（pe_ttm/pb）
-            return {"pe_ttm": 19.09, "pb": 6.19, "stock_name": "样本", "field_meta": {
-                "pe_ratio": adopted_field_record(
-                    "pe_ratio", AnchorReading("choice", 19.09, caliber="TTM", unit="multiple", observed_at=when)),
-                "pb_ratio": adopted_field_record(
-                    "pb_ratio", AnchorReading("choice", 6.19, caliber="MRQ", unit="multiple", observed_at=when)),
-            }}
+            # 键名与 stage-0 `_safe_fundamental` 产物一致（pe_ttm/pb/market_cap，
+            # money anchor 带币种标记）
+            return {"pe_ttm": 19.09, "pb": 6.19, "market_cap": 2.1e12, "stock_name": "样本",
+                    "field_meta": {
+                        "pe_ratio": adopted_field_record(
+                            "pe_ratio", AnchorReading("choice", 19.09, caliber="TTM", unit="multiple", observed_at=when)),
+                        "pb_ratio": adopted_field_record(
+                            "pb_ratio", AnchorReading("choice", 6.19, caliber="MRQ", unit="multiple", observed_at=when)),
+                        "total_mv": adopted_field_record(
+                            "total_mv", AnchorReading("choice", 2.1e12, caliber="total_market_cap",
+                                                      unit="currency_base", currency="CNY", observed_at=when)),
+                    }}
 
         cfg = __import__("src.config", fromlist=["get_config"]).get_config()
         monkeypatch.setattr(cfg, "data_source_profile", "choice")  # 谓词语义即 Choice 来源
-        counts = {"safe_fundamental": 0}
+        monkeypatch.setattr(dim_cache, "load_snapshot", lambda *a, **k: None)  # 缓存不在被测范围
+        monkeypatch.setattr(dim_cache, "save_snapshot", lambda *a, **k: None)
+        observed_counts: Dict[str, Any] = {"aggregations": 0, "omits": []}
+        raw_context = {
+            "stock_name": "样本", "source": "choice", "errors": [],
+            "valuation": {"status": "ok", "errors": [],
+                          "data": {"pe_ratio": 19.09, "pb_ratio": 6.19, "total_mv": 2.1e12},
+                          "field_meta": {}},
+            "growth": {"status": "ok", "errors": [], "data": {}, "field_meta": {}},
+            "boards": {"status": "failed", "errors": [], "data": {}, "field_meta": {}},
+            "research": {}, "cross_validation": None,
+        }
 
-        def counting(_code: str, _ctx: Any) -> Dict[str, Any]:
-            counts["safe_fundamental"] += 1
-            return {}
+        from data_provider.base import DataFetcherManager
 
-        monkeypatch.setattr(context_mod, "_safe_fundamental", counting)
+        def counting_get(self, code, budget_seconds=None, include_sector_flows=True, valuation_omit=()):
+            observed_counts["aggregations"] += 1
+            observed_counts["omits"].append(valuation_omit)
+            return dict(raw_context)
+
+        monkeypatch.setattr(DataFetcherManager, "get_fundamental_context", counting_get)
+        # 恢复真实 `_safe_fundamental`（fixture 替身会掩盖 omit 传递链）
+        from src.deep_research_dims import context as context_mod
+
+        monkeypatch.setattr(context_mod, "_safe_fundamental", _REAL_SAFE_FUNDAMENTAL)
         with httpx.Client(base_url=base, timeout=60, trust_env=False) as client:
             assert client.get("/api/v1/financial-analysis/reports").json()["total"] == 0  # 空历史
             observed["ctx"].fundamental = snapshot()
             fetches0 = observed["annual_fetches"]
             done = _full_sse(client)
             fa1 = _FA_RE.findall(done["markdown"])[0]
-            assert counts["safe_fundamental"] == 0  # 同轮等价：估值零出站
+            # 同轮等价：`_safe_fundamental` 真实执行，聚合请求带估值批次 omit
+            assert observed_counts["omits"] == [("PETTM", "PB", "MV")]
             assert observed["annual_fetches"] == fetches0 + 1  # 年报序列仍单独取
-            assert client.get(f"/api/v1/financial-analysis/reports/{fa1}").status_code == 200
+            detail = client.get(f"/api/v1/financial-analysis/reports/{fa1}")
+            assert detail.status_code == 200
+            assert "19.09" in detail.json()["data"]["markdown"]  # 快照估值进报告
 
             # 不等价反例（快照观测日非今天）：删掉同日档案使财务走真实生成——
-            # 资格不确认 → 生成内照常 `_safe_fundamental` 出站 1
+            # 资格不确认 → 聚合请求不带估值 omit（批次照查）
             assert client.delete(f"/api/v1/financial-analysis/reports/{fa1}").status_code == 200
             monkeypatch.setattr(service, "_report_cache", {})
             observed["ctx"].fundamental = snapshot(observed_at="2020-01-01")
@@ -495,7 +613,7 @@ class TestSameRunValuationReuse:
             done2 = _full_sse(client)
             fa2 = _FA_RE.findall(done2["markdown"])[0]
             assert fa2 != fa1
-            assert counts["safe_fundamental"] == 1  # 反例仍出站 1
+            assert observed_counts["omits"][-1] == ()  # 反例批次照查
             assert observed["annual_fetches"] == fetches1 + 1
 
 

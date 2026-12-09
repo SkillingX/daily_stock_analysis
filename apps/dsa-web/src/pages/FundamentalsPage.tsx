@@ -51,7 +51,7 @@ export default function FundamentalsPage() {
   // 深研报告关联的固定版本入口：URL report 参数变化时直达该版本
   // （未登录由全局守卫回跳，登录后仍回到本页同一版本；issue #124/#125
   // 三模块共用同一 hook 行为）
-  const { beginChoice, currentChoice, handleSelect, searchParams, setSearchParams } = useFixedReportParam({
+  const { beginChoice, currentChoice, clearFixedReport, handleSelect } = useFixedReportParam({
     pattern: REPORT_ID_PATTERN,
     apiPath: 'fundamentals',
     moduleLabel: '基本面分析',
@@ -76,7 +76,7 @@ export default function FundamentalsPage() {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
         // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
         // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
-        if (searchParams.get('report')) setSearchParams({}, { replace: true });
+        clearFixedReport();
         if (res.data.status === 'partial') setNotice('已保存部分报告，未完成章节及数据缺口请查看正文；本次不会自动重试。');
         else if (forceRefresh) setNotice('新报告已保存，历史报告保留；数据完整度以财务品质说明为准。');
       } else {
@@ -95,7 +95,7 @@ export default function FundamentalsPage() {
       setRefreshing(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory, beginChoice, currentChoice, searchParams, setSearchParams]);
+  }, [selected, loadHistory, beginChoice, currentChoice, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/fundamentals/reports/${id}`);

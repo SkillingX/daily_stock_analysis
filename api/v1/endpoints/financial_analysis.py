@@ -8,10 +8,10 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional, Literal
+from typing import Any, Optional, Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import PlainTextResponse
 
 from src.schemas.financial_analysis import (
     FinancialAnalysisDeleteResponse,
@@ -73,7 +73,7 @@ async def list_reports(stock_code: Optional[str] = None,
     return {"success": True, "data": items, "total": _total}
 
 
-def _read_body_or_404(record: dict) -> str:
+def _read_body_or_404(record: dict[str, Any]) -> str:
     """端点共用读取（issue #125，与基本面同一契约）：缺失/空白 → 404（版本
     已删除同语义）；权限/解码等实际读取故障 → 503（不同提示，如实上报）。"""
     try:
@@ -110,13 +110,11 @@ async def download_markdown(report_id: str, download: int = 0):
     record = await asyncio.to_thread(get_db().get_financial_analysis_report, report_id)
     if record is None:
         raise HTTPException(status_code=404, detail="报告不存在")
-    # 校验真实文件可读（缺失/空白 → 404；读取故障 → 503），通过后按原路径回文件。
-    await asyncio.to_thread(_read_body_or_404, record)
-    media_type = "text/markdown; charset=utf-8"
-    filename = f"{report_id}.md" if download else None
-    if filename:
-        return FileResponse(str(record["md_path"]), media_type=media_type, filename=filename)
-    return FileResponse(str(record["md_path"]), media_type=media_type)
+    # 直接返回刚验证的正文（issue #125 复审）：不再经 FileResponse 第二次打开
+    # 同一路径，消除检查与读取之间的竞态；下载文件名/媒体类型保持既有契约。
+    body = await asyncio.to_thread(_read_body_or_404, record)
+    headers = {"Content-Disposition": f'attachment; filename="{report_id}.md"'} if download else None
+    return PlainTextResponse(body, media_type="text/markdown; charset=utf-8", headers=headers)
 
 
 @router.delete("/reports/{report_id}", response_model=FinancialAnalysisDeleteResponse)

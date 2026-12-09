@@ -236,6 +236,10 @@ class ResearchRun:
     # 不替换（晚到不关联），不持久化、不跨报告；停止后的部分（冻结）报告仍
     # 经快照如实读取。
     _specialties: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # issue #125 复审：已尝试而未采纳的专项缺口（键同上）。专项阶段取消/
+    # 超时后，冻结（中断）报告经快照如实呈现「未生成」缺口（#123），不让
+    # 已尝试的专项目前状态退化为无行；不持久化、不跨报告。
+    _specialty_gaps: dict[str, dict[str, Any]] = field(default_factory=dict)
     # issue #124：专项派发前已完成的主结果成文（终读结论 + 经理终稿）。
     # 局部变量在专项期间取消时随 ResearchStopped 丢失；此快照让冻结（中断）
     # 报告保留已实际完成的结论，不重算、不新派发。
@@ -357,11 +361,26 @@ class ResearchRun:
                 self._specialties[key] = dict(status)
             return dict(self._specialties[key])
 
+    def record_specialty_gap(self, key: str, status: dict[str, Any]) -> None:
+        """登记一个已尝试而未采纳的专项缺口（issue #125 复审）。
+
+        与采纳同在既有 _lock 内：首次登记后不替换。冻结（中断）渲染经
+        ``specialty_snapshot`` 如实呈现「未生成」缺口；已采纳状态优先（采纳
+        后的缺口登记不覆盖既有链接）。
+        """
+        with self._lock:
+            if key not in self._specialties and key not in self._specialty_gaps:
+                self._specialty_gaps[key] = dict(status)
+
     def specialty_snapshot(self, key: str) -> dict[str, Any] | None:
-        """已采纳专项状态的只读快照；冻结（中断）渲染据此如实呈现。"""
+        """已采纳专项状态的只读快照；无采纳时返回已登记的未采纳缺口（冻结
+        （中断）渲染据此如实呈现「未生成」），两者皆无返回 ``None``。"""
         with self._lock:
             status = self._specialties.get(key)
-            return dict(status) if status is not None else None
+            if status is not None:
+                return dict(status)
+            gap = self._specialty_gaps.get(key)
+            return dict(gap) if gap is not None else None
 
     def adopt_interrupted_writeup(self, final_conclusion: str, manager_writeup: dict[str, Any]) -> None:
         """专项派发前冻结已完成的主结果成文（issue #124）。

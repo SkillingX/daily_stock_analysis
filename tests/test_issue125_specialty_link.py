@@ -15,7 +15,8 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from time import monotonic
+from typing import Any, Dict
 
 import pytest
 
@@ -178,11 +179,14 @@ class TestPdfSpecialtyLinks:
         assert "https://dsa.example.com/sector-analysis?report=sa_202612091200_7" in out
         assert "https://dsa.example.com/fundamentals?report=fd_202612091200" in out
 
-    def test_links_degrade_to_code_version_text_without_config(self, monkeypatch: pytest.MonkeyPatch):
-        """无站点配置 → 版本号代码样式文字（markdown2 不吃下划线，可打印查找）。"""
-        md = "[fa_1 查看正文](/financial-analysis?report=fa_20261209120000_42)"
+    def test_links_degrade_keeps_single_version_occurrence(self, monkeypatch: pytest.MonkeyPatch):
+        """无站点配置 → 版本号精确保留一次（新模板版本号在链接外的 code 内，
+        降级只保留「查看正文」；不重复输出同编号两遍）。"""
+        md = ("- 📊 **财务专项报告**：`fa_20261209120000_42` "
+              "[查看正文](/financial-analysis?report=fa_20261209120000_42)")
         out = self._rewrite(md, "", monkeypatch)
-        assert "`fa_20261209120000_42` 查看正文" in out
+        assert out.count("fa_20261209120000_42") == 1
+        assert "查看正文" in out
         assert "](/financial-analysis" not in out
 
     def test_legacy_link_text_also_degrades_with_code_id(self, monkeypatch: pytest.MonkeyPatch):
@@ -196,7 +200,7 @@ class TestPdfSpecialtyLinks:
         `<code>`，不被强调语法吃掉下划线——pdftotext 可得完整版本号。"""
         import markdown2
 
-        md = "[fa_1 查看正文](/financial-analysis?report=fa_20261209120000_42)"
+        md = "[fa_20261209120000_42 查看正文](/financial-analysis?report=fa_20261209120000_42)"
         html = markdown2.markdown(self._rewrite(md, "", monkeypatch))
         assert "<code>fa_20261209120000_42</code>" in html
         assert "<em>" not in html
@@ -337,10 +341,24 @@ class TestSectorEnsureBoundaries:
 # 财务/板块存档 ID：删除后新 ID、仅剩记录不覆盖、候选正文验证
 # ---------------------------------------------------------------------------
 
+class _SeqUuid:
+    """确定性 uuid4 工厂替身：每次调用依次吐出预设整数（候选序列可控）。"""
+
+    def __init__(self, ints):
+        self._ints = list(ints)
+
+    def __call__(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(int=self._ints.pop(0))
+
+
 class TestFinancialArchiveIdentity:
     def test_record_left_without_file_is_not_revived(self, financial_env, monkeypatch):
-        """仅剩记录的旧 ID（文件已失）不被新归档覆盖重建。"""
-        rid = "fa_20261209120000"
+        """仅剩记录的旧 ID（文件已失）不被新归档覆盖重建：首个真实候选与已
+        存档 ID 相同时被 guard 确定性跳过，后续候选正常分配。"""
+        base = f"fa_{datetime.now():%Y%m%d%H%M%S}"
+        rid = f"{base}_42"  # 新分配器真实形态（14 位内随机后缀）
         md_path = financial_env.get_report_dir() / f"{rid}.md"
         md_path.write_text("旧正文", encoding="utf-8")
         get_db().save_financial_analysis_report({
@@ -348,12 +366,33 @@ class TestFinancialArchiveIdentity:
             "md_path": str(md_path), "health_score": 70.0, "analysis_json": "{}",
         })
         md_path.unlink()  # 删文件留记录
-        claimed = financial_env._claim_report_file(f"fa_{datetime.now():%Y%m%d%H%M%S}")
+        monkeypatch.setattr(financial_env, "uuid4", _SeqUuid([42, 43]))
+        claimed = financial_env._claim_report_file(base)
         assert claimed is not None
         new_rid, _ = claimed
-        assert new_rid != rid
-        # 旧记录仍在且未被改动
+        assert new_rid == f"{base}_43"  # 首候选被 guard 跳过、次候选分配
+        # 旧记录仍在且未被改动；首候选预占文件已清理
         assert get_db().get_financial_analysis_report(rid)["md_path"] == str(md_path)
+        assert not (financial_env.get_report_dir() / f"{base}_42.md").exists()
+
+    def test_claim_cleans_reserved_file_when_db_lookup_raises(self, financial_env, monkeypatch):
+        """查库抛错：预占空文件清理后原样上抛，不留孤儿。"""
+        base = f"fa_{datetime.now():%Y%m%d%H%M%S}"
+        monkeypatch.setattr(financial_env, "uuid4", _SeqUuid([7]))
+
+        real = get_db()
+
+        class _BoomDb:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def get_financial_analysis_report(self, _rid):
+                raise RuntimeError("db down")
+
+        monkeypatch.setattr("src.storage.get_db", lambda: _BoomDb())
+        with pytest.raises(RuntimeError, match="db down"):
+            financial_env._claim_report_file(base)
+        assert not (financial_env.get_report_dir() / f"{base}_7.md").exists()
 
     def test_same_day_candidate_without_body_is_skipped(self, financial_env, monkeypatch):
         """同日 complete 候选正文缺失 → 不复用，走生成（实际正文状态口径）。"""
@@ -377,26 +416,45 @@ class TestFinancialArchiveIdentity:
 
 
 class TestSectorArchiveIdentity:
-    def test_claim_skips_db_occupied_and_regenerate_after_delete_uses_new_id(self, sector_env):
-        """板块 claim：仅剩记录的旧 ID 跳过；删除后同分钟再生成拿新 ID。"""
-        rid = "sa_202612091200"
+    def test_claim_skips_db_occupied_deterministically(self, sector_env, monkeypatch):
+        """板块 claim：仅剩记录的候选被确定性跳过（首个真实候选与已存档 ID
+        相同），guard 清理预占文件后给后续候选；旧记录不被改动。"""
+        base = "sa_202612091200"
+        rid = f"{base}_11"  # 新分配器真实形态（16 位内随机后缀）
         md_path = sector_env.get_report_dir() / f"{rid}.md"
         md_path.write_text("旧正文", encoding="utf-8")
         get_db().save_sector_analysis_report({
             "id": rid, "stock_code": "600519", "stock_name": "样本",
             "md_path": str(md_path), "sector_score": None, "analysis_json": "{}",
         })
-        base = "sa_202612091200"
-        # 记录在：claim 随机后缀不会命中旧 ID（旧 ID 文件被删也不复活）
-        md_path.unlink()
+        md_path.unlink()  # 删文件留记录
+        monkeypatch.setattr(sector_env, "uuid4", _SeqUuid([11, 12]))
         claimed = sector_env._claim_report_file(base)
         assert claimed is not None
         new_rid, _ = claimed
-        assert new_rid != rid
+        assert new_rid == f"{base}_12"  # 首候选被 guard 跳过、次候选分配
         assert get_db().get_sector_analysis_report(rid)["md_path"] == str(md_path)
-        # 清理
-        get_db().delete_sector_analysis_report(rid)
-        Path(sector_env.get_report_dir() / f"{new_rid}.md").unlink(missing_ok=True)
+        # 首候选的预占文件已清理
+        assert not (sector_env.get_report_dir() / f"{base}_11.md").exists()
+
+    def test_claim_cleans_reserved_file_when_db_lookup_raises(self, sector_env, monkeypatch):
+        """查库抛错：预占空文件清理后原样上抛，不留孤儿。"""
+        base = "sa_202612091200"
+        monkeypatch.setattr(sector_env, "uuid4", _SeqUuid([7]))
+
+        real = get_db()
+
+        class _BoomDb:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def get_sector_analysis_report(self, _rid):
+                raise RuntimeError("db down")
+
+        monkeypatch.setattr("src.storage.get_db", lambda: _BoomDb())
+        with pytest.raises(RuntimeError, match="db down"):
+            sector_env._claim_report_file(base)
+        assert not (sector_env.get_report_dir() / f"{base}_7.md").exists()
 
     def test_new_sector_id_fits_max_length_contract(self, sector_env):
         """随机后缀 ID 满足既有 max_length=32 与端点 pattern（响应可校验）。"""
@@ -451,8 +509,10 @@ class TestSpecialtyAdoptionKeys:
 
 class TestAdoptedValuationReuse:
     def _snapshot(self, observed_at: str | None = None, pe_cal: str = "TTM",
-                  pb_cal: str = "MRQ", source: str = "choice",
-                  with_pe: bool = True, with_pb: bool = True) -> Dict[str, Any]:
+                  pb_cal: str = "MRQ", mv_cal: str = "total_market_cap",
+                  source: str = "choice", with_pe: bool = True,
+                  with_pb: bool = True, with_mv: bool = True,
+                  growth_field: bool = False) -> Dict[str, Any]:
         from data_provider.cross_source_validator import AnchorReading, adopted_field_record
 
         when = (datetime.now().date().isoformat() if observed_at is None else observed_at)
@@ -467,42 +527,233 @@ class TestAdoptedValuationReuse:
             snap["pb"] = 6.19
             snap["field_meta"]["pb_ratio"] = adopted_field_record(
                 "pb_ratio", AnchorReading(source, 6.19, caliber=pb_cal, unit="multiple", observed_at=when))
+        if with_mv:
+            # market_cap 是 stage-0 结果的正规 MV 值键
+            snap["market_cap"] = 2.1e12
+            # Money anchor 要求币种标记（Choice _adopt 对 currency_base 同设 CNY）
+            snap["field_meta"]["total_mv"] = adopted_field_record(
+                "total_mv", AnchorReading(source, 2.1e12, caliber=mv_cal, unit="currency_base",
+                                          currency="CNY", observed_at=when))
+        if growth_field:
+            # 仅深研来源资格的快照字段（越界反例）：独立财务不得采用
+            snap["revenue_growth"] = 12.5
         return snap
 
-    def test_equivalent_same_day_choice_snapshot_is_reusable(self):
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+    def test_equivalent_same_day_choice_snapshot_yields_valuation_batch_fields(self):
+        """资格确认 → 只返回确证合资格的估值批次三项最小 dict（PE/PB/MV，
+        不含快照其余部分——其中可能携带仅深研来源资格的数据）；缺 MV（批次
+        无法整批省去）不复用。"""
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        assert _adopted_valuation_reusable(self._snapshot()) is True
+        adopted = _adopted_valuation_fields(self._snapshot(growth_field=True))
+        assert adopted is not None
+        assert adopted["pe_ttm"] == 19.09 and adopted["pb"] == 6.19
+        assert adopted["market_cap"] == 2.1e12
+        assert set(adopted["field_meta"]) == {"pe_ratio", "pb_ratio", "total_mv"}
+        assert "cross_validation" not in adopted and "errors" not in adopted
+        assert "growth" not in adopted  # 快照其余部分不随估值复用越界
+        assert _adopted_valuation_fields(self._snapshot(with_mv=False)) is None
 
     def test_non_today_observation_not_reusable(self):
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        assert _adopted_valuation_reusable(self._snapshot(observed_at="2020-01-01")) is False
+        assert _adopted_valuation_fields(self._snapshot(observed_at="2020-01-01")) is None
 
     def test_unknown_observation_time_not_reusable(self):
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        assert _adopted_valuation_reusable(self._snapshot(observed_at="")) is False
+        assert _adopted_valuation_fields(self._snapshot(observed_at="")) is None
 
     def test_non_choice_source_not_reusable(self):
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        assert _adopted_valuation_reusable(self._snapshot(source="ifind")) is False
+        assert _adopted_valuation_fields(self._snapshot(source="ifind")) is None
 
     def test_missing_caliber_or_reading_not_reusable(self):
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        assert _adopted_valuation_reusable(self._snapshot(pe_cal="static")) is False
-        assert _adopted_valuation_reusable(self._snapshot(with_pe=False)) is False
-        assert _adopted_valuation_reusable({}) is False
+        assert _adopted_valuation_fields(self._snapshot(pe_cal="static")) is None
+        assert _adopted_valuation_fields(self._snapshot(with_pe=False)) is None
+        assert _adopted_valuation_fields({}) is None
 
-    def test_snapshot_pe_pb_readable_by_score_dims_quality_path(self):
-        """快照经 ``financial_field_quality``（_score_dims 消费路径）可读出
-        PE/PB 合格读数——复用快照直接承载估值两项。"""
+    def test_adopted_fields_readable_by_score_dims_quality_path(self):
+        """提取出的两字段 dict 经 ``financial_field_quality``（_score_dims 消费
+        路径）可读出 PE/PB 合格读数——复用事实直接承载估值两项。"""
         from src.deep_research_dims.fundamental_dim import eligible_financial_value
-        from src.services.financial_analysis_service import _adopted_valuation_reusable
+        from src.services.financial_analysis_service import _adopted_valuation_fields
 
-        snap = self._snapshot()
-        assert _adopted_valuation_reusable(snap)
-        assert eligible_financial_value(snap, "pe_ratio") == 19.09
-        assert eligible_financial_value(snap, "pb_ratio") == 6.19
+        adopted = _adopted_valuation_fields(self._snapshot())
+        assert adopted is not None
+        assert eligible_financial_value(adopted, "pe_ratio") == 19.09
+        assert eligible_financial_value(adopted, "pb_ratio") == 6.19
+        # MV 无 _FUNDAMENTAL_FIELDS 映射：经正规键 market_cap + canonical 元
+        # 数据（field_meta.total_mv）可读（与 _safe_fundamental 合并写回同键）
+        assert adopted["market_cap"] == 2.1e12
+        assert adopted["field_meta"]["total_mv"]["value"] == 2.1e12
+
+
+# ---------------------------------------------------------------------------
+# 同轮估值复用的真实出站边界（issue #125 复审）：_safe_fundamental 全链真实
+# 执行，只有 DataFetcherManager 聚合出站单点计数（请求边界）。
+# ---------------------------------------------------------------------------
+
+class TestRealFundamentalOutboundBoundary:
+    def _raw_context(self, observed_at: str | None = None, growth_gone: bool = False) -> Dict[str, Any]:
+        """manager.get_fundamental_context 的真实聚合形态（Choice 主源）。"""
+        from data_provider.cross_source_validator import AnchorReading, adopted_field_record
+
+        when = (datetime.now().date().isoformat() if observed_at is None else observed_at)
+        valuation_meta = {
+            "pe_ratio": adopted_field_record("pe_ratio", AnchorReading("choice", 19.09, caliber="TTM", unit="multiple", observed_at=when)),
+            "pb_ratio": adopted_field_record("pb_ratio", AnchorReading("choice", 6.19, caliber="MRQ", unit="multiple", observed_at=when)),
+        }
+        growth_data = {} if growth_gone else {
+            "revenue": 1.5e10, "net_profit": 8.6e10, "roe": 30.5,
+            "gross_margin": 91.2, "revenue_growth": 12.5, "net_profit_yoy": -1.9,
+        }
+        return {
+            "stock_name": "贵州茅台", "source": "choice", "errors": [],
+            "valuation": {"status": "ok", "errors": [],
+                          "data": {"pe_ratio": 19.09, "pb_ratio": 6.19, "total_mv": 2.1e12},
+                          "field_meta": valuation_meta},
+            "growth": {"status": "ok", "errors": [], "data": growth_data,
+                       "field_meta": {} if growth_gone else {
+                           "revenue_growth": adopted_field_record("revenue_growth", AnchorReading("choice", 12.5, observed_at=when)),
+                       }},
+            "boards": {"status": "failed", "errors": [], "data": {}, "field_meta": {}},
+            "research": {}, "cross_validation": None,
+        }
+
+    def _run_generate(self, monkeypatch, tmp_path, adopted_valuation, observed_counts):
+        """真实 generate_report（choice 分支全链）：聚合出站单点计数。"""
+        import src.config as config_mod
+        from data_provider.cross_source_validator import AnchorReading, adopted_field_record
+        from src.agent.tools import data_tools
+        from src.deep_research_dims import context as context_mod
+        from src.services import financial_analysis_service as svc
+
+        monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / "financial_analysis")
+        monkeypatch.setattr(svc, "_fetch_annual_series", lambda code, limit=4: {
+            "years": [
+                {"year": 2025, "revenue": 150.0, "net_profit": 86.0, "gross_margin": 91.5,
+                 "roe": 30.0, "debt_ratio": 25.0, "op_cash_flow": 92.0,
+                 "assets_total": 300.0, "total_debt": 120.0, "period": "2025-12-31"},
+                {"year": 2024, "revenue": 140.0, "net_profit": 80.0, "gross_margin": 91.0,
+                 "roe": 29.0, "debt_ratio": 26.0, "op_cash_flow": 85.0,
+                 "assets_total": 280.0, "total_debt": 110.0, "period": "2024-12-31"},
+            ], "status": "ok", "listed_at": "2001-08-27",
+        })
+        monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code, **kwargs: None)
+        monkeypatch.setattr(config_mod.get_config(), "data_source_profile", "choice", raising=False)
+        # 快照缓存不在被测范围：强制真实聚合路径（_safe_fundamental 经函数内
+        # import 从 dim_cache 取这两个名字）
+        from src.deep_research_dims import dim_cache
+
+        monkeypatch.setattr(dim_cache, "load_snapshot", lambda *a, **k: None)
+        monkeypatch.setattr(dim_cache, "save_snapshot", lambda *a, **k: None)
+
+        real_ctx = context_mod.SharedContext("600519", "贵州茅台", datetime.now().isoformat())
+
+        def _counting_manager():
+            class _Manager:
+                def get_fundamental_context(self, code, budget_seconds=60.0, include_sector_flows=True,
+                                            valuation_omit=()):
+                    observed_counts.setdefault("omits", []).append(valuation_omit)
+                    observed_counts["aggregations"] += 1
+                    return self._raw
+
+            manager = _Manager()
+            manager._raw = self._raw_context()
+            return manager
+
+        monkeypatch.setattr(data_tools, "_get_fetcher_manager", _counting_manager)
+        # build_shared_context（非 choice 分支不达）；choice 分支用真实 SharedContext
+        monkeypatch.setattr(context_mod, "build_shared_context", lambda c, n: real_ctx)
+        return svc.generate_report("600519", "贵州茅台", adopted_valuation=adopted_valuation)
+
+    def test_equivalent_same_run_snapshot_skips_aggregation_outbound(self, financial_env, monkeypatch, tmp_path):
+        """等价同轮快照 → 聚合出站 0（合格省一处真实重复），估值来自快照。"""
+        from src.services.financial_analysis_service import _adopted_valuation_fields
+        from tests.test_issue125_specialty_link import TestAdoptedValuationReuse
+
+        observed = {"aggregations": 0}
+        snapshot = TestAdoptedValuationReuse()._snapshot()  # _safe_fundamental result 形态
+        assert _adopted_valuation_fields(snapshot) is not None
+        out = self._run_generate(monkeypatch, tmp_path, snapshot, observed)
+        # 其余数据照常独立聚合（1 次）；省去的是 Choice 估值批次出站
+        # （omit 三指标真实传到 manager 请求边界，ChoiceAdapter 据此跳过
+        # PETTM/PB/MV 同批 CSS 查询——合格省一处真实重复）
+        assert observed["aggregations"] == 1
+        assert observed.get("omits") == [("PETTM", "PB", "MV")]
+        valuation = out["analysis"]["valuation"]
+        assert valuation["pe_ttm"] == 19.09 and valuation["pb"] == 6.19
+        # 快照其余部分（cross_validation/增长 field_meta）不进独立报告
+        # （choice 聚合的快照块不含仅深研来源资格的数据）
+        assert out["analysis"].get("financial_snapshot") in (None, {})
+
+    def test_none_or_unequal_candidate_actually_requests_aggregation(self, financial_env, monkeypatch, tmp_path):
+        """无候选/不等价候选 → 聚合实际请求 1 次；独立口径下其他数据与验证正常。"""
+        observed = {"aggregations": 0}
+        out = self._run_generate(monkeypatch, tmp_path, None, observed)
+        assert observed["aggregations"] == 1  # 不等价仍实际请求
+        assert observed.get("omits") == [()]  # 无确证快照：估值批次照查
+        valuation = out["analysis"]["valuation"]
+        assert valuation["pe_ttm"] == 19.09  # 估值来自真实聚合口径
+        # 正常独立口径的其他数据（增长块评分）保留
+        assert out["analysis"]["dims"]["growth"]["score"] is not None
+
+    def test_unequal_observation_day_requests_aggregation(self, financial_env, monkeypatch, tmp_path):
+        """快照观测日非今天 → 不复用，聚合实际请求。"""
+        observed = {"aggregations": 0}
+        stale = self._raw_context(observed_at="2020-01-01")
+        out = self._run_generate(monkeypatch, tmp_path, stale, observed)
+        assert observed["aggregations"] == 1
+        assert observed.get("omits") == [()]  # 观测日不等价：批次照查
+        assert out["report_id"]
+
+
+# ---------------------------------------------------------------------------
+# Choice 估值批次的省批边界（issue #125 复审）：真 spawn + 真 pipe 的 fake SDK，
+# 按 CSS 请求行计数（仓库既有合格来源覆盖与查询计数形态）。
+# ---------------------------------------------------------------------------
+
+from tests.test_issue50_choice_budget import fake_sdk_process, _calls  # noqa: F401,E402
+
+
+class TestChoiceValuationBatchOmit:
+    def test_full_batch_omit_skips_valuation_css(self, fake_sdk_process, monkeypatch):
+        """三项确证 omit（PETTM/PB/MV）→ snapshot 省估值批次：估值指标与
+        交易日历（completed_day/trading_dates 同批）都不出站。"""
+        from data_provider.choice_adapter import ChoiceAdapter
+
+        ChoiceAdapter().snapshot(
+            "600519", deadline=monotonic() + 30,
+            omit_indicators=("PETTM", "PB", "MV"), include_optional=False,
+        )
+        joined = "\n".join(_calls(fake_sdk_process))
+        for indicator in ("PETTM", "PB", "MV"):
+            assert indicator not in joined  # 估值批次整块省去（含交易日历批）
+
+    def test_partial_omit_still_queries_whole_batch(self, fake_sdk_process):
+        """部分确证（仅 PE/PB，缺 MV）→ 批次照查（三指标同批 CSS，不为部分
+        复用拆批）。"""
+        from data_provider.choice_adapter import ChoiceAdapter
+
+        ChoiceAdapter().snapshot(
+            "600519", deadline=monotonic() + 30,
+            omit_indicators=("PETTM", "PB"), include_optional=False,
+        )
+        joined = "\n".join(_calls(fake_sdk_process))
+        assert "PETTM" in joined and "PB" in joined and "MV" in joined
+
+    def test_without_omit_batch_queries_normally(self, fake_sdk_process):
+        """无确证快照（默认）→ 估值批次照查，MV 返回合格数值。"""
+        from data_provider.choice_adapter import ChoiceAdapter
+
+        out = ChoiceAdapter().snapshot(
+            "600519", deadline=monotonic() + 30, include_optional=False,
+        )
+        joined = "\n".join(_calls(fake_sdk_process))
+        assert "PETTM" in joined
+        assert out["valuation"].get("pe_ratio") == 10.0
+        assert out["valuation"].get("pb_ratio") == 2.0

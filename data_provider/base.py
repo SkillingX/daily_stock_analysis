@@ -4524,12 +4524,16 @@ class DataFetcherManager:
     def get_fundamental_context(
         self, stock_code: str, budget_seconds: Optional[float] = None,
         include_sector_flows: bool = True,
+        valuation_omit: tuple[str, ...] = (),
     ) -> Dict[str, Any]:
         """
         Aggregate fundamental blocks with fail-open semantics.
 
         ``include_sector_flows=False``（issue #64 深研阶段 0）：行业资金榜退役，
         个股资金块不取板块榜；其余消费者默认不变。
+        ``valuation_omit``（issue #125 同轮估值复用）：调用方已确证合资格的
+        Choice 估值指标（PETTM/PB/MV），聚合按既有 omit 语义省去对应出站；
+        空元组（默认）行为不变。仅 Choice 主源路径消费。
         """
         from src.config import get_config
 
@@ -4551,7 +4555,7 @@ class DataFetcherManager:
             )
 
         if getattr(config, "data_source_profile", "legacy") == "choice":
-            return self._build_choice_fundamental_context(stock_code, budget_seconds, include_sector_flows=include_sector_flows)
+            return self._build_choice_fundamental_context(stock_code, budget_seconds, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit)
 
         stage_timeout = float(
             budget_seconds
@@ -5131,7 +5135,7 @@ class DataFetcherManager:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
         return result_ctx
 
-    def _build_choice_fundamental_context(self, code: str, budget_seconds: Optional[float], include_sector_flows: bool = True) -> Dict[str, Any]:
+    def _build_choice_fundamental_context(self, code: str, budget_seconds: Optional[float], include_sector_flows: bool = True, valuation_omit: tuple[str, ...] = ()) -> Dict[str, Any]:
         from src.config import get_config
         from data_provider.mx_data_adapter import financial_refresh
         from data_provider.ifind_http_daily_adapter import http_financial_participation_active
@@ -5173,10 +5177,10 @@ class DataFetcherManager:
             if deep_scope_key:
                 need = f"{need}:deep"
             run_key = supplier_need_key("choice", config.financial_cache_contract, need, code, refresh[1] if refresh else "")
-            return run.single_fetch(run_key, lambda: self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows), timeout=max(0.0, budget))
-        return self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows)
+            return run.single_fetch(run_key, lambda: self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit), timeout=max(0.0, budget))
+        return self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit)
 
-    def _build_choice_fundamental_context_uncached(self, code: str, budget_seconds: Optional[float], run: Any, include_sector_flows: bool = True) -> Dict[str, Any]:
+    def _build_choice_fundamental_context_uncached(self, code: str, budget_seconds: Optional[float], run: Any, include_sector_flows: bool = True, valuation_omit: tuple[str, ...] = ()) -> Dict[str, Any]:
         from src.config import get_config
         from data_provider.choice_adapter import ChoiceAdapter
         from data_provider.ifind_http_daily_adapter import http_financial_participation_active
@@ -5374,6 +5378,11 @@ class DataFetcherManager:
         # 未达规则的字段仍走 Choice，合并层按来源优先覆盖。
         omit = omit + tuple(indicator for field, indicator in _CHOICE_VALUATION_INDICATORS.items()
                             if field in valuation_records and valuation_records[field]["rule_eligible"])
+        # issue #125 同轮估值复用：独立专项调用方已确证合资格的估值指标
+        # （同轮快照 PE/PB/MV）按同一 omit 语义省去 Choice 出站；只收敛
+        # 已知估值指标集，其余行为不变。
+        omit = omit + tuple(indicator for indicator in valuation_omit
+                            if indicator in _CHOICE_VALUATION_INDICATORS.values())
         # 必要 Choice 先执行；iFinD 主营/股东再决定可选 Choice 缺项。同一绝对截止时间不重置。
         choice_deadline = deadline - verification_budget
         adapter = ChoiceAdapter()

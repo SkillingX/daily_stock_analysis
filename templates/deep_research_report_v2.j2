@@ -232,6 +232,7 @@
 {{ dim_links(s.id) }}
 {% if s.id == 'business' %}
 {% if fund_specialty %}
+
 {% if fund_specialty.report_id %}- 📊 **基本面专项报告**（业务画像/行业地位/龙头对比完整版）：`{{ fund_specialty.report_id }}` [查看正文](/fundamentals?report={{ fund_specialty.report_id }}){% if fund_specialty.created_at %} ｜ 生成于 {{ fund_specialty.created_at }}{% endif %}
 {% else %}- 📊 基本面专项报告：**未生成**（{{ fund_specialty.reason or '本轮未尝试' }}）；可在基本面分析模块单独生成。
 {% endif %}
@@ -269,6 +270,7 @@
 {% endif %}
 {% elif s.id == 'fundamental' %}
 {% if financial_specialty %}
+
 {% if financial_specialty.report_id %}- 📊 **财务专项报告**（年报序列/季报/健康体检完整版）：`{{ financial_specialty.report_id }}` [查看正文](/financial-analysis?report={{ financial_specialty.report_id }}){% if financial_specialty.created_at %} ｜ 生成于 {{ financial_specialty.created_at }}{% endif %}
 {% else %}- 📊 财务专项报告：**未生成**（{{ financial_specialty.reason or '本轮未尝试' }}）；可在财务分析模块单独生成。
 {% endif %}
@@ -304,6 +306,7 @@
 {% endif %}
 - 板块：{{ sector.sector_hint or '未识别' }} ｜ 政策倾向：{{ sector.policy_lean or '未知' }} ｜ 行业基率：{{ sector.base_rate }}（{{ sector.base_rate_basis }}）{% if sector.sector_score is not none %} ｜ 板块得分：{{ sector.sector_score }}/100{% endif %}
 {% if sector_specialty %}
+
 {% if sector_specialty.report_id %}- 📊 **板块专项报告**（主行业定位/板块行情/趋势/同业比较完整版）：`{{ sector_specialty.report_id }}` [查看正文](/sector-analysis?report={{ sector_specialty.report_id }}){% if sector_specialty.created_at %} ｜ 生成于 {{ sector_specialty.created_at }}{% endif %}
 {% else %}- 📊 板块专项报告：**未生成**（{{ sector_specialty.reason or '本轮未尝试' }}）；可在板块分析模块单独生成。
 {% endif %}

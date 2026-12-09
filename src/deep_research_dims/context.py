@@ -185,7 +185,10 @@ def stage0_fundamental_cache_key(config: Any, code: str) -> str:
     )
 
 
-def _safe_fundamental(code: str, ctx: SharedContext) -> Dict[str, Any]:
+def _safe_fundamental(
+    code: str, ctx: SharedContext,
+    adopted_valuation: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """基本面快照：日内不变，走 24h 快照缓存（实测抓取 25s，为阶段 0 最慢一路）。
 
     行情/日线/筹码刻意不缓存（价格数据必须新鲜）；基本面缓存失败不缓存，
@@ -196,6 +199,11 @@ def _safe_fundamental(code: str, ctx: SharedContext) -> Dict[str, Any]:
     ``ifind_deep_research_scope_active``）判定——深研 run 内零 Choice，
     独立服务保持既有完整聚合（Choice 补充/目标价/公司）不变，快照缓存
     按深研身份分段互不串用。
+
+    ``adopted_valuation``（issue #125 同轮估值复用）：调用方已确证合资格的
+    同轮估值三项（PE/PB/MV，最小 dict）——独立聚合按既有 omit 语义省去
+    Choice 估值批次出站，快照三项注入聚合结果的估值位；其余数据（增长/
+    六字段核验/来源错误/公司）照常独立取得。``None``（默认）行为不变。
     """
     from src.deep_research_dims.dim_cache import load_snapshot, save_snapshot
     from src.config import get_config
@@ -240,9 +248,22 @@ def _safe_fundamental(code: str, ctx: SharedContext) -> Dict[str, Any]:
         fetch_deadline = deadline - verification_budget
         # issue #64：深研阶段 0 与独立专项服务共用 false-scope 入口（无行业榜/
         # 股东副作用）；issue #73：零 Choice 收敛由聚合层按真实深研身份判定。
-        raw = manager.get_fundamental_context(
-            code, budget_seconds=max(0.0, fetch_deadline - monotonic()), include_sector_flows=False,
-        )
+        valuation_omit: tuple[str, ...] = ()
+        if adopted_valuation is not None and {
+            "pe_ratio", "pb_ratio", "total_mv",
+        } <= set(adopted_valuation.get("field_meta") or {}):
+            # 同轮确证的估值三项：按既有 omit 语义省去 Choice 估值批次出站
+            valuation_omit = ("PETTM", "PB", "MV")
+        if valuation_omit:
+            raw = manager.get_fundamental_context(
+                code, budget_seconds=max(0.0, fetch_deadline - monotonic()), include_sector_flows=False,
+                valuation_omit=valuation_omit,
+            )
+        else:
+            # 无采纳时保持既有调用签名（既有 Manager API mock/替换不受影响）
+            raw = manager.get_fundamental_context(
+                code, budget_seconds=max(0.0, fetch_deadline - monotonic()), include_sector_flows=False,
+            )
         compact = _compact_fundamental_context(raw)
         for error in dict.fromkeys(compact.get("errors") or []):
             ctx.limitation(f"基本面取数: {error}")
@@ -281,6 +302,16 @@ def _safe_fundamental(code: str, ctx: SharedContext) -> Dict[str, Any]:
             "errors": list(compact.get("errors") or []),
             "field_meta": {**((compact.get("valuation") or {}).get("field_meta") or {}), **((compact.get("growth") or {}).get("field_meta") or {})},
         }
+        if valuation_omit:
+            # 快照确证的估值三项覆盖聚合结果估值位（批次已省去 Choice 出站，
+            # 值与 field_meta 来自同轮快照；交易日随实际观测日，不以自然日
+            # 或报告期冒充）。market_cap 是本结果的正规值键（缓存资格同键），
+            # 不另立 total_mv 并行键；field_meta 按 canonical 字段名。
+            for field, key in (("pe_ratio", "pe_ttm"), ("pb_ratio", "pb"), ("total_mv", "market_cap")):
+                record = (adopted_valuation.get("field_meta") or {}).get(field)
+                if isinstance(record, dict) and record.get("value") is not None:
+                    result[key] = record["value"]
+                    result["field_meta"][field] = record
         ctx.fundamental = result
         from src.agent.tools.cross_validation_helpers import build_cross_validation_block, field_record_from_validation
         from data_provider.cross_source_validator import AnchorQuality, adopted_field_record, reading_from_field_record
