@@ -39,7 +39,7 @@ export default function FinancialAnalysisPage() {
     },
     [],
   );
-  const { beginChoice, currentChoice, clearFixedReport, handleSelect } = useFixedReportParam({
+  const { beginChoice, intentValid, clearFixedReport, handleSelect } = useFixedReportParam({
     pattern: REPORT_ID_PATTERN,
     apiPath: 'financial-analysis',
     moduleLabel: '财务分析',
@@ -59,7 +59,7 @@ export default function FinancialAnalysisPage() {
         `/api/v1/financial-analysis/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}&force_refresh=${forceRefresh}`,
         undefined, { timeout: 180000 },
       );
-      if (seq !== currentChoice()) return;
+      if (!intentValid(seq)) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
         // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
@@ -70,13 +70,13 @@ export default function FinancialAnalysisPage() {
         setError('报告落库失败，请重试');
       }
     } catch (e: unknown) {
-      if (seq !== currentChoice()) return; // 旧生成的失败提示不盖较新的选择
+      if (!intentValid(seq)) return; // 旧生成的失败提示不盖较新的选择
       setError(e instanceof Error ? e.message : '生成失败');
     } finally {
       setGenerating(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory, beginChoice, currentChoice, clearFixedReport]);
+  }, [selected, loadHistory, beginChoice, intentValid, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/financial-analysis/reports/${id}`);

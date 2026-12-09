@@ -51,7 +51,7 @@ export default function FundamentalsPage() {
   // 深研报告关联的固定版本入口：URL report 参数变化时直达该版本
   // （未登录由全局守卫回跳，登录后仍回到本页同一版本；issue #124/#125
   // 三模块共用同一 hook 行为）
-  const { beginChoice, currentChoice, clearFixedReport, handleSelect } = useFixedReportParam({
+  const { beginChoice, intentValid, clearFixedReport, handleSelect } = useFixedReportParam({
     pattern: REPORT_ID_PATTERN,
     apiPath: 'fundamentals',
     moduleLabel: '基本面分析',
@@ -71,7 +71,7 @@ export default function FundamentalsPage() {
         `/api/v1/fundamentals/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}&force_refresh=${forceRefresh}`,
         undefined, { timeout: 330000 },
       );
-      if (seq !== currentChoice()) return;
+      if (!intentValid(seq)) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
         // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
@@ -83,7 +83,7 @@ export default function FundamentalsPage() {
         setError('报告保存失败，已有报告保留。');
       }
     } catch (e: unknown) {
-      if (seq !== currentChoice()) return;
+      if (!intentValid(seq)) return;
       const clientTimeout = isAxiosError(e) && !e.response
         && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
       setError(clientTimeout
@@ -95,7 +95,7 @@ export default function FundamentalsPage() {
       setRefreshing(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory, beginChoice, currentChoice, clearFixedReport]);
+  }, [selected, loadHistory, beginChoice, intentValid, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/fundamentals/reports/${id}`);

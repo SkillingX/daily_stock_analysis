@@ -618,18 +618,22 @@ class TestMovableProfileSplit:
 
 class TestPdfSpecialtyLinks:
     def _resolve(self, monkeypatch, base_url: str) -> Any:
-        from src.services.deep_research_service import _resolve_specialty_pdf_links
+        # config 读取分工在入口（_effective_site_base）：resolver base 必传可空
+        from src.services.deep_research_service import (
+            _effective_site_base,
+            _resolve_specialty_pdf_links,
+        )
 
         monkeypatch.setattr("src.services.deep_research_service.get_config",
                             lambda: SimpleNamespace(report_public_base_url=base_url))
-        return _resolve_specialty_pdf_links
+        return lambda md: _resolve_specialty_pdf_links(md, _effective_site_base())
 
     _MD = "📊 [fd_202612090900 查看正文](/fundamentals?report=fd_202612090900)"
 
     def test_rewrite_with_trusted_base_url(self, monkeypatch):
         resolve = self._resolve(monkeypatch, "https://dsa.example.com")
         assert resolve(self._MD) == (
-            "📊 [fd_202612090900 查看正文](https://dsa.example.com/fundamentals?report=fd_202612090900)"
+            "📊 [fd_202612090900 查看正文](<https://dsa.example.com/fundamentals?report=fd_202612090900>)"
         )
 
     def test_strips_links_to_version_text_without_config(self, monkeypatch):

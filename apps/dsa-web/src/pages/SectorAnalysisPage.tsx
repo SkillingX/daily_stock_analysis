@@ -159,7 +159,7 @@ export default function SectorAnalysisPage() {
     },
     [],
   );
-  const { beginChoice, currentChoice, clearFixedReport, handleSelect } = useFixedReportParam({
+  const { beginChoice, intentValid, clearFixedReport, handleSelect } = useFixedReportParam({
     pattern: REPORT_ID_PATTERN,
     apiPath: 'sector-analysis',
     moduleLabel: '板块分析',
@@ -182,7 +182,7 @@ export default function SectorAnalysisPage() {
         undefined,
         { timeout: GENERATE_WAIT_TIMEOUT_MS },
       );
-      if (seq !== currentChoice()) return;
+      if (!intentValid(seq)) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown, stock_name: res.data.stock_name || undefined, analysis: res.data.analysis ?? null });
         // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
@@ -193,12 +193,12 @@ export default function SectorAnalysisPage() {
         setError('生成反馈异常：未返回报告 id，请勿视为已保存，可重试');
       }
     } catch (e: unknown) {
-      if (seq !== currentChoice()) return; // 旧生成的失败提示不盖较新的选择
+      if (!intentValid(seq)) return; // 旧生成的失败提示不盖较新的选择
       setError(describeError(e, '生成失败'));
     } finally {
       setGenerating(false);
     }
-  }, [selected, generating, loadHistory, beginChoice, currentChoice, clearFixedReport]);
+  }, [selected, generating, loadHistory, beginChoice, intentValid, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     setError(null);

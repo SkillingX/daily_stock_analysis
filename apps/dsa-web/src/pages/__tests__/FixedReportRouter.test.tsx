@@ -1,8 +1,8 @@
 // 固定版本入口的路由行为（issue #125 复审）：真 MemoryRouter 串连 URL 变化、
 // 清参/浏览器返回、历史选择与迟到响应的意图收敛。供应商/后端边界用 apiClient
 // mock；页面交互走真实组件逻辑与真实路由历史。
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
-import { MemoryRouter, useSearchParams } from 'react-router-dom';
+import { render, screen, waitFor, fireEvent, act } from '@testing-library/react';
+import { MemoryRouter, Routes, Route, Link, useLocation, useSearchParams } from 'react-router-dom';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const postMock = vi.hoisted(() => vi.fn());
@@ -25,6 +25,8 @@ vi.mock('../../components/report/ReportMarkdownBody', () => ({
 }));
 
 import SectorAnalysisPage from '../SectorAnalysisPage';
+import FundamentalsPage from '../FundamentalsPage';
+import FinancialAnalysisPage from '../FinancialAnalysisPage';
 
 const HISTORY_URL = '/api/v1/sector-analysis/reports';
 const ID_A = 'sa_202611010900';
@@ -258,5 +260,127 @@ describe('browser back from a rendered fixed version', () => {
     const historyButtons = await screen.findAllByText('贵州茅台');
     fireEvent.click(historyButtons[0]); // 历史选择 B（内部清参）
     await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('B 正文'));
+  });
+});
+
+describe('cross-module navigation invalidates unmounted intents', () => {
+  const FD_ID = 'fd_200001010000_999';
+
+  function LocationProbe() {
+    const location = useLocation();
+    return <span data-testid="location-probe">{location.pathname + location.search}</span>;
+  }
+
+  // 真实双页面 + 真实 Link 导航（侧栏跳转的等价形态）：路由切换卸载旧页面，
+  // 迟到的旧请求不得用旧 pathname 把用户拉回旧模块（issue #126 复审）。
+  function CrossModuleApp() {
+    return (
+      <>
+        <nav>
+          <Link to="/financial-analysis">个股财务分析</Link>
+        </nav>
+        <Routes>
+          <Route path="/fundamentals" element={<FundamentalsPage />} />
+          <Route path="/financial-analysis" element={<FinancialAnalysisPage />} />
+        </Routes>
+        <LocationProbe />
+      </>
+    );
+  }
+
+  function renderCrossModule(initialUrl: string) {
+    return render(
+      <MemoryRouter initialEntries={[initialUrl]}>
+        <CrossModuleApp />
+      </MemoryRouter>,
+    );
+  }
+
+  const moduleHistory = (url: string) =>
+    url === '/api/v1/fundamentals/reports' || url === '/api/v1/financial-analysis/reports'
+      ? Promise.resolve({ data: { success: true, data: [], total: 0 } })
+      : Promise.reject(axiosError(404));
+
+  it('a slow 404 from an unmounted module cannot navigate the user back', async () => {
+    let rejectFd!: (e: unknown) => void;
+    getMock.mockImplementation((url: string) => {
+      if (url.endsWith(`reports/${FD_ID}`)) return new Promise((_done, bad) => { rejectFd = bad; });
+      return moduleHistory(url);
+    });
+    renderCrossModule(`/fundamentals?report=${FD_ID}`); // 固定入口 GET 悬挂
+    fireEvent.click(screen.getByRole('link', { name: '个股财务分析' }));
+    await waitFor(() => expect(screen.getByTestId('location-probe')).toHaveTextContent('/financial-analysis'));
+    rejectFd(axiosError(404)); // 放行真实 404：旧组件已卸载
+    // 迟到 404 分支的 setSearchParams 用捕获的旧 pathname 导航——卸载作废
+    // 意图后不得发生（用户留在财务分析模块）
+    await act(async () => { await new Promise((done) => setTimeout(done, 0)); }); // flush 迟到回调与导航提交
+    expect(screen.getByTestId('location-probe')).toHaveTextContent('/financial-analysis');
+  });
+
+  it('a late generate success from an unmounted module cannot clear the URL back', async () => {
+    let resolvePost!: (value: unknown) => void;
+    postMock.mockReturnValue(new Promise((done) => { resolvePost = done; }));
+    getMock.mockImplementation((url: string) => {
+      if (url.endsWith(`reports/${FD_ID}`)) return Promise.resolve(detailOf(FD_ID, '旧固定正文'));
+      return moduleHistory(url);
+    });
+    renderCrossModule(`/fundamentals?report=${FD_ID}`); // URL 指向旧固定版本
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('旧固定正文'));
+    fireEvent.click(screen.getByText('mock-select-stock'));
+    fireEvent.click(screen.getByRole('button', { name: '生成报告' })); // POST 悬挂
+    await waitFor(() => expect(postMock).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('link', { name: '个股财务分析' }));
+    await waitFor(() => expect(screen.getByTestId('location-probe')).toHaveTextContent('/financial-analysis'));
+    resolvePost({ data: { report_id: 'fd_200001010001_1', markdown: '新正文', status: 'success' } });
+    // 迟到成功分支的 clearFixedReport 同一意图守卫：卸载后不导航回 /fundamentals
+    await act(async () => { await new Promise((done) => setTimeout(done, 0)); }); // flush 迟到回调与导航提交
+    expect(screen.getByTestId('location-probe')).toHaveTextContent('/financial-analysis');
+  });
+
+  it('a 404 landing inside the lazy-load window cannot navigate the user back', async () => {
+    // 懒加载窗口：history 提交（浏览器地址已换模块）但旧页面未卸载——此窗口
+    // 内 seq 仍是最新、卸载清理未跑，只有意图开始时的浏览器路由快照能挡住
+    // 迟到 404 的旧 pathname 导航（真实 Chromium 复现路径）
+    let rejectFd!: (e: unknown) => void;
+    getMock.mockImplementation((url: string) => {
+      if (url.endsWith(`reports/${FD_ID}`)) return new Promise((_done, bad) => { rejectFd = bad; });
+      return moduleHistory(url);
+    });
+    renderCrossModule(`/fundamentals?report=${FD_ID}`);
+    window.history.pushState({}, '', '/financial-analysis'); // history 已提交、组件未卸载
+    try {
+      rejectFd(axiosError(404)); // 真实 404 在窗口内返回
+      await act(async () => { await new Promise((done) => setTimeout(done, 0)); }); // flush 迟到回调与导航提交
+      // 不得发生：旧组件用旧 pathname 的清参导航（路由回退到裸 /fundamentals）
+      expect(window.location.pathname).toBe('/financial-analysis');
+      expect(screen.getByTestId('location-probe')).toHaveTextContent('/fundamentals?report=' + FD_ID);
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
+  });
+
+  it('a late generate success inside the lazy-load window cannot clear the URL back', async () => {
+    let resolvePost!: (value: unknown) => void;
+    postMock.mockReturnValue(new Promise((done) => { resolvePost = done; }));
+    getMock.mockImplementation((url: string) => {
+      if (url.endsWith(`reports/${FD_ID}`)) return Promise.resolve(detailOf(FD_ID, '旧固定正文'));
+      return moduleHistory(url);
+    });
+    renderCrossModule(`/fundamentals?report=${FD_ID}`);
+    await waitFor(() => expect(screen.getByTestId('report-markdown')).toHaveTextContent('旧固定正文'));
+    fireEvent.click(screen.getByText('mock-select-stock'));
+    fireEvent.click(screen.getByRole('button', { name: '生成报告' })); // POST 悬挂
+    await waitFor(() => expect(postMock).toHaveBeenCalled());
+    window.history.pushState({}, '', '/financial-analysis'); // 用户已在别的模块
+    try {
+      resolvePost({ data: { report_id: 'fd_200001010001_1', markdown: '新正文', status: 'success' } });
+      await act(async () => { await new Promise((done) => setTimeout(done, 0)); }); // flush 迟到回调与导航提交
+      // 迟到成功的 clearFixedReport 用旧组件捕获的 searchParams 清参导航——
+      // 窗口内路由快照不匹配即作废，用户不被拉回
+      expect(window.location.pathname).toBe('/financial-analysis');
+      expect(screen.getByTestId('location-probe')).toHaveTextContent('/fundamentals?report=' + FD_ID);
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
   });
 });

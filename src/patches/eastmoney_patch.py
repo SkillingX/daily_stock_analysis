@@ -268,10 +268,13 @@ def eastmoney_patch(*, budget_only: bool = False) -> None:
         request_before_patch = original_request
 
         def patched_request(self: requests.Session, method: str, url: str, **kwargs: Any) -> requests.Response:
-            from src.core.research_run import current_research
+            from src.core.research_run import current_research, parent_cancel_check
             run = current_research.get()
             if run is not None:
                 run.check()
+            _parent = parent_cancel_check.get()
+            if _parent is not None:
+                _parent()  # 窄父回调：深研联动 scope 清了 current_research，实际派发前仍核对父取消
             # issue #66 PR 复审 P2：候选内部的新 HTTP 派发同样受所属调度停止
             # Event 约束（在途请求不中断，沿既有有界读取收尾）。
             from src.scheduler import stop_requested
@@ -311,6 +314,8 @@ def eastmoney_patch(*, budget_only: bool = False) -> None:
                     kwargs["timeout"] = min(float(configured), remaining) if isinstance(configured, (int, float)) else remaining
             if run is not None:
                 run.check()
+            if _parent is not None:
+                _parent()  # auth/throttle 后派发前同一窄父核对
             # auth/throttle 之后、真正派发前的停止复查：auth 阶段（网络授权 +
             # 随机暂停）期间到达的停止同样不得出站。
             if stop_requested():

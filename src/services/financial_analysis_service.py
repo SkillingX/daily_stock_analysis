@@ -52,32 +52,88 @@ class FinancialReportInProgressError(RuntimeError):
     """A forced refresh cannot return an older report while another run is active."""
 
 
-class ReportBodyMissing(Exception):
-    """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
+# 正文单次读取契约收敛到共用域内模块（#126 审查：三专项定义完全相同）；
+# 名字保留在本模块命名空间——API 端点经模块属性访问、测试 patch 模块属性
+# 的既有形态不变。
+from src.services.report_body import ReportBodyMissing, read_report_body  # noqa: E402
 
 
-def read_report_body(record: Dict[str, Any]) -> str:
-    """真实正文一次性读取（issue #125，与基本面同一契约）。
+def _known_observation_evidence(fund: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    """本轮快照已确证「今天实际观测」且候选存档存在可比证据字段的项。
 
-    文件缺失（含记录无 ``md_path``）或正文零字节/纯空白 → ``ReportBodyMissing``
-    （详情/下载按 404 口径，与版本已删除同语义）；权限、解码等实际读取故障
-    原样抛出（``OSError`` / ``UnicodeDecodeError``），由调用方按读取失败呈现，
-    不与「版本已删除」混同。
+    与省批资格（:func:`_adopted_valuation_fields`，当天 + 三项全齐才省整批
+    出站）**分开**（issue #126 复审）：候选适用性验证按已有字段逐项独立判
+    定——PE（TTM）确证映射到候选 ``analysis.valuation.observed_at``、PB
+    （MRQ）映射到 ``pb_observed_at``（同一 ``_reading_observed_at`` 归一化
+    口径）。观测日接受合格的实际非未来观测（开盘前/非交易日为最近完成
+    交易日），按本轮实际观测日核对候选同日；缺 MV 时 PE/PB 已知项照常可
+    证，不让省批资格缺失绕过旧档验证。MV 无候选侧可比证据字段，不参与
+    同日候选验证（无法公平比较，宁缺勿错）。没有任何可证字段返回 ``None``
+    （独立入口语境，不核观测）。
     """
-    try:
-        path = Path(record["md_path"])
-    except (KeyError, TypeError) as exc:
-        raise ReportBodyMissing("记录缺少正文路径") from exc
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise ReportBodyMissing(str(path)) from exc
-    if not text.strip():
-        raise ReportBodyMissing(str(path))
-    return text
+    from datetime import date as _date
+
+    from data_provider.cross_source_validator import normalize_report_period
+    from src.deep_research_dims.fundamental_dim import financial_field_quality
+
+    snap = fund or {}
+    today = _date.today().isoformat()
+    evidence: Dict[str, str] = {}
+    for field, candidate_key, expected_caliber in (
+        ("pe_ratio", "observed_at", "TTM"),
+        ("pb_ratio", "pb_observed_at", "MRQ"),
+    ):
+        quality = financial_field_quality(snap, field)
+        reading = quality.reading if quality.rule_eligible else None
+        if reading is None or reading.value is None:
+            continue  # 该项本轮不可证：不影响其余已知项
+        if str(getattr(reading, "source", "") or "").lower() != "choice":
+            continue
+        if str(getattr(reading, "caliber", "") or "") != expected_caliber:
+            continue  # 口径精确匹配（TTM/MRQ，与省批同一判定）
+        observed = getattr(reading, "observed_at", None)
+        if not observed:
+            continue
+        normalized, basis = normalize_report_period(observed)
+        if normalized is None or basis != "unknown":
+            continue  # 财期标签不是实际观测日（与 _reading_observed_at 同口径）
+        if normalized > today:
+            continue  # 未来观测不成立（时钟漂移防护）
+        # 接受合格的真实非未来观测（开盘前/非交易日为最近完成交易日）——
+        # 存档核对按本轮实际观测日核对候选；省取资格仍沿 _adopted_valuation_fields
+        # 的「当天 + 三项全合格」窄口径，不把 T-1 扩为省取。
+        evidence[candidate_key] = normalized
+    return evidence or None
 
 
-def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
+def _candidate_observation_matches(analysis: Dict[str, Any], evidence: Dict[str, str]) -> bool:
+    """同日候选与本轮已知估值事实的可比验证（issue #126 复审）。
+
+    仅深研联动路径（``observation_evidence`` 非 None）生效：对每个已确证
+    的本轮已知字段逐项核对候选对应观测证据——候选缺少该项证据或观测点
+    冲突（旧观测冒充本轮证据）即不合格，跳过该候选、继续检查其他合格
+    候选（宁可重新取数，不让错时点存档进深研关联）。同观测非同样值（值
+    差异、既有来源 fallback）仍可合法复用；独立入口无父事实（``None``）
+    不核观测，原条件不变。
+    """
+    from data_provider.cross_source_validator import normalize_report_period
+
+    valuation = analysis.get("valuation") or {}
+    for candidate_key, expected_day in evidence.items():
+        observed = valuation.get(candidate_key)
+        if not observed:
+            return False  # 候选缺少对应已知证据
+        normalized, basis = normalize_report_period(observed)
+        if normalized is None or basis != "unknown":
+            return False  # 财期标签不是实际观测日（与 _reading_observed_at 同口径）
+        if normalized != expected_day:
+            return False  # 观测点冲突（候选观测日 != 本轮已知观测日）
+    return True
+
+
+def _same_day_dedup_report(
+    code: str, observation_evidence: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
     """当天同代码完整报告复用（issue #109：与生成状态同一完整性判定）。
 
     复用只接受当前分析版本、当前财务缓存身份与当前专项来源资格对应的
@@ -87,6 +143,9 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
     走生成（深研联动与独立去重同一谓词，单处共用）。资格检查的**同一次
     实际读取**随候选带回（``record["markdown"]``）——调用方不再二次打开
     同一路径，并发删除或文件变差不会返回非空 ID 配空正文假成功。
+    ``observation_evidence``（本轮深研已确证的可比观测证据，issue #126）
+    非 None 时另经 :func:`_candidate_observation_matches` 按字段核候选
+    观测点/财期（缺 MV 时 PE/PB 已知项照常核，不被省批资格绕过）。
     """
     today = datetime.now().date().isoformat()[:10]
     try:
@@ -114,6 +173,8 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
                         continue
                     if analysis.get("completeness") != "complete":
                         return None
+                    if observation_evidence is not None and not _candidate_observation_matches(analysis, observation_evidence):
+                        continue  # 观测点冲突/缺证据：跳过该候选，继续检查其余
                     try:
                         full["markdown"] = read_report_body(full)
                     except (ReportBodyMissing, UnicodeDecodeError):
@@ -303,6 +364,7 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any],
         avail_years: list[int] = [int(y.get("year", 0)) for y in years_data if y.get("year")]
         code_for_ak = latest.get("code") or ""
         if avail_years and code_for_ak:
+            _dispatch_boundary_check()  # legacy AkShare 毛利率补数是实际新出站（#123）
             ak_gm = _fetch_gross_margin_akshare(code_for_ak, avail_years)
             gm_for_year = ak_gm.get(latest.get("year"))  # type: ignore[arg-type]
             if gm_for_year is not None:
@@ -640,11 +702,13 @@ def _fetch_annual_series(code: str, limit: int = 4) -> Dict[str, Any]:
                     or type(exc).__name__
                 )
                 logger.warning("[FinAnalysis] iFinD 年报整组不可用，回退 Choice：%s", reason)
+                _dispatch_boundary_check()  # 回退也是新出站：取消/截止后不再派发（#123）
                 fallback = _choice_annual_series(code, limit)
                 fallback["annual_fallback_reason"] = reason
                 fallback["annual_routing"] = expectation
                 return fallback
             if series.get("status") == "pre_listing":
+                _dispatch_boundary_check()  # pre_listing 回退同一边界（#123）
                 fallback = _choice_annual_series(code, limit)
                 fallback["annual_routing"] = expectation
                 fallback["annual_fallback_reason"] = "上市前常规披露窗口已结束，iFinD 无实际披露日"
@@ -658,6 +722,7 @@ def _fetch_annual_series(code: str, limit: int = 4) -> Dict[str, Any]:
             return series
         finally:
             request_deadline.reset(deadline_token)
+    _dispatch_boundary_check()  # Choice 直连路径（expectation=choice）同一边界（#123）
     return _choice_annual_series(code, limit)
 
 
@@ -668,6 +733,26 @@ def _choice_annual_series(code: str, limit: int) -> Dict[str, Any]:
     series["annual_source"] = "choice"
     series["annual_routing"] = "choice"
     return series
+
+
+def _dispatch_boundary_check() -> None:
+    """后续供应商阶段的派发边界核对（#123/#126）。
+
+    父取消（``parent_cancel_check``，深研联动 scope 注入的 ``run.check``）
+    以 ``ResearchStopped`` 穿透传播——不当供应商失败、不触发回退；外层预算
+    （``request_deadline``）已尽按超时抛 ``TimeoutError``（本地专项截止耗尽
+    不伪装成父任务取消）。独立调用无外层语境（回调/截止均 None）恒通过，
+    行为不变。不打断已在途的调用。
+    """
+    from src.core.research_run import parent_cancel_check
+    from src.patches.eastmoney_patch import request_deadline
+
+    check = parent_cancel_check.get()
+    if check is not None:
+        check()
+    outer = request_deadline.get()
+    if outer is not None and outer <= monotonic():
+        raise TimeoutError("外层预算已耗尽，财务专项不再派发新出站")
 
 
 def _fetch_quarterly_current(code: str, *, listed_at: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -1150,18 +1235,30 @@ def generate_report(
     require_stock_market(code)
     from data_provider.mx_data_adapter import financial_refresh
     refresh_token = None
+    # 同日复用候选选择先于 stage-0 消费本轮已采纳估值事实（issue #126 复审）：
+    # 省批资格（三项全齐）与候选可比证据（逐字段）分开判定——纯函数无出站，
+    # 提前一次计算；省批结果 stage-0 段直接复用（不再二次判定），可比证据
+    # 供两处去重核候选观测点（缺 MV 时 PE/PB 已知项照常核）。
+    adopted_fields = (
+        _adopted_valuation_fields(adopted_valuation)
+        if adopted_valuation is not None else None
+    )
+    observation_evidence = (
+        _known_observation_evidence(adopted_valuation)
+        if adopted_valuation is not None else None
+    )
     # Fix 11: 并发锁
     if not _try_acquire_dedup_lock(code):
         if force_refresh:
             raise FinancialReportInProgressError("该股票的财务报告正在生成，请完成后再刷新")
-        existing = _same_day_dedup_report(code)
+        existing = _same_day_dedup_report(code, observation_evidence)
         if existing is None:
             raise FinancialReportInProgressError("该股票的财务报告正在生成，请完成后再重试")
         return _same_day_reuse_result(code, existing)
 
     try:
         # 当天已生成过则直接返回已有报告（正文来自候选资格检查的同一次读取）
-        existing = None if force_refresh else _same_day_dedup_report(code)
+        existing = None if force_refresh else _same_day_dedup_report(code, observation_evidence)
         if existing is not None:
             return _same_day_reuse_result(code, existing)
 
@@ -1190,10 +1287,6 @@ def generate_report(
             # 快照三项注入估值位；**其余数据照常独立聚合**（六字段核验、来源
             # 错误、增长与公司资料不因复用缺失，也不采用仅深研来源资格的快照
             # 部分）。不等价/资格不明照常取数。年报/季报仍单独取。
-            adopted_fields = (
-                _adopted_valuation_fields(adopted_valuation)
-                if adopted_valuation is not None else None
-            )
             if adopted_fields is not None:
                 # 仅真有合格估值字段才传新增关键字；无采用快照/资格不确认时
                 # 保持原有两参数调用（既有两参 seam 的替换与 mock 不受影响）。
@@ -1206,11 +1299,13 @@ def generate_report(
             ctx = build_shared_context(code, name)
         # issue #109：年报序列专项路由（iFinD 标准 API 优先、Choice 整组回退），
         # 与估值快照互不重复取数（估值仍走共享快照 _safe_fundamental）。
+        _dispatch_boundary_check()  # 年报派发前：父取消/外层预算已尽不派发（#123）
         series = _fetch_annual_series(code)
         # 把 code 注入 series years，方便 AkShare fallback 查毛利率
         for y in series.get("years") or []:
             y["code"] = code
         # issue #110：最新已披露季报（标准 API 锁定优先、MCP 合格补缺/承载）。
+        _dispatch_boundary_check()  # 季报派发前同一边界（年报进行中取消不启动季报）
         quarterly = _fetch_quarterly_current(code, listed_at=series.get("listed_at"))
 
         analysis = _score_dims(series, ctx.fundamental, quarterly)
@@ -1302,7 +1397,7 @@ def ensure_specialty_for_deep_research(
     锁内核对收敛（生成期间取消的已完成存档保留在独立入口，本轮不采纳）。
     返回 {"status": linked|generated|not_generated, "report_id", "created_at", "reason"}。
     """
-    from src.core.research_run import standalone_specialty_scope, specialty_deadline
+    from src.core.research_run import ResearchStopped, standalone_specialty_scope, specialty_deadline
 
     from src.services.stock_code_utils import normalize_code
 
@@ -1340,6 +1435,10 @@ def ensure_specialty_for_deep_research(
                 return {"status": "not_generated", "reason": "财务专项预算超时，未生成"}
     except FinancialReportInProgressError:
         return {"status": "not_generated", "reason": "财务专项正在独立生成，本轮未关联"}
+    except ResearchStopped:
+        # 派发边界的父取消核对（#123/#126）：停止后不派发新出站，本轮不采纳
+        # （已完成存档按独立档案规则保留）；如实呈现，不伪装成生成失败。
+        return {"status": "not_generated", "reason": "研究已停止，财务专项未完成，可在财务分析模块单独生成"}
     except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
         logger.warning("[FinAnalysis] 深研联动财务专项失败: %s", exc)
         return {"status": "not_generated", "reason": "财务专项生成或存档失败"}

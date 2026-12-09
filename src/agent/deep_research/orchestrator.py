@@ -1120,9 +1120,21 @@ def _run_dual_track(
     financial_specialty: Optional[Dict[str, Any]] = None
     sector_specialty: Optional[Dict[str, Any]] = None
     if _fund_specialty_admitted(report_id, dims_filter):
-        fund_specialty = _link_specialty("fund", stock_code, stock_name, force_refresh, run)
-        financial_specialty = _link_specialty("financial", stock_code, stock_name, force_refresh, run)
-        sector_specialty = _link_specialty("sector", stock_code, stock_name, force_refresh, run)
+        try:
+            fund_specialty = _link_specialty("fund", stock_code, stock_name, force_refresh, run)
+            financial_specialty = _link_specialty("financial", stock_code, stock_name, force_refresh, run)
+            sector_specialty = _link_specialty("sector", stock_code, stock_name, force_refresh, run)
+        except ResearchStopped:
+            # 已准入专项阶段的取消（#123 Story11）：没有状态的下游项如实标
+            # 「未启动」——record_specialty_gap 首次写入语义，原已采纳/已登记
+            # 缺口不覆盖；停止沿冻结路径成文。
+            for kind, label in (("fund", "基本面"), ("financial", "财务"), ("sector", "板块")):
+                if run.specialty_snapshot(kind) is None:
+                    run.record_specialty_gap(kind, {
+                        "status": "not_generated",
+                        "reason": f"研究已停止，{label}专项未启动",
+                    })
+            raise
 
     # ---- 成文 ----
     _emit(progress_callback, {"type": "thinking", "step": 4, "message": "生成双轨投研报告（模板直灌）..."})
@@ -1318,9 +1330,14 @@ def _link_specialty(
         # 主报告如实显示未采纳；专项存档本身保留（独立入口可正常复用）。
         adopted = run.adopt_specialty(kind, status)
         if adopted is None:
-            reason = f"研究已停止，专项完成但未及采纳，可在{label}分析模块查看"
-            run.record_specialty_gap(kind, {"status": "not_generated", "reason": reason})
-            status = {"status": "not_generated", "reason": reason}
+            if status.get("status") in ("linked", "generated"):
+                # 确有存档/复用结果的晚到：本轮不采纳（独立入口可正常复用）
+                reason = f"研究已停止，专项完成但未及采纳，可在{label}分析模块查看"
+                status = {"status": "not_generated", "reason": reason}
+            else:
+                # not_generated：保留原本具体失败/停止原因，不冒充「未及采纳」
+                status = dict(status)
+            run.record_specialty_gap(kind, status)  # 首次写入语义：已登记缺口不覆盖
         else:
             status = dict(adopted)
     return status

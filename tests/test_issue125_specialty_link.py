@@ -13,14 +13,16 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import pytest
+from unittest.mock import patch
 
-from tests.test_issue124_specialty_link import _payload, get_db
+from tests.test_issue124_specialty_link import _payload, fundamentals_env, get_db
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +163,16 @@ class TestFinancialMovableSplit:
 
 class TestPdfSpecialtyLinks:
     def _rewrite(self, markdown: str, base_url: str, monkeypatch: pytest.MonkeyPatch) -> str:
-        from src.services.deep_research_service import _resolve_specialty_pdf_links
+        # config 读取分工在入口（_effective_site_base）：resolver base 必传可空
+        from src.services.deep_research_service import (
+            _effective_site_base,
+            _resolve_specialty_pdf_links,
+        )
 
         monkeypatch.setattr(
             type(_cfg()), "report_public_base_url", property(lambda self: base_url)
         )
-        return _resolve_specialty_pdf_links(markdown)
+        return _resolve_specialty_pdf_links(markdown, _effective_site_base())
 
     def test_three_module_links_rewrite_with_trusted_base(self, monkeypatch: pytest.MonkeyPatch):
         md = (
@@ -178,6 +184,24 @@ class TestPdfSpecialtyLinks:
         assert "https://dsa.example.com/financial-analysis?report=fa_20261209120000_42" in out
         assert "https://dsa.example.com/sector-analysis?report=sa_202612091200_7" in out
         assert "https://dsa.example.com/fundamentals?report=fd_202612091200" in out
+
+    def test_invalid_bases_degrade_and_subpath_base_is_trusted(self, monkeypatch: pytest.MonkeyPatch):
+        """无效基地址一律降级为版本文字：URL 用户信息、裸 ?/#、空主机名、
+        非法端口；合法部署子路径仍是可信基地址。"""
+        md = "[fa_1 查看正文](/financial-analysis?report=fa_20261209120000_42)"
+        for bad in ("https://user:password@dsa.example.com",
+                    "https://dsa.example.com?",
+                    "https://dsa.example.com#home",
+                    "http://:443",
+                    "https://dsa.example.com:notaport",
+                    "https://dsa.example.com\tpath",  # tab（urlparse 吞但原文仍拼出）
+                    "https://dsa.example.com\r\n",  # CR/LF
+                    "https://dsa.example.com/a\b"):
+            out = self._rewrite(md, bad, monkeypatch)
+            assert "](/financial-analysis" not in out, bad
+            assert "user:password" not in out, bad
+        out = self._rewrite(md, "https://dsa.example.com/deploy", monkeypatch)
+        assert "https://dsa.example.com/deploy/financial-analysis?report=fa_20261209120000_42" in out
 
     def test_links_degrade_keeps_single_version_occurrence(self, monkeypatch: pytest.MonkeyPatch):
         """无站点配置 → 版本号精确保留一次（新模板版本号在链接外的 code 内，
@@ -204,6 +228,415 @@ class TestPdfSpecialtyLinks:
         html = markdown2.markdown(self._rewrite(md, "", monkeypatch))
         assert "<code>fa_20261209120000_42</code>" in html
         assert "<em>" not in html
+
+
+class TestPdfEpochInvalidation:
+    """PDF 渲染纪元失效（#126 复审）：真实端点 + 真实渲染（weasyprint）。
+
+    覆盖：无配置降级 → 正常配置（三条专项链接 annotation 指向该站）→
+    重复同配置不重渲染 → 换址重导（annotation 随新站、旧文件清理）；初版
+    PR 的旧裸命名缓存升级；无专项链接的历史 PDF 复用不重导。
+    """
+
+    MD_WITH_LINKS = (
+        "# 样本报告\n\n"
+        "- 📈 基本面专项：`fd_202612091200` [查看正文](/fundamentals?report=fd_202612091200)\n"
+        "- 📊 财务专项：`fa_20261209120000_42` [查看正文](/financial-analysis?report=fa_20261209120000_42)\n"
+        "- 🏭 板块专项：`sa_202612091200_7` [查看正文](/sector-analysis?report=sa_202612091200_7)\n"
+    )
+
+    @pytest.fixture
+    def pdf_env(self, monkeypatch, tmp_path):
+        """共用架子：真实路由 + 真实渲染（weasyprint 仅包计数）+ 配置/DB/目录缝。"""
+        import src.config as config_mod
+        from api.v1.endpoints import deep_research as endpoint
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from src.md2pdf import markdown_to_pdf_file as real_render
+
+        state = {"pdf_path": None, "render_calls": 0, "render_args": []}
+        real_db = get_db()
+
+        class _FakeDb:
+            def __getattr__(self, attr):
+                return getattr(real_db, attr)
+
+            def get_deep_research_report(self, rid):
+                from types import SimpleNamespace
+
+                if rid != state.get("report_id"):
+                    return None
+                record = SimpleNamespace(
+                    id=rid, md_path=state["md_path"], pdf_path=state["pdf_path"])
+                record.to_dict = lambda: {"id": rid, "stock_name": "样本",
+                                          "created_at": "2026-12-09T09:00:00"}
+                return record
+
+            def set_deep_research_pdf_path(self, rid, pdf_path):
+                state["pdf_path"] = pdf_path
+                return True
+
+        def _counting_render(markdown_text, output_path):
+            state["render_calls"] += 1
+            state["render_args"].append((markdown_text, output_path))
+            return real_render(markdown_text, output_path)
+
+        monkeypatch.setattr("src.md2pdf.markdown_to_pdf_file", _counting_render)
+        monkeypatch.setattr("src.services.deep_research_service.get_db", lambda: _FakeDb())
+        monkeypatch.setattr(endpoint, "get_deep_research_dir", lambda: tmp_path)
+        app = FastAPI()
+        app.include_router(endpoint.router)
+        state["client"] = TestClient(app)
+        state["monkeypatch"] = monkeypatch
+        state["config_type"] = type(config_mod.get_config())
+        state["tmp_path"] = tmp_path
+        return state
+
+    def _uri_annotations(self, pdf_path: str) -> list:
+        from pypdf import PdfReader
+
+        uris = []
+        for page in PdfReader(pdf_path).pages:
+            for annot in page.get("/Annots") or []:
+                action = annot.get_object().get("/A")
+                if action is not None and action.get("/URI"):
+                    uris.append(str(action["/URI"]))
+        return uris
+
+    def _specialty_uris(self, uris: list) -> list:
+        return [u for u in uris if "/fundamentals?report=" in u
+                or "/financial-analysis?report=" in u or "/sector-analysis?report=" in u]
+
+    def _set_base(self, state, base_url: str) -> None:
+        state["monkeypatch"].setattr(
+            state["config_type"], "report_public_base_url", property(lambda self: base_url))
+
+    def test_site_base_changes_reexport_and_keep_three_links(self, pdf_env):
+        state = pdf_env
+        report_id = "600519_202612090900"
+        state["report_id"] = report_id
+        md_path = state["tmp_path"] / f"{report_id}.md"
+        md_path.write_text(self.MD_WITH_LINKS, encoding="utf-8")
+        state["md_path"] = str(md_path)
+        client = state["client"]
+
+        def _download():
+            response = client.get(f"/reports/{report_id}/pdf")
+            assert response.status_code == 200, response.text[:200]
+            return state["pdf_path"], self._specialty_uris(self._uri_annotations(state["pdf_path"]))
+
+        # 第一次无配置：降级文字形态（版本号保留为可打印文字），无链接 annotation
+        self._set_base(state, "")
+        first_pdf, first_links = _download()
+        assert first_links == [] and first_pdf.endswith(".degraded.pdf")
+        renders_after_first = state["render_calls"]
+
+        # 正常配置：重导，三条 annotation 指向该站点；旧降级文件清理（无双写）
+        self._set_base(state, "https://dsa.example.com")
+        second_pdf, second_links = _download()
+        assert len(second_links) == 3, second_links
+        assert all(u.startswith("https://dsa.example.com/") for u in second_links)
+        assert state["render_calls"] == renders_after_first + 1
+        assert (state["tmp_path"] / Path(first_pdf).name).exists()  # 旧降级版本保留（FileResponse 安全）
+
+        # 重复同配置：缓存命中直接返回，零渲染（call count 不变）
+        self._set_base(state, "https://dsa.example.com")
+        third_pdf, third_links = _download()
+        assert third_pdf == second_pdf and third_links == second_links
+        assert state["render_calls"] == renders_after_first + 1
+
+        # 回切 A（B→A）：目标文件已完整渲染——复用已有文件不重写（零渲染），
+        # 当前指针更新到 A 文件
+        self._set_base(state, "")
+        degraded_again_pdf, degraded_again_links = _download()
+        assert degraded_again_pdf == first_pdf and degraded_again_links == []  # 降级形态原样复用
+        assert state["render_calls"] == renders_after_first + 1
+        self._set_base(state, "https://dsa.example.com")
+        back_pdf, back_links = _download()
+        assert back_pdf == second_pdf and back_links == second_links  # 同一文件不重复写
+        assert state["render_calls"] == renders_after_first + 1
+
+        # 换址：重导新纪元，三条 annotation 全部指向新站（不漂移、不残留旧站）；
+        # 旧版本文件保留（此前响应可能仍持有其 FileResponse 未发送完）
+        self._set_base(state, "https://reports2.example.com")
+        fourth_pdf, fourth_links = _download()
+        assert fourth_pdf != second_pdf
+        assert len(fourth_links) == 3
+        assert all(u.startswith("https://reports2.example.com/") for u in fourth_links)
+        assert not any(u.startswith("https://dsa.example.com/") for u in fourth_links)
+        assert (state["tmp_path"] / Path(second_pdf).name).exists()  # 旧版本保留
+        # 报告删除收走同一报告全部版本产物（旧命名/纪元/降级精确匹配）；
+        # 端到端删除全链由协调者 ASGI 探针覆盖，此处单验收档逻辑
+        from src.services.deep_research_service import _remove_pdf_artifacts
+
+        # 渲染中止残留：本报告的真实 mkstemp 临时（含纪元段/降级段/裸命名）
+        # 一并收走；其他报告/无关文件不动
+        own_temp_epoch = state["tmp_path"] / f"{report_id}.b4453ba2.7f3a91bc.pdf.tmp"
+        own_temp_epoch.write_bytes(b"%PDF-1.4 half")
+        own_temp_degraded = state["tmp_path"] / f"{report_id}.degraded.7f3a91bc.pdf.tmp"
+        own_temp_degraded.write_bytes(b"%PDF-1.4 half")
+        own_temp_plain = state["tmp_path"] / f"{report_id}.7f3a91bc.pdf.tmp"
+        own_temp_plain.write_bytes(b"%PDF-1.4 half")
+        other_temp = state["tmp_path"] / "600519_202612090999.abcdef01.pdf.tmp"
+        other_temp.write_bytes(b"%PDF-1.4 other-half")
+        unrelated = state["tmp_path"] / "notes.txt"
+        unrelated.write_text("无关文件", encoding="utf-8")
+        _remove_pdf_artifacts(str(md_path))
+        assert not (state["tmp_path"] / Path(second_pdf).name).exists()
+        assert not (state["tmp_path"] / Path(fourth_pdf).name).exists()
+        assert not (state["tmp_path"] / Path(first_pdf).name).exists()
+        assert not own_temp_epoch.exists()  # 本报告纪元临时收走
+        assert not own_temp_degraded.exists()  # 本报告降级临时收走
+        assert not own_temp_plain.exists()  # 本报告裸临时收走
+        assert other_temp.exists()  # 其他报告临时不动
+        assert unrelated.exists()  # 无关文件不动
+        other_temp.unlink()
+        unrelated.unlink()
+
+    def test_legacy_named_pdf_with_specialty_links_upgrades(self, pdf_env):
+        """初版 PR 的旧裸命名专项 PDF：按当前有效基地址升级到纪元命名，
+        三条 annotation 指向当前站，更新后只保留新版本。"""
+        state = pdf_env
+        report_id = "600519_202612090700"
+        state["report_id"] = report_id
+        md_path = state["tmp_path"] / f"{report_id}.md"
+        md_path.write_text(self.MD_WITH_LINKS, encoding="utf-8")
+        state["md_path"] = str(md_path)
+        legacy_pdf = state["tmp_path"] / f"{report_id}.pdf"  # 初版 PR 的裸命名缓存
+        legacy_pdf.write_bytes(b"%PDF-1.4 legacy")
+        state["pdf_path"] = str(legacy_pdf)
+        self._set_base(state, "https://dsa.example.com")
+        response = state["client"].get(f"/reports/{report_id}/pdf")
+        assert response.status_code == 200, response.text[:200]
+        new_pdf = state["pdf_path"]
+        assert new_pdf != str(legacy_pdf) and new_pdf.endswith(".pdf") and "degraded" not in new_pdf
+        uris = self._uri_annotations(new_pdf)
+        assert len(self._specialty_uris(uris)) == 3
+        assert all(u.startswith("https://dsa.example.com/") for u in self._specialty_uris(uris))
+        assert legacy_pdf.exists()  # 旧裸命名保留（FileResponse 安全），删除时统一收走
+        from src.services.deep_research_service import _remove_pdf_artifacts
+
+        _remove_pdf_artifacts(str(md_path))
+        assert not legacy_pdf.exists() and not pathlib.Path(new_pdf).exists()  # 删除收走全部版本产物
+
+    def test_truncated_unregistered_epoch_pdf_is_rerendered_not_served(self, pdf_env):
+        """renderer 直接写最终路径时进程中止留下的截断非空 epoch 文件
+        （DB pdf_path IS NULL）：缓存复用按完整性校验不命中——重渲染完整
+        PDF 并原子发布，坏文件不被返回给下载端。"""
+        state = pdf_env
+        report_id = "600519_202612090600"
+        state["report_id"] = report_id
+        md_path = state["tmp_path"] / f"{report_id}.md"
+        md_path.write_text(self.MD_WITH_LINKS, encoding="utf-8")
+        state["md_path"] = str(md_path)
+        self._set_base(state, "https://dsa.example.com")
+        from src.services.deep_research_service import (
+            _effective_site_base,
+            _specialty_pdf_epoch,
+            _specialty_pdf_target,
+        )
+
+        target = _specialty_pdf_target(md_path, _effective_site_base(), True)
+        assert f".{_specialty_pdf_epoch(_effective_site_base())}.pdf" in target
+        truncated = Path(target)
+        truncated.write_bytes(b"%PDF-1.4 truncat")  # 截断非空（无 %%EOF）
+        assert state["pdf_path"] is None  # DB 未登记（模拟中止）
+        response = state["client"].get(f"/reports/{report_id}/pdf")
+        assert response.status_code == 200, response.text[:200]
+        new_pdf = state["pdf_path"]
+        assert new_pdf == str(truncated)  # 原子发布到同一 epoch 目标
+        assert self._specialty_uris(self._uri_annotations(new_pdf))  # 完整产物
+        assert b"%%EOF" in Path(new_pdf).read_bytes()[-2048:]
+
+    def test_backfill_failure_keeps_published_file_only_for_deleted_report(self, pdf_env):
+        """回填失败语义（#126 复审）：输给并发（未发布）时保留他人正式文件；
+        本次发布且报告已删除才收走目标；报告仍在时保留完整可重用文件。"""
+        state = pdf_env
+        report_id = "600519_202612090500"
+        state["report_id"] = report_id
+        md_path = state["tmp_path"] / f"{report_id}.md"
+        md_path.write_text(self.MD_WITH_LINKS, encoding="utf-8")
+        state["md_path"] = str(md_path)
+        self._set_base(state, "https://dsa.example.com")
+        report_exists = {"yes": True}
+
+        def _fake_set(rid, pdf_path):
+            return False  # 回填失败（两种场景同一失败，差异在报告是否仍在）
+
+        import src.services.deep_research_service as svc_mod
+        from types import SimpleNamespace
+
+        original_get_db = svc_mod.get_db
+
+        class _SetFailDb:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, attr):
+                return getattr(self._inner, attr)
+
+            def get_deep_research_report(self, rid):
+                if not report_exists["yes"]:
+                    return None  # 场景 2：报告已删除（DB 无此行）
+                return self._inner.get_deep_research_report(rid)
+
+            def set_deep_research_pdf_path(self, rid, pdf_path):
+                return _fake_set(rid, pdf_path)
+
+        def _patched_get_db():
+            return _SetFailDb(original_get_db())
+
+        # —— 场景 1：报告仍在 + 回填失败 → 目标文件保留（完整可重用），返回 None
+        report_exists["yes"] = True
+        svc_mod.get_db = _patched_get_db
+        try:
+            from src.services.deep_research_service import (
+                _effective_site_base,
+                _specialty_pdf_target,
+            )
+
+            target = _specialty_pdf_target(md_path, _effective_site_base(), True)
+            record = SimpleNamespace(id=report_id, md_path=str(md_path), pdf_path=None)
+            result = svc_mod.deep_research_service._generate_pdf(
+                record, markdown=self.MD_WITH_LINKS, target=target,
+            )
+            assert result is None
+            assert pathlib.Path(target).exists()  # 完整可重用文件保留
+            assert b"%%EOF" in pathlib.Path(target).read_bytes()[-2048:]
+
+            # —— 场景 2：本次发布 + 报告已删除 → 收走目标（无记录孤儿）
+            pathlib.Path(target).unlink()
+            report_exists["yes"] = False
+            result2 = svc_mod.deep_research_service._generate_pdf(
+                record, markdown=self.MD_WITH_LINKS, target=target,
+            )
+            assert result2 is None
+            assert not pathlib.Path(target).exists()  # 孤儿已收走
+        finally:
+            svc_mod.get_db = original_get_db
+
+    def test_delete_race_before_publish_returns_404_without_orphans(
+        self, monkeypatch, tmp_path,
+    ):
+        """发布瞬间 DELETE 抢占（#126 复审）：真实 SQLite/路由/WeasyPrint——
+        真实渲染完成、os.link 前真实 DELETE 删掉报告并收走同报告临时，被中断
+        的下载返回 404 且无临时/最终 PDF 孤儿；二次下载同为 404。"""
+        import asyncio
+        import os
+
+        import httpx
+        from fastapi import FastAPI
+        from threading import Event
+
+        from src.storage import DatabaseManager
+
+        from api.v1.endpoints import deep_research as endpoint
+        from src.services import deep_research_service as service
+
+        # 隔离 DB（参照 test_deep_research_lifecycle 形态）：固定格式测试 ID
+        # 不落环境默认数据库——临时 SQLite 绑定 tmp_path，断言同库
+        monkeypatch.setattr(DatabaseManager, "_instance", None)
+        database = DatabaseManager(f"sqlite:///{tmp_path / 'reports.sqlite'}")
+        monkeypatch.setattr(service, "get_db", lambda: database)
+
+        root = tmp_path
+        monkeypatch.setattr(service, "_DEEP_RESEARCH_DIR", root)
+        monkeypatch.setattr(endpoint, "get_deep_research_dir", lambda: root)
+        report_id = "600519_202612091415"
+        markdown = root / f"{report_id}.md"
+        markdown.write_text("# 样本\n\n[详情](/fundamentals?report=fd_202612091200)\n", encoding="utf-8")
+        assert database.save_deep_research_report(report_id, "600519", "样本", str(markdown), "success")
+        app = FastAPI()
+        app.include_router(endpoint.router)
+        route = endpoint.router.prefix + "/reports/" + report_id
+        publish_reached = Event()
+        resume_publish = Event()
+        real_link = os.link
+
+        def pause_before_publishing(source, destination, *args, **kwargs):
+            if Path(source).name.startswith(report_id + "."):
+                assert service._pdf_render_complete(Path(source))
+                publish_reached.set()
+                assert resume_publish.wait(10)
+            return real_link(source, destination, *args, **kwargs)
+
+        async def main():
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                with patch.object(os, "link", pause_before_publishing):
+                    download = asyncio.create_task(client.get(route + "/pdf"))
+                    try:
+                        assert await asyncio.to_thread(publish_reached.wait, 10)
+                        assert (await client.delete(route)).status_code == 200
+                    finally:
+                        resume_publish.set()
+                    response = await download
+                assert response.status_code == 404, response.text
+                assert (await client.get(route + "/pdf")).status_code == 404
+                assert not list(root.glob(f"{report_id}.*")), list(root.glob(f"{report_id}.*"))
+
+        try:
+            asyncio.run(main())
+        finally:
+            database._engine.dispose()  # 临时 SQLite 收尾（现有 fixture 同款）
+
+
+    def test_plain_report_without_specialty_links_never_reexports(self, monkeypatch, tmp_path):
+        """无专项链接的历史报告：换址后同一完整 PDF 直接返回（无需渲染）；
+        正文也缺失时已登记的截断坏文件按 404 口径如实失败（不返回坏文件）。"""
+        import src.config as config_mod
+        from src.services.deep_research_service import deep_research_service
+
+        report_id = "600519_202612090800"
+        md_path = tmp_path / f"{report_id}.md"
+        md_path.write_text("# 普通历史报告\n\n正文无专项链接。\n", encoding="utf-8")
+        pdf_path = tmp_path / f"{report_id}.pdf"
+        # 真实普通缓存形态（完整渲染含 %%EOF 尾标）：统一完整性检查据此复用
+        pdf_path.write_bytes(b"%PDF-1.4 fake-old\n%%EOF\n")
+        saved = {"pdf_path": str(pdf_path)}
+        real = get_db()
+
+        class _FakeDb:
+            def __getattr__(self, attr):
+                return getattr(real, attr)
+
+            def get_deep_research_report(self, rid):
+                from types import SimpleNamespace
+
+                if rid != report_id:
+                    return None
+                return SimpleNamespace(id=rid, md_path=str(md_path), pdf_path=saved["pdf_path"])
+
+            def set_deep_research_pdf_path(self, rid, p):
+                saved["pdf_path"] = p
+                return True
+
+        monkeypatch.setattr("src.services.deep_research_service.get_db", lambda: _FakeDb())
+        calls = []
+        monkeypatch.setattr(
+            "src.md2pdf.markdown_to_pdf_file",
+            lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(AssertionError("无链接报告不应重导")),
+        )
+        for base_url in ("", "https://dsa.example.com", "https://other.example.com"):
+            monkeypatch.setattr(
+                type(config_mod.get_config()), "report_public_base_url",
+                property(lambda self, b=base_url: b),
+            )
+            assert deep_research_service.get_pdf_path(report_id) == str(pdf_path)
+        assert calls == []
+
+        # 同一例内：源正文也缺失 + 已登记 PDF 被截断——完整历史原样继续的
+        # 分支同样按完整性校验，坏文件按 404 口径如实失败（无源正文无法
+        # 重导，不返回坏文件）
+        for base_url in ("https://dsa.example.com", ""):
+            monkeypatch.setattr(
+                type(config_mod.get_config()), "report_public_base_url",
+                property(lambda self, b=base_url: b),
+            )
+            pdf_path.write_bytes(b"%PDF-1.4 truncat")  # 截断（无 %%EOF）
+            md_path.unlink(missing_ok=True)  # 无源正文
+            assert deep_research_service.get_pdf_path(report_id) is None, base_url
+        assert calls == []  # 无源正文：零渲染尝试
 
 
 def _cfg():
@@ -472,6 +905,318 @@ class TestSectorArchiveIdentity:
         path.unlink(missing_ok=True)
 
 
+class TestSectorNarrowWindowBudget:
+    """板块外层窗口重建（#126 复审）：按实际剩余窗口计算取数/收尾与文案。"""
+
+    def test_expired_outer_budget_returns_timeout_before_any_dispatch(
+        self, sector_env, monkeypatch,
+    ):
+        """外层预算在专项启动前已耗尽：明确超时返回，零派发、不构造零预算。"""
+        import time as _time
+
+        from src.patches.eastmoney_patch import request_deadline
+
+        compose_calls: list = []
+
+        def _compose(*args, **kwargs):
+            compose_calls.append(1)
+            raise AssertionError("外层预算已尽时不应进入生成")
+
+        monkeypatch.setattr(sector_env, "compose_report", _compose)
+        token = request_deadline.set(_time.monotonic() - 0.05)
+        try:
+            result = sector_env.generate_report("600519", "样本")
+        finally:
+            request_deadline.reset(token)
+        assert result["status"] == "timeout"
+        assert "外层预算已耗尽" in result["message"]
+        assert compose_calls == []
+
+    def test_narrow_window_keeps_real_fetch_chance_and_honest_copy(
+        self, sector_env, monkeypatch,
+    ):
+        """窗口 3 秒：收尾余量缩半，首个派发真实执行；耗尽文案报实际窗口
+        （不再谎报配置的 300 秒）。"""
+        import time as _time
+
+        from src.patches.eastmoney_patch import request_deadline
+        from src.services.sector_analysis_service import BudgetExhausted
+
+        seen: Dict[str, float] = {}
+        real_bounded = sector_env.bounded_call
+
+        def _compose(code, name, *, budget):
+            seen["total"] = budget.total_seconds
+            seen["margin"] = budget.finish_margin
+            budget.require_fetch()  # 窄窗口起点未过期：真实派发边界放行
+            assert real_bounded(lambda: "fetch-ok", budget=budget) == "fetch-ok"
+            raise BudgetExhausted("窄窗口用例：真实 timeout 分支")
+
+        monkeypatch.setattr(sector_env, "compose_report", _compose)
+        token = request_deadline.set(_time.monotonic() + 3.0)
+        try:
+            result = sector_env.generate_report("600519", "样本")
+        finally:
+            request_deadline.reset(token)
+        assert result["status"] == "timeout"
+        assert seen["total"] == pytest.approx(3.0, abs=0.6)
+        assert seen["margin"] == pytest.approx(1.5, abs=0.6)
+        # 文案报实际剩余窗口（{:.0f} 秒），不是配置总预算 300
+        assert "总预算（3 秒）已耗尽" in result["message"]
+
+
+class TestAdoptRejectionReasonPreserved:
+    """采纳拒绝时的状态分流（#126 复审）：not_generated 保留原本具体原因，
+    不冒充「专项完成但未及采纳」；确有存档/复用结果的晚到才用后者。"""
+
+    def test_cancelled_not_generated_keeps_real_reason(self, financial_env, monkeypatch):
+        """ensure 同步停止父并返回 not_generated → 已完成 Future 采纳拒绝：
+        存档缺口保留真实停止原因（确定性命中错误状态分支）。"""
+        from src.agent.deep_research import orchestrator as orch
+        from src.core.research_run import ResearchRun
+
+        svc = financial_env
+
+        class _DoneExecutor:
+            def submit(self, fn, *args, **kwargs):
+                from concurrent.futures import Future
+
+                fut: Future = Future()
+                fut.set_result(fn(*args, **kwargs))
+                return fut
+
+        monkeypatch.setattr(orch, "_SPECIALTY_LINK_EXECUTOR", _DoneExecutor())
+
+        def _fake_ensure(code, name, run=None, **kwargs):
+            run.stop("cancelled")  # 同步停止父（future 完成时父已取消）
+            return {"status": "not_generated", "reason": "研究已停止，财务专项未完成，可在财务分析模块单独生成"}
+
+        # _link_specialty 内经 `from src.services.financial_analysis_service
+        # import ensure_specialty_for_deep_research` 局部 import——patch 服务
+        # 模块属性即生效。
+        monkeypatch.setattr(svc, "ensure_specialty_for_deep_research", _fake_ensure)
+
+        run = ResearchRun(60)
+        status = orch._link_specialty("financial", "600519", "贵州茅台", False, run)
+        assert status["status"] == "not_generated"
+        assert status["reason"] == "研究已停止，财务专项未完成，可在财务分析模块单独生成"
+        gap = run.specialty_snapshot("financial")
+        assert gap is not None and gap["reason"] == status["reason"], gap
+
+
+class TestFinancialDispatchBoundary:
+    """财务后续供应商阶段的派发边界核对（#123/#126）。"""
+
+    def _patch_generation(self, monkeypatch, svc) -> Dict[str, int]:
+        """零出站生成环境：stage-0/年报/季报 stub 合成数据并计数。"""
+        import src.config as config_mod
+        import src.deep_research_dims.context as context_mod
+
+        monkeypatch.setattr(
+            type(config_mod.get_config()), "data_source_profile",
+            property(lambda self: "choice"),
+        )
+        calls = {"stage0": 0, "annual": 0, "quarterly": 0}
+
+        def _fake_stage0(code, ctx, adopted_valuation=None):
+            calls["stage0"] += 1
+            return {"stock_name": "贵州茅台"}
+
+        monkeypatch.setattr(context_mod, "_safe_fundamental", _fake_stage0)
+
+        def _annual(code):
+            calls["annual"] += 1
+            return {"years": [], "annual_source": "choice", "annual_routing": "choice"}
+
+        def _quarterly(code, listed_at=None):
+            calls["quarterly"] += 1
+            return None
+
+        monkeypatch.setattr(svc, "_fetch_annual_series", _annual)
+        monkeypatch.setattr(svc, "_fetch_quarterly_current", _quarterly)
+        return calls
+
+    def test_cancel_after_stage0_starts_no_further_dispatch(
+        self, financial_env, monkeypatch,
+    ):
+        """stage-0 返回时父轮已取消：年报/季报零派发，ResearchStopped 穿透。"""
+        from src.core.research_run import ResearchStopped, parent_cancel_check
+
+        svc = financial_env
+        calls = self._patch_generation(monkeypatch, svc)
+
+        def _stopped():
+            raise ResearchStopped("父轮已停止")
+
+        token = parent_cancel_check.set(_stopped)
+        try:
+            with pytest.raises(ResearchStopped):
+                svc.generate_report("600519", "贵州茅台")
+        finally:
+            parent_cancel_check.reset(token)
+        assert calls["stage0"] == 1
+        assert calls["annual"] == 0 and calls["quarterly"] == 0
+
+    def test_cancel_between_annual_and_quarterly_skips_quarterly(
+        self, financial_env, monkeypatch,
+    ):
+        """年报进行中父轮取消：季报派发前同一边界挡住，零季报出站。"""
+        from src.core.research_run import ResearchStopped, parent_cancel_check
+
+        svc = financial_env
+        calls = self._patch_generation(monkeypatch, svc)
+
+        def _stopped():
+            if calls["annual"] >= 1:  # 年报已派发后的边界核对
+                raise ResearchStopped("父轮已停止")
+
+        token = parent_cancel_check.set(_stopped)
+        try:
+            with pytest.raises(ResearchStopped):
+                svc.generate_report("600519", "贵州茅台")
+        finally:
+            parent_cancel_check.reset(token)
+        assert calls["annual"] == 1 and calls["quarterly"] == 0
+
+    def test_ifind_inflight_cancel_falls_back_to_no_choice_dispatch(
+        self, financial_env, monkeypatch,
+    ):
+        """实测反例（#123）：年报 iFinD 进行中父轮取消——供应商失败形态
+        （SourceReadError）不得触发 Choice 年报回退派发，ResearchStopped
+        穿透（协调者复现脚本回归）。"""
+        from data_provider.cross_source_validator import SourceReadError
+        from src.core.research_run import ResearchRun, standalone_specialty_scope
+        import time as _time
+
+        from src.core.research_run import ResearchStopped
+
+        svc = financial_env
+        run = ResearchRun(60)
+        attempts: list = []
+
+        def stopped_after_annual(*args, **kwargs):
+            attempts.append("in-flight ifind")
+            run.stop("cancelled")
+            raise SourceReadError("ifind", "transport_failure")
+
+        def choice_fallback(*args, **kwargs):
+            attempts.append("after cancellation Choice fallback")
+            return {"years": []}
+
+        import src.config as config_mod
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(config_mod, "get_config", lambda: SimpleNamespace(
+            data_source_profile="choice", fundamental_stage_timeout_seconds=25,
+        ))
+        monkeypatch.setattr(svc, "_annual_source_expectation", lambda code: "ifind")
+        monkeypatch.setattr(
+            "data_provider.ifind_http_daily_adapter.ifind_http_annual_series",
+            stopped_after_annual,
+        )
+        monkeypatch.setattr(svc, "_choice_annual_series", choice_fallback)
+        with pytest.raises(ResearchStopped):
+            with standalone_specialty_scope(run, _time.monotonic() + 20):
+                svc._fetch_annual_series("600519")
+        assert attempts == ["in-flight ifind"]
+
+    def test_ifind_curl_dispatch_rechecks_cancel_before_spawning(self, financial_env, monkeypatch):
+        """curl 共用出站边界（#123）：续期/后续请求派发前核对父取消——取消后
+        curl 子进程零启动（period 级重复 guard 已由共同边界承担而移除）。"""
+        import subprocess as _sub
+        import time as _time
+        from types import SimpleNamespace
+
+        import src.config as config_mod
+        from src.core.research_run import ResearchRun, ResearchStopped, standalone_specialty_scope
+
+        run = ResearchRun(60)
+        spawns: list = []
+
+        real_popen = _sub.Popen
+
+        def tracking_popen(*args, **kwargs):
+            spawns.append(1)
+            return real_popen(*args, **kwargs)
+
+        monkeypatch.setattr(_sub, "Popen", tracking_popen)
+        monkeypatch.setattr(config_mod, "get_config", lambda: SimpleNamespace(
+            data_source_profile="choice", fundamental_stage_timeout_seconds=25,
+        ))
+
+        run.stop("cancelled")  # 父取消实际发生（gate 核对的 run.check 抛出）
+
+        with pytest.raises(ResearchStopped):
+            with standalone_specialty_scope(run, _time.monotonic() + 20):
+                from data_provider.ifind_http_daily_adapter import _http_api_curl_post
+                _http_api_curl_post("https://fixture.invalid/token", {}, None, label="token refresh")
+        assert spawns == []  # curl 子进程零启动
+
+    def test_db_probe_failure_closes_fd_and_removes_reserved_file(
+        self, fundamentals_env, monkeypatch
+    ):
+        """查库抛错：预占文件删除、描述符真实关闭（fstat EBADF），异常原样上抛。"""
+        import os as _os
+
+        import src.storage as storage_mod
+
+        svc = fundamentals_env
+        real = get_db()
+
+        class _BoomDb:
+            def __getattr__(self, attr):
+                return getattr(real, attr)
+
+            def get_fundamentals_report(self, _rid):
+                raise RuntimeError("db down")
+
+        created_fds: list = []
+        real_open = _os.open
+
+        def tracking_open(path, flags, *args):
+            fd = real_open(path, flags, *args)
+            if flags & _os.O_CREAT:
+                created_fds.append(fd)
+            return fd
+
+        monkeypatch.setattr(storage_mod, "get_db", lambda: _BoomDb())
+        monkeypatch.setattr(_os, "open", tracking_open)
+        with pytest.raises(RuntimeError, match="db down"):
+            svc._write_fundamentals_archive("600519", "贵州茅台", {"dim": {}}, datetime.now())
+        assert created_fds, "应先经 O_CREAT|O_EXCL 原子独占创建预占文件"
+        for fd in created_fds:
+            with pytest.raises(OSError):
+                _os.fstat(fd)  # EBADF：描述符已随失败路径关闭，无泄漏
+        assert not list(svc.get_fundamentals_dir().glob("fd_*.md")), "预占文件不留孤儿"
+
+    def test_db_occupied_id_is_skipped_without_overwriting(
+        self, fundamentals_env, monkeypatch
+    ):
+        """已有 DB 同 ID 条目：跳过换新后缀，旧记录与文件不被覆盖、预占已清理。"""
+        svc = fundamentals_env
+        base = f"fd_{datetime.now():%Y%m%d%H%M}"
+        rid = f"{base}_1"
+        md_path = svc.get_fundamentals_dir() / f"{rid}.md"
+        md_path.write_text("旧正文", encoding="utf-8")
+        get_db().save_fundamentals_report({
+            "id": rid, "stock_code": "600519", "stock_name": "贵州茅台",
+            "md_path": str(md_path),
+            "dims_json": "{}", "created_at": datetime.now(),
+        })
+        md_path.unlink()  # 删文件留记录（分配不重用有记录但缺正文的 ID）
+
+        monkeypatch.setattr(svc, "uuid4", _SeqUuid([1, 2]))  # 候选后缀 1（DB 占）→ 2
+        monkeypatch.setattr(svc, "_render_markdown", lambda *a, **k: "# 新正文\n")
+        new_rid, _ = svc._write_fundamentals_archive(
+            "600519", "贵州茅台", {"dim": {}}, datetime.now()
+        )
+        assert new_rid == f"{base}_2"  # 首候选被 DB 占用守卫跳过
+        row = get_db().get_fundamentals_report(rid)
+        assert row is not None and row["md_path"] == str(md_path)  # 旧记录未动
+        assert not md_path.exists()  # 旧记录文件仍缺失（未被新存档顶替路径重写）
+        assert (svc.get_fundamentals_dir() / f"{base}_2.md").exists()  # 新档真实落盘
+
+
 class TestFinancialIdFitsContract:
     def test_new_financial_id_fits_max_length_contract(self, financial_env):
         claimed = financial_env._claim_report_file(f"fa_{datetime.now():%Y%m%d%H%M%S}")
@@ -652,6 +1397,119 @@ class TestAdoptedValuationReuse:
 # 同轮估值复用的真实出站边界（issue #125 复审）：_safe_fundamental 全链真实
 # 执行，只有 DataFetcherManager 聚合出站单点计数（请求边界）。
 # ---------------------------------------------------------------------------
+
+class TestSameDayCandidateObservationGate:
+    """同日候选与本轮已知估值事实的可比验证（#126 复审）。
+
+    深研联动（本轮快照观测日已确证为今天）：候选观测点冲突或缺少对应已知
+    证据时跳过、继续检查其他合格候选——不让旧观测冒充本轮证据进关联；
+    独立入口（无父事实）不核观测，原条件不变。锁成功与已有生成在途两分支
+    同一校验。
+    """
+
+    def _evidence(self, snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+        from src.services.financial_analysis_service import _known_observation_evidence
+
+        evidence = _known_observation_evidence(snapshot or TestAdoptedValuationReuse()._snapshot())
+        assert evidence is not None
+        return evidence
+
+    def _seed(self, svc, observed_at: Any, suffix: str) -> str:
+        """真实可读的同日 complete 候选（观测证据按参数构造）。"""
+        from src.config import get_config
+
+        rid = f"fa_20261209090000_{suffix}"
+        svc._REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        md_path = svc._REPORT_DIR / f"{rid}.md"
+        md_path.write_text("# 候选正文\n", encoding="utf-8")
+        valuation = {"pe_ttm": 19.09, "pb": 6.19}
+        if observed_at is not None:
+            valuation["observed_at"] = observed_at
+            valuation["pb_observed_at"] = observed_at
+        get_db().save_financial_analysis_report({
+            "id": rid, "stock_code": "600519", "stock_name": "贵州茅台",
+            "md_path": str(md_path), "health_score": 70.0,
+            "analysis_json": json.dumps({
+                "data_contract": get_config().financial_cache_contract,
+                "analysis_version": svc._ANALYSIS_VERSION,
+                "annual_routing": svc._annual_source_expectation("600519"),
+                "completeness": "complete",
+                "valuation": valuation,
+            }, ensure_ascii=False),
+        })
+        return rid
+
+    def test_conflicting_observation_is_skipped(self, financial_env):
+        """候选观测日为旧观测（真实反例形态）+ 本轮已知今天 → 跳过该候选；
+        独立入口（无父事实）原条件照常复用。"""
+        svc = financial_env
+        rid = self._seed(svc, "2026-11-27", "conflict")
+        assert svc._same_day_dedup_report("600519", self._evidence()) is None
+        assert svc._same_day_dedup_report("600519", None) is not None
+        get_db().delete_financial_analysis_report(rid)
+
+    def test_same_day_observation_hit_is_reused(self, financial_env):
+        """同口径同观测候选（实际观测日=今天）：合法日缓存重放原报告。"""
+        svc = financial_env
+        today = datetime.now().date().isoformat()
+        rid = self._seed(svc, today, "sameday")
+        existing = svc._same_day_dedup_report("600519", self._evidence())
+        assert existing is not None and existing["id"] == rid
+        assert existing["markdown"] == "# 候选正文\n"  # 同一次读取随候选带回
+
+    def test_prior_trading_day_observation_gates_by_actual_day(self, financial_env):
+        """本轮观测日为合法 T-1（开盘前/非交易日最近完成交易日）：存档核对按
+        实际观测日进行——候选同日命中、今天候选反成冲突跳过；省取资格不受影
+        响（T-1 快照的 ``_adopted_valuation_fields`` 仍为 None，不扩为省取）。"""
+        from src.services.financial_analysis_service import (
+            _adopted_valuation_fields,
+            _known_observation_evidence,
+        )
+
+        svc = financial_env
+        from datetime import timedelta as _td
+
+        prior_day = (datetime.now().date() - _td(days=1)).isoformat()
+        snap = TestAdoptedValuationReuse()._snapshot(observed_at=prior_day)
+        evidence = _known_observation_evidence(snap)
+        assert evidence is not None  # 合格实际非未来观测参与存档核对
+        assert set(evidence) == {"observed_at", "pb_observed_at"}
+        assert _adopted_valuation_fields(snap) is None  # 省取资格不变（窄口径）
+
+        rid_prior = self._seed(svc, prior_day, "t1prior")
+        existing = svc._same_day_dedup_report("600519", evidence)
+        assert existing is not None and existing["id"] == rid_prior
+        get_db().delete_financial_analysis_report(rid_prior)
+
+        rid_today = self._seed(svc, datetime.now().date().isoformat(), "t1today")
+        assert svc._same_day_dedup_report("600519", evidence) is None  # 观测点冲突
+        get_db().delete_financial_analysis_report(rid_today)
+
+    def test_missing_evidence_candidate_is_skipped_then_next_hit(self, financial_env):
+        """候选缺少对应已知证据（无观测日）→ 跳过并继续检查下一个合格候选；
+        无父事实时不跳过。"""
+        svc = financial_env
+        ghost = self._seed(svc, None, "noevidence")
+        today = datetime.now().date().isoformat()
+        rid = self._seed(svc, today, "evidence")
+        existing = svc._same_day_dedup_report("600519", self._evidence())
+        assert existing is not None and existing["id"] == rid  # 跳过缺证据、命中合格候选
+        assert svc._same_day_dedup_report("600519", None) is not None  # 独立入口不受影响
+        for r in (ghost, rid):
+            get_db().delete_financial_analysis_report(r)
+
+    def test_in_flight_branch_applies_the_same_gate(self, financial_env):
+        """已有生成在途分支同一校验：不合格候选跳过后按在途错误处理，合格
+        候选照常 already_exists。"""
+        svc = financial_env
+        self._seed(svc, "2026-11-27", "inflight")
+        assert svc._try_acquire_dedup_lock("600519") is True
+        try:
+            with pytest.raises(svc.FinancialReportInProgressError):
+                svc.generate_report("600519", "贵州茅台", adopted_valuation=TestAdoptedValuationReuse()._snapshot())
+        finally:
+            svc._release_dedup_lock("600519")
+
 
 class TestRealFundamentalOutboundBoundary:
     def _raw_context(self, observed_at: str | None = None, growth_gone: bool = False,
@@ -941,7 +1799,7 @@ class TestSectorOwnDeadlineRecheck:
 
         monkeypatch.setattr("src.storage.get_db", lambda: _FakeDb())
 
-        def _stub_generate(code, name):
+        def _stub_generate(code, name, **kwargs):
             # 真实生成在板块自身边界内完成并存档（stub 只省上游出站）
             _time.sleep(0.03)
             rid = f"sa_20261209090001_{int(_time.monotonic() * 1e6) % 10**16}"

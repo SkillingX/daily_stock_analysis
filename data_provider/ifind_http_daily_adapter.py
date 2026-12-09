@@ -661,9 +661,15 @@ def _http_api_curl_post(
             "--write-out", _CURL_WRITEOUT_FORMAT,
             "--url", url,
         ]
+        env = _curl_child_env()
+        # 紧邻 Popen 的派发边界（#123/#669）：专项绝对截止用尽抛 TimeoutError
+        # （不伪装父取消，既有语义），联动父取消抛 ResearchStopped——准备
+        # （含 chmod）期间任一到达都不启动 curl。
+        check_attempt_alive()
+        _parent_cancel_gate()
         proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=_curl_child_env(),
+            env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
@@ -1898,6 +1904,20 @@ def _annual_record_from_readings(
     return record
 
 
+def _parent_cancel_gate() -> None:
+    """新请求派发边界核对父取消（#123/#126）。
+
+    深研联动语境（``standalone_specialty_scope`` 注入的 ``run.check``）已停止
+    时不再发起新出站——``ResearchStopped`` 穿透传播，不当供应商失败、不触发
+    回退；已在途的调用不打断。独立语境（回调 None）恒通过，行为不变。
+    """
+    from src.core.research_run import parent_cancel_check
+
+    check = parent_cancel_check.get()
+    if check is not None:
+        check()
+
+
 def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> Dict[str, Any]:
     """最近最多 ``limit`` 份已披露年报序列（issue #109 个股财务专项）。
 
@@ -2364,6 +2384,7 @@ def ifind_http_quarterly_current(
             # outer min，不解除会被剪到 API 截止、真耗尽时回退不可用）。
             restore = request_deadline.set(outer_deadline)
             try:
+                _parent_cancel_gate()  # MCP 补缺派发边界（#123）
                 mcp_disclosure: List[str] = []
                 try:
                     mcp_readings = IfindFetcher(

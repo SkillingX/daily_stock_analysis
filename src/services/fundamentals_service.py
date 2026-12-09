@@ -24,9 +24,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class ReportBodyMissing(Exception):
-    """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
-
+# 正文单次读取契约收敛到共用域内模块（#126 审查：三专项定义完全相同）；
+# 名字保留在本模块命名空间——API 端点经模块属性访问、测试 patch 模块属性
+# 的既有形态不变。
+from src.services.report_body import ReportBodyMissing, read_report_body  # noqa: E402
 
 _REPORT_DIR = Path(__file__).parent.parent.parent / "reports" / "fundamentals"
 _ID_PATTERN = "fd_{ts:%Y%m%d%H%M}"
@@ -145,27 +146,6 @@ def _report_reuse_eligible(full: Dict[str, Any]) -> bool:
     return True
 
 
-def read_report_body(record: Dict[str, Any]) -> str:
-    """真实正文一次性读取（issue #124）。
-
-    文件缺失（含记录无 ``md_path``）或正文零字节/纯空白 → ``ReportBodyMissing``
-    （详情/下载按 404 口径，与版本已删除同语义）；权限、解码等实际读取故障
-    原样抛出（``OSError`` / ``UnicodeDecodeError``），由调用方按读取失败呈现，
-    不与「版本已删除」混同。复用扫描捕获并跳过任何不可读候选。
-    """
-    try:
-        path = Path(record["md_path"])
-    except (KeyError, TypeError) as exc:
-        raise ReportBodyMissing("记录缺少正文路径") from exc
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise ReportBodyMissing(str(path)) from exc
-    if not text.strip():
-        raise ReportBodyMissing(str(path))
-    return text
-
-
 def _today_report_rows(code: str) -> list[Dict[str, Any]]:
     """今天已存档的同股完整记录（列表只含少量字段，逐条补查完整字段）。"""
     from datetime import date
@@ -234,7 +214,15 @@ def _write_fundamentals_archive(
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             continue
-        if get_db().get_fundamentals_report(rid) is not None:
+        # DB 占用查询失败与「已有 DB 记录」同路径清理（#126 审查：异常时 fd
+        # 未 close、预占文件未删成孤儿）；同 ID DB 条目仍不可覆盖。
+        try:
+            db_occupied = get_db().get_fundamentals_report(rid) is not None
+        except Exception:
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            raise
+        if db_occupied:
             os.close(fd)
             path.unlink(missing_ok=True)
             continue

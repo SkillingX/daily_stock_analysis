@@ -611,7 +611,12 @@ def fetch_fuyao_financial_series(
         return out
     thscode = f"{code}.SH" if code.startswith(("60", "68", "9")) else f"{code}.SZ"
 
+    from src.core.research_run import parent_cancel_check
+
     def _get(path: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        check = parent_cancel_check.get()
+        if check is not None:
+            check()  # income/balance/cash 等每类都是新请求：派发前核对父取消（#123）
         try:
             resp = _rq.get(
                 f"https://fuyao.aicubes.cn{path}",

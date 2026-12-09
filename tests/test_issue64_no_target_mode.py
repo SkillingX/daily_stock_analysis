@@ -2098,3 +2098,152 @@ def test_final_read_quoted_facts_survive_and_connected_actions_clear() -> None:
         final = _final_read_from_model((scenarios, conclusion, signal), raw)
         view, _ = _render_report(scenarios, conclusion, signal, final_conclusion=final)
         assert "“买入”" not in view["final_note"] and followup in view["final_note"], (prefix, view["final_note"])
+
+
+def test_real_orchestration_links_three_specialties_and_freezes_writeup_on_stop(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, choice_transport: Any,
+) -> None:
+    """真实生产编排的三专项自动顺序关联与停止冻结（#126 覆盖缺口）。
+
+    覆盖边界：既有专项 E2E（``test_issue124/125_specialty_e2e``）把
+    ``orchestrator._run_dual_track`` 换成合成 dims 替身并在替身内**自调**
+    ``_link_specialty``——生产编排的联动调用点（终读/经理终稿完成 →
+    ``adopt_interrupted_writeup`` 冻结 → ``_fund_specialty_admitted`` 准入 →
+    fund→financial→sector 顺序联动 → 成文）不在被测路径，删掉该调用点那些
+    用例仍绿。本用例走真实服务入口（``service.generate_report`` → 生产
+    ``run_dual_track`` → 真实 ``_run_dual_track`` 全链 → 真实 SQLite/落盘），
+    专项数据缝与专项 E2E 同款（fund 业务维度替身、财务三件替身 + 合法评分、
+    板块合法载荷构造器——只 stub 实际外部 I/O），存档、联动与冻结渲染真实
+    执行，不替换任何编排逻辑；HTTP/SSE 传输契约由既有专项集成负责。
+
+    第二次生成在财务 I/O stub 里对**主动传入的 run** 真实 ``stop``：已完成的
+    终读结论与经理终稿经 ``adopt_interrupted_writeup`` 保留进冻结（部分）报告，
+    已关联的基本面链接如实呈现，财务/板块按「研究已停止」缺口如实呈现（#123）。
+    """
+    from tests.test_financial_analysis_module import FAKE_ANALYSIS
+    from tests.test_sector_analysis_schemas import _valid_payload
+    from tests.test_issue124_specialty_e2e import _BUSINESS_PAYLOAD
+    from tests.test_issue125_specialty_e2e import _FA_RE, _FD_RE, _SA_RE
+
+    from src.config import get_config
+    from src.core.research_run import ResearchRun
+    from src.deep_research_dims import context as context_mod
+    from src.services import financial_analysis_service as financial_service
+    from src.services import fundamentals_service as fundamentals_service
+    from src.services import sector_analysis_service as sector_service
+
+    service, database, _app, _transport = _no_target_vertical_env(
+        tmp_path, monkeypatch, choice_transport,
+    )
+    import src.storage as storage_pkg
+
+    monkeypatch.setattr(storage_pkg, "get_db", lambda: database)  # 服务别名已由 fixture 指向同一 DB
+
+    for module, attr in ((fundamentals_service, "_REPORT_DIR"),
+                         (financial_service, "_REPORT_DIR"),
+                         (sector_service, "_REPORT_DIR")):
+        monkeypatch.setattr(module, attr, tmp_path / attr.strip("_").lower())
+
+    dispatch_log: list = []  # 实际派发段记录（真实调用时序，非模板行顺序）
+
+    def _record_fund_dispatch(*args, **kwargs):
+        dispatch_log.append("fund")
+        return dict(_BUSINESS_PAYLOAD)
+
+    monkeypatch.setattr(fundamentals_service, "_research_dim", _record_fund_dispatch)
+
+
+    def _fake_score(series, fund, quarterly=None):
+        from src.services.financial_analysis_service import _annual_source_expectation
+
+        return {**FAKE_ANALYSIS, "data_contract": get_config().financial_cache_contract,
+                "analysis_version": financial_service._ANALYSIS_VERSION,
+                "annual_routing": _annual_source_expectation("600519"),
+                "completeness": "complete", "gaps": []}
+
+    monkeypatch.setattr(financial_service, "_score_dims", _fake_score)
+    monkeypatch.setattr(context_mod, "_safe_fundamental",
+                        lambda code, ctx, adopted_valuation=None: {})  # 财务专项聚合出站缝
+    # 专项服务的共享上下文缝（与专项 E2E 同款零出站 ctx）：编排层 stage-0 由
+    # 既有 env 的 ``orchestrator.build_shared_context`` 提供（真数据），二者
+    # 是不同模块属性互不影响；专项内 SharedContext/聚合吃合成 ctx 零出站。
+    from datetime import date as _date
+    from types import SimpleNamespace as _NS
+
+    specialty_ctx = _NS(stock_code="300398", fundamental={}, quote={"price": 50.0},
+                        stock_name="飞凯材料", limitations=[],
+                        as_of=f"{_date.today().isoformat()}T15:00:00", history=[])
+    monkeypatch.setattr(context_mod, "build_shared_context",
+                        lambda *args, **kwargs: specialty_ctx)
+    annual_calls = {"n": 0}
+    stop_on_second = {"active": False, "run": None}
+
+    def _fake_annual(code):
+        annual_calls["n"] += 1
+        dispatch_log.append("financial")
+        target = stop_on_second["run"]
+        if stop_on_second["active"] and target is not None:
+            target.stop("cancelled")  # 财务 I/O stub 内对主动传入的 run 真实停止
+        return {"years": [], "listed_at": None}
+
+    monkeypatch.setattr(financial_service, "_fetch_annual_series", _fake_annual)
+    monkeypatch.setattr(financial_service, "_fetch_quarterly_current", lambda code, **k: None)
+
+    def _record_sector_dispatch(code, name, *, budget):
+        dispatch_log.append("sector")
+        return _valid_payload()
+
+    monkeypatch.setattr(sector_service, "compose_report", _record_sector_dispatch)
+
+    # —— 完整请求：三个真实专项自动按顺序关联；四个未接外部输入的附加维度
+    #    （sentiment/supply_chain/technical/us_china）降级 → 主稿 partial（不
+    #    要求整体 success，也不为此加大批供应商替身）——
+    result = service.generate_report(
+        "300398", "飞凯材料", dims=None, force_refresh=True,
+        run=ResearchRun(float(get_config().deep_research_timeout_seconds)),
+    )
+    rid = result["report_id"]
+    assert rid
+    assert result["status"] in ("partial", "success"), (result["status"], result.get("error"), result.get("missing_layers"))
+    assert result.get("missing_layers"), "附加维度缺口可见"
+    assert set(result["missing_layers"]) <= {"sentiment", "supply_chain", "technical", "us_china"}, result["missing_layers"]
+    assert not result.get("stop_reason"), "完整请求无停止原因"
+    markdown = result["markdown"]
+    fd_links = _FD_RE.findall(markdown)
+    fa_links = _FA_RE.findall(markdown)
+    sa_links = _SA_RE.findall(markdown)
+    assert len(fd_links) == 1 and len(fa_links) == 1 and len(sa_links) == 1, (
+        fd_links, fa_links, sa_links, result.get("missing_layers"))
+    # 实际派发顺序（stub 边界记录的真实调用时序）：fund → financial → sector
+    assert dispatch_log == ["fund", "financial", "sector"], dispatch_log
+    # 存档在库（真实 SQLite）
+    assert database.get_fundamentals_report(fd_links[0]) is not None
+    assert database.get_financial_analysis_report(fa_links[0]) is not None
+    assert database.get_sector_analysis_report(sa_links[0]) is not None
+    # 独立详情读取与生成产物一致（真实落盘；终读经 markdown 渲染持久化）
+    detail = service.get_report(rid)
+    assert detail["markdown"] == markdown
+    assert result.get("final_conclusion"), "终读结构化字段在 done 载荷"
+
+    # —— 部分报告：财务生成中真实停止，已完成的终稿保留进冻结报告 ——
+    dispatch_log.clear()
+    stop_on_second["active"] = True
+    run2 = ResearchRun(float(get_config().deep_research_timeout_seconds))
+    stop_on_second["run"] = run2
+    result2 = service.generate_report(
+        "300398", "飞凯材料", dims=None, force_refresh=True, run=run2,
+    )
+    assert result2["status"] == "partial", result2["status"]
+    assert result2.get("end_reason") == "cancelled", result2.get("end_reason")
+    md2 = result2["markdown"]
+    assert "本次研究结束原因" in md2, "冻结报告如实呈现停止原因"
+    assert _FD_RE.findall(md2), "已关联的基本面专项状态经快照保留"
+    assert not _FA_RE.findall(md2) and not _SA_RE.findall(md2), "财务与板块均无链接"
+    assert "研究已停止，财务专项未完成" in md2
+    assert "研究已停止，板块专项未启动" in md2
+    assert result2.get("final_conclusion"), "已完成的终读结论保留（已有终稿不因停止丢失）"
+    assert "无目标价下的资金观察" in md2, "经理终稿（确定性 adapter 既有标记）经 adopt_interrupted_writeup 保留"
+    # 实际派发顺序与计数：基本面真实派发、财务派发一次后停止（板块零派发）
+    assert dispatch_log == ["fund", "financial"], dispatch_log
+    detail2 = service.get_report(result2["report_id"])  # 已保存结果真实持久化
+    assert detail2["markdown"] == md2

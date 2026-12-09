@@ -298,6 +298,7 @@ def test_new_and_historical_reports_reach_api_markdown_and_pdf(tmp_path, monkeyp
 
         def set_deep_research_pdf_path(self, report_id, path):
             records[report_id].pdf_path = path
+            return True  # 真实回填成功形态（回填失败会清理新文件并返回 None）
 
     monkeypatch.setattr(service, "get_db", lambda: _DB())
     monkeypatch.setattr(endpoint, "get_deep_research_dir", lambda: tmp_path)
