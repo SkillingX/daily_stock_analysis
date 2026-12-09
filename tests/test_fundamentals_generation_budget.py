@@ -379,7 +379,7 @@ def test_code_only_resolved_name_reaches_sector_rules(monkeypatch: pytest.Monkey
     ctx = context.SharedContext('600036', '600036', '2026-10-12', quote={'name': '招商银行'})
     monkeypatch.setattr(context, 'build_shared_context', lambda *args, **kwargs: ctx)
     monkeypatch.setattr(svc, '_research_dim', lambda *args, **kwargs: {'status': 'degraded', 'degraded_reason': 'fixture'})
-    monkeypatch.setattr(svc, '_same_day_dedup_report', lambda code: None)
+    monkeypatch.setattr(svc, '_same_day_reusable_report', lambda code: None)
     monkeypatch.setattr(svc, '_REPORT_DIR', tmp_path / 'reports')
     out = svc.generate_fundamentals_report('600036')
     try:

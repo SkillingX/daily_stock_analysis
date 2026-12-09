@@ -69,13 +69,28 @@ async def list_reports(
     return {"success": True, "data": rows, "total": total}
 
 
+def _read_body_or_404(record: dict[str, Any]) -> str:
+    """端点共用读取（issue #124）：缺失/空白 → 404（版本已删除同语义）；
+    权限/解码等实际读取故障 → 503（与「版本已删除」不同提示，如实上报）。"""
+    try:
+        return fundamentals_service.read_report_body(record)
+    except fundamentals_service.ReportBodyMissing:
+        raise HTTPException(status_code=404, detail="报告文件不存在")  # noqa: B904
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.error("[Fundamentals] 报告正文读取失败 %s: %s", record.get("id"), exc)
+        raise HTTPException(status_code=503, detail="报告正文读取失败，请稍后重试或联系管理员")  # noqa: B904
+
+
 @router.get("/reports/{report_id}")
 async def get_report(report_id: str):
     _validate_id(report_id)
     record = await asyncio.to_thread(get_db().get_fundamentals_report, report_id)
     if record is None:
         raise HTTPException(status_code=404, detail="报告不存在")
-    record["markdown"] = fundamentals_service.report_markdown(record)
+    # 详情与下载同一真实文件口径（issue #124）：不以质量声明或 dims 重渲染
+    # 掩盖正文状态；真实正文只读一次。
+    body = await asyncio.to_thread(_read_body_or_404, record)
+    record["markdown"] = fundamentals_service.report_markdown(record, body)
     return {"success": True, "data": record}
 
 
@@ -85,11 +100,9 @@ async def download_markdown(report_id: str, download: int = 0):
     record = await asyncio.to_thread(get_db().get_fundamentals_report, report_id)
     if record is None:
         raise HTTPException(status_code=404, detail="报告不存在")
-    path = Path(record["md_path"])
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="报告文件不存在")
+    body = await asyncio.to_thread(_read_body_or_404, record)
     return PlainTextResponse(
-        fundamentals_service.report_markdown(record), media_type="text/markdown; charset=utf-8",
+        fundamentals_service.report_markdown(record, body), media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{report_id}.md"'} if download else None,
     )
 

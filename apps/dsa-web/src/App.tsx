@@ -35,6 +35,21 @@ const AlertsPage = lazy(() => import('./pages/AlertsPage'));
 const TokenUsagePage = lazy(() => import('./pages/TokenUsagePage'));
 const StockScreeningPage = lazy(() => import('./pages/StockScreeningPage'));
 
+// 登录后站内 redirect 解析（issue #124）：以浏览器 URL 解析确认同源，再拼回
+// pathname/search/hash——不检查字符串前缀，解析结果与浏览器实际导航一致；
+// 协议相对地址（//host）、站外绝对地址与异常值一律回首页。
+function loginRedirectTarget(raw: string | null, origin: string): string {
+  if (!raw) {
+    return '/';
+  }
+  try {
+    const resolved = new URL(raw, origin);
+    return resolved.origin === origin ? resolved.pathname + resolved.search + resolved.hash : '/';
+  } catch {
+    return '/';
+  }
+}
+
 const AppContent: React.FC = () => {
   const location = useLocation();
   const { authEnabled, loggedIn, isLoading, loadError, refreshStatus } = useAuth();
@@ -78,7 +93,14 @@ const AppContent: React.FC = () => {
   }
 
   if (location.pathname === '/login') {
-    return <Navigate to="/" replace />;
+    // 登录后导航唯一入口（issue #124）：LoginPage 登录成功只更新认证状态，
+    // 站内 redirect 由此处统一解析跳转——两处导航竞争会互相覆盖。
+    return (
+      <Navigate
+        to={loginRedirectTarget(new URLSearchParams(location.search).get('redirect'), window.location.origin)}
+        replace
+      />
+    );
   }
 
   return (

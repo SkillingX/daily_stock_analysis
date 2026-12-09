@@ -74,6 +74,12 @@ def _isolated_copy(result: _T) -> _T:
 
 current_research: ContextVar[ResearchRun | None] = ContextVar("current_research", default=None)
 research_dimension: ContextVar[str] = ContextVar("research_dimension", default="")
+# issue #124：独立专项的取消/模型准入父检查回调（仅准入，不是来源/留存上下文）。
+# 专项在独立身份内运行（current_research 清空），底层模型准入边界经此回调核对
+# 父 run 取消，替代把父 run 塞回 current_research（那会恢复深研来源/留存资格）。
+parent_cancel_check: ContextVar[Callable[[], None] | None] = ContextVar(
+    "parent_cancel_check", default=None
+)
 
 
 class ResearchStopped(TimeoutError):
@@ -180,6 +186,15 @@ class ResearchRun:
     # issue #71：Choice 原生 10001009（登录次数达上限）后，本报告内不再重复尝试
     # Choice 登录；字段随 run 生命周期，下一次报告照常尝试，不构成跨报告熔断。
     choice_login_limited: bool = False
+    # issue #124：本轮最终采纳的基本面专项状态。私有状态：采纳/快照全部在
+    # 本 run 既有 _lock 内经 adopt_fund_specialty / fund_specialty_snapshot
+    # 进行，模块外不得直接读写；首次采纳后晚到结果不替换（晚到不关联），
+    # 不持久化、不跨报告；停止后的部分（冻结）报告仍经快照如实读取。
+    _fund_specialty: dict[str, Any] | None = None
+    # issue #124：专项派发前已完成的主结果成文（终读结论 + 经理终稿）。
+    # 局部变量在专项期间取消时随 ResearchStopped 丢失；此快照让冻结（中断）
+    # 报告保留已实际完成的结论，不重算、不新派发。
+    _interrupted_writeup: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.deadline = monotonic() + self.timeout_seconds
@@ -280,6 +295,51 @@ class ResearchRun:
         """Attach one model attempt to this run; finalization does not drop it."""
         with self._lock:
             self.attempts.append(attempt)
+
+    def adopt_fund_specialty(self, status: dict[str, Any]) -> dict[str, Any] | None:
+        """记录本轮最终采纳的基本面专项状态（issue #124）。
+
+        同一把既有 _lock 内先核对停止/终态/截止：外层最后一次 ``check`` 与
+        采纳之间仍可能取消，已停止或已终结的 run 不接受新采纳（晚到结果不
+        关联）；首次采纳后晚到结果不替换。已接受状态经 ``fund_specialty_
+        snapshot`` 在停止后的冻结报告里保留。返回采纳后的权威快照；拒绝
+        采纳返回 ``None``。
+        """
+        with self._lock:
+            if self.finalized or self.stop_reason is not None or self.remaining() <= 0:
+                return None
+            if self._fund_specialty is None:
+                self._fund_specialty = dict(status)
+            return dict(self._fund_specialty)
+
+    def fund_specialty_snapshot(self) -> dict[str, Any] | None:
+        """已采纳专项状态的只读快照；冻结（中断）渲染据此如实呈现。"""
+        with self._lock:
+            return dict(self._fund_specialty) if self._fund_specialty is not None else None
+
+    def adopt_interrupted_writeup(self, final_conclusion: str, manager_writeup: dict[str, Any]) -> None:
+        """专项派发前冻结已完成的主结果成文（issue #124）。
+
+        终读结论与经理终稿在专项联动前生成；专项期间取消经 ResearchStopped
+        中断成文时，局部变量丢失。首次采纳即冻结（只保留已实际完成的结论），
+        后续不替换；只在本 run 内消费，不持久化。
+        """
+        with self._lock:
+            if self._interrupted_writeup is None:
+                self._interrupted_writeup = {
+                    "final_conclusion": str(final_conclusion or ""),
+                    "manager_writeup": dict(manager_writeup or {}),
+                }
+
+    def interrupted_writeup_snapshot(self) -> dict[str, Any] | None:
+        """已完成主结果成文的只读快照；中断渲染据此保留，无采纳返回 None。"""
+        with self._lock:
+            if self._interrupted_writeup is None:
+                return None
+            return {
+                "final_conclusion": self._interrupted_writeup["final_conclusion"],
+                "manager_writeup": dict(self._interrupted_writeup["manager_writeup"]),
+            }
 
     def adopt_daily_history(self, as_of: str, records: list[dict[str, Any]], source: str) -> dict[str, Any] | None:
         """Atomically qualify and adopt one same-report window. Returns a copy.

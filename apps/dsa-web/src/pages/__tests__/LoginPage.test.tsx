@@ -2,9 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import LoginPage from '../LoginPage';
 
-const { navigate, useSearchParamsMock, useAuthMock } = vi.hoisted(() => ({
-  navigate: vi.fn(),
-  useSearchParamsMock: vi.fn(),
+const { useAuthMock } = vi.hoisted(() => ({
   useAuthMock: vi.fn(),
 }));
 
@@ -12,20 +10,10 @@ vi.mock('../../hooks', () => ({
   useAuth: () => useAuthMock(),
 }));
 
-vi.mock('react-router-dom', async () => {
-  const actual = await vi.importActual<typeof import('react-router-dom')>('react-router-dom');
-  return {
-    ...actual,
-    useNavigate: () => navigate,
-    useSearchParams: () => useSearchParamsMock(),
-  };
-});
-
 describe('LoginPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     document.documentElement.className = 'light';
-    useSearchParamsMock.mockReturnValue([new URLSearchParams('redirect=%2Fsettings')]);
   });
 
   it('blocks first-time setup when confirmation does not match', async () => {
@@ -48,9 +36,12 @@ describe('LoginPage', () => {
     expect(screen.getByLabelText('确认密码')).toHaveAttribute('data-appearance', 'login');
   });
 
-  it('navigates to redirect after a successful login', async () => {
+  it('leaves post-login navigation to the app guard (issue #124)', async () => {
+    // 登录成功只翻转认证状态；redirect 导航由 AppContent 的 /login guard 统一
+    // 执行（回归覆盖见 AppLoginRedirect.test.tsx 的真实 App 链路用例）。
+    const login = vi.fn().mockResolvedValue({ success: true });
     useAuthMock.mockReturnValue({
-      login: vi.fn().mockResolvedValue({ success: true }),
+      login,
       passwordSet: true,
       setupState: 'enabled',
     });
@@ -60,7 +51,7 @@ describe('LoginPage', () => {
     fireEvent.change(screen.getByLabelText('登录密码'), { target: { value: 'passwd6' } });
     fireEvent.click(screen.getByRole('button', { name: '授权进入工作台' }));
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/settings', { replace: true }));
+    await waitFor(() => expect(login).toHaveBeenCalled());
     expect(screen.getByLabelText('登录密码')).toHaveAttribute('data-appearance', 'login');
   });
 

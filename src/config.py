@@ -1363,6 +1363,10 @@ class Config:
     deep_research_llm_concurrency: int = 3
     # Finite total deadline including data, queueing, research and finalization.
     deep_research_timeout_seconds: float = 2400.0
+    # 站点基地址（可信部署配置，issue #124）：深研导出 PDF 中基本面专项链接升级
+    # 为完整固定地址所用；仅当站点对接收方可访问时配置（http/https），未配置时
+    # 导出保留专项名称与版本 id 的文字定位。
+    report_public_base_url: str = ""
     # 每日分析长线段接入双轨引擎（A 股收敛单实现，见 src/services/longtrack_bridge.py；
     # 默认关，开启后 A 股自选股长线五段式由双轨长线子集产出，失败自动回退内嵌路径）
     enable_longtrack_dual_track: bool = False
@@ -2301,6 +2305,7 @@ class Config:
                 minimax_reasoning_effort,
             ),
             report_templates_dir=os.getenv("REPORT_TEMPLATES_DIR", "templates"),
+            report_public_base_url=(os.getenv("REPORT_PUBLIC_BASE_URL", "") or "").strip(),
             report_renderer_enabled=os.getenv(
                 "REPORT_RENDERER_ENABLED", "false"
             ).lower()

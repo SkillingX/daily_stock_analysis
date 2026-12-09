@@ -12,12 +12,25 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
-from uuid import uuid4
 from time import monotonic
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from uuid import uuid4
+
 from pydantic import ValidationError
 
+if TYPE_CHECKING:
+    from src.core.research_run import ResearchRun
+
 logger = logging.getLogger(__name__)
+
+# 深研联动专项为父 run 保留的收尾余量（秒）：专项截止取
+# min(专项自身预算, 父截止-本余量)，主报告成文/落盘不因专项耗尽预算。
+_DEEP_RUN_CLOSING_RESERVE_SECONDS = 30.0
+
+
+class ReportBodyMissing(Exception):
+    """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
+
 
 _REPORT_DIR = Path(__file__).parent.parent.parent / "reports" / "fundamentals"
 _ID_PATTERN = "fd_{ts:%Y%m%d%H%M}"
@@ -26,11 +39,6 @@ _ID_PATTERN = "fd_{ts:%Y%m%d%H%M}"
 def get_fundamentals_dir() -> Path:
     _REPORT_DIR.mkdir(parents=True, exist_ok=True)
     return _REPORT_DIR
-
-
-def _resolve_unique_id(base: str) -> str:
-    # Numeric suffix preserves the existing report-ID API and rollback readers.
-    return f"{base}_{uuid4().int}"
 
 
 def _rule_dim(dim_id: str, code: str, name: str, ctx: Any, position_text: str = "") -> Dict[str, Any]:
@@ -114,46 +122,239 @@ def _research_dim(dim_id: str, code: str, name: str, *, deadline: Optional[float
     return dim.model_dump()
 
 
-def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
-    """当天同代码已生成过报告则返回已有记录，避免重复生成。"""
+def _report_reuse_eligible(full: Dict[str, Any]) -> bool:
+    """专项复用资格谓词（独立同日去重唯一判定，#125 同资格事实复用的单处复用点）。
+
+    资格：dims_json 是合法对象 + 契约匹配 + 核心研究非降级 + 财务快照无
+    来源错误 + 业务分部无错误。单条记录损坏（JSON 非 object/解码失败）只
+    判该条不合格，不中止后续候选遍历。
+    """
+    from src.config import get_config
+    try:
+        dims = json.loads(full.get("dims_json") or "{}")
+        if not isinstance(dims, dict):
+            return False
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return False
+    contract = get_config().financial_cache_contract
+    if contract != "legacy" and dims.get("_data_contract") != contract:
+        return False
+    if contract != "legacy" and (dims.get("business") or {}).get("status") == "degraded":
+        return False
+    financial = dims.get("financial") or {}
+    if contract != "legacy" and any(field.get("source_errors") for field in (financial.get("financial_snapshot") or {}).values()):
+        return False
+    if ((dims.get("business") or {}).get("product_segments") or {}).get("errors"):
+        return False
+    return True
+
+
+def read_report_body(record: Dict[str, Any]) -> str:
+    """真实正文一次性读取（issue #124）。
+
+    文件缺失（含记录无 ``md_path``）或正文零字节/纯空白 → ``ReportBodyMissing``
+    （详情/下载按 404 口径，与版本已删除同语义）；权限、解码等实际读取故障
+    原样抛出（``OSError`` / ``UnicodeDecodeError``），由调用方按读取失败呈现，
+    不与「版本已删除」混同。复用扫描捕获并跳过任何不可读候选。
+    """
+    try:
+        path = Path(record["md_path"])
+    except (KeyError, TypeError) as exc:
+        raise ReportBodyMissing("记录缺少正文路径") from exc
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ReportBodyMissing(str(path)) from exc
+    if not text.strip():
+        raise ReportBodyMissing(str(path))
+    return text
+
+
+def _today_report_rows(code: str) -> list[Dict[str, Any]]:
+    """今天已存档的同股完整记录（列表只含少量字段，逐条补查完整字段）。"""
     from datetime import date
     today = date.today().isoformat()[:10]  # "2026-10-05"
+    from src.storage import get_db
+    db = get_db()
+    rows, _ = db.list_fundamentals_reports(code, limit=10, offset=0)
+    fulls = []
+    for r in rows:
+        created = str(r.get("created_at") or "")
+        if created.startswith(today):
+            # 列表只返回少量字段，再查一次拿完整字段
+            full = db.get_fundamentals_report(r["id"])
+            if full:
+                fulls.append(full)
+    return fulls
+
+
+def _same_day_reusable_report(code: str) -> Optional[Tuple[Dict[str, Any], str]]:
+    """同日去重唯一入口：第一条资格合格且正文可读的当日记录（连已读正文）。
+
+    独立生成去重与深研关联共用；单条候选不可读（缺失/空白/权限/解码）只
+    跳过该条，不中止后续遍历。返回 ``(record, body)``——正文在资格确认的
+    同一次读取中带回，消除"资格确认后再读一次"的删除竞态（issue #124
+    复审）：两次读取之间文件被永久消失/历史删除时，复用路径不再对已确认
+    内容抛读取故障。仅剩记录的版本不选中——该版对已链接方不可用，下次
+    生成照常新存档（issue #124）。
+    """
     try:
-        from src.storage import get_db
-        db = get_db()
-        rows, _ = db.list_fundamentals_reports(code, limit=10, offset=0)
-        for r in rows:
-            created = str(r.get("created_at") or "")
-            if created.startswith(today):
-                # 列表只返回少量字段，再查一次拿完整字段
-                full = db.get_fundamentals_report(r["id"])
-                if full:
-                    from src.config import get_config
-                    # 第二十四轮：财务报告身份过滤用 financial_cache_contract，
-                    # 不随 HTTP 日线开关翻转失效。
-                    contract = get_config().financial_cache_contract
-                    if contract != "legacy" and json.loads(full.get("dims_json") or "{}").get("_data_contract") != contract:
-                        continue
-                    dims = json.loads(full.get("dims_json") or "{}")
-                    if contract != "legacy" and (dims.get("business") or {}).get("status") == "degraded":
-                        continue
-                    financial = dims.get("financial") or {}
-                    if contract != "legacy" and any(field.get("source_errors") for field in (financial.get("financial_snapshot") or {}).values()):
-                        continue
-                    if ((dims.get("business") or {}).get("product_segments") or {}).get("errors"):
-                        continue
-                    return full
+        for full in _today_report_rows(code):
+            try:
+                if _report_reuse_eligible(full):
+                    return full, read_report_body(full)
+            except (ReportBodyMissing, OSError, ValueError, KeyError):
+                continue
     except Exception:  # noqa: BLE001
         pass
     return None
 
 
-def report_markdown(record: Dict[str, Any]) -> str:
-    """Read historical files without rewriting them; legacy quality remains unknown."""
+def _write_fundamentals_archive(
+    code: str, name: str, dims: Dict[str, Any], created_at: datetime
+) -> Tuple[Optional[str], str]:
+    """专项存档的唯一写入实现：原子独占 ID/文件后渲染落盘、落库。
+
+    独立生成与深研关联共用。ID 在分钟后接随机纯数字后缀
+    （``fd_YYYYMMDDHHmm_uuid4``，仍符合详情白名单 ``^fd_\\d{12}(_\\d+)?$``）：
+    微秒时钟标识跨秒会重复（审查复现 12:34:01.123456 删除后 12:34:02.123456
+    重建拿到同一 ID，旧链接指向新正文），随机后缀使删除后重建必然拿到全新
+    ID（旧固定链接永不复活）；候选冲突（同名文件/DB 行已占）时换新后缀重试。
+    ``O_CREAT|O_EXCL`` 独占创建保留（板块 ``_claim_report_file`` 同思路），
+    已有 DB 记录的 ID 直接跳过（分配不重用有记录但缺正文的 ID）；失败只清理
+    本请求独占创建的文件，不覆盖、不误删他人存档。存档失败时 ``report_id``
+    为 ``None``（markdown 仍返回，供生成入口如实返回产物）。
+    """
+    import os
+
+    from src.storage import get_db
+
+    base = _ID_PATTERN.format(ts=created_at)
+    dir_ = get_fundamentals_dir()
+    for _ in range(0, 100):
+        rid = f"{base}_{uuid4().int}"
+        path = dir_ / f"{rid}.md"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        if get_db().get_fundamentals_report(rid) is not None:
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            md = _render_markdown(name or code, code, created_at.isoformat(timespec="seconds"), dims, rid)
+        except Exception:
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            raise
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(md)
+        except OSError as exc:
+            logger.warning("[Fundamentals] 写报告文件失败 %s: %s", path, exc)
+            path.unlink(missing_ok=True)
+            return None, md
+        ok = False
+        try:
+            ok = get_db().save_fundamentals_report(
+                {
+                    "id": rid, "stock_code": code, "stock_name": name or code,
+                    "md_path": str(path),
+                    "dims_json": json.dumps(dims, ensure_ascii=False, default=str),
+                    "created_at": created_at,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Fundamentals] 落库失败: %s", exc)
+        if not ok:
+            path.unlink(missing_ok=True)
+            return None, md
+        return rid, md
+    logger.warning("[Fundamentals] 分钟级 ID 后缀耗尽，存档放弃: %s", base)
+    return None, ""
+
+
+def ensure_specialty_for_deep_research(
+    code: str, name: str, force_refresh: bool = False,
+    run: Optional["ResearchRun"] = None,
+) -> Dict[str, Any]:
+    """完整双轨深研内关联同股基本面专项（issue #124，审查收敛后）。
+
+    全部走既有独立生成入口：同日复用（其自身同日去重，资格谓词与独立去重
+    单处共用，#125 的事实复用点）或真实独立研究存档。执行期**局部清除
+    ``current_research``**——底层 ``ifind_deep_research_scope_active`` /
+    ``http_financial_participation_active`` 等深研身份谓词只认该上下文变量，
+    不清除会把独立生成误判为深研收敛（来源阻断根因）；父 run 只经显式检查
+    控制开始（``run.check``）与采纳（``ResearchRun`` 锁内核对），另经仅用于
+    取消/模型准入的 ``parent_cancel_check`` 回调在底层准入边界生效（不是来源/
+    留存上下文——不恢复深研来源/缓存资格）。预算沿既有 ``request_deadline``
+    显式传递 min(专项自身预算, 父截止-收尾余量)；不设新配置、新全局池或平行
+    写入。不确定证券/财期/时点/口径/来源资格由专项自身流程判定（#123）——
+    深研 dims 与独立专项的取数路由不同，不由深研侧组装或贴身份标签。
+    返回 {"status": linked|generated|not_generated, "report_id", "created_at", "reason"}。
+    """
+    from src.core.research_run import current_research, parent_cancel_check
+
+    from src.config import get_config
+    from src.patches.eastmoney_patch import request_deadline
+    from src.services.stock_code_utils import normalize_code
+
+    from src.storage import get_db
+
+    if run is not None:
+        run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
+    normalized = normalize_code(str(code or "").strip())
+    if not normalized or not normalized.isdigit() or len(normalized) != 6:
+        return {"status": "not_generated", "reason": "股票代码不适用于基本面专项"}
+    deadline = monotonic() + get_config().fundamentals_report_timeout_seconds
+    if run is not None:
+        deadline = min(deadline, run.deadline - _DEEP_RUN_CLOSING_RESERVE_SECONDS)
+        if deadline <= monotonic():
+            return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
+    run_token = current_research.set(None)  # 独立身份：专项内非深研 scope
+    # 取消/模型准入父检查（仅准入，不是来源/留存上下文，issue #124 复审）：
+    # 隔离清了 current_research，底层模型准入边界（concurrency 层 run.check）
+    # 看不到父 run；经该回调父取消在准入点生效——第一次响应后父已取消时，
+    # 坏 JSON 修复轮等后续模型/工具派发不再发起。
+    check_token = parent_cancel_check.set(run.check if run is not None else None)
+    deadline_token = request_deadline.set(deadline)
     try:
-        markdown = Path(record["md_path"]).read_text(encoding="utf-8")
-    except OSError:
-        markdown = ""
+        result = generate_fundamentals_report(
+            normalized, name, force_refresh=force_refresh,
+            # 独立身份内不再有 run.check 边界：父取消经窄回调在昂贵阶段前核对
+            check=run.check if run is not None else None,
+        )
+    finally:
+        request_deadline.reset(deadline_token)
+        parent_cancel_check.reset(check_token)
+        current_research.reset(run_token)  # 父上下文恢复
+    rid = result.get("report_id")
+    if not rid:
+        return {"status": "not_generated", "reason": "基本面专项生成或存档失败"}
+    record = get_db().get_fundamentals_report(str(rid))
+    if record is None:
+        # 采纳链接只在记录真实在库时给出：二次查库被并发删除（或记录从未
+        # 落库）时不得用空时间照常给链接（issue #124 复审）。
+        return {"status": "not_generated", "reason": "专项存档记录已不可用"}
+    return {
+        "status": "linked" if result.get("status") == "already_exists" else "generated",
+        "report_id": str(rid),
+        "created_at": str(record.get("created_at") or ""),
+    }
+
+
+def report_markdown(record: Dict[str, Any], markdown: Optional[str] = None) -> str:
+    """Read historical files without rewriting them; legacy quality remains unknown.
+
+    ``markdown`` 缺省时自行读取（历史调用兼容）；端点路径读一次真实正文后
+    传入，避免同一请求重复读文件。
+    """
+    if markdown is None:
+        try:
+            markdown = Path(record["md_path"]).read_text(encoding="utf-8")
+        except OSError:
+            markdown = ""
     dims = json.loads(record.get("dims_json") or "{}")
     # Re-present old structured snapshots without recomputing or rewriting them.
     snapshot_fields = {
@@ -173,10 +374,26 @@ def report_markdown(record: Dict[str, Any]) -> str:
     return markdown
 
 
-def generate_fundamentals_report(raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False) -> Dict[str, Any]:
-    """生成基本面专项报告（经营模式/主营产品/行业地位/龙头与大盘对比 + 财务体检）。"""
+def generate_fundamentals_report(
+    raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False,
+    check: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """生成基本面专项报告（经营模式/主营产品/行业地位/龙头与大盘对比 + 财务体检）。
+
+    ``check``：窄的显式取消回调（可选，深研联动传父 ``run.check``）。独立
+    调用不传、行为不变；传入时在共享快照返回后（business 模型派发前）与
+    写档前各核对一次——父已取消则不派发模型、不写档（ResearchStopped 原样
+    上抛，本请求不采纳任何产物）。
+    """
     from src.config import get_config
+    from src.patches.eastmoney_patch import request_deadline
+
     deadline = monotonic() + get_config().fundamentals_report_timeout_seconds
+    # 外部语境（如深研联动经 request_deadline 传递的父级预算）收紧自身时限；
+    # 独立调用无外层 deadline，行为不变。
+    outer_deadline = request_deadline.get()
+    if outer_deadline is not None:
+        deadline = min(deadline, outer_deadline)
 
     # 归一化：兼容 300260.SZ / SH600519 / 文本中夹代码 等输入（与深度投研 normalize_a_share 同口径）
     from src.services.stock_code_utils import normalize_code
@@ -192,17 +409,20 @@ def generate_fundamentals_report(raw_code: str, raw_name: Optional[str] = None, 
         name = name.replace(code, "").replace(".SZ", "").replace(".SH", "").strip()
     name = name or code
 
-    # 当天已生成过则直接返回已有报告，避免重复
-    existing = None if force_refresh else _same_day_dedup_report(code)
+    # 当天已生成过则直接返回已有报告（资格合格且正文可读），避免重复。
+    # 已读正文随复用候选带回（单次 I/O），资格确认与成文之间文件被删除
+    # 不再触发读取故障（issue #124 复审）。
+    existing = None if force_refresh else _same_day_reusable_report(code)
     if existing is not None:
-        md = report_markdown(existing)
+        full, body = existing
+        md = report_markdown(full, body)
         return {
-            "report_id": existing["id"],
+            "report_id": full["id"],
             "stock_code": code,
-            "stock_name": existing.get("stock_name") or name,
+            "stock_name": full.get("stock_name") or name,
             "status": "already_exists",
             "markdown": md,
-            "dims": json.loads(existing.get("dims_json") or "{}"),
+            "dims": json.loads(full.get("dims_json") or "{}"),
         }
 
     from src.deep_research_dims.context import build_shared_context
@@ -211,6 +431,8 @@ def generate_fundamentals_report(raw_code: str, raw_name: Optional[str] = None, 
     token = financial_refresh.set((code, uuid4().hex) if force_refresh else None)
     try:
         ctx = build_shared_context(code, name, deadline=deadline)
+        if check is not None:
+            check()  # 快照返回后、business 模型派发前核对父取消（issue #124）
         if name == code and ctx.quote.get("name"):
             name = str(ctx.quote["name"])
             ctx.stock_name = name
@@ -222,31 +444,13 @@ def generate_fundamentals_report(raw_code: str, raw_name: Optional[str] = None, 
         "sector": _rule_dim("sector", code, name, ctx, _position_text(business)),
         "financial": _rule_dim("fundamental", code, name, ctx),
     }
-    from src.config import get_config
     dims["_data_contract"] = get_config().financial_cache_contract
-    as_of = datetime.now().isoformat(timespec="seconds")
-    rid = _resolve_unique_id(_ID_PATTERN.format(ts=created_at))
-    md = _render_markdown(name, code, as_of, dims, rid)
-    md_path = get_fundamentals_dir() / f"{rid}.md"
-    md_path.write_text(md, encoding="utf-8")
-    ok = False
-    try:
-        from src.storage import get_db
-
-        ok = get_db().save_fundamentals_report(
-            {
-                "id": rid, "stock_code": code, "stock_name": name,
-                "md_path": str(md_path),
-                "dims_json": json.dumps(dims, ensure_ascii=False, default=str),
-                "created_at": created_at,
-            }
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[Fundamentals] 落库失败: %s", exc)
-    if not ok:
-        md_path.unlink(missing_ok=True)
+    if check is not None:
+        check()  # 写档前核对父取消：已取消轮次不落任何专项产物（issue #124）
+    rid, md = _write_fundamentals_archive(code, name, dims, created_at)
+    ok = rid is not None
     return {
-        "report_id": rid if ok else None,
+        "report_id": rid,
         "stock_code": code, "stock_name": name,
         "status": ("partial" if any(dim.get("status") != "ok" for key, dim in dims.items() if not key.startswith("_")) else "success") if ok else "failed",
         "markdown": md, "dims": dims,

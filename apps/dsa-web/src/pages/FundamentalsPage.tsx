@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
+import { useSearchParams } from 'react-router-dom';
 import { Download, FileText, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
 import { StockAutocomplete } from '../components/StockAutocomplete/StockAutocomplete';
@@ -13,6 +14,8 @@ interface FundamentalsItem {
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+// 深研报告关联的固定版本入口（issue #124）：/fundamentals?report=fd_{YYYYMMDDHHmm}[_n]
+const REPORT_ID_PATTERN = /^fd_\d{12}(_\d+)?$/;
 
 export default function FundamentalsPage() {
   const [query, setQuery] = useState('');
@@ -25,6 +28,14 @@ export default function FundamentalsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  // URL 请求驱动的固定版本打开：只按 URL 变化加载（选择历史/独立生成不回跳旧版）。
+  const lastRequested = useRef<string | null>(null);
+  // 选择意图序号（issue #124）：URL 请求、历史选择、生成都算一次选择意图，
+  // 开始时递增；只有最新意图的完成结果可写入当前内容——慢的旧 GET/404 不能
+  // 盖掉已显示的新结果，慢的生成完成不能覆盖 URL 已指向的其他版本。
+  const choiceSeq = useRef(0);
+  const beginChoice = useCallback(() => ++choiceSeq.current, []);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -42,20 +53,26 @@ export default function FundamentalsPage() {
     if (inFlight.current) return;
     if (!selected) { setError('请先选择一只 A 股'); return; }
     inFlight.current = true;
+    const seq = beginChoice();
     setError(null); setNotice(null); setGenerating(true); setRefreshing(forceRefresh);
     try {
       const res = await apiClient.post<{ report_id: string | null; markdown: string; status: string }>(
         `/api/v1/fundamentals/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}&force_refresh=${forceRefresh}`,
         undefined, { timeout: 330000 },
       );
+      if (seq !== choiceSeq.current) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
+        // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
+        // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
+        if (searchParams.get('report')) setSearchParams({}, { replace: true });
         if (res.data.status === 'partial') setNotice('已保存部分报告，未完成章节及数据缺口请查看正文；本次不会自动重试。');
         else if (forceRefresh) setNotice('新报告已保存，历史报告保留；数据完整度以财务品质说明为准。');
       } else {
         setError('报告保存失败，已有报告保留。');
       }
     } catch (e: unknown) {
+      if (seq !== choiceSeq.current) return;
       const clientTimeout = isAxiosError(e) && !e.response
         && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
       setError(clientTimeout
@@ -67,14 +84,39 @@ export default function FundamentalsPage() {
       setRefreshing(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory]);
+  }, [selected, loadHistory, beginChoice, searchParams, setSearchParams]);
 
   const handleSelect = useCallback(async (id: string) => {
-    const res = await apiClient.get<{ data: { markdown: string; stock_name?: string } }>(
-      `/api/v1/fundamentals/reports/${id}`,
-    );
-    setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name });
-  }, []);
+    const seq = beginChoice();
+    try {
+      const res = await apiClient.get<{ data: { markdown: string; stock_name?: string } }>(
+        `/api/v1/fundamentals/reports/${id}`,
+      );
+      if (seq !== choiceSeq.current) return;
+      setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name });
+    } catch (e: unknown) {
+      if (seq !== choiceSeq.current) return;
+      if (isAxiosError(e) && e.response?.status === 404) {
+        // 深研关联的版本已删除或不可读：回到基本面模块默认视图，保留历史入口
+        setError('该版本已删除或不可用，已回到基本面分析模块；可从历史列表选择其他版本或重新生成。');
+        setSearchParams({}, { replace: true });
+      } else {
+        setError(e instanceof Error ? `报告读取失败：${e.message}；可从历史列表重新选择。` : '报告读取失败，可从历史列表重新选择。');
+      }
+      setDetail(null);
+    }
+  }, [beginChoice, setSearchParams]);
+
+  // 深研报告关联的固定版本入口：URL report 参数变化时直达该版本
+  // （未登录由全局守卫回跳，登录后仍回到本页同一版本）
+  const requestedReport = searchParams.get('report');
+  useEffect(() => {
+    if (requestedReport === lastRequested.current) return;
+    lastRequested.current = requestedReport;
+    if (requestedReport && REPORT_ID_PATTERN.test(requestedReport)) {
+      void handleSelect(requestedReport);
+    }
+  }, [requestedReport, handleSelect]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/fundamentals/reports/${id}`);

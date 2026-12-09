@@ -230,12 +230,25 @@
 ### {{ s.label }}{% if opinion and opinion != s.label %}｜{{ opinion }}{% endif %}
 
 {{ dim_links(s.id) }}
+{% if s.id == 'business' %}
+{% if fund_specialty %}
+{% if fund_specialty.report_id %}- 📊 **基本面专项报告**（业务画像/行业地位/龙头对比完整版）：[{{ fund_specialty.report_id }} 查看正文](/fundamentals?report={{ fund_specialty.report_id }}){% if fund_specialty.created_at %} ｜ 生成于 {{ fund_specialty.created_at }}{% endif %}
+{% else %}- 📊 基本面专项报告：**未生成**（{{ fund_specialty.reason or '本轮未尝试' }}）；可在基本面分析模块单独生成。
+{% endif %}
+
+{% endif %}
+{% endif %}
 {% set narr = section_narrative(s.id) %}
 {% if narr %}{{ narr }}
 {% elif s.env.narrative %}{{ s.env.narrative }}
 {% elif s.env.status != 'skipped' %}（本节尚未形成研究结论）
 {% endif %}
 {% if s.id == 'business' %}
+{% set fund_movable = fund_specialty and fund_specialty.report_id and s.env.status == 'ok' %}
+{% if fund_movable %}<!-- dsa-mv:begin -->{% endif %}
+{# 待移动标记（issue #124 可见拆分）：仅标记，不在模板内删内容——发布主文
+   与维度子报告由同一 Markdown 派生（子报告保留明细；子报告未写成时主文
+   保留全部明细），历史/未关联/未完成渲染无标记、两份等同。 #}
 {%- if s.env.business_model %}
 - 经营模式：
 {{ s.env.business_model | cn }}
@@ -250,6 +263,7 @@
 {%- if s.env.vs_market_leader %}
 {{ s.env.vs_market_leader | cn }}
 {% endif %}
+{% if fund_movable %}<!-- /dsa-mv:begin -->{% endif %}
 {%- if s.env.data_gaps %}
 - 数据缺口：{{ s.env.data_gaps|join('、') }}（按纪律不编造）
 {% endif %}

@@ -903,6 +903,15 @@ def _execute_tools(
             )
 
         try:
+            # Independent-specialty tool admission (issue #124): the parent run
+            # is not on current_research here, so the same narrow callback the
+            # model admission uses gates each real tool dispatch. A cancel that
+            # lands while a tool-call response returns stops outbound fetches.
+            from src.core.research_run import parent_cancel_check
+
+            check = parent_cancel_check.get()
+            if check is not None:
+                check()
             token = request_deadline.set(batch_deadline)
             try:
                 if batch_deadline is not None and time.monotonic() >= batch_deadline:

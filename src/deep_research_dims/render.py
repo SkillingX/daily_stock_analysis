@@ -1957,6 +1957,7 @@ def build_view(
     final_conclusion: str = "",
     manager: Optional[Dict[str, Any]] = None,
     adopted_quote_price: Any = _QUOTE_PRICE_UNSET,
+    fund_specialty: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """把契约模型装配成模板视图（纯数据搬运，不做计算）。"""
     signal: SignalDim = dims["signal"]
@@ -2160,6 +2161,7 @@ def build_view(
 
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
+        "fund_specialty": fund_specialty,
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
         "retained_evidence": {key: [entry.model_dump() for entry in value.retained_evidence] for key, value in dims.items() if getattr(value, "retained_evidence", None)},
         "stock_name": stock_name,
@@ -2316,8 +2318,8 @@ def _zh_polish(markdown: str, extra_labels: Optional[Dict[str, str]] = None) -> 
         if (
             "](" in line
             or "http" in line
-            or stripped.startswith("<!-- dim:")
-            or "<a name=" in line  # 锚点名是机器契约（dim id），不做中文化
+            or stripped.startswith("<!--")  # HTML 注释是机器契约标记（dim 锚点/
+            or "<a name=" in line  # 拆分定位等），token 中文化不得改写
         ):
             out.append(line)
             continue
@@ -2400,6 +2402,35 @@ DIM_SECTION_ANCHORS: Dict[str, str] = {
 
 
 _DIM_MARKER_PREFIX = "<!-- dim:"
+
+# 待移动业务详文的成对注释标记（deep_research_report_v2.j2 渲染，issue #124
+# 可见拆分）：模板只标记待移动字段，发布主文与维度子报告由同一 Markdown
+# 派生——子报告保留明细，子报告未写成时主文保留全部明细。标记 token
+# （dsa/mv/begin/end）刻意不在 ``ZH_TOKEN_MAP`` 词条内，渲染期中文整词替换
+# 不会改写标记文本（``business`` 等业务词会被替换成中文，匹配即失效）。
+_MOVABLE_PROFILE_BEGIN = "<!-- dsa-mv:begin -->"
+_MOVABLE_PROFILE_END = "<!-- /dsa-mv:begin -->"
+
+
+def split_movable_business_profile(markdown: str) -> "tuple[str, str]":
+    """派生（发布主文, 完整文）二元组（issue #124 可见拆分）。
+
+    模板在「专项已关联且 business 正常完成」时仅以注释标记待移动的业务详文
+    字段。完整文剥掉标记、保留全部内容（维度子报告的事实来源，从中可定位
+    明细）；发布主文移除标记之间的整段（去重后的业务摘要视图）。无标记
+    （未关联/未完成/历史/旧报告）或标记不完整时两份等同（明细全部保留）。
+    """
+    begin = markdown.find(_MOVABLE_PROFILE_BEGIN)
+    if begin < 0:
+        return markdown, markdown
+    end = markdown.find(_MOVABLE_PROFILE_END)
+    if end < begin:
+        # 标记不完整：按未拆分处理（明细保留在两份里）
+        stripped = markdown.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
+        return stripped, stripped
+    full = markdown.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
+    main = markdown[:begin] + markdown[end + len(_MOVABLE_PROFILE_END):]
+    return main, full
 
 
 def split_dim_sections(markdown: str) -> Dict[str, str]:

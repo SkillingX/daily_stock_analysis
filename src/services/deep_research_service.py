@@ -15,18 +15,50 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import urlparse
 
 from src.config import get_config
 from src.services.stock_code_utils import normalize_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
+
+# 专项报告站内链接（issue #124）：深研导出的固定版本入口。PDF 作为单独附件
+# 打开时相对链接无效（WeasyPrint 会把相对链接写成不可用的 hyperlink
+# annotation）——仅在可信部署配置了站点基地址时改写为完整地址；未配置时
+# 降级为可见版本文字，不保留相对 href。
+_SPECIALTY_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\((/fundamentals\?report=fd_\d{12}(?:_\d+)?)\)"
+)
+
+
+def _resolve_specialty_pdf_links(markdown: str) -> str:
+    """PDF 渲染前处理基本面专项站内链接（可信部署配置边界，issue #124）。
+
+    配置了 http(s) 站点基地址 → 升级为完整固定地址；未配置/配置非法
+    （含畸形 host 的解析异常）→ 剥掉链接保留版本文字定位（不产生无效
+    hyperlink annotation）。
+    """
+    base = str(getattr(get_config(), "report_public_base_url", "") or "").strip().rstrip("/")
+    trusted = False
+    if base:
+        try:
+            parsed = urlparse(base)
+            trusted = parsed.scheme in ("http", "https") and bool(parsed.netloc)
+        except ValueError:
+            trusted = False
+    if trusted:
+        return _SPECIALTY_LINK_RE.sub(lambda m: f"[{m.group(1)}]({base}{m.group(2)})", markdown)
+    if base:
+        logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
+    return _SPECIALTY_LINK_RE.sub(lambda m: m.group(1), markdown)
 
 # ── 报告级日缓存（同一天内同一股票不重复生成报告，内容完全一致）────────────────
 # key格式：{code}:{date}，date = YYYYMMDD，按自然日缓存，次日自动失效
@@ -361,17 +393,35 @@ class DeepResearchService:
         markdown = result.markdown or ""
         if markdown and run is not None and run.stop_reason:
             markdown = f"> 本次研究结束原因：{run.reason_text}。已取得的有效资料保留如下。\n\n" + markdown
+        # 可见拆分（issue #124）：发布主文与维度子报告由同一渲染派生——模板
+        # 只标记待移动的业务详文；子报告写成后才发布去重主文，子报告未写成
+        # （legacy 引擎/写失败）时主文保留全部明细（不丢证据）。
+        from src.deep_research_dims.render import split_movable_business_profile
+
+        markdown_main, markdown_dim = split_movable_business_profile(markdown)
         write_ok = False
-        if markdown:
+        published = ""
+        if markdown_dim:
+            # 先写维度子报告（dim_<id>.md，单维度查看/下载用）；主文写失败时
+            # 清掉刚写的全部子文件（含业务子文件本身未成的情况），保持
+            # 「无报告记录则无子报告文件」的既有边界。
+            dim_attempted = dims_payload is not None
+            dim_reports_ok = dim_attempted and self._write_dim_reports(
+                report_id, markdown_dim, name, code
+            )
+            published = markdown_main if dim_reports_ok else markdown_dim
             try:
-                md_path.write_text(markdown, encoding="utf-8")
+                md_path.write_text(published, encoding="utf-8")
                 write_ok = True
             except OSError as exc:
                 logger.error("[DeepResearch] 写报告文件失败 %s: %s", md_path, exc)
-
-        # 双轨引擎：按维度切分子报告落盘（dim_<id>.md，单维度查看/下载用）
-        if write_ok and dims_payload is not None:
-            self._write_dim_reports(report_id, markdown, name, code)
+                if dim_attempted:
+                    for stale in md_path.parent.glob(f"{report_id}_dim_*.md"):
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
+        markdown = published
 
         # 双轨引擎：维度 JSON 产物落盘（复算/钻取用）
         if write_ok and dims_payload is not None:
@@ -607,12 +657,17 @@ class DeepResearchService:
 
     def _write_dim_reports(
         self, report_id: str, markdown: str, stock_name: str, stock_code: str
-    ) -> None:
-        """把整份报告按章节锚点切成 11 个维度子报告落盘。"""
+    ) -> bool:
+        """把整份报告按章节锚点切成维度子报告落盘；返回业务子报告是否写成。
+
+        业务子报告承载可拆分的业务详文（issue #124 可见拆分）：未写成时发布
+        主文保留全部明细（派生见 ``split_movable_business_profile``）。
+        """
         from src.deep_research_dims.render import build_dim_report, split_dim_sections
 
         sections = split_dim_sections(markdown)
         report_dir = get_deep_research_dir()
+        business_written = False
         for dim_id, section_md in sections.items():
             try:
                 content = build_dim_report(
@@ -623,10 +678,13 @@ class DeepResearchService:
                 (report_dir / f"{report_id}_dim_{dim_id}.md").write_text(
                     content, encoding="utf-8"
                 )
+                if dim_id == "business":
+                    business_written = True
             except (OSError, KeyError) as exc:
                 logger.warning(
                     "[DeepResearch] 写维度子报告失败 %s/%s: %s", report_id, dim_id, exc
                 )
+        return business_written
 
     def _dim_report_path(self, report_id: str, dim_id: str) -> Optional[Path]:
         """返回维度子报告路径（文件必须存在）。"""
@@ -713,6 +771,7 @@ class DeepResearchService:
             return None
         from src.deep_research_dims.render import normalize_saved_markdown
         markdown = normalize_saved_markdown(md_path.read_text(encoding="utf-8"))
+        markdown = _resolve_specialty_pdf_links(markdown)
         pdf_path = str(md_path.with_suffix(".pdf"))
 
         result_path = markdown_to_pdf_file(markdown, pdf_path)
