@@ -1958,6 +1958,8 @@ def build_view(
     manager: Optional[Dict[str, Any]] = None,
     adopted_quote_price: Any = _QUOTE_PRICE_UNSET,
     fund_specialty: Optional[Dict[str, Any]] = None,
+    financial_specialty: Optional[Dict[str, Any]] = None,
+    sector_specialty: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """把契约模型装配成模板视图（纯数据搬运，不做计算）。"""
     signal: SignalDim = dims["signal"]
@@ -2162,6 +2164,8 @@ def build_view(
     return {
         "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
         "fund_specialty": fund_specialty,
+        "financial_specialty": financial_specialty,
+        "sector_specialty": sector_specialty,
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
         "retained_evidence": {key: [entry.model_dump() for entry in value.retained_evidence] for key, value in dims.items() if getattr(value, "retained_evidence", None)},
         "stock_name": stock_name,
@@ -2413,24 +2417,32 @@ _MOVABLE_PROFILE_END = "<!-- /dsa-mv:begin -->"
 
 
 def split_movable_business_profile(markdown: str) -> "tuple[str, str]":
-    """派生（发布主文, 完整文）二元组（issue #124 可见拆分）。
+    """派生（发布主文, 完整文）二元组（issue #124/#125 可见拆分）。
 
-    模板在「专项已关联且 business 正常完成」时仅以注释标记待移动的业务详文
-    字段。完整文剥掉标记、保留全部内容（维度子报告的事实来源，从中可定位
-    明细）；发布主文移除标记之间的整段（去重后的业务摘要视图）。无标记
-    （未关联/未完成/历史/旧报告）或标记不完整时两份等同（明细全部保留）。
+    模板在「专项已关联且对应维度正常完成」时仅以成对注释标记待移动的详文
+    字段（#124 业务详文一段；#125 财务详文一段，标记 token 同名——同一派生
+    语义，无标记段落不受影响）。完整文剥掉标记、保留全部内容（维度子报告
+    的事实来源，从中可定位明细）；发布主文移除全部标记段之间的整段（去重
+    后的主报告视图）。无标记（未关联/未完成/历史/旧报告）或某对标记不完整
+    时该段两份等同（明细全部保留）。
     """
-    begin = markdown.find(_MOVABLE_PROFILE_BEGIN)
-    if begin < 0:
-        return markdown, markdown
-    end = markdown.find(_MOVABLE_PROFILE_END)
-    if end < begin:
-        # 标记不完整：按未拆分处理（明细保留在两份里）
-        stripped = markdown.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
-        return stripped, stripped
     full = markdown.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
-    main = markdown[:begin] + markdown[end + len(_MOVABLE_PROFILE_END):]
-    return main, full
+    pieces: List[str] = []
+    cursor = 0
+    while True:
+        begin = markdown.find(_MOVABLE_PROFILE_BEGIN, cursor)
+        if begin < 0:
+            break
+        end = markdown.find(_MOVABLE_PROFILE_END, begin + len(_MOVABLE_PROFILE_BEGIN))
+        if end < 0:
+            # 该对标记不完整：按未拆分处理（明细保留在两份里）
+            return full, full
+        pieces.append(markdown[cursor:begin])
+        cursor = end + len(_MOVABLE_PROFILE_END)
+    if not pieces:
+        return markdown, markdown
+    pieces.append(markdown[cursor:])
+    return "".join(pieces), full
 
 
 def split_dim_sections(markdown: str) -> Dict[str, str]:

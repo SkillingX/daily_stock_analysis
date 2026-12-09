@@ -3,6 +3,7 @@ import { Download, FileText, History, LayoutGrid, Loader2, Plus, RefreshCw, Tras
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
 import SectorFirstScreen from '../components/sector/SectorFirstScreen';
 import { StockAutocomplete } from '../components/StockAutocomplete/StockAutocomplete';
+import { useFixedReportParam } from '../hooks/useFixedReportParam';
 import apiClient from '../api';
 import { parseApiError, type ParsedApiError } from '../api/error';
 
@@ -55,6 +56,9 @@ function stripFirstScreenSection(markdown: string): string {
 
 /** 生成请求等待上限：后端报告总预算 300s + 收尾/传输余量（issue #79 实施默认）。 */
 const GENERATE_WAIT_TIMEOUT_MS = 330000;
+
+// 深研报告关联的固定版本入口（issue #125）：/sector-analysis?report=sa_{YYYYMMDDHHMM}[_n|字母]
+const REPORT_ID_PATTERN = /^sa_\d{12}(_\d+|[a-hx]|\d+)?$/;
 
 /** 从 axios 错误中提取服务端 message/detail（后端错误信封为 {error, message, detail}）。 */
 function extractServerMessage(err: unknown): string | null {
@@ -137,18 +141,44 @@ export default function SectorAnalysisPage() {
 
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
+  const onMissing = useCallback(() => setDetail(null), []);
+  const onLoaded = useCallback(
+    (id: string, markdown: string, data: Record<string, unknown>) => {
+      setDetail({
+        id,
+        markdown,
+        stock_name: data.stock_name as string | undefined,
+        analysis: (data.analysis_json as Record<string, unknown> | null) ?? null,
+      });
+    },
+    [],
+  );
+  const { beginChoice, currentChoice, handleSelect, searchParams, setSearchParams } = useFixedReportParam({
+    pattern: REPORT_ID_PATTERN,
+    apiPath: 'sector-analysis',
+    moduleLabel: '板块分析',
+    onLoaded,
+    onMissing,
+    onError: setError,
+  });
+
   const handleGenerate = useCallback(async () => {
     if (!selected) { setError('请先选择一只 A 股'); return; }
     if (generating) { return; } // 防重复提交：生成中忽略再次点击
     setError(null); setGenerating(true); setDetail(null);
+    const seq = beginChoice();
     try {
       const res = await apiClient.post<GenerateResult>(
         `/api/v1/sector-analysis/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}`,
         undefined,
         { timeout: GENERATE_WAIT_TIMEOUT_MS },
       );
+      if (seq !== currentChoice()) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown, stock_name: res.data.stock_name || undefined, analysis: res.data.analysis ?? null });
+        // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
+        // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
+        if (searchParams.get('report')) setSearchParams({}, { replace: true });
         await loadHistory();
       } else {
         setError('生成反馈异常：未返回报告 id，请勿视为已保存，可重试');
@@ -158,19 +188,7 @@ export default function SectorAnalysisPage() {
     } finally {
       setGenerating(false);
     }
-  }, [selected, generating, loadHistory]);
-
-  const handleSelect = useCallback(async (id: string) => {
-    setError(null);
-    try {
-      const res = await apiClient.get<{ data: { markdown: string; stock_name?: string; analysis_json?: Record<string, unknown> | null } }>(
-        `/api/v1/sector-analysis/reports/${id}`,
-      );
-      setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name, analysis: res.data.data.analysis_json ?? null });
-    } catch (e: unknown) {
-      setError(describeError(e, '报告详情打开失败'));
-    }
-  }, []);
+  }, [selected, generating, loadHistory, beginChoice, currentChoice, searchParams, setSearchParams]);
 
   const handleDelete = useCallback(async (id: string) => {
     setError(null);

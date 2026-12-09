@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, FileText, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
 import { StockAutocomplete } from '../components/StockAutocomplete/StockAutocomplete';
+import { useFixedReportParam } from '../hooks/useFixedReportParam';
 import apiClient from '../api';
 
 interface FinancialItem {
@@ -12,6 +13,8 @@ interface FinancialItem {
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+// 深研报告关联的固定版本入口（issue #125）：/financial-analysis?report=fa_{YYYYMMDDHHMMSS}[_n]
+const REPORT_ID_PATTERN = /^fa_\d{14}(_\d+)?$/;
 
 export default function FinancialAnalysisPage() {
   const [query, setQuery] = useState('');
@@ -29,18 +32,39 @@ export default function FinancialAnalysisPage() {
 
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
+  const onMissing = useCallback(() => setDetail(null), []);
+  const onLoaded = useCallback(
+    (id: string, markdown: string, data: Record<string, unknown>) => {
+      setDetail({ id, markdown, stock_name: data.stock_name as string | undefined });
+    },
+    [],
+  );
+  const { beginChoice, currentChoice, handleSelect, searchParams, setSearchParams } = useFixedReportParam({
+    pattern: REPORT_ID_PATTERN,
+    apiPath: 'financial-analysis',
+    moduleLabel: '财务分析',
+    onLoaded,
+    onMissing,
+    onError: setError,
+  });
+
   const handleGenerate = useCallback(async (forceRefresh = false) => {
     if (inFlight.current) return;
     if (!selected) { setError('请先选择一只 A 股'); return; }
     inFlight.current = true;
+    const seq = beginChoice();
     setError(null); setGenerating(true);
     try {
       const res = await apiClient.post<{ report_id: string | null; markdown: string }>(
         `/api/v1/financial-analysis/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}&force_refresh=${forceRefresh}`,
         undefined, { timeout: 180000 },
       );
+      if (seq !== currentChoice()) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
+        // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
+        // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
+        if (searchParams.get('report')) setSearchParams({}, { replace: true });
         await loadHistory();
       } else {
         setError('报告落库失败，请重试');
@@ -51,14 +75,7 @@ export default function FinancialAnalysisPage() {
       setGenerating(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory]);
-
-  const handleSelect = useCallback(async (id: string) => {
-    const res = await apiClient.get<{ data: { markdown: string; stock_name?: string } }>(
-      `/api/v1/financial-analysis/reports/${id}`,
-    );
-    setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name });
-  }, []);
+  }, [selected, loadHistory, beginChoice, currentChoice, searchParams, setSearchParams]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/financial-analysis/reports/${id}`);

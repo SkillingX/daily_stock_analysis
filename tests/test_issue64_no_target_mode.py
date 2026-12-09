@@ -1861,8 +1861,6 @@ def test_interrupted_render_receives_stage0_adopted_quote_price():
     """真实 orchestrator 中断入口透传阶段 0 已采用行情价（issue #117 复审
     根因化的真实入口验证）：quote 空时首屏现价明确不可用、不以历史回退收盘
     计算参考价差。"""
-    from types import SimpleNamespace
-
     from src.agent.deep_research.orchestrator import _interrupted_result
     from src.deep_research_dims.context import SharedContext
     from src.schemas.deep_research_dims import DIM_MODELS
@@ -1873,17 +1871,11 @@ def test_interrupted_render_receives_stage0_adopted_quote_price():
         {"date": f"2026-11-{day:02d}", "close": 20.0, "high": 20.4, "low": 19.6, "volume": 1000}
         for day in range(1, 28)
     ]
-    run = SimpleNamespace(
-        run_id="run-interrupt-test",
-        dimensions={"business": DIM_MODELS["business"]()},  # ok 维度让部分报告可成文
-        evidence={},
-        facts={},
-        vendor_research={},
-        reason_text="测试中断",
-        attempts=[],
-        context=ctx,
-        unmet_daily_history_snapshot=lambda: {},
-    )
+    from src.core.research_run import ResearchRun
+
+    run = ResearchRun(3600.0, run_id="run-interrupt-test")
+    run.context = ctx
+    run.dimensions = {"business": DIM_MODELS["business"]()}  # ok 维度让部分报告可成文
     result = _interrupted_result(run, "300398", "飞凯材料", {"data", "scenarios", "signal"}, None)
     assert result.status == "partial" and result.markdown
     front = result.markdown.split("## 一、结论")[0]

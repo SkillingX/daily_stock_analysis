@@ -187,7 +187,9 @@ class TestEnsureSpecialtyIsolation:
         assert observed["ctx"] is None  # 专项内独立身份（非深研 scope）
         assert observed["ifind_scope"] is False
         assert observed["http_participation"] is False
-        assert observed["deadline"] == pytest.approx(run.deadline - svc._DEEP_RUN_CLOSING_RESERVE_SECONDS)
+        from src.core.research_run import SPECIALTY_CLOSING_RESERVE_SECONDS
+
+        assert observed["deadline"] == pytest.approx(run.deadline - SPECIALTY_CLOSING_RESERVE_SECONDS)
         assert observed["deadline"] < outer_deadline
 
     def test_remaining_budget_below_reserve_does_not_start(self, fundamentals_env):
@@ -564,23 +566,29 @@ class TestPdfSpecialtyLinks:
         )
 
     def test_strips_links_to_version_text_without_config(self, monkeypatch):
-        """未配置可信站点地址 → PDF 剥链接保留版本文字（不产生相对 href）。"""
+        """未配置可信站点地址 → PDF 剥链接保留版本文字（不产生相对 href）。
+
+        版本号带反引号代码样式（issue #125 复审）：markdown2 会把裸
+        ``fd_a_b`` 的 ``_…_`` 解析为强调、字符本体丢失，PDF 可打印文字
+        里版本号不完整；代码 span 原样透传 `<code>`，pdftotext 可得完整
+        版本号（ADR「保留名称和版本供查找」）。
+        """
         resolve = self._resolve(monkeypatch, "")
         out = resolve(self._MD)
-        assert out == "📊 fd_202612090900 查看正文"
+        assert out == "📊 `fd_202612090900` 查看正文"
         assert "/fundamentals?report=" not in out
 
     def test_strips_links_on_non_http_config(self, monkeypatch):
         resolve = self._resolve(monkeypatch, "file:///etc")
         out = resolve(self._MD)
         assert "(/fundamentals?report=" not in out
-        assert "fd_202612090900 查看正文" in out
+        assert "`fd_202612090900` 查看正文" in out
 
     def test_malformed_host_degrades_instead_of_raising(self, monkeypatch):
         """畸形 host（urlparse 解析异常）必须降级为文字，不使导出失败。"""
         resolve = self._resolve(monkeypatch, "http://[")
         out = resolve(self._MD)
-        assert "fd_202612090900 查看正文" in out
+        assert "`fd_202612090900` 查看正文" in out
         assert "(/fundamentals?report=" not in out
 
     def test_other_links_untouched(self, monkeypatch):

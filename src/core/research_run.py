@@ -81,6 +81,50 @@ parent_cancel_check: ContextVar[Callable[[], None] | None] = ContextVar(
     "parent_cancel_check", default=None
 )
 
+# issue #124/#125：深研联动专项为父 run 保留的收尾余量（秒）：专项截止取
+# min(专项自身预算, 父截止-本余量)，主报告成文/落盘不因专项耗尽预算。
+SPECIALTY_CLOSING_RESERVE_SECONDS = 30.0
+
+
+def specialty_deadline(own_timeout_seconds: float, run: "ResearchRun | None") -> float | None:
+    """深研联动专项的预算截止（issue #124/#125 三专项共用一处计算）。
+
+    外层剩余时间是上限：``min(专项自身预算, 父截止 - 收尾余量)``；父截止已
+    进收尾余量时返回 ``None``（专项不启动，主报告收尾优先）。``run`` 为空
+    （无父预算上下文）时只受自身预算约束。
+    """
+    deadline = monotonic() + own_timeout_seconds
+    if run is not None:
+        deadline = min(deadline, run.deadline - SPECIALTY_CLOSING_RESERVE_SECONDS)
+        if deadline <= monotonic():
+            return None
+    return deadline
+
+
+@contextmanager
+def standalone_specialty_scope(run: "ResearchRun | None", deadline: float) -> Iterator[None]:
+    """深研联动专项的独立执行身份（issue #124/#125 三专项共用）。
+
+    执行期**局部清除 ``current_research``**——底层 ``ifind_deep_research_
+    scope_active`` / ``http_financial_participation_active`` 等深研身份谓词
+    只认该上下文变量，不清除会把独立生成误判为深研收敛（来源阻断根因）；
+    父 run 只经显式检查控制开始（``run.check``）与采纳（``adopt_specialty``
+    锁内核对），另经仅用于取消/模型准入的 ``parent_cancel_check`` 回调在底
+    层准入边界生效（不是来源/留存上下文——不恢复深研来源/缓存资格）。
+    外层预算经 ``request_deadline`` 显式传递。
+    """
+    from src.patches.eastmoney_patch import request_deadline
+
+    run_token = current_research.set(None)  # 独立身份：专项内非深研 scope
+    check_token = parent_cancel_check.set(run.check if run is not None else None)
+    deadline_token = request_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        request_deadline.reset(deadline_token)
+        parent_cancel_check.reset(check_token)
+        current_research.reset(run_token)  # 父上下文恢复
+
 
 class ResearchStopped(TimeoutError):
     """No new work may start; completed evidence can still be rendered."""
@@ -186,11 +230,12 @@ class ResearchRun:
     # issue #71：Choice 原生 10001009（登录次数达上限）后，本报告内不再重复尝试
     # Choice 登录；字段随 run 生命周期，下一次报告照常尝试，不构成跨报告熔断。
     choice_login_limited: bool = False
-    # issue #124：本轮最终采纳的基本面专项状态。私有状态：采纳/快照全部在
-    # 本 run 既有 _lock 内经 adopt_fund_specialty / fund_specialty_snapshot
-    # 进行，模块外不得直接读写；首次采纳后晚到结果不替换（晚到不关联），
-    # 不持久化、不跨报告；停止后的部分（冻结）报告仍经快照如实读取。
-    _fund_specialty: dict[str, Any] | None = None
+    # issue #124/#125：本轮最终采纳的各专项状态（键：fund/financial/sector）。
+    # 私有状态：采纳/快照全部在本 run 既有 _lock 内经 adopt_specialty /
+    # specialty_snapshot 进行，模块外不得直接读写；每个键首次采纳后晚到结果
+    # 不替换（晚到不关联），不持久化、不跨报告；停止后的部分（冻结）报告仍
+    # 经快照如实读取。
+    _specialties: dict[str, dict[str, Any]] = field(default_factory=dict)
     # issue #124：专项派发前已完成的主结果成文（终读结论 + 经理终稿）。
     # 局部变量在专项期间取消时随 ResearchStopped 丢失；此快照让冻结（中断）
     # 报告保留已实际完成的结论，不重算、不新派发。
@@ -296,26 +341,27 @@ class ResearchRun:
         with self._lock:
             self.attempts.append(attempt)
 
-    def adopt_fund_specialty(self, status: dict[str, Any]) -> dict[str, Any] | None:
-        """记录本轮最终采纳的基本面专项状态（issue #124）。
+    def adopt_specialty(self, key: str, status: dict[str, Any]) -> dict[str, Any] | None:
+        """记录本轮最终采纳的一个专项状态（issue #124/#125，键 fund/financial/sector）。
 
         同一把既有 _lock 内先核对停止/终态/截止：外层最后一次 ``check`` 与
         采纳之间仍可能取消，已停止或已终结的 run 不接受新采纳（晚到结果不
-        关联）；首次采纳后晚到结果不替换。已接受状态经 ``fund_specialty_
+        关联）；每个键首次采纳后晚到结果不替换。已接受状态经 ``specialty_
         snapshot`` 在停止后的冻结报告里保留。返回采纳后的权威快照；拒绝
         采纳返回 ``None``。
         """
         with self._lock:
             if self.finalized or self.stop_reason is not None or self.remaining() <= 0:
                 return None
-            if self._fund_specialty is None:
-                self._fund_specialty = dict(status)
-            return dict(self._fund_specialty)
+            if key not in self._specialties:
+                self._specialties[key] = dict(status)
+            return dict(self._specialties[key])
 
-    def fund_specialty_snapshot(self) -> dict[str, Any] | None:
+    def specialty_snapshot(self, key: str) -> dict[str, Any] | None:
         """已采纳专项状态的只读快照；冻结（中断）渲染据此如实呈现。"""
         with self._lock:
-            return dict(self._fund_specialty) if self._fund_specialty is not None else None
+            status = self._specialties.get(key)
+            return dict(status) if status is not None else None
 
     def adopt_interrupted_writeup(self, final_conclusion: str, manager_writeup: dict[str, Any]) -> None:
         """专项派发前冻结已完成的主结果成文（issue #124）。

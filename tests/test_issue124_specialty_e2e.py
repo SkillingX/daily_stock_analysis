@@ -8,7 +8,7 @@ loopback uvicorn + httpx 传输（``test_deep_research_lifecycle`` 同形态）�
 
 - 双轨编排只把昂贵维度构建替换为合成 dims（``orchestrator._run_dual_track``），
   ``run_dual_track`` 真实 wrapper（bind/取消折叠/冻结渲染）、生产准入判定
-  ``_fund_specialty_admitted``、真实 ``_link_fundamentals_specialty``、真实
+  ``_fund_specialty_admitted``、真实 ``_link_specialty``、真实
   ``build_view``/``render_markdown`` 全部执行——不复制资格谓词、不绕开生产编排；
 - 基本面独立入口 patch ``context.build_shared_context``（固定零出站上下文）与
   ``fundamentals_service._research_dim``（固定合格 business payload）——规则
@@ -80,7 +80,7 @@ def _make_fake_inner(observed: Dict[str, int]):
     """合成 dims 的 ``_run_dual_track`` 替身：准入/联动/渲染用生产实现。
 
     仅替换昂贵维度构建；``run_dual_track`` 真实 wrapper、生产准入判定
-    ``_fund_specialty_admitted``、真实 ``_link_fundamentals_specialty``、
+    ``_fund_specialty_admitted``、真实 ``_link_specialty``、
     真实渲染照常执行。可注入 ``pre_render`` 钩子供取消边界测试在成文前
     停止 run（模拟快照返回时父已取消之后的阶段）。
     """
@@ -93,7 +93,7 @@ def _make_fake_inner(observed: Dict[str, int]):
         from src.agent.deep_research.orchestrator import (
             DualTrackResult,
             _fund_specialty_admitted,
-            _link_fundamentals_specialty,
+            _link_specialty,
             current_research,
         )
         from src.deep_research_dims.render import build_view, render_markdown
@@ -111,7 +111,7 @@ def _make_fake_inner(observed: Dict[str, int]):
             pre_specialty(run)
         fund_specialty = None
         if _fund_specialty_admitted(report_id, dims_filter):  # 生产准入判定入口
-            fund_specialty = _link_fundamentals_specialty(stock_code, stock_name, force_refresh, run)
+            fund_specialty = _link_specialty("fund", stock_code, stock_name, force_refresh, run)
         if run is not None:
             observed["parent_ctx_restored"] = current_research.get() is run
         if pre_render is not None:

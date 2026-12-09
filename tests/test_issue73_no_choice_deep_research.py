@@ -2440,6 +2440,17 @@ def _run_business_once(manager, business_parse, dim_cache, stock="688183"):
     return raw, business
 
 
+def _load_in_deepscope(dim_cache, stock="688183"):
+    """深研域内读取 business 缓存（issue #124 分域后与 save 同域）。
+
+    ``_run_business_once`` 在 run 内写 ``_deepscope`` 键；run 外读取命中
+    standalone 键是天然 miss，负例/正例都必须在深研域内读才构成断言。"""
+    from src.core.research_run import ResearchRun
+
+    with ResearchRun(120).bind():
+        return dim_cache.load_cached_dim(stock, "business")
+
+
 def test_business_cache_write_skip_on_initial_product_failure(offline_env, monkeypatch, tmp_path) -> None:
     """验收1：初查 timeout——business 仍 ok、失败/公司事实保留、write skip、
     新 run 不命中旧失败（真实 manager→business→parse→缓存链）。"""
@@ -2462,10 +2473,8 @@ def test_business_cache_write_skip_on_initial_product_failure(offline_env, monke
     assert business.status == "ok", "公司主营文本足以令业务正常完成（不为 cache 降级）"
     assert business.product_segments is not None and list(business.product_segments.errors) == ["timeout"]
     assert business.business_model.get("value"), "公司事实保留"
-    assert dim_cache.load_cached_dim("688183", "business") is None, "write skip：含失败结果不落缓存"
-    from src.core.research_run import ResearchRun
-    with ResearchRun(120).bind():
-        assert dim_cache.load_cached_dim("688183", "business") is None, "新 run 不命中（无旧坏记录可命中）"
+    assert _load_in_deepscope(dim_cache) is None, "write skip：含失败结果不落缓存（深研域真实读取）"
+    assert dim_cache.load_cached_dim("688183", "business") is None, "新 run 不命中（无旧坏记录可命中）"
 
 
 def test_business_cache_legacy_error_record_read_miss(offline_env, monkeypatch, tmp_path) -> None:
@@ -2538,13 +2547,14 @@ def test_business_cache_candidate_failure_not_frozen(offline_env, monkeypatch, t
     expected = {"timeout": "prior:timeout", "disqualified": "prior:candidate_period_not_earlier", "period_mismatch": "prior:period_mismatch"}[prior_kind]
     assert expected in products.errors
     assert any(e.startswith("ifind:products_prior:") for e in raw["errors"]), "候选真实原因保留在 research errors"
-    assert dim_cache.load_cached_dim("688183", "business") is None, "含候选失败不可 cache"
+    assert _load_in_deepscope(dim_cache) is None, "含候选失败不可 cache（深研域真实读取）"
 
     state["fail"] = False  # 下一 run 候选恢复
     raw2, business2 = _run_business_once(manager, business_parse, dim_cache)
     products2 = business2.product_segments
     assert len(products2.items) == 3 and products2.earlier_period_reference is True, "新 run 恢复历史参考"
-    assert products2.errors == [] and dim_cache.load_cached_dim("688183", "business") is not None, "健康结果可写可读"
+    loaded2 = _load_in_deepscope(dim_cache)
+    assert products2.errors == [] and loaded2 is not None, "健康结果可写可读"
 
 
 def test_business_cache_healthy_states_cache_roundtrip(offline_env, monkeypatch, tmp_path) -> None:
@@ -2584,7 +2594,7 @@ def test_business_cache_healthy_states_cache_roundtrip(offline_env, monkeypatch,
         manager, business_parse, dim_cache = _v8_business_env(offline_env, monkeypatch, sub, products_route=lambda e, m, _r=route: m.setattr(IfindFetcher, "_async_query", _r, raising=False))
         stock = "688183"  # 回执证券固定 688183；各模式用独立缓存目录隔离
         raw, business = _run_business_once(manager, business_parse, dim_cache, stock=stock)
-        loaded = dim_cache.load_cached_dim(stock, "business")
+        loaded = _load_in_deepscope(dim_cache, stock=stock)
         assert business.status == "ok", f"{mode} business 应正常完成: {business.degraded_reason}"
         assert loaded is not None, f"{mode} 健康状态应命中缓存: products={business.product_segments}"
         assert not loaded["product_segments"].get("errors"), mode

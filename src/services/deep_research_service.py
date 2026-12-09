@@ -30,21 +30,25 @@ from src.storage import get_db
 
 logger = logging.getLogger(__name__)
 
-# 专项报告站内链接（issue #124）：深研导出的固定版本入口。PDF 作为单独附件
-# 打开时相对链接无效（WeasyPrint 会把相对链接写成不可用的 hyperlink
-# annotation）——仅在可信部署配置了站点基地址时改写为完整地址；未配置时
-# 降级为可见版本文字，不保留相对 href。
+# 专项报告站内链接（issue #124/#125 三专项）：深研导出的固定版本入口。PDF
+# 作为单独附件打开时相对链接无效（WeasyPrint 会把相对链接写成不可用的
+# hyperlink annotation）——仅在可信部署配置了站点基地址时改写为完整地址；
+# 未配置时降级为可见版本文字，不保留相对 href。
 _SPECIALTY_LINK_RE = re.compile(
-    r"\[([^\]]+)\]\((/fundamentals\?report=fd_\d{12}(?:_\d+)?)\)"
+    r"\[([^\]]+)\]\((/(?:fundamentals\?report=fd_\d{12}(?:_\d+)?"
+    r"|financial-analysis\?report=fa_\d{14}(?:_\d+)?"
+    r"|sector-analysis\?report=sa_\d{12}(?:_\d+|[a-hx]|\d+)?))\)"
 )
 
 
 def _resolve_specialty_pdf_links(markdown: str) -> str:
-    """PDF 渲染前处理基本面专项站内链接（可信部署配置边界，issue #124）。
+    """PDF 渲染前处理三专项站内链接（可信部署配置边界，issue #124/#125）。
 
     配置了 http(s) 站点基地址 → 升级为完整固定地址；未配置/配置非法
-    （含畸形 host 的解析异常）→ 剥掉链接保留版本文字定位（不产生无效
-    hyperlink annotation）。
+    （含畸形 host 的解析异常）→ 剥掉链接，保留反引号代码样式的版本号
+    （markdown2 会把裸 ``fd_a_b`` 中的 ``_…_`` 解析为强调、字符本体丢失，
+    PDF 可打印文字里版本号不完整——违反 ADR「保留名称和版本供查找」；
+    代码 span 原样透传 HTML `<code>`，pdftotext 可得完整版本号）。
     """
     base = str(getattr(get_config(), "report_public_base_url", "") or "").strip().rstrip("/")
     trusted = False
@@ -58,7 +62,9 @@ def _resolve_specialty_pdf_links(markdown: str) -> str:
         return _SPECIALTY_LINK_RE.sub(lambda m: f"[{m.group(1)}]({base}{m.group(2)})", markdown)
     if base:
         logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
-    return _SPECIALTY_LINK_RE.sub(lambda m: m.group(1), markdown)
+    return _SPECIALTY_LINK_RE.sub(
+        lambda m: f"`{m.group(2).rsplit('=', 1)[-1]}` 查看正文", markdown,
+    )
 
 # ── 报告级日缓存（同一天内同一股票不重复生成报告，内容完全一致）────────────────
 # key格式：{code}:{date}，date = YYYYMMDD，按自然日缓存，次日自动失效

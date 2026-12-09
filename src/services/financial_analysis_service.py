@@ -17,9 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from icontract import ensure, require
+
+if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
+    from src.core.research_run import ResearchRun
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +52,39 @@ class FinancialReportInProgressError(RuntimeError):
     """A forced refresh cannot return an older report while another run is active."""
 
 
+class ReportBodyMissing(Exception):
+    """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
+
+
+def read_report_body(record: Dict[str, Any]) -> str:
+    """真实正文一次性读取（issue #125，与基本面同一契约）。
+
+    文件缺失（含记录无 ``md_path``）或正文零字节/纯空白 → ``ReportBodyMissing``
+    （详情/下载按 404 口径，与版本已删除同语义）；权限、解码等实际读取故障
+    原样抛出（``OSError`` / ``UnicodeDecodeError``），由调用方按读取失败呈现，
+    不与「版本已删除」混同。
+    """
+    try:
+        path = Path(record["md_path"])
+    except (KeyError, TypeError) as exc:
+        raise ReportBodyMissing("记录缺少正文路径") from exc
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ReportBodyMissing(str(path)) from exc
+    if not text.strip():
+        raise ReportBodyMissing(str(path))
+    return text
+
+
 def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
     """当天同代码完整报告复用（issue #109：与生成状态同一完整性判定）。
 
     复用只接受当前分析版本、当前财务缓存身份与当前专项来源资格对应的
     ``complete`` 报告——来源资格切换（HTTP 开关/凭据/证券资格变化）不误用
     旧报告；部分报告、旧版本报告不命中，普通生成按当前输入重新取数。
+    复用候选须有可读正文（issue #125）：记录在而文件缺失/空白的候选跳过、
+    走生成（深研联动与独立去重同一谓词，单处共用）。
     """
     today = datetime.now().date().isoformat()[:10]
     try:
@@ -82,6 +112,10 @@ def _same_day_dedup_report(code: str) -> Optional[Dict[str, Any]]:
                         continue
                     if analysis.get("completeness") != "complete":
                         return None
+                    try:
+                        read_report_body(full)
+                    except (ReportBodyMissing, UnicodeDecodeError):
+                        continue
                     return full
     except Exception:  # noqa: BLE001
         pass
@@ -102,14 +136,41 @@ def _release_dedup_lock(code: str) -> None:
         _REPORTS_IN_PROGRESS.discard(code)
 
 
-def _resolve_unique_id(base: str) -> str:
+def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
+    """原子独占创建报告文件，返回 (报告 id, 路径)；占用满返回 ``None``。
+
+    O_CREAT|O_EXCL 独占 ID 与文件（issue #125 对齐基本面/板块既有存档边界）：
+    同秒并发不共享文件；后缀用 8 位随机数——删除（DB 行与文件同删）后随即
+    生成必然拿到新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的
+    旧 ID」（DB 行在）经查库跳过，不在其上覆盖重建。后缀长度约束在既有
+    ``max_length=32`` ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。
+    """
+    import os
+
     from src.storage import get_db
-    rid = base
-    seq = 1
-    while get_db().get_financial_analysis_report(rid) is not None:
-        rid = f"{base}_{seq}"
-        seq += 1
-    return rid
+
+    dir_ = get_report_dir()
+    for _ in range(0, 100):
+        rid = f"{base}_{uuid4().int % 100_000_000}"
+        path = dir_ / f"{rid}.md"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        # open 成功即关描述符（独占声明已生效，后续经 Path 写正文）；
+        # 查库占用/抛错时同样清掉刚预占的空文件。
+        os.close(fd)
+        try:
+            db_occupied = get_db().get_financial_analysis_report(rid) is not None
+        except Exception:  # noqa: BLE001 - 查库故障：不留预占空文件
+            path.unlink(missing_ok=True)
+            raise
+        if db_occupied:
+            path.unlink(missing_ok=True)
+            continue
+        return rid, path
+    logger.warning("[FinAnalysis] 秒级 ID 随机后缀耗尽，存档放弃: %s", base)
+    return None
 
 
 def _band(value: Optional[float], bands: list) -> tuple[Optional[float], str]:
@@ -940,6 +1001,43 @@ def _raw_code_valid(raw_code: Any) -> bool:
     return isinstance(raw_code, str) and len(raw_code) > 0
 
 
+def _adopted_valuation_reusable(fund: Dict[str, Any]) -> bool:
+    """本轮深研已采纳估值快照的窄复用资格（issue #125，专项流程内判定）。
+
+    仅当 PE（TTM）与 PB（MRQ）两项都能确认：读数可用且规则合格、实际观测
+    时间是**今天**（同日观测；与 ``_reading_observed_at`` 同一归一化口径——
+    canonical 日期/真实时间戳，财期标签（basis 非 unknown）不算观测日）、
+    口径明确 TTM/MRQ、同一真实 Choice 来源身份——任何一项不满足（含单源
+    资格不明/实际时间不明）返回 False，专项走现有 ``_safe_fundamental``
+    取数。年报序列与季报不受影响（仍单独取，不为复用已存档报告改另一套
+    规则）。
+    """
+    from datetime import date as _date
+
+    from data_provider.cross_source_validator import normalize_report_period
+    from src.deep_research_dims.fundamental_dim import financial_field_quality
+
+    snap = fund or {}
+    for field, expected_caliber in (("pe_ratio", "TTM"), ("pb_ratio", "MRQ")):
+        quality = financial_field_quality(snap, field)
+        reading = quality.reading if quality.rule_eligible else None
+        if reading is None or reading.value is None:
+            return False
+        if str(getattr(reading, "source", "") or "").lower() != "choice":
+            return False
+        if str(getattr(reading, "caliber", "") or "").upper() != expected_caliber:
+            return False
+        observed = getattr(reading, "observed_at", None)
+        if not observed:
+            return False
+        normalized, basis = normalize_report_period(observed)
+        if normalized is None or basis != "unknown":
+            return False  # 财期标签不是实际观测日（与 _reading_observed_at 同口径）
+        if normalized != _date.today().isoformat():
+            return False
+    return True
+
+
 @require(
     lambda raw_code: _raw_code_valid(raw_code),
     "raw_code must be a non-empty string",
@@ -955,8 +1053,17 @@ def _raw_code_valid(raw_code: Any) -> bool:
     lambda result: result["status"] in ("success", "partial", "failed", "already_exists"),
     "status must be one of success/partial/failed/already_exists",
 )
-def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False) -> Dict[str, Any]:
-    """生成个股财务分析专项报告。"""
+def generate_report(
+    raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False,
+    adopted_valuation: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """生成个股财务分析专项报告。
+
+    ``adopted_valuation``：同一深研 run 已采纳的估值快照（可选，深研联动
+    传 ``run.context.fundamental``；独立入口与 API 不传，行为不变）。仅当
+    资格谓词确认证券/同日观测/口径/来源身份等价时直接采用（本轮估值不重
+    复出站），否则照常走 ``_safe_fundamental``。
+    """
     from src.services.stock_code_utils import normalize_code
 
     raw = str(raw_code or "").strip()
@@ -1042,7 +1149,14 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
             ctx = SharedContext(code, name, datetime.now().isoformat())
             # issue #73：财务专项报告无深研 run——聚合层按真实深研身份判定后保持
             # 既有完整聚合（Choice 补充/目标价/公司）与原 false-scope 副作用不变。
-            ctx.fundamental = _safe_fundamental(code, ctx)
+            # issue #125 同轮事实复用：资格谓词（专项流程内判定）确认快照估值
+            # 等价（同证券调用方、同日观测、TTM/MRQ 口径、可用读数、同一真实
+            # Choice 来源身份）时直接采用本轮已采纳快照，估值不重复出站；
+            # 不等价/资格不明照常 _safe_fundamental。年报/季报仍单独取。
+            if adopted_valuation is not None and _adopted_valuation_reusable(adopted_valuation):
+                ctx.fundamental = adopted_valuation
+            else:
+                ctx.fundamental = _safe_fundamental(code, ctx)
             if name == code:
                 name = str(ctx.fundamental.get("stock_name") or code)
         else:
@@ -1059,10 +1173,30 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
         analysis = _score_dims(series, ctx.fundamental, quarterly)
 
         as_of = datetime.now().isoformat(timespec="seconds")
-        rid = _resolve_unique_id(_ID_PATTERN.format(ts=datetime.now()))
-        md = _render(name, code, as_of, rid, analysis)
-        md_path = get_report_dir() / f"{rid}.md"
-        md_path.write_text(md, encoding="utf-8")
+        # 原子独占分配 ID 与文件（issue #125）：随机后缀保证删除后随即生成
+        # 必然新 ID；渲染/写入/落库失败只清理本请求独占创建的文件，不留孤儿
+        # （「无记录则无文件」边界与基本面/板块一致）。
+        claimed = _claim_report_file(_ID_PATTERN.format(ts=datetime.now()))
+        if claimed is None:
+            logger.warning("[FinAnalysis] 无法分配报告文件（随机后缀耗尽）: %s", code)
+            return {
+                "report_id": None, "stock_code": code, "stock_name": name,
+                "status": "failed", "markdown": "", "analysis": analysis,
+            }
+        rid, md_path = claimed
+        try:
+            md = _render(name, code, as_of, rid, analysis)
+            md_path.write_text(md, encoding="utf-8")
+        except OSError as exc:
+            logger.warning("[FinAnalysis] 报告文件写入失败（%s）: %s", rid, exc)
+            md_path.unlink(missing_ok=True)
+            return {
+                "report_id": None, "stock_code": code, "stock_name": name,
+                "status": "failed", "markdown": "", "analysis": analysis,
+            }
+        except Exception:  # noqa: BLE001 - 渲染程序错误：清理本请求文件后向上传播
+            md_path.unlink(missing_ok=True)
+            raise
         ok = False
         try:
             from src.storage import get_db
@@ -1075,6 +1209,8 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None, force_refresh
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("[FinAnalysis] 落库失败: %s", exc)
+        if not ok:
+            md_path.unlink(missing_ok=True)
         return {
             "report_id": rid if ok else None,
             "stock_code": code, "stock_name": name,
@@ -1102,3 +1238,76 @@ def _render(name: str, code: str, as_of: str, rid: str, a: Dict[str, Any]) -> st
     md = _re.sub(r"(?<=[\u4e00-\u9fff])(?=[A-Za-z0-9])", " ", md)
     md = _re.sub(r"(?<=[A-Za-z0-9%])(?=[\u4e00-\u9fff])", " ", md)
     return md
+
+
+# 深研联动财务专项在无父预算上下文时的兜底上限（秒）：财务无自身总超时
+# 配置字段，不为此新增配置项；有父 run 时外层剩余时间（减收尾余量）是上限。
+_LINKED_NO_RUN_BUDGET_SECONDS = 240.0
+
+
+def ensure_specialty_for_deep_research(
+    code: str, name: str, force_refresh: bool = False,
+    run: Optional["ResearchRun"] = None,
+) -> Dict[str, Any]:
+    """完整双轨深研内关联同股财务专项（issue #125，与基本面同构的收敛入口）。
+
+    全部走既有独立生成入口：同日复用（其自身同日去重——财期/时点/来源/口径
+    资格与正文可读同一谓词，单处共用，本轮证据等价才复用）或真实独立取数
+    存档（年报序列等不等价字段照常走现有取数路由）。独立身份、父取消回调
+    与预算传递复用基本面专项的既有机制（``research_run`` 的 scope/deadline
+    helper）；财务生成无 LLM 模型轮次，父取消经开始门 ``run.check`` 与采纳
+    锁内核对收敛（生成期间取消的已完成存档保留在独立入口，本轮不采纳）。
+    返回 {"status": linked|generated|not_generated, "report_id", "created_at", "reason"}。
+    """
+    from src.core.research_run import standalone_specialty_scope, specialty_deadline
+
+    from src.services.stock_code_utils import normalize_code
+
+    from src.storage import get_db
+
+    if run is not None:
+        run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
+    normalized = normalize_code(str(code or "").strip())
+    if not normalized or not normalized.isdigit() or len(normalized) != 6:
+        return {"status": "not_generated", "reason": "股票代码不适用于财务专项"}
+    deadline = specialty_deadline(_LINKED_NO_RUN_BUDGET_SECONDS, run)
+    if deadline is None:
+        return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
+    # 同轮估值事实复用候选（issue #125）：父 run 的 stage-0 已采纳快照。等价
+    # 资格（同证券/同日观测/TTM/MRQ 口径/可用读数/同一真实 Choice 来源身份）
+    # 由专项生成入口的谓词在专项流程内判定，不等价或资格不明时照常取数；
+    # 深研侧只传递候选、不贴身份标签。
+    adopted_valuation: Optional[Dict[str, Any]] = None
+    run_ctx = getattr(run, "context", None) if run is not None else None
+    if run_ctx is not None and str(getattr(run_ctx, "stock_code", "") or "") == normalized:
+        ctx_fund = getattr(run_ctx, "fundamental", None)
+        if isinstance(ctx_fund, dict):
+            adopted_valuation = ctx_fund
+    try:
+        with standalone_specialty_scope(run, deadline):
+            result = generate_report(
+                normalized, name, force_refresh=force_refresh,
+                adopted_valuation=adopted_valuation,
+            )
+    except FinancialReportInProgressError:
+        return {"status": "not_generated", "reason": "财务专项正在独立生成，本轮未关联"}
+    except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
+        logger.warning("[FinAnalysis] 深研联动财务专项失败: %s", exc)
+        return {"status": "not_generated", "reason": "财务专项生成或存档失败"}
+    rid = result.get("report_id")
+    if not rid:
+        return {"status": "not_generated", "reason": "财务专项生成或存档失败"}
+    record = get_db().get_financial_analysis_report(str(rid))
+    if record is None:
+        # 采纳链接只在记录真实在库时给出：二次查库被并发删除（或记录从未
+        # 落库）时不得用空时间照常给链接（与基本面 #124 同一契约）。
+        return {"status": "not_generated", "reason": "专项存档记录已不可用"}
+    try:
+        read_report_body(record)  # 正文实际可读才给链接（同日候选同一口径）
+    except (ReportBodyMissing, UnicodeDecodeError):
+        return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    return {
+        "status": "linked" if result.get("status") == "already_exists" else "generated",
+        "report_id": str(rid),
+        "created_at": str(record.get("created_at") or ""),
+    }

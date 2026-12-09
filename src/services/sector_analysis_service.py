@@ -31,6 +31,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -54,6 +55,7 @@ from src.schemas.sector_vendor import (
 )
 
 if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
+    from src.core.research_run import ResearchRun
     from src.services.sector_research import ArticleDateEvidence, EvidenceRegistry
 
 logger = logging.getLogger(__name__)
@@ -1227,18 +1229,29 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
 
     创建成功者独占该 ID 与文件：同分钟并发请求不会共享同一文件
     （先 exists 后 write 的竞态会让失败方 unlink 掉成功方的存档）。
-    分钟级冲突自动追加字母后缀；全部后缀被占用时返回 None。
+    后缀用 8 位随机数（issue #125，对齐基本面既有存档边界）：删除（DB 行
+    与文件同删）后随即生成必然拿到新 ID，收到旧链接/PDF 的人不会打开不同
+    正文；「仅剩记录的旧 ID」（DB 行在而文件不在）经查库跳过，不在其上
+    覆盖重建。后缀长度约束在既有 ``max_length=32`` ID 契约内（sa_ +
+    12 位时间戳 + 后缀 ≤ 32）。随机后缀冲突时循环重试，耗尽返回 None。
     只清理本函数返回路径的文件——失败方 unlink 的是自己独占创建的文件。
     """
+    from src.storage import get_db
+
     dir_ = get_report_dir()
-    for candidate in [base] + [f"{base}{s}" for s in "abcdefgh"]:
+    for _ in range(0, 100):
+        candidate = f"{base}_{uuid4().int % 100_000_000}"
         path = dir_ / f"{candidate}.md"
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             os.close(fd)
-            return candidate, path
         except FileExistsError:
             continue
+        if get_db().get_sector_analysis_report(candidate) is not None:
+            path.unlink(missing_ok=True)
+            continue
+        return candidate, path
+    logger.warning("[SectorAnalysis] 分钟级 ID 随机后缀耗尽，存档放弃: %s", base)
     return None
 
 
@@ -7478,6 +7491,13 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None) -> Dict[str, 
         budget_seconds,
         finish_margin=min(_FINISH_MARGIN_SECONDS, budget_seconds / 2.0),
     )
+    # 外部语境（如深研联动经 request_deadline 传递的父级预算）收紧自身截止；
+    # 只缩短不延长，独立调用无外层 deadline，行为不变（issue #125）。
+    from src.patches.eastmoney_patch import request_deadline
+
+    outer_deadline = request_deadline.get()
+    if outer_deadline is not None:
+        budget.deadline = min(budget.deadline, outer_deadline)
     if not name:
         # 无显式名称：名称如实用代码，不为补名打开共享 manager——其内部多源
         # fallback 不感知预算（反例实测第二源在取数截止后 +0.10s 启动新出站）；
@@ -7623,3 +7643,85 @@ def _render(name: str, code: str, as_of: str, rid: str, a: Dict[str, Any]) -> st
     md = re.sub(r"(?<=[\u4e00-\u9fff])(?=[A-Za-z0-9])", " ", md)
     md = re.sub(r"(?<=[A-Za-z0-9%])(?=[\u4e00-\u9fff])", " ", md)
     return md
+
+
+class ReportBodyMissing(Exception):
+    """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
+
+
+def read_report_body(record: Dict[str, Any]) -> str:
+    """真实正文一次性读取（issue #125，与基本面同一契约）。
+
+    文件缺失（含记录无 ``md_path``）或正文零字节/纯空白 → ``ReportBodyMissing``
+    （详情/下载/深研联动按 404 口径，与版本已删除同语义）；权限、解码等实际
+    读取故障原样抛出（``OSError`` / ``UnicodeDecodeError``），由调用方按读取
+    失败呈现，不与「版本已删除」混同。
+    """
+    try:
+        path = Path(record["md_path"])
+    except (KeyError, TypeError) as exc:
+        raise ReportBodyMissing("记录缺少正文路径") from exc
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ReportBodyMissing(str(path)) from exc
+    if not text.strip():
+        raise ReportBodyMissing(str(path))
+    return text
+
+
+def ensure_specialty_for_deep_research(
+    code: str, name: str, run: Optional["ResearchRun"] = None,
+) -> Dict[str, Any]:
+    """完整双轨深研内关联同股板块专项（issue #125，与基本面同构的收敛入口）。
+
+    板块按现有流程生成（v2 不做同日去重，每次生成都是新存档）：独立身份、
+    父取消回调与预算传递复用基本面专项的既有机制（``research_run`` 的
+    scope/deadline helper），板块自身 ``ReportBudget`` 总截止经外层
+    ``request_deadline`` 收紧——外层剩余时间是上限，专项超时即本轮未生成，
+    不拖垮主报告与已归档结果。父取消经开始门 ``run.check`` 与采纳锁内核对
+    收敛；生成期间取消的已完成存档保留在独立入口，本轮不采纳（晚到不关联）。
+    返回 {"status": generated|not_generated, "report_id", "created_at", "reason"}。
+    """
+    from src.core.research_run import standalone_specialty_scope, specialty_deadline
+
+    from src.config import get_config
+    from src.services.stock_code_utils import normalize_code
+
+    from src.storage import get_db
+
+    if run is not None:
+        run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
+    normalized = normalize_code(str(code or "").strip())
+    if not normalized or not normalized.isdigit() or len(normalized) != 6:
+        return {"status": "not_generated", "reason": "股票代码不适用于板块专项"}
+    deadline = specialty_deadline(
+        float(get_config().sector_analysis_report_timeout_seconds), run,
+    )
+    if deadline is None:
+        return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
+    try:
+        with standalone_specialty_scope(run, deadline):
+            result = generate_report(normalized, name)
+    except SectorInputError as exc:
+        return {"status": "not_generated", "reason": f"板块专项输入不适用：{exc}"}
+    except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
+        logger.warning("[SectorAnalysis] 深研联动板块专项失败: %s", exc)
+        return {"status": "not_generated", "reason": "板块专项生成或存档失败"}
+    if result.get("status") != "success" or not result.get("report_id"):
+        reason = "板块专项预算超时，未生成" if result.get("status") == "timeout" else "板块专项生成或存档失败"
+        return {"status": "not_generated", "reason": reason}
+    rid = str(result["report_id"])
+    record = get_db().get_sector_analysis_report(rid)
+    if record is None:
+        # 采纳链接只在记录真实在库时给出（与基本面 #124 同一契约）。
+        return {"status": "not_generated", "reason": "专项存档记录已不可用"}
+    try:
+        read_report_body(record)  # 正文实际可读才给链接（与详情读取同一口径）
+    except (ReportBodyMissing, UnicodeDecodeError):
+        return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    return {
+        "status": "generated",
+        "report_id": rid,
+        "created_at": str(record.get("created_at") or ""),
+    }

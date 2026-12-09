@@ -73,6 +73,18 @@ async def list_reports(stock_code: Optional[str] = None,
     return {"success": True, "data": items, "total": _total}
 
 
+def _read_body_or_404(record: dict) -> str:
+    """端点共用读取（issue #125，与基本面同一契约）：缺失/空白 → 404（版本
+    已删除同语义）；权限/解码等实际读取故障 → 503（不同提示，如实上报）。"""
+    try:
+        return financial_analysis_service.read_report_body(record)
+    except financial_analysis_service.ReportBodyMissing:
+        raise HTTPException(status_code=404, detail="报告文件不存在")  # noqa: B904
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.error("[FinAnalysis] 报告正文读取失败 %s: %s", record.get("id"), exc)
+        raise HTTPException(status_code=503, detail="报告正文读取失败，请稍后重试或联系管理员")  # noqa: B904
+
+
 @router.get("/reports/{report_id}", response_model=FinancialAnalysisDetailResponse)
 async def get_report(report_id: str):
     _validate_id(report_id)
@@ -86,11 +98,8 @@ async def get_report(report_id: str):
             record["analysis_json"] = json.loads(raw_analysis)
         except json.JSONDecodeError:
             record["analysis_json"] = None
-    if record.get("md_path"):
-        try:
-            record["markdown"] = Path(record["md_path"]).read_text(encoding="utf-8")
-        except OSError:
-            record["markdown"] = ""
+    # 详情与下载同一真实文件口径（issue #125）：不以空字符串掩盖存档不完整。
+    record["markdown"] = await asyncio.to_thread(_read_body_or_404, record)
     item = FinancialAnalysisReportItem.model_validate(record)
     return {"success": True, "data": item}
 
@@ -101,14 +110,13 @@ async def download_markdown(report_id: str, download: int = 0):
     record = await asyncio.to_thread(get_db().get_financial_analysis_report, report_id)
     if record is None:
         raise HTTPException(status_code=404, detail="报告不存在")
-    path = Path(record["md_path"])
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="报告文件不存在")
+    # 校验真实文件可读（缺失/空白 → 404；读取故障 → 503），通过后按原路径回文件。
+    await asyncio.to_thread(_read_body_or_404, record)
     media_type = "text/markdown; charset=utf-8"
     filename = f"{report_id}.md" if download else None
     if filename:
-        return FileResponse(str(path), media_type=media_type, filename=filename)
-    return FileResponse(str(path), media_type=media_type)
+        return FileResponse(str(record["md_path"]), media_type=media_type, filename=filename)
+    return FileResponse(str(record["md_path"]), media_type=media_type)
 
 
 @router.delete("/reports/{report_id}", response_model=FinancialAnalysisDeleteResponse)

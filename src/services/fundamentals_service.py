@@ -23,10 +23,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# 深研联动专项为父 run 保留的收尾余量（秒）：专项截止取
-# min(专项自身预算, 父截止-本余量)，主报告成文/落盘不因专项耗尽预算。
-_DEEP_RUN_CLOSING_RESERVE_SECONDS = 30.0
-
 
 class ReportBodyMissing(Exception):
     """记录在而正文缺失/零字节/纯空白（404 口径，与版本已删除同语义）。"""
@@ -294,10 +290,9 @@ def ensure_specialty_for_deep_research(
     深研 dims 与独立专项的取数路由不同，不由深研侧组装或贴身份标签。
     返回 {"status": linked|generated|not_generated, "report_id", "created_at", "reason"}。
     """
-    from src.core.research_run import current_research, parent_cancel_check
+    from src.core.research_run import standalone_specialty_scope, specialty_deadline
 
     from src.config import get_config
-    from src.patches.eastmoney_patch import request_deadline
     from src.services.stock_code_utils import normalize_code
 
     from src.storage import get_db
@@ -307,28 +302,16 @@ def ensure_specialty_for_deep_research(
     normalized = normalize_code(str(code or "").strip())
     if not normalized or not normalized.isdigit() or len(normalized) != 6:
         return {"status": "not_generated", "reason": "股票代码不适用于基本面专项"}
-    deadline = monotonic() + get_config().fundamentals_report_timeout_seconds
-    if run is not None:
-        deadline = min(deadline, run.deadline - _DEEP_RUN_CLOSING_RESERVE_SECONDS)
-        if deadline <= monotonic():
-            return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
-    run_token = current_research.set(None)  # 独立身份：专项内非深研 scope
-    # 取消/模型准入父检查（仅准入，不是来源/留存上下文，issue #124 复审）：
-    # 隔离清了 current_research，底层模型准入边界（concurrency 层 run.check）
-    # 看不到父 run；经该回调父取消在准入点生效——第一次响应后父已取消时，
-    # 坏 JSON 修复轮等后续模型/工具派发不再发起。
-    check_token = parent_cancel_check.set(run.check if run is not None else None)
-    deadline_token = request_deadline.set(deadline)
-    try:
+    deadline = specialty_deadline(get_config().fundamentals_report_timeout_seconds, run)
+    if deadline is None:
+        return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
+    # 独立身份内不再有 run.check 边界：父取消经窄回调（scope 内设置）在昂贵
+    # 阶段前核对；外层预算经 request_deadline 传递。
+    with standalone_specialty_scope(run, deadline):
         result = generate_fundamentals_report(
             normalized, name, force_refresh=force_refresh,
-            # 独立身份内不再有 run.check 边界：父取消经窄回调在昂贵阶段前核对
             check=run.check if run is not None else None,
         )
-    finally:
-        request_deadline.reset(deadline_token)
-        parent_cancel_check.reset(check_token)
-        current_research.reset(run_token)  # 父上下文恢复
     rid = result.get("report_id")
     if not rid:
         return {"status": "not_generated", "reason": "基本面专项生成或存档失败"}
