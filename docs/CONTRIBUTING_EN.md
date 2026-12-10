@@ -80,19 +80,30 @@ After opening a PR, CI will automatically run the following PR checks:
 
 | Check | Description | Required |
 |-------|-------------|:--------:|
-| `backend-gate` | `scripts/ci_gate.sh` — py_compile + flake8 critical errors + `./scripts/test.sh code` + `./scripts/test.sh yfinance` + offline pytest | ✅ |
-| `docker-build` | Docker image build and key module import smoke test | ✅ |
+| `backend-gate` | Aggregate gate: `backend-gate-deterministic` (py_compile + flake8 critical errors + local deterministic scripts) and `backend-tests-shard` (offline pytest split into four parallel shards) must all report success | ✅ |
+| `docker-build` | Docker image build and key module import smoke test (runs in parallel with the offline shards) | ✅ |
 | `web-gate` | `npm run lint` + `npm run build` (triggered when `apps/dsa-web/` changes) | ✅ (when triggered) |
 
-Separately, the repository also has a non-blocking `network-smoke` workflow in `.github/workflows/network-smoke.yml`, but it is only triggered by `schedule` and `workflow_dispatch`, not by pull requests.
+Separately, the repository also has a non-blocking `network-smoke` workflow in `.github/workflows/network-smoke.yml`, but it is only triggered by `schedule` and `workflow_dispatch`, not by pull requests. It runs `pytest -m "network and not non_a_share"`: the fork deploys A-share only, so dedicated HK/US/crypto data-acquisition tests are excluded by the `non_a_share` marker (opt-in via `-m "non_a_share and not network"` for offline, see AGENTS.md "Backend verification").
+
+**Offline test sharding**: CI splits the offline pytest run into four parallel jobs by test file (`scripts/pytest_shards.py` plugin; hot files carry historical timing weights, the rest are estimated by case count, and new files participate automatically while preserving in-file order). Marker filtering lives only in the setup.cfg addopts; shards add no filtering of their own. Each shard uploads a JUnit report and a `--durations=30` slow-item log. Rollback: revert `ci.yml` and `backend-tests-shard.yml` to restore the single serial backend-gate job; the shard plugin and test fixes roll back independently.
 
 **Running checks locally:**
 
 ```bash
-# Backend gate (recommended)
+# Backend gate (recommended; offline-tests is the local full-run entry and
+# applies the same default filtering as the CI shards)
 pip install -r requirements.txt
 pip install flake8 pytest
 ./scripts/ci_gate.sh
+
+# Offline tests (default gate excludes tests marked network / non_a_share;
+# the fork deploys A-share only — opt-in commands in AGENTS.md "Backend verification")
+python -m pytest tests
+
+# Shard sanity check at collection level: the union of four --collect-only
+# runs must equal the default collection with no overlap
+python -m pytest -p scripts.pytest_shards --dsa-shard 1 --dsa-shards 4 --collect-only -qq
 
 # Frontend gate (only if you changed apps/dsa-web/)
 cd apps/dsa-web

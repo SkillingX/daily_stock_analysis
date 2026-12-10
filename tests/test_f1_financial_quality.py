@@ -56,7 +56,15 @@ def test_primary_and_verification_failures_merge_without_changing_acquired_zero(
     assert "authentication_failed" not in markdown and "ifind:timeout" not in markdown
 
 
-def test_conflicting_pe_cannot_feed_f1_six_dim_or_scenarios() -> None:
+@pytest.mark.usefixtures("offline_egress_guard")
+def test_conflicting_pe_cannot_feed_f1_six_dim_or_scenarios(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 六维周线补取注入空样本（走既有"快照不足→保留共享快照"回退），离线确定性。
+    import pandas as pd
+
+    monkeypatch.setattr(
+        "src.services.history_loader.load_history_df",
+        lambda stock_code, *, days, min_records: (pd.DataFrame(), "fixture"),
+    )
     ctx = context({"pe_ratio": 999}, conflicts=("pe_ratio",))
     f1 = build_fundamental_dim(ctx).model_dump(mode="json")
     assert f1["valuation_detail"]["score"] is None and f1["health_score"] is None

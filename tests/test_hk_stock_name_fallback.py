@@ -11,6 +11,12 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
+import pytest
+
+# _get_hk_realtime_quote 为 HK 专属分支（A 股 realtime 走 cn 路径），
+# 默认门禁排除（策略见 setup.cfg markers）。
+pytestmark = pytest.mark.non_a_share
+
 from tests.litellm_stub import ensure_litellm_stub
 
 ensure_litellm_stub()

@@ -1318,14 +1318,19 @@ class TestFetchBudgetCoverage(SectorReportApiV2TestCase):
         manager_factory.assert_not_called()
 
     def test_one_second_legal_budget_completes_report(self):
-        """1s 是合法配置：收尾余量随预算缩放，取数不被固定 margin 立即耗尽。"""
+        """1s 是合法配置：收尾余量随预算缩放，取数不被固定 margin 立即耗尽。
+
+        渲染替身避免慢 runner 冷启动吃光 1s 预算假性 504（CI 实证：失败点
+        为渲染后主截止检查）；真实 1s 配置与 200/存档断言保留。
+        """
         os.environ["SECTOR_ANALYSIS_REPORT_TIMEOUT_SECONDS"] = "1"
         Config.reset_instance()
         self._mock_vendors(industry="白酒Ⅱ", boards=[("白酒Ⅱ", "BK1277")],
                            cons=["600519"])
-        resp = self.client.post(
-            "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
-        )
+        with patch.object(self._svc, "_render", return_value="# 轻量渲染正文"):
+            resp = self.client.post(
+                "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
+            )
         self.assertEqual(resp.status_code, 200, resp.text)
         lst = self.client.get("/api/v1/sector-analysis/reports").json()
         self.assertEqual(lst["total"], 1)

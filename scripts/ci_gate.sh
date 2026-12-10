@@ -41,7 +41,9 @@ deterministic_checks() {
 
 offline_test_suite() {
   echo "==> backend-gate: offline test suite"
-  "${PY}" -m pytest -m "not network"
+  # 不带 -m：继承 setup.cfg addopts 的默认过滤
+  # （-m "not network and not non_a_share"），与本地裸跑 pytest 同一策略。
+  "${PY}" -m pytest
 }
 
 run_all() {
