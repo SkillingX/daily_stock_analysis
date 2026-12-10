@@ -4,8 +4,6 @@ import { toCamelCase } from './utils';
 
 const ALPHASIFT_SCREEN_TIMEOUT_MS = 180000;
 const ALPHASIFT_INSTALL_TIMEOUT_MS = 300000;
-export const ALPHASIFT_CONFIG_CHANGED_EVENT = 'alphasift-config-changed';
-export const SYSTEM_CONFIG_CHANGED_EVENT = 'dsa-system-config-changed';
 
 export type AlphaSiftStatus = {
   enabled: boolean;
@@ -234,15 +232,6 @@ export type AlphaSiftScreenTaskStatus = {
   result?: AlphaSiftScreenResponse | null;
 };
 
-export function notifyAlphaSiftConfigChanged(): void {
-  window.dispatchEvent(new Event(ALPHASIFT_CONFIG_CHANGED_EVENT));
-  notifySystemConfigChanged();
-}
-
-export function notifySystemConfigChanged(): void {
-  window.dispatchEvent(new Event(SYSTEM_CONFIG_CHANGED_EVENT));
-}
-
 async function setAlphaSiftEnabled(value: 'true' | 'false'): Promise<void> {
   const config = await systemConfigApi.getConfig(false);
   await systemConfigApi.update({
@@ -251,7 +240,6 @@ async function setAlphaSiftEnabled(value: 'true' | 'false'): Promise<void> {
     reloadNow: true,
     items: [{ key: 'ALPHASIFT_ENABLED', value }],
   });
-  notifyAlphaSiftConfigChanged();
 }
 
 export const alphasiftApi = {
