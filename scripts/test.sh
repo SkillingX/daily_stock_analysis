@@ -6,8 +6,9 @@
 # 使用方法：
 #   ./scripts/test.sh [测试场景]
 #
-# 本仓库当前仅部署 A 股：quick / dry-run / all 等默认场景只使用 A 股代码，
-# 不发起港股/美股数据请求。
+# 本仓库当前仅部署 A 股：默认场景的真实取数只用 A 股代码，不发起港股/美股
+# 数据请求；all 额外运行的代码识别 / YFinance 转换检查仍使用 HK/US 离线
+# 转换样例（不发起真实港美股数据请求）。
 #
 # 测试场景：
 #   market      - 仅大盘复盘
@@ -20,7 +21,7 @@
 #   dry-run     - 仅获取数据不分析（仅 A 股）
 #   full        - 完整流程测试
 #   quick       - 快速测试（单只 A 股）
-#   all         - 运行所有测试（默认场景仅 A 股）
+#   all         - 运行所有测试（真实取数仅 A 股，含 HK/US 离线转换样例）
 #
 # 示例：
 #   ./scripts/test.sh market      # 测试大盘复盘
@@ -366,7 +367,7 @@ main() {
         help|--help|-h|*)
             echo "使用方法: $0 [测试场景]"
             echo ""
-            echo "测试场景（默认场景仅使用 A 股代码）:"
+            echo "测试场景（默认真实取数仅 A 股；all 含 HK/US 离线转换样例）:"
             echo "  market      - 仅大盘复盘"
             echo "  a-stock     - A股个股分析"
             echo "  etf         - ETF分析"
@@ -381,7 +382,7 @@ main() {
             echo "  yfinance    - YFinance转换测试"
             echo "  syntax      - 语法检查"
             echo "  flake8      - 静态检查"
-            echo "  all         - 运行所有测试（默认场景仅 A 股）"
+            echo "  all         - 运行所有测试（真实取数仅 A 股，含 HK/US 离线转换样例）"
             echo ""
             echo "示例:"
             echo "  $0 quick     # 快速测试"

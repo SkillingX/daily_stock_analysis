@@ -1318,14 +1318,19 @@ class TestFetchBudgetCoverage(SectorReportApiV2TestCase):
         manager_factory.assert_not_called()
 
     def test_one_second_legal_budget_completes_report(self):
-        """1s 是合法配置：收尾余量随预算缩放，取数不被固定 margin 立即耗尽。"""
+        """1s 是合法配置：收尾余量随预算缩放，取数不被固定 margin 立即耗尽。
+
+        渲染替身避免慢 runner 冷启动吃光 1s 预算假性 504（CI 实证：失败点
+        为渲染后主截止检查）；真实 1s 配置与 200/存档断言保留。
+        """
         os.environ["SECTOR_ANALYSIS_REPORT_TIMEOUT_SECONDS"] = "1"
         Config.reset_instance()
         self._mock_vendors(industry="白酒Ⅱ", boards=[("白酒Ⅱ", "BK1277")],
                            cons=["600519"])
-        resp = self.client.post(
-            "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
-        )
+        with patch.object(self._svc, "_render", return_value="# 轻量渲染正文"):
+            resp = self.client.post(
+                "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
+            )
         self.assertEqual(resp.status_code, 200, resp.text)
         lst = self.client.get("/api/v1/sector-analysis/reports").json()
         self.assertEqual(lst["total"], 1)
@@ -1338,14 +1343,19 @@ class TestFetchBudgetCoverage(SectorReportApiV2TestCase):
         由真实总截止的渲染/写盘/提交边界把关，覆盖见
         test_render_overruns_budget_no_archive）；晚到供应商结果不采纳的
         性质不变（延迟 0.8s 的东财行业信息从不进入任何存档载荷）。
+
+        与 test_one_second_legal_budget_completes_report 共享同一边界，渲染
+        同用轻量替身；504-at-render 终态覆盖在
+        test_render_overruns_budget_no_archive。
         """
         os.environ["SECTOR_ANALYSIS_REPORT_TIMEOUT_SECONDS"] = "1"
         Config.reset_instance()
         self._mock_vendors(industry="白酒Ⅱ", boards=[("白酒Ⅱ", "BK1277")],
                            cons=["600519"], info_delay=0.8)
-        resp = self.client.post(
-            "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
-        )
+        with patch.object(self._svc, "_render", return_value="# 轻量渲染正文"):
+            resp = self.client.post(
+                "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
+            )
         self.assertEqual(resp.status_code, 200, resp.text)  # 总截止未过 → 非 504
         analysis = resp.json()["analysis"]
         # 申万口径部分保留（本用例凭据未配置 → 主体 missing 的部分报告）

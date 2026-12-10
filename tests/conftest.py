@@ -276,15 +276,13 @@ starlette.testclient.TestClient = _ThreadlessTestClient
 # HTTP 三客户端边界 + 非 loopback socket（pytdx 等 raw socket 路径，AF_UNIX/
 # 非 IP 地址放行）:记录后立即失败，不伪装成功；teardown 断言零外联。
 
-_EGRESS_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
-
-
 @pytest.fixture
 def offline_egress_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     import socket
     from urllib.parse import urlsplit
 
-    # loopback 判定单一来源：伪前缀（如 "127.example.com"）不匹配、不触发 DNS。
+    # loopback 判定单一来源（HTTP 与 socket 边界共用）：伪前缀（如
+    # "127.example.com"）不匹配、不触发 DNS。
     from tests._network_guard import _is_loopback
 
     leaks: List[str] = []
@@ -301,7 +299,7 @@ def offline_egress_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
                 host = urlsplit(str(url)).hostname
             except ValueError:
                 host = None
-            if host and host not in _EGRESS_LOOPBACK_HOSTS:
+            if host and not _is_loopback(host):
                 _record(sink, host)
             return original(self, method, url, *args, **kwargs)
 

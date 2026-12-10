@@ -10,8 +10,8 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-# Finnhub 仅支持美股（{us}），默认门禁排除（策略见 setup.cfg markers）。
-pytestmark = pytest.mark.non_a_share
+# 专属美股 provider（{us}）：完全海外的类标 non_a_share（策略见 setup.cfg
+# markers）；混合类仅标海外方法，A 股拒绝断言保留在默认集合。
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -24,6 +24,7 @@ def _make_mock_response(json_data, status_code=200):
     return resp
 
 
+@pytest.mark.non_a_share
 class TestFinnhubFetcherNormalize(unittest.TestCase):
     """Test _normalize_data with raw Finnhub candle response."""
 
@@ -67,6 +68,7 @@ class TestFinnhubFetcherNormalize(unittest.TestCase):
         self.assertTrue(result.empty)
 
 
+@pytest.mark.non_a_share
 class TestFinnhubFetcherFetchRaw(unittest.TestCase):
     """Test _fetch_raw_data with mocked HTTP."""
 
@@ -107,6 +109,7 @@ class TestFinnhubFetcherFetchRaw(unittest.TestCase):
             self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
 
 
+# 混合类：仅海外取数方法标 non_a_share；600519 拒绝断言留在默认集合。
 class TestFinnhubFetcherRealtimeQuote(unittest.TestCase):
     """Test get_realtime_quote with mocked HTTP."""
 
@@ -116,6 +119,7 @@ class TestFinnhubFetcherRealtimeQuote(unittest.TestCase):
         self.fetcher._api_key = "test_key"
 
     @patch('data_provider.finnhub_fetcher.requests.get')
+    @pytest.mark.non_a_share
     def test_realtime_quote_us_stock(self, mock_get):
         mock_get.return_value = _make_mock_response({
             'c': 150.0,
@@ -139,12 +143,14 @@ class TestFinnhubFetcherRealtimeQuote(unittest.TestCase):
         self.assertIsNone(quote)
 
     @patch('data_provider.finnhub_fetcher.requests.get')
+    @pytest.mark.non_a_share
     def test_realtime_quote_http_failure(self, mock_get):
         mock_get.side_effect = Exception("timeout")
         quote = self.fetcher.get_realtime_quote('AAPL')
         self.assertIsNone(quote)
 
 
+# 混合类：海外名称查询标 non_a_share；600519 拒绝断言留在默认集合。
 class TestFinnhubFetcherStockName(unittest.TestCase):
     """Test get_stock_name with mocked HTTP."""
 
@@ -154,6 +160,7 @@ class TestFinnhubFetcherStockName(unittest.TestCase):
         self.fetcher._api_key = "test_key"
 
     @patch('data_provider.finnhub_fetcher.requests.get')
+    @pytest.mark.non_a_share
     def test_get_stock_name_found(self, mock_get):
         mock_get.return_value = _make_mock_response({
             'result': [{'description': 'APPLE INC', 'symbol': 'AAPL'}],
@@ -163,6 +170,7 @@ class TestFinnhubFetcherStockName(unittest.TestCase):
         self.assertEqual(name, 'APPLE INC')
 
     @patch('data_provider.finnhub_fetcher.requests.get')
+    @pytest.mark.non_a_share
     def test_get_stock_name_empty(self, mock_get):
         mock_get.return_value = _make_mock_response({'result': [], 'count': 0})
         name = self.fetcher.get_stock_name('NOTEXIST')
@@ -173,6 +181,7 @@ class TestFinnhubFetcherStockName(unittest.TestCase):
         self.assertIsNone(name)
 
 
+@pytest.mark.non_a_share
 class TestFinnhubFetcherInit(unittest.TestCase):
     """Test constructor / key handling."""
 
@@ -193,6 +202,7 @@ class TestFinnhubFetcherInit(unittest.TestCase):
         self.assertIsNone(f._api_key)
 
 
+@pytest.mark.non_a_share
 class TestFinnhubFetcherRegistration(unittest.TestCase):
     """Test that FinnhubFetcher is registered in DataFetcherManager when key is present."""
 
@@ -229,6 +239,7 @@ class TestFinnhubFetcherRegistration(unittest.TestCase):
         self.assertNotIn('FinnhubFetcher', names)
 
 
+@pytest.mark.non_a_share
 class TestUSDailyRoutingFallback(unittest.TestCase):
     """Verify US daily routing includes Finnhub/AlphaVantage in the failover chain."""
 
