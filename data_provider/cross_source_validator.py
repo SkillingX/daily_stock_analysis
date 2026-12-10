@@ -983,8 +983,9 @@ class CrossSourceValidator:
         """并行收集各源读数。任一源异常/返回 None 都被隔离（fail-open）。"""
         if not self._sources:
             return (), ()
-        from src.core.research_run import current_research, ResearchStopped
+        from src.core.research_run import completion_tracker, current_research, ResearchStopped
         run = current_research.get()
+        tracker = completion_tracker()  # wait 超时后仍在途的读数完成跟踪（见 completion_tracker）
 
         def _safe_read(source: SourceAdapter) -> tuple[Optional[AnchorReading], Optional[str]]:
             try:
@@ -1022,8 +1023,8 @@ class CrossSourceValidator:
                 self._slots.release()
                 raise
             future.add_done_callback(lambda _: self._slots.release())
-            if run is not None:
-                run.track(future)
+            if tracker is not None:
+                tracker(future)
             futures.append((source, future))
         wait([future for _, future in futures], timeout=None if deadline is None else max(0.0, deadline - monotonic()))
         readings: list[AnchorReading] = []

@@ -3,6 +3,7 @@ import { isAxiosError } from 'axios';
 import { Download, FileText, Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
 import { StockAutocomplete } from '../components/StockAutocomplete/StockAutocomplete';
+import { useFixedReportParam } from '../hooks/useFixedReportParam';
 import apiClient from '../api';
 
 interface FundamentalsItem {
@@ -13,6 +14,8 @@ interface FundamentalsItem {
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+// 深研报告关联的固定版本入口（issue #124）：/fundamentals?report=fd_{YYYYMMDDHHmm}[_n]
+const REPORT_ID_PATTERN = /^fd_\d{12}(_\d+)?$/;
 
 export default function FundamentalsPage() {
   const [query, setQuery] = useState('');
@@ -38,24 +41,49 @@ export default function FundamentalsPage() {
 
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
+  const onMissing = useCallback(() => setDetail(null), []);
+  const onLoaded = useCallback(
+    (id: string, markdown: string, data: Record<string, unknown>) => {
+      setDetail({ id, markdown, stock_name: data.stock_name as string | undefined });
+    },
+    [],
+  );
+  // 深研报告关联的固定版本入口：URL report 参数变化时直达该版本
+  // （未登录由全局守卫回跳，登录后仍回到本页同一版本；issue #124/#125
+  // 三模块共用同一 hook 行为）
+  const { beginChoice, intentValid, clearFixedReport, handleSelect } = useFixedReportParam({
+    pattern: REPORT_ID_PATTERN,
+    apiPath: 'fundamentals',
+    moduleLabel: '基本面分析',
+    onLoaded,
+    onMissing,
+    onError: setError,
+  });
+
   const handleGenerate = useCallback(async (forceRefresh = false) => {
     if (inFlight.current) return;
     if (!selected) { setError('请先选择一只 A 股'); return; }
     inFlight.current = true;
+    const seq = beginChoice();
     setError(null); setNotice(null); setGenerating(true); setRefreshing(forceRefresh);
     try {
       const res = await apiClient.post<{ report_id: string | null; markdown: string; status: string }>(
         `/api/v1/fundamentals/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}&force_refresh=${forceRefresh}`,
         undefined, { timeout: 330000 },
       );
+      if (!intentValid(seq)) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown });
+        // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
+        // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
+        clearFixedReport();
         if (res.data.status === 'partial') setNotice('已保存部分报告，未完成章节及数据缺口请查看正文；本次不会自动重试。');
         else if (forceRefresh) setNotice('新报告已保存，历史报告保留；数据完整度以财务品质说明为准。');
       } else {
         setError('报告保存失败，已有报告保留。');
       }
     } catch (e: unknown) {
+      if (!intentValid(seq)) return;
       const clientTimeout = isAxiosError(e) && !e.response
         && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
       setError(clientTimeout
@@ -67,14 +95,7 @@ export default function FundamentalsPage() {
       setRefreshing(false);
       inFlight.current = false;
     }
-  }, [selected, loadHistory]);
-
-  const handleSelect = useCallback(async (id: string) => {
-    const res = await apiClient.get<{ data: { markdown: string; stock_name?: string } }>(
-      `/api/v1/fundamentals/reports/${id}`,
-    );
-    setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name });
-  }, []);
+  }, [selected, loadHistory, beginChoice, intentValid, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     await apiClient.delete(`/api/v1/fundamentals/reports/${id}`);

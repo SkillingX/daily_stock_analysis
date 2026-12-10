@@ -11,11 +11,6 @@ class TestFundamentalsService:
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path)
         from src.storage import get_db
 
-        get_db().delete_fundamentals_report("fd_test001")  # 清理历史残留
-        monkeypatch.setattr(
-            svc, "_resolve_unique_id", lambda base: "fd_test001"
-        )
-
         def _fake_research(dim_id, code, name, **kwargs):
             return {
                 "dim": dim_id, "status": "ok", "narrative": f"{dim_id} 分析结论",
@@ -37,21 +32,20 @@ class TestFundamentalsService:
         from types import SimpleNamespace
         monkeypatch.setattr(ctx_mod, "build_shared_context", lambda code, name, **kwargs: SimpleNamespace(fundamental={}))
         out = svc.generate_fundamentals_report("600519", "贵州茅台")
-        assert out["report_id"] == "fd_test001"
+        assert out["report_id"]  # 原子独占存档分配真实 ID
         md = out["markdown"]
         for kw in ["经营模式", "主营产品", "行业地位", "龙头", "财务体检", "ROE 16.8", "不构成投资建议"]:
             assert kw in md, kw
-        assert (tmp_path / "fd_test001.md").exists()
+        assert (tmp_path / f"{out['report_id']}.md").exists()
         from src.storage import get_db
 
-        get_db().delete_fundamentals_report("fd_test001")  # 测试后清理
+        get_db().delete_fundamentals_report(out["report_id"])  # 测试后清理
 
     def test_code_normalization(self, monkeypatch, tmp_path):
         """300260.SZ / 名称夹代码 应归一化后正常生成（用户实测 bug 回归）。"""
         import src.services.fundamentals_service as svc
 
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path)
-        monkeypatch.setattr(svc, "_resolve_unique_id", lambda base: "fd_norm001")
         captured: dict = {}
         from src.deep_research_dims.context import SharedContext
         monkeypatch.setattr("src.deep_research_dims.context.build_shared_context", lambda code, name, **kwargs: SharedContext(code, name, "fixture"))
@@ -64,12 +58,12 @@ class TestFundamentalsService:
         monkeypatch.setattr(svc, "_research_dim", _fake)
         from src.storage import get_db
 
-        get_db().delete_fundamentals_report("fd_norm001")
         out = svc.generate_fundamentals_report("300260.SZ", "新莱应材 300260.SZ")
+        assert out["report_id"]
         assert out["stock_code"] == "300260"
         assert captured["code"] == "300260"
         assert "300260" not in (captured["name"] or "")
-        get_db().delete_fundamentals_report("fd_norm001")
+        get_db().delete_fundamentals_report(out["report_id"])
 
     def test_non_a_share_rejected(self):
         import pytest

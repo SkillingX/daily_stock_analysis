@@ -458,9 +458,11 @@ def test_fundamentals_report_persists_and_dedup_survives_http_toggle(
     http_enabled_config(monkeypatch, enabled=False, mcp_enabled=False)
 
     # 同日去重读取：旧产物身份仍命中（测试名本意：去重在开关翻转后存活）
-    deduped = fs._same_day_dedup_report(CODE)
+    # helper 现连已读正文一并返回 ``(record, body)``（issue #124 复审）。
+    deduped = fs._same_day_reusable_report(CODE)
     assert deduped is not None, "开关翻转后同日去重仍命中（身份稳定）"
-    assert (deduped.get("report_id") or deduped.get("id")) == first["report_id"]
+    deduped_record = deduped[0]
+    assert (deduped_record.get("report_id") or deduped_record.get("id")) == first["report_id"]
 
     # 第二次 generate（非强刷）：同日去重命中（零新出站、零新报告）
     second = fs.generate_fundamentals_report(CODE, "贵州茅台")
@@ -498,4 +500,4 @@ def test_fundamentals_dedup_skips_degraded_business(monkeypatch, offline, real_d
         }
     )
     assert ok
-    assert fs._same_day_dedup_report(CODE) is None
+    assert fs._same_day_reusable_report(CODE) is None

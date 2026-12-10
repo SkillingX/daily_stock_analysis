@@ -31,6 +31,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -54,6 +55,7 @@ from src.schemas.sector_vendor import (
 )
 
 if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
+    from src.core.research_run import ResearchRun
     from src.services.sector_research import ArticleDateEvidence, EvidenceRegistry
 
 logger = logging.getLogger(__name__)
@@ -107,12 +109,18 @@ class ReportBudget:
     持久化在主截止内始终有剩余时间（可选阶段耗尽取数预算不会丢掉收尾余量）。
     """
 
-    def __init__(self, total_seconds: float, *, finish_margin: float = 0.0) -> None:
+    def __init__(
+        self, total_seconds: float, *, finish_margin: float = 0.0,
+        cancel_check: Optional[Callable[[], None]] = None,
+    ) -> None:
         if not total_seconds or total_seconds <= 0:
             raise ValueError(f"报告总预算必须为正秒数：{total_seconds}")
         self.total_seconds = float(total_seconds)
         self.finish_margin = max(float(finish_margin), 0.0)
         self.deadline = time.monotonic() + self.total_seconds
+        # 深研联动的父取消回调（可选，独立调用 None 不变）：派发边界核对，
+        # 停止后不再发起新出站（ResearchStopped 穿透，不当供应商失败重试）。
+        self.cancel_check = cancel_check
 
     @property
     def fetch_deadline(self) -> float:
@@ -138,6 +146,8 @@ class ReportBudget:
         return self.fetch_remaining() <= 0
 
     def require_fetch(self) -> None:
+        if self.cancel_check is not None:
+            self.cancel_check()  # 派发边界核对父取消：停止后不再发起新出站
         if self.fetch_expired():
             raise BudgetExhausted(
                 f"取数预算已耗尽（总预算 {self.total_seconds:.0f} 秒，"
@@ -162,7 +172,30 @@ def bounded_call(fn: Callable[..., Any], *args: Any, budget: ReportBudget,
       同类）按局部来源错误原样传播，走调用方的缺口路径——不谎报预算耗尽。
     """
     budget.require_fetch()
-    fut: Future = _FETCH_EXECUTOR.submit(fn, *args, **kwargs)
+
+    # 池饱和反例（#123/#126）：已排队的 raw fn 在父取消后获得执行权仍会发起
+    # 新 I/O——worker 开头复用同一派发边界（require_fetch），并把预算上的
+    # 父取消回调挂进该 worker 的 ``parent_cancel_check``（finally 复原），让
+    # 线程内 LLM 准入的既有守卫同样核对父取消（不复制整个上下文）。仅生命
+    # 周期跟踪回调（submit 线程取值；外层 ensure 生命周期内不变，无竞态）
+    # 同样随 worker 进入线程，fn 内嵌套超时放弃的在途子任务仍登记同一父 run。
+    from src.core.research_run import completion_tracker
+
+    track = completion_tracker()
+
+    def _gated_worker() -> Any:
+        from src.core.research_run import parent_cancel_check, parent_completion_track
+
+        token = parent_cancel_check.set(budget.cancel_check)
+        nested = parent_completion_track.set(track)
+        try:
+            budget.require_fetch()
+            return fn(*args, **kwargs)
+        finally:
+            parent_completion_track.reset(nested)
+            parent_cancel_check.reset(token)
+
+    fut: Future = _FETCH_EXECUTOR.submit(_gated_worker)
     try:
         result = fut.result(timeout=max(budget.fetch_remaining(), 0.001))
     except FutureTimeoutError:
@@ -173,6 +206,8 @@ def bounded_call(fn: Callable[..., Any], *args: Any, budget: ReportBudget,
             if fn_exc is not None:
                 raise fn_exc
         fut.cancel()
+        if track is not None:  # 放弃等待的在途 worker 完成跟踪（见 completion_tracker）
+            track(fut)
         raise BudgetExhausted(
             f"取数等待超过剩余取数预算（剩余 {budget.fetch_remaining():.1f} 秒）："
             "本次放弃等待；供应商侧调用可能仍在途，其结果不会被采纳或存档"
@@ -299,11 +334,17 @@ def _ak_with_retry(call: Callable[..., Any], *args: Any,
     token = request_deadline.set(retry_budget.fetch_deadline)
     if scoped_proxy:
         proxy_token = sector_eastmoney_proxy.set(scoped_proxy)
+    from src.core.research_run import ResearchStopped
+
     try:
         for i in range(retries + 1):
             retry_budget.require_fetch()
             try:
                 return call(*args, **kwargs)
+            except ResearchStopped:
+                # 派发边界的父取消（#123/#126）：不当供应商失败重试/退避，
+                # 原样穿透（redact 不改类型，仅在配置代理时作用于供应商错误）
+                raise
             except Exception as exc:  # noqa: BLE001 - 保留原 except 兼容
                 last_exc = exc
                 if i < retries:
@@ -1227,18 +1268,39 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
 
     创建成功者独占该 ID 与文件：同分钟并发请求不会共享同一文件
     （先 exists 后 write 的竞态会让失败方 unlink 掉成功方的存档）。
-    分钟级冲突自动追加字母后缀；全部后缀被占用时返回 None。
+    后缀用 17 位随机数**直接接在分钟级时间之后**（`sa_{YYYYMMDDHHMM}{n}`，
+    issue #125 定点复审：无额外下划线——dev 既有白名单（12 位时间后接
+    纯数字/字母后缀）直接接受，回滚后旧接口仍可读/删新档；
+    总长仍在 ``max_length=32`` 内）：删除（DB 行与文件同删）后随即生成
+    拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」
+    （DB 行在而文件不在）经查库跳过，不在其上覆盖重建。随机后缀极小概率
+    冲突由循环重试兜底（不是无碰撞保证），耗尽返回 None。
     只清理本函数返回路径的文件——失败方 unlink 的是自己独占创建的文件。
     """
+    from src.storage import get_db
+
     dir_ = get_report_dir()
-    for candidate in [base] + [f"{base}{s}" for s in "abcdefgh"]:
+    for _ in range(0, 100):
+        candidate = f"{base}{uuid4().int % 10**17}"
         path = dir_ / f"{candidate}.md"
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             os.close(fd)
-            return candidate, path
         except FileExistsError:
             continue
+        # open 成功即关描述符（独占声明已生效，后续经 Path 写正文）；
+        # 查库占用/抛错时同样清掉刚预占的空文件（不删他人文件——该路径
+        # 由本请求 O_EXCL 独占创建，删除只涉及本请求的预占）。
+        try:
+            db_occupied = get_db().get_sector_analysis_report(candidate) is not None
+        except Exception:  # noqa: BLE001 - 查库故障：不留预占空文件
+            path.unlink(missing_ok=True)
+            raise
+        if db_occupied:
+            path.unlink(missing_ok=True)
+            continue
+        return candidate, path
+    logger.warning("[SectorAnalysis] 分钟级 ID 随机后缀耗尽，存档放弃: %s", base)
     return None
 
 
@@ -4448,7 +4510,7 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
     循环内递减消耗同一预算）。迟到 worker 只写自己诊断，不 mutate 已返回
     报告。
     """
-    from src.core.research_run import ResearchRun, current_research
+    from src.core.research_run import ResearchRun, ResearchStopped, current_research
     from src.patches.eastmoney_patch import eastmoney_patch, request_deadline
     from src.services import sector_research
     from src.services.run_diagnostics import sanitize_diagnostic_text
@@ -4534,6 +4596,8 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
 
     try:
         resp = bounded_call(_call_model, budget=budget)
+    except ResearchStopped:
+        raise  # 派发边界的父取消：不当模型超时缺口（后续路径按取消收敛）
     except BudgetExhausted:
         out["status"] = "model_error"
         out["gaps"].append("证据化综合：取数预算不足，模型综合未完成（合格事实保留）")
@@ -7443,6 +7507,12 @@ def _compose_eastmoney_report_from_core(core: Dict[str, Any], code: str, name: s
 def generate_report(raw_code: str, raw_name: Optional[str] = None) -> Dict[str, Any]:
     """生成个股板块分析专项报告（v2 载荷，issue #81）。
 
+    派发边界的父取消核对（#123/#126）：预算对象从既有 scope 读取一次
+    ``parent_cancel_check``（深研联动 ``standalone_specialty_scope`` 注入的
+    ``run.check``），经 ``ReportBudget.require_fetch`` 在每次新出站前核对——
+    父已停止则不再派发（``ResearchStopped`` 穿透，不当供应商失败重试）；
+    独立调用该上下文为 None，行为不变。
+
     终态三分（页面等待超时、请求断开与处理终态不混用）：
     - success：报告已渲染并实际存档（部分报告同样存档，缺口随载荷透出）
     - timeout：报告总预算耗尽 —— 不存档、不留文件（含渲染后/写入后/保存期间
@@ -7474,10 +7544,31 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None) -> Dict[str, 
     budget_seconds = float(get_config().sector_analysis_report_timeout_seconds)
     # 收尾余量随合法预算缩放（issue #81 第二轮）：固定 5s 会把 1—5s 的合法
     # 小预算取数时间直接吃光（fetch 截止在起点即过期）；小预算下留一半给取数。
+    from src.core.research_run import parent_cancel_check
+    from src.patches.eastmoney_patch import request_deadline
+
+    # 先决定实际总预算再构造一次（issue #126 复审）：外部语境（深研联动经
+    # request_deadline 传递的父级预算）只缩短不延长（独立调用无外层 deadline，
+    # 行为不变）；从实际剩余窗口重算取数/收尾比例（窗口小于固定收尾余量会
+    # 在起点掐死全部取数、耗尽文案谎报配置总预算），硬截止钳在外层绝对时刻
+    # （剩余计算与构造共用一次 monotonic，不比外层晚）。
+    effective_seconds = budget_seconds
+    outer_deadline = request_deadline.get()
+    if outer_deadline is not None:
+        outer_remaining = outer_deadline - time.monotonic()
+        if outer_remaining <= 0:
+            logger.warning("[SectorAnalysis] 外层预算在专项启动前已耗尽: %s", code)
+            return {"status": "timeout", "report_id": None, "stock_code": code,
+                    "stock_name": name, "markdown": None, "payload": None,
+                    "message": "生成超时：外层预算已耗尽，板块专项未启动；可稍后重试"}
+        effective_seconds = min(budget_seconds, outer_remaining)
     budget = ReportBudget(
-        budget_seconds,
-        finish_margin=min(_FINISH_MARGIN_SECONDS, budget_seconds / 2.0),
+        effective_seconds,
+        finish_margin=min(_FINISH_MARGIN_SECONDS, effective_seconds / 2.0),
+        cancel_check=parent_cancel_check.get(),
     )
+    if outer_deadline is not None and budget.deadline > outer_deadline:
+        budget.deadline = outer_deadline  # 构造漂移钳回外层绝对截止
     if not name:
         # 无显式名称：名称如实用代码，不为补名打开共享 manager——其内部多源
         # fallback 不感知预算（反例实测第二源在取数截止后 +0.10s 启动新出站）；
@@ -7623,3 +7714,76 @@ def _render(name: str, code: str, as_of: str, rid: str, a: Dict[str, Any]) -> st
     md = re.sub(r"(?<=[\u4e00-\u9fff])(?=[A-Za-z0-9])", " ", md)
     md = re.sub(r"(?<=[A-Za-z0-9%])(?=[\u4e00-\u9fff])", " ", md)
     return md
+
+
+# 正文单次读取契约收敛到共用域内模块（#126 审查：三专项定义完全相同）；
+# 名字保留在本模块命名空间——API 端点经模块属性访问、测试 patch 模块属性
+# 的既有形态不变。
+from src.services.report_body import ReportBodyMissing, read_report_body  # noqa: E402
+
+
+def ensure_specialty_for_deep_research(
+    code: str, name: str, run: Optional["ResearchRun"] = None,
+) -> Dict[str, Any]:
+    """完整双轨深研内关联同股板块专项（issue #125，与基本面同构的收敛入口）。
+
+    板块按现有流程生成（v2 不做同日去重，每次生成都是新存档）：独立身份、
+    父取消回调与预算传递复用基本面专项的既有机制（``research_run`` 的
+    scope/deadline helper），板块自身 ``ReportBudget`` 总截止经外层
+    ``request_deadline`` 收紧——外层剩余时间是上限，专项超时即本轮未生成，
+    不拖垮主报告与已归档结果。父取消经开始门 ``run.check`` 与采纳锁内核对
+    收敛；生成期间取消的已完成存档保留在独立入口，本轮不采纳（晚到不关联）。
+    返回 {"status": generated|not_generated, "report_id", "created_at", "reason"}。
+    """
+    from src.core.research_run import ResearchStopped, standalone_specialty_scope, specialty_deadline
+
+    from src.config import get_config
+    from src.services.stock_code_utils import normalize_code
+
+    from src.storage import get_db
+
+    if run is not None:
+        run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
+    normalized = normalize_code(str(code or "").strip())
+    if not normalized or not normalized.isdigit() or len(normalized) != 6:
+        return {"status": "not_generated", "reason": "股票代码不适用于板块专项"}
+    deadline = specialty_deadline(
+        float(get_config().sector_analysis_report_timeout_seconds), run,
+    )
+    if deadline is None:
+        return {"status": "not_generated", "reason": "剩余预算优先保留主研收尾，专项未启动"}
+    try:
+        with standalone_specialty_scope(run, deadline):
+            result = generate_report(normalized, name)
+    except SectorInputError as exc:
+        return {"status": "not_generated", "reason": f"板块专项输入不适用：{exc}"}
+    except ResearchStopped:
+        # 派发边界的父取消核对（#123/#126）：停止后不派发新出站，本轮不采纳
+        # （已完成存档按独立档案规则保留）；如实呈现，不伪装成生成失败。
+        return {"status": "not_generated", "reason": "研究已停止，板块专项未完成，可在板块分析模块单独生成"}
+    except Exception as exc:  # noqa: BLE001 - 单项失败不拖垮主报告
+        logger.warning("[SectorAnalysis] 深研联动板块专项失败: %s", exc)
+        return {"status": "not_generated", "reason": "板块专项生成或存档失败"}
+    if result.get("status") != "success" or not result.get("report_id"):
+        reason = "板块专项预算超时，未生成" if result.get("status") == "timeout" else "板块专项生成或存档失败"
+        return {"status": "not_generated", "reason": reason}
+    rid = str(result["report_id"])
+    record = get_db().get_sector_analysis_report(rid)
+    if record is None:
+        # 采纳链接只在记录真实在库时给出（与基本面 #124 同一契约）。
+        return {"status": "not_generated", "reason": "专项存档记录已不可用"}
+    try:
+        read_report_body(record)  # 正文实际可读才给链接（与详情读取同一口径）
+    except (ReportBodyMissing, UnicodeDecodeError):
+        return {"status": "not_generated", "reason": "专项存档正文不可读"}
+    if time.monotonic() > deadline:
+        # 板块自身绝对截止复核（issue #125 定点复审）：DB/正文尾段超过板块
+        # 自身期限（generate_report 内部边界只覆盖到存档前）时，晚到链接不
+        # 进本轮；存档按独立档案规则保留，后续主报告照常交付。
+        logger.warning("[SectorAnalysis] 深研联动板块专项在板块截止后完成，本轮不采纳: %s", normalized)
+        return {"status": "not_generated", "reason": "板块专项预算超时，未生成"}
+    return {
+        "status": "generated",
+        "report_id": rid,
+        "created_at": str(record.get("created_at") or ""),
+    }

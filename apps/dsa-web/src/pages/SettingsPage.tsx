@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAuth, useSystemConfig } from '../hooks';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { createParsedApiError, getParsedApiError, type ParsedApiError } from '../api/error';
-import { alphasiftApi, notifyAlphaSiftConfigChanged, notifySystemConfigChanged } from '../api/alphasift';
+import { alphasiftApi } from '../api/alphasift';
 import { systemConfigApi } from '../api/systemConfig';
 import { ApiErrorAlert, Button, ConfirmDialog, EmptyState } from '../components/common';
 import {
@@ -451,7 +451,6 @@ const SettingsPage: React.FC = () => {
         }));
         return;
       }
-      notifySystemConfigChanged();
       setEnvBackupActionSuccess(t('settings.envImported'));
     } catch (error: unknown) {
       setEnvBackupActionError(getParsedApiError(error));
@@ -503,7 +502,6 @@ const SettingsPage: React.FC = () => {
         reloadNow: true,
         items: [{ key: 'ALPHASIFT_ENABLED', value: 'false' }],
       });
-      notifyAlphaSiftConfigChanged();
       await refreshAfterExternalSave(['ALPHASIFT_ENABLED']);
       setAlphaSiftActionSuccess(t('settings.disabledAlphaSiftSuccess'));
     } catch (error: unknown) {
@@ -521,7 +519,6 @@ const SettingsPage: React.FC = () => {
     if (!result.success) {
       return;
     }
-    notifySystemConfigChanged();
     if (!changedAlphaSiftItem) {
       return;
     }
@@ -537,7 +534,6 @@ const SettingsPage: React.FC = () => {
         return;
       }
 
-      notifyAlphaSiftConfigChanged();
       setAlphaSiftActionSuccess(t('settings.disabledAlphaSiftSuccess'));
     } catch (error: unknown) {
       setAlphaSiftActionError(getParsedApiError(error));

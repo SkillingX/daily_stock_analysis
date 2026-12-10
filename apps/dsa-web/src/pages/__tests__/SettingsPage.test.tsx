@@ -10,8 +10,6 @@ const {
   updateSystemConfig,
   alphasiftEnable,
   alphasiftInstall,
-  notifyAlphaSiftConfigChanged,
-  notifySystemConfigChanged,
   desktopCheckForUpdates,
   desktopGetUpdateState,
   desktopInstallDownloadedUpdate,
@@ -37,8 +35,6 @@ const {
   updateSystemConfig: vi.fn(),
   alphasiftEnable: vi.fn(),
   alphasiftInstall: vi.fn(),
-  notifyAlphaSiftConfigChanged: vi.fn(),
-  notifySystemConfigChanged: vi.fn(),
   desktopCheckForUpdates: vi.fn(),
   desktopGetUpdateState: vi.fn(),
   desktopInstallDownloadedUpdate: vi.fn(),
@@ -86,8 +82,6 @@ vi.mock('../../api/alphasift', () => ({
     enable: (...args: unknown[]) => alphasiftEnable(...args),
     install: (...args: unknown[]) => alphasiftInstall(...args),
   },
-  notifyAlphaSiftConfigChanged: (...args: unknown[]) => notifyAlphaSiftConfigChanged(...args),
-  notifySystemConfigChanged: (...args: unknown[]) => notifySystemConfigChanged(...args),
 }));
 
 vi.mock('../../utils/constants', async () => {
@@ -790,7 +784,7 @@ describe('SettingsPage', () => {
     expect(load).toHaveBeenCalledTimes(1);
   });
 
-  it('notifies alphasift status update and skips install after generic save when ALPHASIFT_ENABLED is set false', async () => {
+  it('marks the disable flow complete after generic save when ALPHASIFT_ENABLED is set false', async () => {
     save.mockResolvedValue({ success: true });
     getChangedItems.mockReturnValue([{ key: 'ALPHASIFT_ENABLED', value: 'false' }]);
 
@@ -805,8 +799,6 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(notifyAlphaSiftConfigChanged).toHaveBeenCalledTimes(1);
-    expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
     expect(alphasiftEnable).not.toHaveBeenCalled();
     expect(alphasiftInstall).not.toHaveBeenCalled();
   });
@@ -826,13 +818,12 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
     expect(alphasiftEnable).toHaveBeenCalledTimes(1);
     expect(alphasiftInstall).not.toHaveBeenCalled();
     expect(refreshAfterExternalSave).toHaveBeenCalledWith(['ALPHASIFT_ENABLED']);
   });
 
-  it('does not notify alphasift status when generic save updates other fields', async () => {
+  it('skips the AlphaSift enable flow when generic save updates other fields', async () => {
     save.mockResolvedValue({ success: true });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       hasDirty: true,
@@ -845,8 +836,9 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(notifySystemConfigChanged).toHaveBeenCalledTimes(1);
-    expect(notifyAlphaSiftConfigChanged).not.toHaveBeenCalled();
+    expect(alphasiftEnable).not.toHaveBeenCalled();
+    expect(alphasiftInstall).not.toHaveBeenCalled();
+    expect(refreshAfterExternalSave).not.toHaveBeenCalled();
   });
 
   it('runs AlphaSift enable flow from the settings card', async () => {

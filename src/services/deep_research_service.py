@@ -15,18 +15,167 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import urlparse
 
 from src.config import get_config
 from src.services.stock_code_utils import normalize_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
+
+# 专项报告站内链接（issue #124/#125 三专项）：深研导出的固定版本入口。PDF
+# 作为单独附件打开时相对链接无效（WeasyPrint 会把相对链接写成不可用的
+# hyperlink annotation）——仅在可信部署配置了站点基地址时改写为完整地址；
+# 未配置时降级为可见版本文字，不保留相对 href。
+_SPECIALTY_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\((/(?:fundamentals\?report=fd_\d{12}(?:_\d+)?"
+    r"|financial-analysis\?report=fa_\d{14}(?:_\d+)?"
+    r"|sector-analysis\?report=sa_\d{12}(?:_\d+|[a-hx]|\d+)?))\)"
+)
+# 链接文字中的版本号（issue #125 复审：新模板版本号在链接外的 code 内、
+# 历史报告版本号在链接文字内——降级时精确保留一次）。
+_SPECIALTY_ID_IN_TEXT_RE = re.compile(
+    r"(?:fd_\d{12}(?:_\d+)?|fa_\d{14}(?:_\d+)?|sa_\d{12}(?:_\d+|[a-hx]|\d+)?)"
+)
+
+
+def _effective_site_base() -> Optional[str]:
+    """当前有效站点基地址：单次读取并严格校验（未配置/非法返回 None）。
+
+    严格 http(s) 站点地址（issue #126 复审）：空主机名（``:443``）、无法
+    解析的端口、query/fragment/params 拼在升级链接中段会接出错误路由
+    （``https://reports.example?source=pdf/api/...``、``https://host#home/
+    api/...``）——一律不作为基地址，按现有文字定位降级并如实告警。
+    """
+    base = str(getattr(get_config(), "report_public_base_url", "") or "").strip().rstrip("/")
+    if not base:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base) \
+            or "\\" in base or "<" in base or ">" in base \
+            or "?" in base or "#" in base or ";" in base:
+        # 统一空白/控制字符（urlparse 会吞 tab/CR/LF 但返回变量仍含原文，拼进
+        # 升级链接会带出）；裸 ?/#/; 同样查不出来。反斜杠与角括号截断目的地。
+        # 角括号 destination 形态下普通 ( ) 是合法路径字符，照常可用。
+        logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
+        return None
+    try:
+        parsed = urlparse(base)
+        parsed.port  # 非法端口（非数字）在此抛 ValueError
+    except ValueError:
+        logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
+        return None
+    if (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and parsed.username is None  # 公开导出链接不携带地址中的用户信息（"" 的 @ 同拒）
+    ):
+        return base
+    logger.warning("[DeepResearch] REPORT_PUBLIC_BASE_URL 非 http(s) 站点地址，PDF 专项链接降级为版本文字")
+    return None
+
+
+def _specialty_pdf_epoch(base: Optional[str]) -> str:
+    """含专项链接报告的 PDF 渲染纪元标识（不含原始配置值）。
+
+    有效基地址 → 其不可逆摘要前 8 位（换址即换纪元）；无有效基地址 →
+    降级文字形态与具体配置无关，共用固定标识。
+    """
+    import hashlib
+
+    if base:
+        return hashlib.sha256(base.encode("utf-8")).hexdigest()[:8]
+    return "degraded"
+
+
+def _specialty_pdf_target(md_path: Path, site_base: Optional[str], has_links: bool) -> str:
+    """PDF 期望路径（单处命名公式）：含专项链接按基地址纪元命名，否则原名。"""
+    if has_links:
+        return str(md_path.with_name(f"{md_path.stem}.{_specialty_pdf_epoch(site_base)}.pdf"))
+    return str(md_path.with_suffix(".pdf"))
+
+
+_PDF_PUBLISH_LOCK = threading.Lock()  # 损坏恢复分支的最窄进程内发布锁
+
+
+def _pdf_render_complete(path: Path) -> bool:
+    """低开销发布完整性校验：非零且尾部含 ``%%EOF``（renderer 完整收尾标记）。
+
+    renderer 直接写最终路径时进程中止会留下截断非空文件——缓存命中/发布前
+    都按此校验，坏文件重渲染而不是返回给下载端。
+    """
+    try:
+        if path.stat().st_size <= 0:
+            return False
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            handle.seek(max(0, end - 2048))
+            return b"%%EOF" in handle.read()
+    except OSError:
+        return False
+
+
+def _remove_pdf_artifacts(md_path_str: str) -> None:
+    """删除同一报告 stem 的全部 PDF 版本产物（裸命名/纪元/降级精确匹配）。
+
+    仅匹配本报告精确 stem 与已定义的版本后缀（含既有旧路径），不动他人存档。
+    """
+    md_path = Path(md_path_str)
+    stem = md_path.stem
+    epoch = r"(?:\.[0-9a-f]{8}|\.degraded)?"
+    final_re = re.compile(re.escape(stem) + epoch + r"\.pdf\Z")
+    # 真实 mkstemp 形态：prefix=target 文件 stem（含纪元段）→ stem[.epoch].{nonce}.pdf.tmp
+    temp_re = re.compile(re.escape(stem) + epoch + r"\.[^.]+\.pdf\.tmp\Z")
+    candidates = [
+        md_path.with_suffix(".pdf"),
+        *md_path.parent.glob(f"{stem}.*.pdf"),
+        *md_path.parent.glob(f"{stem}.*.pdf.tmp"),  # 渲染进程中止留下的独有临时
+    ]
+    for candidate in candidates:
+        ok = final_re.fullmatch(candidate.name) or temp_re.fullmatch(candidate.name)
+        if ok and candidate.exists():
+            try:
+                candidate.unlink()
+            except OSError as exc:
+                logger.warning("[DeepResearch] 删除 PDF 产物失败 %s: %s", candidate, exc)
+
+
+def _resolve_specialty_pdf_links(markdown: str, base: Optional[str]) -> str:
+    """PDF 渲染前处理三专项站内链接（可信部署配置边界，issue #124/#125）。
+
+    ``base`` 为入口（``get_pdf_path``）一次读取的有效基地址（必传可空：
+    None=未配置/非法 → 降级），同一请求不二次读配置。有效基地址 → 升级为
+    完整固定地址；降级 → 剥掉链接，保留反引号代码样式的版本号（markdown2
+    会把裸 ``fd_a_b`` 中的 ``_…_`` 解析为强调、字符本体丢失，PDF 可打印
+    文字里版本号不完整——违反 ADR「保留名称和版本供查找」；代码 span 原样
+    透传 HTML `<code>`，pdftotext 可得完整版本号）。
+    """
+    if base is not None:
+        # 角括号目的地（CommonMark）：合法子路径带右括号时裸目的地会被
+        # markdown2 截断，尖括号包裹完整地址不受语法分隔符影响。
+        return _SPECIALTY_LINK_RE.sub(lambda m: f"[{m.group(1)}](<{base}{m.group(2)}>)", markdown)
+
+    def _degrade_specialty_link(match: "re.Match[str]") -> str:
+        """剥链接保留版本文字（版本号精确保留一次）：新模板版本号在链接外
+        的 code 内，只保留「查看正文」；历史链接文字含版本号 → 提取并 code 化
+        （markdown2 不吃 code 内下划线，pdftotext 可得完整版本号）。"""
+        text = match.group(1)
+        id_match = _SPECIALTY_ID_IN_TEXT_RE.search(text)
+        if id_match is None:
+            return "查看正文"
+        id_value = id_match.group(0)
+        rest = text.replace(id_value, "", 1).replace("查看正文", "").strip()
+        return f"`{id_value}` 查看正文" if not rest else f"`{id_value}` {rest}".strip()
+
+    return _SPECIALTY_LINK_RE.sub(_degrade_specialty_link, markdown)
 
 # ── 报告级日缓存（同一天内同一股票不重复生成报告，内容完全一致）────────────────
 # key格式：{code}:{date}，date = YYYYMMDD，按自然日缓存，次日自动失效
@@ -361,17 +510,37 @@ class DeepResearchService:
         markdown = result.markdown or ""
         if markdown and run is not None and run.stop_reason:
             markdown = f"> 本次研究结束原因：{run.reason_text}。已取得的有效资料保留如下。\n\n" + markdown
+        # 可见拆分（issue #124/#125）：发布主文与维度子报告由同一渲染派生——
+        # 模板只标记待移动的详文（业务/财务）；承载待移内容的子档全部写成
+        # 后才发布去重主文，任一子档未写成（legacy 引擎/写失败）时主文保留
+        # 全部明细（不丢证据）。
+        from src.deep_research_dims.render import split_movable_business_profile
+
+        markdown_main, markdown_dim = split_movable_business_profile(markdown)
         write_ok = False
-        if markdown:
+        published = ""
+        if markdown_dim:
+            # 先写维度子报告（dim_<id>.md，单维度查看/下载用）；主文写失败时
+            # 清掉刚写的全部子文件（含业务子文件本身未成的情况），保持
+            # 「无报告记录则无子报告文件」的既有边界。写入判定用原带标记文
+            # （issue #125 复审：完整文已剥标记，承载判定读原文）。
+            dim_attempted = dims_payload is not None
+            dim_reports_ok = dim_attempted and self._write_dim_reports(
+                report_id, markdown, name, code
+            )
+            published = markdown_main if dim_reports_ok else markdown_dim
             try:
-                md_path.write_text(markdown, encoding="utf-8")
+                md_path.write_text(published, encoding="utf-8")
                 write_ok = True
             except OSError as exc:
                 logger.error("[DeepResearch] 写报告文件失败 %s: %s", md_path, exc)
-
-        # 双轨引擎：按维度切分子报告落盘（dim_<id>.md，单维度查看/下载用）
-        if write_ok and dims_payload is not None:
-            self._write_dim_reports(report_id, markdown, name, code)
+                if dim_attempted:
+                    for stale in md_path.parent.glob(f"{report_id}_dim_*.md"):
+                        try:
+                            stale.unlink()
+                        except OSError:
+                            pass
+        markdown = published
 
         # 双轨引擎：维度 JSON 产物落盘（复算/钻取用）
         if write_ok and dims_payload is not None:
@@ -607,26 +776,61 @@ class DeepResearchService:
 
     def _write_dim_reports(
         self, report_id: str, markdown: str, stock_name: str, stock_code: str
-    ) -> None:
-        """把整份报告按章节锚点切成 11 个维度子报告落盘。"""
-        from src.deep_research_dims.render import build_dim_report, split_dim_sections
+    ) -> bool:
+        """把整份报告按章节锚点切成维度子报告落盘；返回待移详文是否全部有子档承载。
+
+        ``markdown`` 是**原带待移标记**（``dsa-mv:begin``）的渲染文（issue
+        #125 复审：``split_movable_business_profile`` 的完整文已剥标记，判定
+        必须读原文）：含标记的章节（业务详文、财务详文）由对应维度子报告承
+        载明细，产出子稿时剥标记（子稿=完整文）。**承载待移内容的子档只要
+        一个未能发布**，发布主文就保留全部明细（不丢任何证据）；无标记段
+        （未关联/未完成/历史渲染）时两份等同，返回 True。
+        """
+        from src.deep_research_dims.render import (
+            _MOVABLE_PROFILE_BEGIN,
+            _MOVABLE_PROFILE_END,
+            build_dim_report,
+            split_dim_sections,
+        )
 
         sections = split_dim_sections(markdown)
         report_dir = get_deep_research_dir()
+        movable_fully_written = True
+        # 截断防护（issue #125 定点复审）：``split_dim_sections`` 遇内容值内
+        # 一行 ``## `` 会提前结束 section——标记块被切走时子稿只承载原文前
+        # 半段，发布主文却删完整标记块，两份皆丢。按「成功写出的子稿确实
+        # 承载原文全部起止标记」决定是否删（含标记段未落入任何 section 的
+        # 情形）；正常两份都写全时主报告照常去重、不重复。
+        total_begins = markdown.count(_MOVABLE_PROFILE_BEGIN)
+        total_ends = markdown.count(_MOVABLE_PROFILE_END)
+        carried_begins = carried_ends = 0
         for dim_id, section_md in sections.items():
+            body = section_md.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
+            written = False
             try:
                 content = build_dim_report(
-                    dim_id, section_md, stock_name, stock_code,
+                    dim_id, body, stock_name, stock_code,
                     datetime.now().isoformat(timespec="seconds"),
                     report_id=report_id,
                 )
                 (report_dir / f"{report_id}_dim_{dim_id}.md").write_text(
                     content, encoding="utf-8"
                 )
+                written = True
             except (OSError, KeyError) as exc:
                 logger.warning(
                     "[DeepResearch] 写维度子报告失败 %s/%s: %s", report_id, dim_id, exc
                 )
+            if written:
+                carried_begins += section_md.count(_MOVABLE_PROFILE_BEGIN)
+                carried_ends += section_md.count(_MOVABLE_PROFILE_END)
+        if total_begins and (carried_begins != total_begins or carried_ends != total_ends):
+            logger.warning(
+                "[DeepResearch] 维度子报告未承载全部待移标记块（截断或未捕获），"
+                "发布主文保留完整明细: %s", report_id,
+            )
+            movable_fully_written = False
+        return movable_fully_written
 
     def _dim_report_path(self, report_id: str, dim_id: str) -> Optional[Path]:
         """返回维度子报告路径（文件必须存在）。"""
@@ -672,7 +876,7 @@ class DeepResearchService:
         paths = get_db().delete_deep_research_report(report_id)
         if paths is None:
             return False
-        # 删文件（事务外，失败只记日志不影响元数据删除）
+        # 删文件（事务外，失败只记日志不影响元数据删除）；PDF 收全部版本产物
         for key in ("md_path", "pdf_path"):
             p = paths.get(key)
             if p:
@@ -680,6 +884,9 @@ class DeepResearchService:
                     Path(p).unlink(missing_ok=True)
                 except OSError as exc:
                     logger.warning("[DeepResearch] 删除文件失败 %s: %s", p, exc)
+        md = paths.get("md_path")
+        if md:
+            _remove_pdf_artifacts(md)
         self._remove_dim_artifacts(report_id)
         logger.info("[DeepResearch] 已删除报告 %s", report_id)
         return True
@@ -688,38 +895,131 @@ class DeepResearchService:
     # PDF（P1 接入 md2pdf 后实现）
     # ------------------------------------------------------------------
 
-    def get_pdf_path(self, report_id: str) -> Optional[str]:
-        """返回报告 PDF 路径。若未生成则触发惰性生成（P1 实现）。"""
+    def get_pdf_path(self, report_id: str, markdown: Optional[str] = None) -> Optional[str]:
+        """返回报告 PDF 路径。若未生成则触发惰性生成（P1 实现）。
+
+        复用判定（issue #126 复审）：按同一 Markdown 是否含专项固定链接与
+        已解析一次的有效基地址直接生成期望文件名——缓存 path 等于期望且
+        文件存在才复用；否则（未生成/文件丢失/基地址变化/旧命名但正文含
+        专项链接）惰性重导。真正无专项链接的旧 PDF（历史命名）继续复用。
+        ``markdown``：调用方已读取的不可变正文（如 API 详情同一响应内已取
+        得），传入即复用、不再二次读盘；缺省时回读旧档。
+        """
         record = get_db().get_deep_research_report(report_id)
         if record is None:
             return None
-        if record.pdf_path:
-            # 已生成，校验文件存在
-            if Path(record.pdf_path).exists():
-                return record.pdf_path
-        # 惰性生成（P1 实现，当前返回 None）
-        return self._generate_pdf(record)
+        from src.deep_research_dims.render import normalize_saved_markdown
 
-    def _generate_pdf(self, record: Any) -> Optional[str]:
-        """惰性生成 PDF（P1 接入 src/md2pdf.py）。"""
+        site_base = _effective_site_base()  # 一次取有效 base（None=降级，非未提供）
+        md_path = Path(record.md_path)
+        if markdown is None and md_path.exists():
+            try:
+                markdown = md_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                markdown = None
+        target = None
+        if markdown:  # 空字符串 = 文件缺失（get_report 既有形态），与 None 同处理
+            markdown = normalize_saved_markdown(markdown)
+            if _SPECIALTY_LINK_RE.search(markdown):
+                markdown = _resolve_specialty_pdf_links(markdown, base=site_base)
+                has_links = True
+            else:
+                has_links = False
+            target = _specialty_pdf_target(md_path, site_base, has_links)  # 一次算目标路径
+        # 复用按期望目标完整性判定（只算一次；截断非空半成品无论是否已有
+        # DB 指针都不命中，走重渲染）。已匹配 DB 路径直接返回；另一站点路径
+        # 已完整才回填当前指针（不重写可能在服务的文件）。
+        target_complete = (
+            _pdf_render_complete(Path(target)) if target is not None else None
+        )
+        if target_complete and record.pdf_path == target:
+            return record.pdf_path
+        if target_complete:
+            get_db().set_deep_research_pdf_path(record.id, target)
+            return target
+        if record.pdf_path and not markdown:
+            # 旧正文缺失：仅单独判断已登记路径完整性——完整历史 PDF 原样保留
+            # 既有下载行为；已登记的截断坏文件按 404 口径如实失败（可重试）。
+            return record.pdf_path if _pdf_render_complete(Path(record.pdf_path)) else None
+        if not markdown or target is None:
+            return None  # 正文不可用且无既有 PDF：重导无输入，如实失败（可重试）
+        return self._generate_pdf(record, markdown=markdown, target=target)
+
+    def _generate_pdf(self, record: Any, markdown: str, target: str) -> Optional[str]:
+        """惰性生成 PDF（P1 接入 src/md2pdf.py）；唯一 caller 是 get_pdf_path。
+
+        ``markdown``（已规范化/链接改写）与 ``target``（一次算定的目标路径）
+        由入口给定，本方法不重复读配置/正文（无镜像回读回算）。渲染写**每次独有的同目录
+        临时文件**，完整产物经 ``os.link`` 原子不覆盖发布到目标——并发渲染
+        只发布第一份完成文件（另一请求的已发布文件不改写）；已存在目标仅
+        损坏时允许替换；失败优先清本次临时，不误删他人已发布文件。DB 回填
+        失败只回收本次发布的新文件（无记录孤儿），旧成功缓存留给在发下载
+        直到报告删除统一收档。
+        """
+        import tempfile
+
         try:
             from src.md2pdf import markdown_to_pdf_file
         except ImportError:
             logger.warning("[DeepResearch] md2pdf 未就绪（P1），PDF 暂不可用")
             return None
 
-        md_path = Path(record.md_path)
-        if not md_path.exists():
+        if not Path(record.md_path).exists():
             return None
-        from src.deep_research_dims.render import normalize_saved_markdown
-        markdown = normalize_saved_markdown(md_path.read_text(encoding="utf-8"))
-        pdf_path = str(md_path.with_suffix(".pdf"))
 
-        result_path = markdown_to_pdf_file(markdown, pdf_path)
-        if result_path:
-            get_db().set_deep_research_pdf_path(record.id, result_path)
-            return result_path
-        return None
+        target_path = Path(target)
+        fd, temp_name = tempfile.mkstemp(
+            dir=target_path.parent, prefix=f"{target_path.stem}.", suffix=".pdf.tmp",
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        published = False  # 目标是否由本次渲染发布（输给并发时为 False）
+        try:
+            result_path = markdown_to_pdf_file(markdown, str(temp_path))
+            if not result_path or not _pdf_render_complete(temp_path):
+                # 渲染失败/未完成：只清本次临时；旧目的（若有）与并发请求的
+                # 已发布文件不受影响（重导可重试）
+                return None
+            try:
+                # 外层捕获包住 os.link 与其 FileExistsError 修复分支（损坏
+                # 恢复的 os.replace 同样可能因 DELETE 抢占文件缺失）。
+                try:
+                    os.link(temp_path, target_path)  # 原子不覆盖发布
+                    published = True
+                except FileExistsError:
+                    if not _pdf_render_complete(target_path):
+                        # 损坏恢复分支的最窄进程内发布锁：锁外渲染不变；锁内
+                        # 复查仍损坏才替换，两份并发渲染只允许第一份成功产物
+                        # 替换（第二份发现完整目标后改为复用，不覆盖已在服务
+                        # 的 inode）。
+                        with _PDF_PUBLISH_LOCK:
+                            if not _pdf_render_complete(target_path):
+                                os.replace(temp_path, target_path)
+                                published = True
+            except FileNotFoundError:
+                # 发布瞬间的 DELETE 抢占：报告删除/保留期清理收走同报告临时
+                # （或目标目录）。查询真实 DB 确认报告已删才返回 None 走既有
+                # 下载 404（沿 finally 清本次临时）；与删除无关的文件缺失
+                # 原样传播不吞。
+                if get_db().get_deep_research_report(record.id) is None:
+                    return None
+                raise
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("[DeepResearch] 清理渲染临时文件失败 %s: %s", temp_path, exc)
+        if not get_db().set_deep_research_pdf_path(record.id, str(target_path)):
+            # 回填失败：保留完整可重用文件（未来可重试，删除/保留期统一清理）；
+            # 只有本次确实发布且报告已删除（DB 无此行）才收走本次目标——
+            # 不删并发请求发布或已在服务中的正式文件。
+            if published and get_db().get_deep_research_report(record.id) is None:
+                try:
+                    target_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("[DeepResearch] 清理已删除报告的孤儿 PDF %s: %s", target_path, exc)
+            return None
+        return str(target_path)
 
     # ------------------------------------------------------------------
     # 清理
@@ -740,6 +1040,7 @@ class DeepResearchService:
                         logger.warning("[DeepResearch] 清理删除文件失败 %s: %s", p, exc)
             md = paths.get("md_path")
             if md:
+                _remove_pdf_artifacts(str(md))
                 self._remove_dim_artifacts(Path(str(md)).stem)
         if pruned:
             logger.info("[DeepResearch] 清理超额报告 %d 份", len(pruned))

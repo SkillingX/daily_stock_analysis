@@ -3,6 +3,7 @@ import { Download, FileText, History, LayoutGrid, Loader2, Plus, RefreshCw, Tras
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
 import SectorFirstScreen from '../components/sector/SectorFirstScreen';
 import { StockAutocomplete } from '../components/StockAutocomplete/StockAutocomplete';
+import { useFixedReportParam } from '../hooks/useFixedReportParam';
 import apiClient from '../api';
 import { parseApiError, type ParsedApiError } from '../api/error';
 
@@ -55,6 +56,9 @@ function stripFirstScreenSection(markdown: string): string {
 
 /** 生成请求等待上限：后端报告总预算 300s + 收尾/传输余量（issue #79 实施默认）。 */
 const GENERATE_WAIT_TIMEOUT_MS = 330000;
+
+// 深研报告关联的固定版本入口（issue #125）：/sector-analysis?report=sa_{YYYYMMDDHHMM}[_n|字母]
+const REPORT_ID_PATTERN = /^sa_\d{12}(_\d+|[a-hx]|\d+)?$/;
 
 /** 从 axios 错误中提取服务端 message/detail（后端错误信封为 {error, message, detail}）。 */
 function extractServerMessage(err: unknown): string | null {
@@ -111,6 +115,12 @@ function describeError(err: unknown, fallback: string): string {
   return `${fallback}：${parsed.message}`;
 }
 
+// 深研固定版本入口的非 404 错误 formatter：模块级定义一次（引用稳定——
+// 内联箭头会在每次渲染产生新身份，令 handleSelect/effect 随渲染重建，
+// 真实 BrowserRouter 的过渡渲染会就旧 URL 重复打开并竞态清掉 404 提示，
+// issue #125 最终验收反例）。
+const formatDetailLoadError = (e: unknown) => describeError(e, '报告详情打开失败');
+
 export default function SectorAnalysisPage() {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<{ code: string; name?: string } | null>(null);
@@ -137,40 +147,58 @@ export default function SectorAnalysisPage() {
 
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
+  const onMissing = useCallback(() => setDetail(null), []);
+  const onLoaded = useCallback(
+    (id: string, markdown: string, data: Record<string, unknown>) => {
+      setDetail({
+        id,
+        markdown,
+        stock_name: data.stock_name as string | undefined,
+        analysis: (data.analysis_json as Record<string, unknown> | null) ?? null,
+      });
+    },
+    [],
+  );
+  const { beginChoice, intentValid, clearFixedReport, handleSelect } = useFixedReportParam({
+    pattern: REPORT_ID_PATTERN,
+    apiPath: 'sector-analysis',
+    moduleLabel: '板块分析',
+    onLoaded,
+    onMissing,
+    onError: setError,
+    // 非 404 读取失败复用页面既有 API 错误解析（服务端 500 的具体存档原因
+    // ——如「存档文件缺失/不可读」——与网络错误/版本删除保持不同文案）
+    formatLoadError: formatDetailLoadError,
+  });
+
   const handleGenerate = useCallback(async () => {
     if (!selected) { setError('请先选择一只 A 股'); return; }
     if (generating) { return; } // 防重复提交：生成中忽略再次点击
     setError(null); setGenerating(true); setDetail(null);
+    const seq = beginChoice();
     try {
       const res = await apiClient.post<GenerateResult>(
         `/api/v1/sector-analysis/generate?stock_code=${encodeURIComponent(selected.code)}&stock_name=${encodeURIComponent(selected.name || '')}`,
         undefined,
         { timeout: GENERATE_WAIT_TIMEOUT_MS },
       );
+      if (!intentValid(seq)) return;
       if (res.data.report_id) {
         setDetail({ id: res.data.report_id, markdown: res.data.markdown, stock_name: res.data.stock_name || undefined, analysis: res.data.analysis ?? null });
+        // URL 仍指向其他版本（如深研关联的历史固定入口）时清掉，避免刷新后
+        // 落到那个遗留版本（乃至 404）而不是刚生成的新报告。
+        clearFixedReport();
         await loadHistory();
       } else {
         setError('生成反馈异常：未返回报告 id，请勿视为已保存，可重试');
       }
     } catch (e: unknown) {
+      if (!intentValid(seq)) return; // 旧生成的失败提示不盖较新的选择
       setError(describeError(e, '生成失败'));
     } finally {
       setGenerating(false);
     }
-  }, [selected, generating, loadHistory]);
-
-  const handleSelect = useCallback(async (id: string) => {
-    setError(null);
-    try {
-      const res = await apiClient.get<{ data: { markdown: string; stock_name?: string; analysis_json?: Record<string, unknown> | null } }>(
-        `/api/v1/sector-analysis/reports/${id}`,
-      );
-      setDetail({ id, markdown: res.data.data.markdown, stock_name: res.data.data.stock_name, analysis: res.data.data.analysis_json ?? null });
-    } catch (e: unknown) {
-      setError(describeError(e, '报告详情打开失败'));
-    }
-  }, []);
+  }, [selected, generating, loadHistory, beginChoice, intentValid, clearFixedReport]);
 
   const handleDelete = useCallback(async (id: string) => {
     setError(null);

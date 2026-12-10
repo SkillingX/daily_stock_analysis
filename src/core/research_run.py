@@ -74,6 +74,83 @@ def _isolated_copy(result: _T) -> _T:
 
 current_research: ContextVar[ResearchRun | None] = ContextVar("current_research", default=None)
 research_dimension: ContextVar[str] = ContextVar("research_dimension", default="")
+# issue #124：独立专项的取消/模型准入父检查回调（仅准入，不是来源/留存上下文）。
+# 专项在独立身份内运行（current_research 清空），底层模型准入边界经此回调核对
+# 父 run 取消，替代把父 run 塞回 current_research（那会恢复深研来源/留存资格）。
+parent_cancel_check: ContextVar[Callable[[], None] | None] = ContextVar(
+    "parent_cancel_check", default=None
+)
+# issue #126 复审：深研联动专项放弃等待后的在途子任务完成跟踪回调（仅生命
+# 周期，不是来源/留存上下文）。专项在独立身份内运行（current_research 清空），
+# 底层自有超时/线程池边界（bounded_call、_run_with_timeout、build_shared_
+# context、efinance/tushare/CSS 池、agent 工具执行）放弃等待仍在途的子
+# future 经此回调登记进父 run（``ResearchRun.track``）——父 run clean/同键
+# 去重不早于真实收尾；与 parent_cancel_check 同一窄回调形态，不恢复深研
+# 来源/缓存资格，不参与任何数据选择。
+parent_completion_track: ContextVar[Callable[[Future[Any]], None] | None] = ContextVar(
+    "parent_completion_track", default=None
+)
+
+
+def completion_tracker() -> Callable[[Future[Any]], None] | None:
+    """当前上下文的子 future 完成跟踪入口（仅生命周期，非来源/留存资格）。
+
+    深研主流程（current_research 在位）返回该 run 的 ``track``；深研联动专项
+    独立身份内（current_research 已局部清除）返回经 ``standalone_specialty_
+    scope`` 注入的父 run ``track`` 回调；两者皆无（独立普通调用）返回 None，
+    边界行为不变。
+    """
+    if (run := current_research.get()) is not None:
+        return run.track
+    return parent_completion_track.get()
+
+# issue #124/#125：深研联动专项为父 run 保留的收尾余量（秒）：专项截止取
+# min(专项自身预算, 父截止-本余量)，主报告成文/落盘不因专项耗尽预算。
+SPECIALTY_CLOSING_RESERVE_SECONDS = 30.0
+
+
+def specialty_deadline(own_timeout_seconds: float, run: "ResearchRun | None") -> float | None:
+    """深研联动专项的预算截止（issue #124/#125 三专项共用一处计算）。
+
+    外层剩余时间是上限：``min(专项自身预算, 父截止 - 收尾余量)``；父截止已
+    进收尾余量时返回 ``None``（专项不启动，主报告收尾优先）。``run`` 为空
+    （无父预算上下文）时只受自身预算约束。
+    """
+    deadline = monotonic() + own_timeout_seconds
+    if run is not None:
+        deadline = min(deadline, run.deadline - SPECIALTY_CLOSING_RESERVE_SECONDS)
+        if deadline <= monotonic():
+            return None
+    return deadline
+
+
+@contextmanager
+def standalone_specialty_scope(run: "ResearchRun | None", deadline: float) -> Iterator[None]:
+    """深研联动专项的独立执行身份（issue #124/#125 三专项共用）。
+
+    执行期**局部清除 ``current_research``**——底层 ``ifind_deep_research_
+    scope_active`` / ``http_financial_participation_active`` 等深研身份谓词
+    只认该上下文变量，不清除会把独立生成误判为深研收敛（来源阻断根因）；
+    父 run 只经显式检查控制开始（``run.check``）与采纳（``adopt_specialty``
+    锁内核对），另经仅用于取消/模型准入的 ``parent_cancel_check`` 回调在底
+    层准入边界生效（不是来源/留存上下文——不恢复深研来源/缓存资格）；放弃
+    等待仍在途的子任务经仅生命周期的 ``parent_completion_track`` 回调（同一
+    ``run.track``）登记父 run，clean 判定不早于真实收尾（issue #126 复审）。
+    外层预算经 ``request_deadline`` 显式传递。
+    """
+    from src.patches.eastmoney_patch import request_deadline
+
+    run_token = current_research.set(None)  # 独立身份：专项内非深研 scope
+    check_token = parent_cancel_check.set(run.check if run is not None else None)
+    track_token = parent_completion_track.set(run.track if run is not None else None)
+    deadline_token = request_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        request_deadline.reset(deadline_token)
+        parent_completion_track.reset(track_token)
+        parent_cancel_check.reset(check_token)
+        current_research.reset(run_token)  # 父上下文恢复
 
 
 class ResearchStopped(TimeoutError):
@@ -180,6 +257,20 @@ class ResearchRun:
     # issue #71：Choice 原生 10001009（登录次数达上限）后，本报告内不再重复尝试
     # Choice 登录；字段随 run 生命周期，下一次报告照常尝试，不构成跨报告熔断。
     choice_login_limited: bool = False
+    # issue #124/#125：本轮最终采纳的各专项状态（键：fund/financial/sector）。
+    # 私有状态：采纳/快照全部在本 run 既有 _lock 内经 adopt_specialty /
+    # specialty_snapshot 进行，模块外不得直接读写；每个键首次采纳后晚到结果
+    # 不替换（晚到不关联），不持久化、不跨报告；停止后的部分（冻结）报告仍
+    # 经快照如实读取。
+    _specialties: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # issue #125 复审：已尝试而未采纳的专项缺口（键同上）。专项阶段取消/
+    # 超时后，冻结（中断）报告经快照如实呈现「未生成」缺口（#123），不让
+    # 已尝试的专项目前状态退化为无行；不持久化、不跨报告。
+    _specialty_gaps: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # issue #124：专项派发前已完成的主结果成文（终读结论 + 经理终稿）。
+    # 局部变量在专项期间取消时随 ResearchStopped 丢失；此快照让冻结（中断）
+    # 报告保留已实际完成的结论，不重算、不新派发。
+    _interrupted_writeup: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.deadline = monotonic() + self.timeout_seconds
@@ -280,6 +371,67 @@ class ResearchRun:
         """Attach one model attempt to this run; finalization does not drop it."""
         with self._lock:
             self.attempts.append(attempt)
+
+    def adopt_specialty(self, key: str, status: dict[str, Any]) -> dict[str, Any] | None:
+        """记录本轮最终采纳的一个专项状态（issue #124/#125，键 fund/financial/sector）。
+
+        同一把既有 _lock 内先核对停止/终态/截止：外层最后一次 ``check`` 与
+        采纳之间仍可能取消，已停止或已终结的 run 不接受新采纳（晚到结果不
+        关联）；每个键首次采纳后晚到结果不替换。已接受状态经 ``specialty_
+        snapshot`` 在停止后的冻结报告里保留。返回采纳后的权威快照；拒绝
+        采纳返回 ``None``。
+        """
+        with self._lock:
+            if self.finalized or self.stop_reason is not None or self.remaining() <= 0:
+                return None
+            if key not in self._specialties:
+                self._specialties[key] = dict(status)
+            return dict(self._specialties[key])
+
+    def record_specialty_gap(self, key: str, status: dict[str, Any]) -> None:
+        """登记一个已尝试而未采纳的专项缺口（issue #125 复审）。
+
+        与采纳同在既有 _lock 内：首次登记后不替换。冻结（中断）渲染经
+        ``specialty_snapshot`` 如实呈现「未生成」缺口；已采纳状态优先（采纳
+        后的缺口登记不覆盖既有链接）。
+        """
+        with self._lock:
+            if key not in self._specialties and key not in self._specialty_gaps:
+                self._specialty_gaps[key] = dict(status)
+
+    def specialty_snapshot(self, key: str) -> dict[str, Any] | None:
+        """已采纳专项状态的只读快照；无采纳时返回已登记的未采纳缺口（冻结
+        （中断）渲染据此如实呈现「未生成」），两者皆无返回 ``None``。"""
+        with self._lock:
+            status = self._specialties.get(key)
+            if status is not None:
+                return dict(status)
+            gap = self._specialty_gaps.get(key)
+            return dict(gap) if gap is not None else None
+
+    def adopt_interrupted_writeup(self, final_conclusion: str, manager_writeup: dict[str, Any]) -> None:
+        """专项派发前冻结已完成的主结果成文（issue #124）。
+
+        终读结论与经理终稿在专项联动前生成；专项期间取消经 ResearchStopped
+        中断成文时，局部变量丢失。首次采纳即冻结（只保留已实际完成的结论），
+        后续不替换；只在本 run 内消费，不持久化。
+        """
+        with self._lock:
+            if self._interrupted_writeup is None:
+                self._interrupted_writeup = {
+                    "final_conclusion": str(final_conclusion or ""),
+                    "manager_writeup": dict(manager_writeup or {}),
+                }
+
+    def interrupted_writeup_snapshot(self) -> dict[str, Any] | None:
+        """已完成主结果成文的只读快照；中断渲染据此保留，无采纳返回 None。"""
+        with self._lock:
+            if self._interrupted_writeup is None:
+                return None
+            return {
+                "final_conclusion": self._interrupted_writeup["final_conclusion"],
+                "manager_writeup": dict(self._interrupted_writeup["manager_writeup"]),
+            }
 
     def adopt_daily_history(self, as_of: str, records: list[dict[str, Any]], source: str) -> dict[str, Any] | None:
         """Atomically qualify and adopt one same-report window. Returns a copy.

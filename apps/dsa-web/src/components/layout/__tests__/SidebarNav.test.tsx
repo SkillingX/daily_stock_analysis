@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { SidebarNav } from '../SidebarNav';
@@ -24,8 +24,6 @@ vi.mock('../../../stores/agentChatStore', () => ({
 }));
 
 vi.mock('../../../api/alphasift', () => ({
-  ALPHASIFT_CONFIG_CHANGED_EVENT: 'alphasift-config-changed',
-  SYSTEM_CONFIG_CHANGED_EVENT: 'dsa-system-config-changed',
   alphasiftApi: {
     getStatus: () => mockGetAlphaSiftStatus(),
   },
@@ -36,8 +34,11 @@ vi.mock('../../theme/ThemeToggle', () => ({
 }));
 
 describe('SidebarNav', () => {
-  it('hides the screening navigation item while AlphaSift is disabled', () => {
-    mockGetAlphaSiftStatus.mockResolvedValueOnce({ enabled: false, available: false, installSpecIsDefault: false });
+  it('orders navigation with deep research directly below home and keeps screening, usage and settings out even when AlphaSift reports enabled', async () => {
+    // 「深度投研」固定在「首页」下方（菜单第二位，见 docs/deep-research.md）；
+    // 选股/用量/设置按需求从导航移除（路由与页面保留，可直达 URL）：开启 AlphaSift
+    // 不再恢复选股菜单项，侧边栏也不得发起 AlphaSift 状态请求。
+    mockGetAlphaSiftStatus.mockResolvedValue({ enabled: true, available: false, installSpecIsDefault: false });
 
     render(
       <MemoryRouter initialEntries={['/']}>
@@ -45,38 +46,12 @@ describe('SidebarNav', () => {
       </MemoryRouter>,
     );
 
-    expect(screen.queryByRole('link', { name: '选股' })).not.toBeInTheDocument();
-  });
-
-  it('shows the screening navigation item when AlphaSift is enabled', async () => {
-    mockGetAlphaSiftStatus.mockResolvedValueOnce({ enabled: true, available: false, installSpecIsDefault: false });
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <SidebarNav />
-      </MemoryRouter>,
-    );
-
-    expect(await screen.findByRole('link', { name: '选股' })).toHaveAttribute('href', '/screening');
-  });
-
-  it('orders visible navigation items with screening after supply chain when AlphaSift is enabled', async () => {
-    mockGetAlphaSiftStatus.mockResolvedValueOnce({ enabled: true, available: false, installSpecIsDefault: false });
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <SidebarNav />
-      </MemoryRouter>,
-    );
-
-    await screen.findByRole('link', { name: '选股' });
     const hrefs = screen.getAllByRole('link').map((link) => link.getAttribute('href'));
-    // 当前 NAV_ITEMS 可见顺序（SidebarNav.tsx）：chat/portfolio/decision-signals/
-    // backtest/alerts/zhengxi 按需求隐藏（路由保留、菜单不出现）
+    // chat/portfolio/decision-signals/backtest/alerts/zhengxi 按需求隐藏（路由保留、菜单不出现）
     expect(hrefs).toEqual([
       '/',
-      '/trend-compass',
       '/deep-research',
+      '/trend-compass',
       '/fundamentals',
       '/financial-analysis',
       '/sector-analysis',
@@ -84,28 +59,9 @@ describe('SidebarNav', () => {
       '/knowledge-base',
       '/chanlun',
       '/supply-chain',
-      '/screening',
-      '/usage',
-      '/settings',
     ]);
-  });
-
-  it('refreshes the screening navigation item after any config save event', async () => {
-    mockGetAlphaSiftStatus
-      .mockResolvedValueOnce({ enabled: false, available: false, installSpecIsDefault: false })
-      .mockResolvedValueOnce({ enabled: true, available: false, installSpecIsDefault: false });
-
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <SidebarNav />
-      </MemoryRouter>,
-    );
-
-    expect(screen.queryByRole('link', { name: '选股' })).not.toBeInTheDocument();
-    window.dispatchEvent(new Event('dsa-system-config-changed'));
-
-    expect(await screen.findByRole('link', { name: '选股' })).toHaveAttribute('href', '/screening');
-    await waitFor(() => expect(mockGetAlphaSiftStatus.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // 若重新引入旧挂载时状态请求，此断言立即失败
+    expect(mockGetAlphaSiftStatus).not.toHaveBeenCalled();
   });
 
   it('keeps the hidden chat completion badge out of the menu even when completion is pending', () => {
