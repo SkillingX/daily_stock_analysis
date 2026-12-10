@@ -1751,10 +1751,19 @@ def test_no_target_real_orchestration_service_vertical(
         database._engine.dispose()
 
 
-def test_render_no_target_report_end_to_end() -> None:
+@pytest.mark.usefixtures("offline_egress_guard")
+def test_render_no_target_report_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
     """渲染单测（非 B5 验收证据）：18 项契约 dims 夹具 + 非估值三项 ok →
     guardrail/经理证据链/渲染一致。真实编排+服务的验收证据见上方
     test_no_target_real_orchestration_service_vertical。"""
+    # dims 夹具里的六维周线补取注入空样本（走既有"快照不足→保留共享快照"回退），
+    # 避免渲染单测经趋势罗盘真实拉取行情。
+    import pandas as pd
+
+    monkeypatch.setattr(
+        "src.services.history_loader.load_history_df",
+        lambda stock_code, *, days, min_records: (pd.DataFrame(), "fixture"),
+    )
     from datetime import datetime
 
     from src.deep_research_dims.guardrail import apply_guardrails

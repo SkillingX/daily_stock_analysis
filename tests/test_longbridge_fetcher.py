@@ -23,6 +23,11 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, PropertyMock
 from dataclasses import dataclass
 
+import pytest
+
+# 专属港/美股 provider（{hk, us}）：完全海外的类标 non_a_share（策略见
+# setup.cfg markers）；混合类仅标海外方法，A 股拒绝/识别断言保留在默认集合。
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from data_provider.longbridge_fetcher import (
@@ -34,27 +39,33 @@ from data_provider.longbridge_fetcher import (
 from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
 
 
+# 混合类：港/美符号转换标 non_a_share；A 股拒绝与代码识别断言留在默认集合。
 class TestSymbolConversion(unittest.TestCase):
     """Test internal stock code -> Longbridge symbol conversion."""
 
+    @pytest.mark.non_a_share
     def test_us_stock(self):
         self.assertEqual(_to_longbridge_symbol("AAPL"), "AAPL.US")
         self.assertEqual(_to_longbridge_symbol("TSLA"), "TSLA.US")
         self.assertEqual(_to_longbridge_symbol("NVDA"), "NVDA.US")
         self.assertEqual(_to_longbridge_symbol("GLD"), "GLD.US")
 
+    @pytest.mark.non_a_share
     def test_us_stock_already_suffixed(self):
         self.assertEqual(_to_longbridge_symbol("AAPL.US"), "AAPL.US")
 
+    @pytest.mark.non_a_share
     def test_hk_stock_with_prefix(self):
         self.assertEqual(_to_longbridge_symbol("HK00700"), "0700.HK")
         self.assertEqual(_to_longbridge_symbol("HK09988"), "9988.HK")
         self.assertEqual(_to_longbridge_symbol("HK01810"), "1810.HK")
 
+    @pytest.mark.non_a_share
     def test_hk_stock_pure_digits(self):
         self.assertEqual(_to_longbridge_symbol("00700"), "0700.HK")
         self.assertEqual(_to_longbridge_symbol("09988"), "9988.HK")
 
+    @pytest.mark.non_a_share
     def test_hk_stock_already_suffixed(self):
         self.assertEqual(_to_longbridge_symbol("0700.HK"), "0700.HK")
 
@@ -71,6 +82,7 @@ class TestSymbolConversion(unittest.TestCase):
         self.assertFalse(_is_hk_code("AAPL"))
 
 
+@pytest.mark.non_a_share
 class TestLongbridgeFetcherNoCredentials(unittest.TestCase):
     """Verify graceful degradation when credentials are absent."""
 
@@ -86,6 +98,7 @@ class TestLongbridgeFetcherNoCredentials(unittest.TestCase):
         self.assertFalse(self.fetcher._is_available())
 
 
+@pytest.mark.non_a_share
 class TestLongbridgeAuthSelection(unittest.TestCase):
     """Verify OAuth and Legacy auth selection without real SDK calls."""
 
@@ -448,6 +461,7 @@ class TestLongbridgeAuthSelection(unittest.TestCase):
         mock_quote_context.assert_called_once_with("legacy-config")
 
 
+@pytest.mark.non_a_share
 class TestLongbridgeFetcherMocked(unittest.TestCase):
     """Test get_realtime_quote with mocked Longbridge SDK."""
 
@@ -627,6 +641,7 @@ class TestLongbridgeFetcherMocked(unittest.TestCase):
         ctx.quote.assert_called_with(["0700.HK"])
 
 
+@pytest.mark.non_a_share
 class TestSupplementFromLongbridge(unittest.TestCase):
     """Test the _supplement_from_longbridge method in DataFetcherManager."""
 

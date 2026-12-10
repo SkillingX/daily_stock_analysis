@@ -6,18 +6,22 @@
 # 使用方法：
 #   ./scripts/test.sh [测试场景]
 #
+# 本仓库当前仅部署 A 股：默认场景的真实取数只用 A 股代码，不发起港股/美股
+# 数据请求；all 额外运行的代码识别 / YFinance 转换检查仍使用 HK/US 离线
+# 转换样例（不发起真实港美股数据请求）。
+#
 # 测试场景：
 #   market      - 仅大盘复盘
 #   a-stock     - A股个股分析（茅台、平安银行）
 #   etf         - etf分析(卫星etf 563230)
-#   hk-stock    - 港股分析（腾讯、阿里）
-#   us-stock    - 美股分析（苹果、特斯拉）
-#   mixed       - 混合市场分析
-#   single      - 单股模式测试
-#   dry-run     - 仅获取数据不分析
+#   hk-stock    - 港股分析（腾讯、阿里）（opt-in，需港美股数据源可用）
+#   us-stock    - 美股分析（苹果、特斯拉）（opt-in，需港美股数据源可用）
+#   mixed       - 混合市场分析（opt-in，含港股/美股代码）
+#   single      - 单股推送模式测试
+#   dry-run     - 仅获取数据不分析（仅 A 股）
 #   full        - 完整流程测试
-#   quick       - 快速测试（单只股票）
-#   all         - 运行所有测试
+#   quick       - 快速测试（单只 A 股）
+#   all         - 运行所有测试（真实取数仅 A 股，含 HK/US 离线转换样例）
 #
 # 示例：
 #   ./scripts/test.sh market      # 测试大盘复盘
@@ -143,7 +147,9 @@ test_single() {
 test_dry_run() {
     header "测试场景: Dry-Run 模式"
     info "仅获取数据，不进行AI分析..."
-    python3 main.py --stocks 600519,AAPL --dry-run --no-notify
+    # 默认场景仅 A 股，且显式跳过大盘复盘（避免 MARKET_REVIEW_REGION=us/hk/all
+    # 时拉取非 A 股行情）；港/美股用 hk-stock / us-stock / mixed（opt-in）。
+    python3 main.py --stocks 600519 --dry-run --no-market-review --no-notify
     success "Dry-Run 测试完成"
 }
 
@@ -361,22 +367,22 @@ main() {
         help|--help|-h|*)
             echo "使用方法: $0 [测试场景]"
             echo ""
-            echo "测试场景:"
+            echo "测试场景（默认真实取数仅 A 股；all 含 HK/US 离线转换样例）:"
             echo "  market      - 仅大盘复盘"
             echo "  a-stock     - A股个股分析"
             echo "  etf         - ETF分析"
-            echo "  hk-stock    - 港股分析"
-            echo "  us-stock    - 美股分析"
-            echo "  mixed       - 混合市场分析"
+            echo "  hk-stock    - 港股分析（opt-in）"
+            echo "  us-stock    - 美股分析（opt-in）"
+            echo "  mixed       - 混合市场分析（opt-in，含港股/美股）"
             echo "  single      - 单股推送模式"
-            echo "  dry-run     - 仅获取数据"
+            echo "  dry-run     - 仅获取数据（仅 A 股）"
             echo "  full        - 完整流程"
             echo "  quick       - 快速测试（推荐）"
             echo "  code        - 代码识别测试"
             echo "  yfinance    - YFinance转换测试"
             echo "  syntax      - 语法检查"
             echo "  flake8      - 静态检查"
-            echo "  all         - 运行所有测试"
+            echo "  all         - 运行所有测试（真实取数仅 A 股，含 HK/US 离线转换样例）"
             echo ""
             echo "示例:"
             echo "  $0 quick     # 快速测试"

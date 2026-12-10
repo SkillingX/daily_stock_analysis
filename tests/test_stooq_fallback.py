@@ -2,6 +2,11 @@
 import unittest
 from unittest.mock import patch, MagicMock, PropertyMock
 
+import pytest
+
+# Stooq 兜底仅服务美股实时/日线，默认门禁排除（策略见 setup.cfg markers）。
+pytestmark = pytest.mark.non_a_share
+
 from data_provider.yfinance_fetcher import YfinanceFetcher
 from data_provider.realtime_types import RealtimeSource
 

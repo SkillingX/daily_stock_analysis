@@ -39,8 +39,8 @@ jobs:
       - name: Check AI governance assets
         run: python scripts/check_ai_assets.py
 
-  backend-gate:
-    name: backend-gate
+  backend-gate-deterministic:
+    name: backend-gate-deterministic
     runs-on: ubuntu-latest
     needs: [ai-governance]
     steps:
@@ -54,10 +54,6 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             .github/requirements-ci.txt
-      - name: Install PDF system libs (WeasyPrint pango/cairo + CJK font)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libcairo2 fonts-noto-cjk
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -78,13 +74,80 @@ jobs:
         run: ./scripts/ci_gate.sh flake8
       - name: Local deterministic checks
         run: ./scripts/ci_gate.sh deterministic
-      - name: Offline test suite
-        run: ./scripts/ci_gate.sh offline-tests
+
+  backend-tests-shard-1:
+    name: backend-tests-shard-1
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 1
+
+  backend-tests-shard-2:
+    name: backend-tests-shard-2
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 2
+
+  backend-tests-shard-3:
+    name: backend-tests-shard-3
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 3
+
+  backend-tests-shard-4:
+    name: backend-tests-shard-4
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 4
+  backend-gate:
+    name: backend-gate
+    runs-on: ubuntu-latest
+    needs:
+      - ai-governance
+      - backend-gate-deterministic
+      - backend-tests-shard-1
+      - backend-tests-shard-2
+      - backend-tests-shard-3
+      - backend-tests-shard-4
+    if: always()
+    steps:
+      - name: Aggregate gate status (deterministic checks + each of the 4 shards)
+        env:
+          GOVERNANCE: ${{ needs.ai-governance.result }}
+          DETERMINISTIC: ${{ needs.backend-gate-deterministic.result }}
+          SHARD_1: ${{ needs['backend-tests-shard-1'].result }}
+          SHARD_2: ${{ needs['backend-tests-shard-2'].result }}
+          SHARD_3: ${{ needs['backend-tests-shard-3'].result }}
+          SHARD_4: ${{ needs['backend-tests-shard-4'].result }}
+        run: |
+          status=0
+          for pair in \
+            "ai-governance=$GOVERNANCE" \
+            "backend-gate-deterministic=$DETERMINISTIC" \
+            "backend-tests-shard-1=$SHARD_1" \
+            "backend-tests-shard-2=$SHARD_2" \
+            "backend-tests-shard-3=$SHARD_3" \
+            "backend-tests-shard-4=$SHARD_4"; do
+            job="${pair%%=*}"
+            result="${pair#*=}"
+            echo "$job: $result"
+            case "$result" in
+              success) ;;
+              *) status=1 ;;
+            esac
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "backend-gate failed: no result may be failed/skipped/cancelled." >&2
+            exit 1
+          fi
 
   docker-build:
     name: docker-build
     runs-on: ubuntu-latest
-    needs: [backend-gate]
+    needs: [ai-governance]
     steps:
       - name: Checkout
         uses: actions/checkout@v5

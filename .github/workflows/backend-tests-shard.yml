@@ -1,0 +1,66 @@
+name: Backend Tests Shard
+
+# 离线 pytest 分片（被 ci.yml 的四个显式 job 逐片调用）。单独 workflow_call
+# 封装 + 显式 job：backend-gate 逐片检查 needs.result，避免矩阵 leg 在调度
+# 前取消时聚合 result 仍可能为 success 的已知问题。
+on:
+  workflow_call:
+    inputs:
+      shard:
+        description: '1-based shard index (1-4)'
+        required: true
+        type: number
+
+jobs:
+  shard:
+    name: backend-tests-shard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            .github/requirements-ci.txt
+      - name: Install PDF system libs (WeasyPrint pango/cairo + CJK font)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libcairo2 fonts-noto-cjk
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          for attempt in 1 2 3; do
+            if python -m pip install -r .github/requirements-ci.txt; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Dependency install failed after ${attempt} attempts." >&2
+              exit 1
+            fi
+            echo "Dependency install attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+      - name: Offline tests (shard)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -o pipefail
+          # 标记过滤只来自 setup.cfg addopts；分片插件按文件分组并保留
+          # 文件内顺序，非本片 items 经 pytest_deselected 移除。
+          python -m pytest -p scripts.pytest_shards --dsa-shard ${{ inputs.shard }} --dsa-shards 4 \
+            --junitxml=junit-shard-${{ inputs.shard }}.xml --durations=30 \
+            | tee pytest-shard-${{ inputs.shard }}.log
+      - name: Upload shard JUnit and slow-item report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: backend-tests-shard-${{ inputs.shard }}
+          path: |
+            junit-shard-${{ inputs.shard }}.xml
+            pytest-shard-${{ inputs.shard }}.log
+          if-no-files-found: error
+          overwrite: true
