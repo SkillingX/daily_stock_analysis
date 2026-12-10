@@ -83,7 +83,7 @@ docs: 更新 README 部署说明
 | web-gate | 前端变更时执行 `npm run lint` + `npm run build` | ✅（触发时） |
 | network-smoke | 定时/手动执行 `pytest -m "network and not non_a_share"` + `scripts/test.sh quick`（非阻断） | ❌（观测项） |
 
-**离线测试分片**：CI 按测试文件把离线 pytest 分成四个并行 job（`scripts/pytest_shards.py` 插件，热点文件用历史耗时权重、其余按用例数估计，新增用例自动参与；文件内用例顺序保持不变）。标记过滤只在 setup.cfg addopts 一处，分片不做额外过滤。每片上传 JUnit 与 `--durations=30` 慢项日志。回滚：revert `ci.yml` 与 `backend-tests-shard.yml` 即恢复单 job 串行 backend-gate；分片插件与测试修复可独立回滚。四片并行后的实际 runner 耗时与排队开销尚未经真实 CI 运行验证。
+**离线测试分片**：CI 按测试文件把离线 pytest 分成四个并行 job（`scripts/pytest_shards.py` 插件，热点文件用历史耗时权重、其余按用例数估计，新增用例自动参与；文件内用例顺序保持不变）。标记过滤只在 setup.cfg addopts 一处，分片不做额外过滤。每片上传 JUnit 与 `--durations=30` 慢项日志。回滚：revert `ci.yml` 与 `backend-tests-shard.yml` 即恢复单 job 串行 backend-gate；分片插件与测试修复可独立回滚。
 
 **本地运行检查：**
 
