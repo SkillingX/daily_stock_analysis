@@ -8,6 +8,11 @@ import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+# Finnhub 仅支持美股（{us}），默认门禁排除（策略见 setup.cfg markers）。
+pytestmark = pytest.mark.non_a_share
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 

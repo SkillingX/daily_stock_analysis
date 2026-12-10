@@ -23,6 +23,12 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, PropertyMock
 from dataclasses import dataclass
 
+import pytest
+
+# Longbridge 仅支持港/美股（{hk, us}），A 股部署不可达（provider 矩阵 +
+# market admission 双重限制）；A 股 false-route 由 admission 测试守护。
+pytestmark = pytest.mark.non_a_share
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from data_provider.longbridge_fetcher import (

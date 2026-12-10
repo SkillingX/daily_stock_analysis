@@ -229,13 +229,23 @@ class TestSupplyChainExecutorWiring:
 # ============================================================
 
 class TestSupplyChainExecutorPersistence:
-    def test_executor_persists_user_and_assistant_then_endpoint_reads_back(self, tmp_path):
+    @pytest.mark.usefixtures("offline_egress_guard")
+    def test_executor_persists_user_and_assistant_then_endpoint_reads_back(self, tmp_path, monkeypatch: pytest.MonkeyPatch):
         """executor.chat() 的 user/assistant 消息落库，GET 端点能原样读回。
 
         用真实 build_supply_chain_executor + patch run_agent_loop 返回固定结果，
         驱动 chat() 的真实持久化路径（conversation_manager → get_db），不调用真 LLM。
+        工具直取的行情 bundle 注入固定快照，不真实出站（离线守卫生效）。
         """
         from src.agent.runner import RunLoopResult
+
+        # 「给中际旭创打瓶颈分」会经 _call_v3_tools_directly 直取行情；
+        # 注入固定快照替代 4 个真实网络调用，持久化路径不变。挂外层带缓存
+        # 的 _fetch_real_stock_info，避免假空行情写入模块级共享缓存。
+        monkeypatch.setattr(
+            "src.agent.tools.supply_chain_tools._fetch_real_stock_info",
+            lambda ticker: {"code": ticker, "fundamental_context": {}, "belong_boards": [], "_quote_dict": {}},
+        )
 
         db = _fresh_db(tmp_path)
 

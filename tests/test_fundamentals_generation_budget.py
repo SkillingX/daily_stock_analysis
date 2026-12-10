@@ -103,8 +103,27 @@ def test_real_router_and_sdk_do_not_retry_slow_http(channel: bool) -> None:
     read_durations: list[float] = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            # 冷启动预热消息：不进任何记录/EOF 等待，立即返回有效的 OpenAI
+            # SSE 流，避免预热在测量开始后迟到写 calls/EOF 或污染 SDK 失败状态。
+            if (body.get('messages') or [{}])[0].get('content') == 'warm-up-ping':
+                def warm_event(delta: dict[str, Any] | None = None, finish: str | None = None) -> str:
+                    chunk = {'id': 'warmup', 'object': 'chat.completion.chunk', 'created': 0,
+                             'model': body.get('model'),
+                             'choices': [{'index': 0, 'delta': delta or {}, 'finish_reason': finish}]}
+                    return f'data: {json.dumps(chunk)}\n\n'
+                encoded = ''.join([
+                    warm_event({'role': 'assistant', 'content': 'ok'}),
+                    warm_event(finish='stop'),
+                    'data: [DONE]\n\n',
+                ]).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
             calls.append(self.path)
-            self.rfile.read(int(self.headers['Content-Length']))
             started = monotonic()
             self.connection.settimeout(2)
             # EOF proves that the real SDK closed its timed-out HTTP request.
@@ -130,6 +149,16 @@ def test_real_router_and_sdk_do_not_retry_slow_http(channel: bool) -> None:
     if not channel:
         adapter._router = None  # exercise the direct provider branch too
     try:
+        # 冷启动预热：litellm/router 首次初始化在负载下可超出被测预算（真实
+        # HTTP 尚未发出预算即耗尽，calls=[]）。用独立 warm-up 消息先走一次
+        # 有效完成（Handler 对该消息立即应答，不进测量记录），断言预热成功
+        # 后清空计数再测 0.3s 预算路径；测量断言语义不变（一次真实 HTTP、
+        # 不重试、EOF、网络耗时上限）。
+        warmup = adapter.call_with_tools([{'role': 'user', 'content': 'warm-up-ping'}], [], timeout=30.0)
+        assert warmup.provider != 'error', f'warm-up call failed: {warmup.content}'
+        calls.clear()
+        read_durations.clear()
+        disconnected.clear()
         call_started = monotonic()
         out = adapter.call_with_tools([{'role': 'user', 'content': 'fixture'}], [], timeout=0.3)
         timing = {'total_seconds': monotonic() - call_started, 'http_seconds': read_durations}

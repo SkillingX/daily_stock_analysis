@@ -203,9 +203,14 @@ curl "http://localhost:8000/api/v1/schedule/logs?page=1&page_size=10"
 pip install -r requirements.txt
 pip install flake8 pytest
 ./scripts/ci_gate.sh
-python -m pytest tests -m "not network"
+python -m pytest tests
 python -m py_compile <changed_python_files>
 ```
+
+> pytest 默认门禁（setup.cfg `addopts`）排除 `network` 与 `non_a_share` 标记的用例：本仓库当前仅部署 A 股，专属港股/美股/加密货币的数据获取测试不进默认集合。按需 opt-in：
+> - 离线非 A 股用例：`python -m pytest -m "non_a_share and not network"`
+> - 全部非 A 股用例（含真实联网）：`python -m pytest -m "non_a_share"`
+> - 联网冒烟：`python -m pytest -m "network and not non_a_share"`
 
 ### Web / Desktop
 
@@ -289,11 +294,11 @@ export BACKEND_HOST=127.0.0.1
 | 检查项 | 来源 | 说明 | 是否阻断 |
 | --- | --- | --- | --- |
 | `ai-governance` | `.github/workflows/ci.yml` | 校验 `AGENTS.md` / `CLAUDE.md` / `.github` 指令 / `.claude/skills` 关系 | 是 |
-| `backend-gate` | `.github/workflows/ci.yml` | 执行 `./scripts/ci_gate.sh` | 是 |
+| `backend-gate` | `.github/workflows/ci.yml` | 汇总门禁：`backend-gate-deterministic`（ci_gate.sh syntax/flake8/deterministic）+ `backend-tests-shard`（离线 pytest 按 `scripts/pytest_shards.py` 分四片并行，JUnit/慢项报表上传）全部 success 才通过 | 是 |
 | `docker-build` | `.github/workflows/ci.yml` | Docker 构建与关键模块导入 smoke | 是 |
 | `web-gate` | `.github/workflows/ci.yml` | 前端改动时执行 `npm run lint` + `npm run build` | 是（触发时） |
 | `Type-Safety-Contract-Gate` | `.github/workflows/type-safety.yml` | pyright、mypy 和工作流指定的契约测试 | 是（触发时） |
-| `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m network` + `scripts/test.sh quick` | 否，观测项 |
+| `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m "network and not non_a_share"` + `scripts/test.sh quick` | 否，观测项 |
 | `pr-review` | `.github/workflows/pr-review.yml` | 只读 PR 静态检查；标签/说明独立运行；AI 审查仅维护者显式启用且同仓库 PR 时执行，跳过不等于通过 | 否，辅助项 |
 
 若 PR 上已有对应 CI 结果，可直接引用 CI 结论；若 CI 未覆盖改动面，或本地与 CI 环境差异较大，需要补充说明本地验证与缺口。

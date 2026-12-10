@@ -37,7 +37,7 @@ For English contributors: please fill in English. All fields marked (EN) accept 
 ```bash
 # example
 ./scripts/ci_gate.sh
-python -m pytest -m "not network"
+python -m pytest tests
 ```
 
 关键输出/结论 / Key output & conclusion:
