@@ -75,7 +75,11 @@ class _CurlGuard:
 
 
 class _McpSnapshotStub:
-    """IfindFetcher.financial_snapshot 方法级替身（记录调用，MCP 原路径证据）。"""
+    """IfindFetcher.financial_snapshot 方法级替身（记录调用，MCP 原路径证据）。
+
+    签名与生产方法一致（含 ``include_disclosure_dates``，不盲接 ``**kwargs``）；
+    ``calls`` 每项为 ``(code, period, deadline, include_disclosure_dates)``。
+    """
 
     def __init__(self, result=None):
         self.calls: list[tuple] = []
@@ -84,8 +88,8 @@ class _McpSnapshotStub:
     def install(self, monkeypatch):
         stub = self
 
-        def fake(self_fetcher, code, period, *, deadline):
-            stub.calls.append((code, period, deadline))
+        def fake(self_fetcher, code, period, *, deadline, include_disclosure_dates=True):
+            stub.calls.append((code, period, deadline, include_disclosure_dates))
             return dict(stub.result)
 
         monkeypatch.setattr(
@@ -143,6 +147,8 @@ def test_ifind_primary_deep_http_participates(base_env, monkeypatch):
     # 第二十轮：d_only 口径待补 → MCP 补缺恰一次（真实合格口径拼入）；
     # D+C 指标 API 证据口径不被覆盖。
     assert len(mcp_stub.calls) == 1, "d_only 口径待补恰一次 MCP 补缺"
+    assert mcp_stub.calls[0][1] == "2026-09-30" and mcp_stub.calls[0][3] is False, \
+        "补缺为单期窄批：明确 API 实际财期且不带披露日期子查询"
     growth = result["growth"]["data"]
     assert growth["revenue"] == 575.1, "API 快照进入财务主值"
 
@@ -398,12 +404,16 @@ def test_deep_cache_identity_isolated_by_http_toggle(choice_transport, monkeypat
         manager.get_fundamental_context(code, budget_seconds=60, include_sector_flows=False)
     assert guard.calls.count("finance") == 1 and len(mcp_stub.calls) == 1, \
         "深研 API 来源冷写（键 A；第二十轮：d_only 口径待补恰一次 MCP 补缺）"
+    assert mcp_stub.calls[0][1] == "2026-09-30" and mcp_stub.calls[0][3] is False, \
+        "单期窄批补缺：明确 API 实际财期且不带披露日期子查询"
     assert len(manager._fundamental_cache) == 1
     # 阶段 B（翻转关，新 run）：键 B（d1 无段）未命中 → MCP 兜底真实调用。
     get_config().enable_ifind_http_api = False
     with ResearchRun(120).bind():
         manager.get_fundamental_context(code, budget_seconds=60, include_sector_flows=False)
     assert len(mcp_stub.calls) == 2, "翻转关：键 B 未命中 → MCP 兜底真实调用（隔离证据）"
+    assert mcp_stub.calls[1][1] is None and mcp_stub.calls[1][3] is True, \
+        "HTTP 关闭后的 MCP 整批兜底保持原问句形态"
     assert guard.calls.count("finance") == 1, "HTTP 关闭后不再发起 API 出站"
     assert len(manager._fundamental_cache) == 2, "两种形态各占独立缓存条目"
     b_mcp_calls = len(mcp_stub.calls)
@@ -791,6 +801,8 @@ def test_deep_manager_credential_toggle_rekeys(choice_transport, monkeypatch, tm
     assert len(keys_a) == 1, "参与形态键 A 独立条目"
     assert guard.calls.count("finance") == 1 and len(mcp_stub.calls) == 1, \
         "API 来源冷写（第二十轮：d_only 口径待补恰一次 MCP 补缺）"
+    assert mcp_stub.calls[0][1] == "2026-09-30" and mcp_stub.calls[0][3] is False, \
+        "单期窄批补缺：明确 API 实际财期且不带披露日期子查询"
     a_fin_calls = fin_source_calls()
     # 阶段 B（切换合法不参与配置，新 run）：键 B miss → MCP 兜底真实调用
     # （iFinD MCP 财务数据源真实调用发生=隔离直接证据）。
@@ -798,6 +810,8 @@ def test_deep_manager_credential_toggle_rekeys(choice_transport, monkeypatch, tm
     with ResearchRun(120).bind():
         manager.get_fundamental_context(code, budget_seconds=60, include_sector_flows=False)
     assert len(mcp_stub.calls) == 2, "切换不参与配置：键 B 未命中 → MCP 兜底真实调用"
+    assert mcp_stub.calls[1][1] is None and mcp_stub.calls[1][3] is True, \
+        "不参与配置后的 MCP 整批兜底保持原问句形态"
     assert guard.calls.count("finance") == 1, "不参与配置不再发起 API 出站"
     assert len(manager._fundamental_cache) == 2, "两形态各占独立缓存条目"
     # 阶段 C（切回合法参与配置，新 run）：键 A 缓存返回——iFinD 数据源零

@@ -942,12 +942,34 @@ _VERTICAL_IFIND_SESSIONS = [date(2026, 10, 30), date(2026, 10, 29), date(2026, 1
                             date(2026, 10, 26), date(2026, 10, 23), date(2026, 10, 22), date(2026, 10, 21),
                             date(2026, 10, 20), date(2026, 10, 19), date(2026, 10, 16)]
 
+# 2026-12-04 线上反例（脱敏重构为 688183 同构形态）：复用 FLOW_ENV 真实回执，
+# 仅把逐日表列头改为「单位：亿元」并保留参数回显「元」（问句镜像）——既有
+# unit_conflict 边界整批拒绝的真实形态；与 FLOW_ENV（参数/列头一致「元」）
+# 成对可区分。
+def _flow_conflict_env() -> dict:
+    env = deepcopy(FLOW_ENV)
+    env["data"]["answer"] = env["data"]["answer"].replace(
+        "主力净流入额（单位：元）", "主力净流入额（单位：亿元）")
+    return env
 
-def _vertical_env(choice_transport, monkeypatch: pytest.MonkeyPatch, tmp_path, *, roe_missing: bool = False, products_mode: str = "reject"):
+
+_FLOW_CONFLICT_ENV = _flow_conflict_env()
+
+
+def _vertical_env(choice_transport, monkeypatch: pytest.MonkeyPatch, tmp_path, *, roe_missing: bool = False,
+                  products_mode: str = "reject", flow_mode: str = "yuan"):
     """受控纵向环境：iFinD 主源深研零 Choice + 确定性研究替身 + SQLite/目录隔离。
 
     仅外部传输受控（iFinD 回执为真实脱敏 fixtures、Choice 原生 fail-on-call）；
     阶段0/编排/资格/保存/API/SSE 全走真实代码路径。
+
+    ``flow_mode``（2026-12-04 iFinD 输入恢复验收，成对可区分）：
+    - ``"yuan"``（默认）：FLOW_ENV 参数/列头一致「元」，MCP 资金窗口照常合格；
+    - ``"conflict"``：线上反例形态（列头「亿元」+ 参数回显「元」）→ MCP 资金
+      按 unit_conflict 整批拒绝，HTTP 不启用——资金如实降级；
+    - ``"t1_http_fallback"``：同冲突形态 + 标准 HTTP 启用 + curl 替身——唯一
+      HTTP 后备请求锚定 T-1（enddate=T-1 断言），供应商多给的 T 行由解析层
+      丢弃，截至 T-1 同源窗口恢复（参考日钉在 T 收盘后进入当日 T 分支）。
     """
     from fastapi import FastAPI
     from src.config import Config
@@ -1002,6 +1024,65 @@ def _vertical_env(choice_transport, monkeypatch: pytest.MonkeyPatch, tmp_path, *
         if _params.get("报告期") == "20260930":
             _params["报告期"] = "20260630"
 
+    flow_env = deepcopy(_FLOW_CONFLICT_ENV) if flow_mode in ("conflict", "t1_http_fallback") else deepcopy(FLOW_ENV)
+    http_calls: list[dict] = []
+    from data_provider import ifind_http_daily_adapter as _http_adapter
+    if flow_mode == "t1_http_fallback":
+        # 唯一 HTTP 后备锚定 T-1 验收：标准 HTTP 启用 + curl 替身——资金
+        # flow 请求返回 T-1 锚定窗口（多给 T 行），财务 finance 请求返回八项
+        # 真实形态（d_only 四比率有值、口径待补 → 交 MCP 补缺）。
+        choice_transport.enable_ifind_http_api = True
+        choice_transport.ifind_http_refresh_token = "test-refresh"
+        choice_transport.ifind_http_timeout_seconds = 30.0
+        monkeypatch.setattr(_http_adapter, "_resolve_access_token",
+                            lambda refresh, *, force_refresh=False: "tok_test")
+
+        def _finance_http_payload() -> bytes:
+            # 标准 HTTP 财务快照真实形态（八项 + 披露日）：d_only 四比率请求
+            # 无报表类型参数——scope/adjustment 按真实未知（None）标注交
+            # MCP 补缺；D+C 四项按 C='3'（合并报表(调整)）合格。
+            table: dict = {}
+            values = {"revenue": 575.1, "net_profit": 92.6, "roe": 9.7, "gross_margin": 25.4,
+                      "revenue_yoy": 15.2, "net_profit_yoy": 30.5, "assets": 100.0, "liabilities": 45.0}
+            for field, indicator, _unit, _form, _cal in _http_adapter._FINANCE_FIELD_SPECS:
+                table[indicator] = [values[field]]
+            table[_http_adapter._FINANCE_DISCLOSED_AT_INDICATOR] = ["20261031"]
+            return json.dumps({"errorcode": 0, "errmsg": "",
+                               "tables": [{"thscode": "688183.SH", "table": table}]}).encode()
+
+        def vertical_curl(url, headers, body, *, label):
+            http_calls.append({"label": label, "body": json.loads(body or b"{}")})
+            if label == "flow":
+                t_str = _VERTICAL_IFIND_SESSIONS[0].strftime("%Y%m%d")
+                rest = [d.strftime("%Y%m%d") for d in _VERTICAL_IFIND_SESSIONS[1:]]
+                values = [555.0] + [float(i) for i in range(1, len(rest) + 1)]
+                return 200, json.dumps({
+                    "errorcode": 0, "errmsg": "",
+                    "tables": [{"thscode": "688183.SH",
+                                "time": [t_str, *rest],
+                                "table": {_http_adapter._FLOW_INDICATOR: values}}]}).encode()
+            if label == "finance":
+                return 200, _finance_http_payload()
+            if label == "company_profile":
+                # 公司资料 HTTP 通道非本验收对象：按传输失败走既有回退 MCP。
+                from data_provider.base import DataFetchError as _VerticalDFE
+                raise _VerticalDFE("vertical: company profile http not exercised")
+            raise AssertionError(f"未预期的 HTTP 出站 label: {label}")
+
+        monkeypatch.setattr(_http_adapter, "_http_api_curl_post", vertical_curl)
+        # 参考日钉在 T 收盘后：资金路由进入当日 T 分支（MCP 优先 → 真失败
+        # → 唯一 HTTP 后备锚定 T-1）。
+        monkeypatch.setattr(_tc, "get_market_now",
+                            lambda market, current_time=None: datetime(2026, 10, 30, 15, 30, tzinfo=ZoneInfo("Asia/Shanghai")))
+    else:
+        # 其余模式（含 conflict）仍安装传输 recorder：零 HTTP 断言有实际
+        # 传输层支撑，不是空列表自证。
+        def recording_curl(url, headers, body, *, label):
+            http_calls.append({"label": label, "body": json.loads(body or b"{}")})
+            raise AssertionError(f"该模式不允许任何标准 HTTP 出站: {label}")
+
+        monkeypatch.setattr(_http_adapter, "_http_api_curl_post", recording_curl)
+
     async def ifind_route(self, tool, question, *, deadline=None):
         if tool == "get_stock_financials" and "主营构成" in question:
             if products_mode == "reject":
@@ -1019,13 +1100,18 @@ def _vertical_env(choice_transport, monkeypatch: pytest.MonkeyPatch, tmp_path, *
                 raise AssertionError(f"未预期的产品模式: {products_mode}")
             return deepcopy(products_q3)
         if tool == "get_stock_financials":
+            if flow_mode == "t1_http_fallback" and "同时查询各期定期报告实际披露日期" in question:
+                # 旧长批问句（含披露日期子查询）按 2026-12-04 真实探针整批
+                # 空返回——只有实际选中的单期窄问句返回同财期批次。
+                return {"code": 1, "msg": "success", "subCode": None, "subMsg": None,
+                        "data": {"answer": "", "indicators_params": {}}}
             return deepcopy(financials_env)
         if "实际控制人" in question and "公司简介" in question:
             return deepcopy(company_env)
         if tool == "get_stock_info":
             return deepcopy(DATED_INFO_ENV)
         if tool == "get_stock_performance":
-            return deepcopy(FLOW_ENV)
+            return deepcopy(flow_env)
         raise AssertionError(f"未预期的 iFinD 出站: {tool} {question[:40]}")
 
     monkeypatch.setattr(IfindFetcher, "_async_query", ifind_route, raising=False)
@@ -1073,7 +1159,7 @@ def _vertical_env(choice_transport, monkeypatch: pytest.MonkeyPatch, tmp_path, *
 
     app = FastAPI()
     app.include_router(router)
-    return service_module.deep_research_service, database, app, choice_calls
+    return service_module.deep_research_service, database, app, choice_calls, http_calls
 
 
 def _sse_events(response: Any) -> List[Dict[str, Any]]:
@@ -1087,7 +1173,7 @@ def test_service_vertical_nonvaluation_success_zero_choice(choice_transport, mon
     from tests.test_issue64_no_target_mode import _DeterministicResearchAdapter, _assert_single_done_terminal
     from src.storage import DatabaseManager
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path)
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path)
     try:
         with TestClient(app) as client:
             stream = client.post(
@@ -1137,7 +1223,7 @@ def test_service_vertical_core_gap_stays_degraded_end_to_end(choice_transport, m
     from src.storage import DatabaseManager
     from tests.test_issue64_no_target_mode import _assert_single_done_terminal
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, roe_missing=True)
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, roe_missing=True)
     try:
         with TestClient(app) as client:
             stream = client.post(
@@ -1167,6 +1253,108 @@ def test_service_vertical_core_gap_stays_degraded_end_to_end(choice_transport, m
                     assert '"target_price": null' in payload, (dim_id, "降级链路目标价保持空")
                 else:
                     assert '"value_range_1y": null' in payload and '"action": "观察"' in payload, (dim_id,)
+    finally:
+        database._engine.dispose()
+
+
+def test_service_vertical_flow_conflict_partial_report_zero_http(choice_transport, monkeypatch, tmp_path) -> None:
+    """线上反例复现（2026-12-04）：MCP 资金表列头「单位：亿元」+ 参数回显
+    「元」→ 既有 unit_conflict 边界整批拒绝；HTTP 未启用零后备出站（真实
+    传输层 recorder 支撑断言）——资金维度如实降级，非估值链路不伪装完成，
+    SSE 唯一 done、保存详情一致，全程零 Choice。"""
+    from fastapi.testclient import TestClient
+    from src.storage import DatabaseManager
+    from tests.test_issue64_no_target_mode import _assert_single_done_terminal
+
+    service, database, app, choice_calls, http_calls = _vertical_env(
+        choice_transport, monkeypatch, tmp_path, flow_mode="conflict")
+    try:
+        with TestClient(app) as client:
+            stream = client.post(
+                "/generate/stream",
+                json={"stock_code": "688183", "stock_name": "生益电子", "dims": _VERTICAL_DIMS, "force_refresh": True},
+            )
+            assert stream.status_code == 200, stream.text
+            events = _sse_events(stream)
+            done = _assert_single_done_terminal(events)
+            assert choice_calls == [], f"零 Choice 契约: {choice_calls}"
+            assert http_calls == [], "HTTP 未启用：零后备出站"
+            assert done["status"] == "partial", (done["status"], done.get("error"))
+            dims = done["dimensions"]
+            capital = dims["capital"]
+            assert capital["status"] == "degraded", capital.get("degraded_reason")
+            scenarios = dims["scenarios"]
+            assert scenarios["status"] == "degraded", scenarios["degraded_reason"]
+            assert scenarios["expected_value"] is None
+            assert dims["conclusion"]["conclusion"]["action"] == "观察"
+            assert dims["conclusion"]["conclusion"]["value_range_1y"] is None
+            assert dims["signal"]["status"] == "degraded"
+            rid = done["report_id"]
+            saved = client.get(f"/reports/{rid}").json()["data"]
+            assert saved["dimensions"]["capital"]["status"] == "degraded"
+            assert saved["dimensions"]["scenarios"]["status"] == "degraded"
+    finally:
+        database._engine.dispose()
+
+
+def test_service_vertical_flow_t1_http_fallback_restores_window(choice_transport, monkeypatch, tmp_path) -> None:
+    """修复后验收：MCP 资金冲突真失败 → 唯一 HTTP 后备请求锚定 T-1
+    （enddate 断言），供应商多给的 T 行由解析层丢弃，截至 T-1 同源窗口恢复；
+    同一环境财务标准 HTTP 返回八项真实形态（d_only 四比率口径待补）→ 旧
+    MCP 长批问句空返回、实际选中的单期窄问句返回同财期四项并被采纳——资金
+    与基本面输入同报告恢复，非估值完成贯穿 SSE 唯一 done、保存详情与下载
+    Markdown 一致，全程零 Choice。"""
+    from fastapi.testclient import TestClient
+    from src.storage import DatabaseManager
+    from tests.test_issue64_no_target_mode import _assert_single_done_terminal
+
+    service, database, app, choice_calls, http_calls = _vertical_env(
+        choice_transport, monkeypatch, tmp_path, flow_mode="t1_http_fallback")
+    try:
+        with TestClient(app) as client:
+            stream = client.post(
+                "/generate/stream",
+                json={"stock_code": "688183", "stock_name": "生益电子", "dims": _VERTICAL_DIMS, "force_refresh": True},
+            )
+            assert stream.status_code == 200, stream.text
+            events = _sse_events(stream)
+            done = _assert_single_done_terminal(events)
+            assert choice_calls == [], f"零 Choice 契约: {choice_calls}"
+            flow_bodies = [c for c in http_calls if c["label"] == "flow"]
+            assert flow_bodies, "HTTP 资金后备请求发生"
+            assert all(c["body"]["startdate"] == "20261016" and c["body"]["enddate"] == "20261029" for c in flow_bodies), \
+                "每次资金路由的后备请求都明确锚定 T-1 同源窗口"
+            assert done["status"] == "success", (done["status"], done.get("error"))
+            dims = done["dimensions"]
+            assert dims["capital"]["status"] == "ok", dims["capital"].get("degraded_reason")
+            # 财务 HTTP 八项真实形态（d_only 口径待补）→ 单期窄批 MCP 补缺：
+            # 四比率实际被采纳（同财期、ifind 单源、合并口径齐备）。
+            snapshot = dims["fundamental"].get("financial_snapshot") or {}
+            four = {f: snapshot[f] for f in ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy") if f in snapshot}
+            assert len(four) == 4, f"四比率应实际被采纳: {sorted(snapshot)}"
+            for f, entry in four.items():
+                reading = entry.get("reading") or {}
+                assert reading.get("source") == "ifind", (f, reading.get("source"))
+                assert reading.get("period") == "2026-09-30", (f, reading.get("period"))
+                assert reading.get("statement_scope") == "consolidated", (f, reading.get("statement_scope"))
+                assert entry.get("rule_eligible") is True, (f, entry.get("rule_eligible"))
+                assert (entry.get("quality") or {}).get("status") != "verified", (f, "单源不伪装核验")
+            scenarios = dims["scenarios"]
+            assert scenarios["status"] == "ok", scenarios["degraded_reason"]
+            assert scenarios["valuation_basis"] == "none"
+            assert scenarios["expected_value"] is None
+            assert scenarios["target_price"] is None and scenarios["analyst_target"] is None
+            assert dims["conclusion"]["status"] == "ok" and dims["conclusion"]["conclusion"]["action"] == "观察"
+            assert dims["conclusion"]["conclusion"]["value_range_1y"] is None
+            assert dims["signal"]["status"] == "ok" and dims["signal"]["signal_type"] == "非估值观察"
+            markdown = done["markdown"]
+            assert "非估值分析" in markdown
+            rid = done["report_id"]
+            saved = client.get(f"/reports/{rid}").json()["data"]
+            assert saved["dimensions"]["capital"]["status"] == "ok"
+            assert saved["dimensions"]["scenarios"] == scenarios
+            download = client.get(f"/reports/{rid}/markdown?download=1")
+            assert download.status_code == 200 and download.text == done["markdown"]
     finally:
         database._engine.dispose()
 
@@ -1901,7 +2089,7 @@ def test_vertical_products_backfill_success_report_consistency(choice_transport,
     from tests.test_issue64_no_target_mode import _DeterministicResearchAdapter, _assert_single_done_terminal
     from src.storage import DatabaseManager
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="backfill_success")
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="backfill_success")
     try:
         with TestClient(app) as client:
             stream = client.post(
@@ -1940,7 +2128,7 @@ def test_vertical_products_both_periods_empty_still_degrades_honestly(choice_tra
     from tests.test_issue64_no_target_mode import _DeterministicResearchAdapter, _assert_single_done_terminal
     from src.storage import DatabaseManager
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="both_empty")
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="both_empty")
     try:
         with TestClient(app) as client:
             stream = client.post(
@@ -2361,7 +2549,7 @@ def test_vertical_products_initial_earlier_reference(choice_transport, monkeypat
     from tests.test_issue64_no_target_mode import _assert_single_done_terminal
     from src.storage import DatabaseManager
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="initial_earlier")
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="initial_earlier")
     try:
         with TestClient(app) as client:
             stream = client.post("/generate/stream", json={"stock_code": "688183", "stock_name": "生益电子", "dims": _VERTICAL_DIMS, "force_refresh": True})
@@ -2389,7 +2577,7 @@ def test_vertical_products_initial_future_rejected(choice_transport, monkeypatch
     from tests.test_issue64_no_target_mode import _assert_single_done_terminal
     from src.storage import DatabaseManager
 
-    service, database, app, choice_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="initial_future")
+    service, database, app, choice_calls, _http_calls = _vertical_env(choice_transport, monkeypatch, tmp_path, products_mode="initial_future")
     try:
         with TestClient(app) as client:
             stream = client.post("/generate/stream", json={"stock_code": "688183", "stock_name": "生益电子", "dims": _VERTICAL_DIMS, "force_refresh": True})
