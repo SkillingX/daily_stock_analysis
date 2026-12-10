@@ -3636,10 +3636,11 @@ class DataFetcherManager:
             (result, error, duration_ms)
         """
         start = time.time()
-        from src.core.research_run import current_research, ResearchStopped
+        from src.core.research_run import completion_tracker, current_research, ResearchStopped
         run = current_research.get()
         if run is not None:
             run.check()
+        tracker = completion_tracker()  # join 超时仍在途的 worker 完成跟踪（见 completion_tracker）
         timeout_value = max(0.0, timeout_seconds)
         if timeout_value <= 0:
             return None, f"{task_name} timeout", 0
@@ -3649,7 +3650,7 @@ class DataFetcherManager:
         result_holder: Dict[str, Any] = {}
         error_holder: Dict[str, Exception] = {}
         from concurrent.futures import Future
-        completion: Future[None] | None = Future() if run is not None else None
+        completion: Future[None] | None = Future() if tracker is not None else None
 
         if not self._fundamental_timeout_slots.acquire(blocking=False):
             return (
@@ -3657,8 +3658,8 @@ class DataFetcherManager:
                 f"{task_name} timeout worker pool exhausted",
                 int(timeout_value * 1000),
             )
-        if run is not None and completion is not None:
-            run.track(completion)
+        if tracker is not None and completion is not None:
+            tracker(completion)
 
         def runner() -> None:
             token = request_deadline.set(deadline)

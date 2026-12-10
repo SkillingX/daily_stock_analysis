@@ -176,15 +176,23 @@ def bounded_call(fn: Callable[..., Any], *args: Any, budget: ReportBudget,
     # 池饱和反例（#123/#126）：已排队的 raw fn 在父取消后获得执行权仍会发起
     # 新 I/O——worker 开头复用同一派发边界（require_fetch），并把预算上的
     # 父取消回调挂进该 worker 的 ``parent_cancel_check``（finally 复原），让
-    # 线程内 LLM 准入的既有守卫同样核对父取消（不复制整个上下文）。
+    # 线程内 LLM 准入的既有守卫同样核对父取消（不复制整个上下文）。仅生命
+    # 周期跟踪回调（submit 线程取值；外层 ensure 生命周期内不变，无竞态）
+    # 同样随 worker 进入线程，fn 内嵌套超时放弃的在途子任务仍登记同一父 run。
+    from src.core.research_run import completion_tracker
+
+    track = completion_tracker()
+
     def _gated_worker() -> Any:
-        from src.core.research_run import parent_cancel_check
+        from src.core.research_run import parent_cancel_check, parent_completion_track
 
         token = parent_cancel_check.set(budget.cancel_check)
+        nested = parent_completion_track.set(track)
         try:
             budget.require_fetch()
             return fn(*args, **kwargs)
         finally:
+            parent_completion_track.reset(nested)
             parent_cancel_check.reset(token)
 
     fut: Future = _FETCH_EXECUTOR.submit(_gated_worker)
@@ -198,6 +206,8 @@ def bounded_call(fn: Callable[..., Any], *args: Any, budget: ReportBudget,
             if fn_exc is not None:
                 raise fn_exc
         fut.cancel()
+        if track is not None:  # 放弃等待的在途 worker 完成跟踪（见 completion_tracker）
+            track(fut)
         raise BudgetExhausted(
             f"取数等待超过剩余取数预算（剩余 {budget.fetch_remaining():.1f} 秒）："
             "本次放弃等待；供应商侧调用可能仍在途，其结果不会被采纳或存档"

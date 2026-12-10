@@ -854,7 +854,7 @@ def _execute_tools(
     """
 
     from src.patches.eastmoney_patch import eastmoney_patch, request_deadline
-    from src.core.research_run import current_research
+    from src.core.research_run import completion_tracker, current_research
 
     if tool_wait_timeout_seconds is not None:
         eastmoney_patch(budget_only=True)
@@ -946,8 +946,9 @@ def _execute_tools(
             ctx = contextvars.copy_context()
             try:
                 future = pool.submit(ctx.run, _exec_single, tc)
-                if research_run := current_research.get():
-                    research_run.track(future)
+                if (tracker := completion_tracker()) is not None:  # 在途跟踪（见 completion_tracker）
+                    tracker(future)
+                research_run = current_research.get()
                 try:
                     _, result_str, success, dur, cached, guard_result = (
                         research_run.wait_for(future, tool_wait_timeout_seconds) if research_run is not None
@@ -1030,9 +1031,9 @@ def _execute_tools(
                 pool.submit(contextvars.copy_context().run, _exec_single, tc): tc
                 for tc in tool_calls
             }
-            if research_run := current_research.get():
+            if (tracker := completion_tracker()) is not None:  # 在途跟踪（见 completion_tracker）
                 for future in futures:
-                    research_run.track(future)
+                    tracker(future)
             pending = set(futures)
             research_run = current_research.get()
             completed_futures = (

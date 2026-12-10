@@ -1510,6 +1510,30 @@ class TestSameDayCandidateObservationGate:
         finally:
             svc._release_dedup_lock("600519")
 
+    def test_qualified_ifind_observation_gates_stale_candidate(self, financial_env):
+        """iFinD-primary 合格 PE/PB 已知观测同样参与存档核对（#126 复审）：
+        昨日存档不再冒充同日复用（观测点冲突跳过、同观测候选照常命中）；
+        省取资格仍沿同一 Choice 来源身份窄口径，不随观测核对放宽。"""
+        svc = financial_env
+        from datetime import timedelta as _td
+
+        from src.services.financial_analysis_service import _adopted_valuation_fields
+
+        snap = TestAdoptedValuationReuse()._snapshot(source="ifind")
+        evidence = svc._known_observation_evidence(snap)
+        assert evidence is not None
+        assert set(evidence) == {"observed_at", "pb_observed_at"}
+        assert _adopted_valuation_fields(snap) is None  # 省批资格不变（Choice-only）
+
+        yesterday = (datetime.now().date() - _td(days=1)).isoformat()
+        rid_stale = self._seed(svc, yesterday, "ifindstale")
+        assert svc._same_day_dedup_report("600519", evidence) is None  # 观测点冲突
+        rid_today = self._seed(svc, datetime.now().date().isoformat(), "ifindsameday")
+        existing = svc._same_day_dedup_report("600519", evidence)
+        assert existing is not None and existing["id"] == rid_today
+        for r in (rid_stale, rid_today):
+            get_db().delete_financial_analysis_report(r)
+
 
 class TestRealFundamentalOutboundBoundary:
     def _raw_context(self, observed_at: str | None = None, growth_gone: bool = False,
@@ -1830,3 +1854,100 @@ class TestSectorOwnDeadlineRecheck:
         assert len(saved) == 1  # 存档保留（独立档案规则）
         detail = _FakeDb().get_sector_analysis_report(next(iter(saved)))
         assert detail is not None and detail["md_path"]
+
+
+# ---------------------------------------------------------------------------
+# 深研联动专项的在途子任务完成跟踪（issue #126 复审）
+# ---------------------------------------------------------------------------
+
+class TestLinkedSpecialtyCleanupTracking:
+    """放弃等待仍在途的专项子任务经 lifecycle-only 回调登记父 run。
+
+    确定性回归（真实 bounded sector worker 由 Event 持有）：专项取数窗口先
+    到期、外层 ensure 已返回且父 run 已终结（报告可终结/发布）时，父 clean/
+    同键去重仍被在途 worker 持有，worker 真实退出后才释放——SSE cleaned/done
+    不早于真实收尾，也不在 specialty 内同步等待（partial_ready 不受影响）。
+    """
+
+    def test_abandoned_bounded_worker_holds_parent_clean_until_exit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from time import monotonic
+
+        from src.core.research_run import (
+            ResearchRun,
+            parent_cancel_check,
+            standalone_specialty_scope,
+        )
+        from src.services.sector_analysis_service import (
+            BudgetExhausted,
+            ReportBudget,
+            bounded_call,
+        )
+
+        started, release, exited, cleaned = [Event() for _ in range(4)]
+        run = ResearchRun(60)
+
+        def native_fetch() -> None:
+            started.set()
+            try:
+                assert release.wait(3)
+            finally:
+                exited.set()
+
+        def linked_ensure() -> str:
+            with standalone_specialty_scope(run, monotonic() + 5):
+                try:
+                    bounded_call(
+                        native_fetch,
+                        budget=ReportBudget(0.5, cancel_check=parent_cancel_check.get()),
+                    )
+                except BudgetExhausted:
+                    return "not_generated"
+            raise AssertionError("Expected the fetch window to expire before native work exits")
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                outer = executor.submit(linked_ensure)
+                run.track(outer)
+                run.when_clean(cleaned.set)
+                assert started.wait(2)
+                assert outer.result(timeout=2) == "not_generated"
+                run.finish()  # 主报告终结/发布路径不等 clean
+                assert run.finalized
+                assert not run.clean  # 同键去重仍被在途 worker 持有（修复前此处已释放）
+                assert not cleaned.wait(0.2)
+                assert not exited.is_set()  # 未同步等待专项：worker 仍真实在途
+        finally:
+            release.set()
+            assert exited.wait(2)
+
+        assert cleaned.wait(2), "Run did not clean after in-flight specialty fetch exited"
+
+    def test_completion_tracker_contexts_and_release(self):
+        """completion_tracker 三态：独立调用 None、主流程 run.track、专项独立
+        身份内经注入回调；scope 退出复原不泄漏，登记的 future 完成即释放。"""
+        from concurrent.futures import Future
+        from time import monotonic
+
+        from src.core.research_run import (
+            ResearchRun,
+            completion_tracker,
+            standalone_specialty_scope,
+        )
+
+        assert completion_tracker() is None  # 独立普通调用：行为不变
+        run = ResearchRun(60)
+        with run.bind():
+            assert completion_tracker() == run.track  # 深研主流程
+        with standalone_specialty_scope(run, monotonic() + 5):
+            assert completion_tracker() == run.track  # 专项内经 lifecycle-only 回调
+        assert completion_tracker() is None  # scope 退出复原
+        future: Future[None] = Future()
+        with standalone_specialty_scope(run, monotonic() + 5):
+            tracker = completion_tracker()
+        assert tracker is not None
+        tracker(future)  # 嵌套放弃场景：登记后 clean 翻转 False
+        assert not run.clean
+        future.set_result(None)
+        assert run.clean

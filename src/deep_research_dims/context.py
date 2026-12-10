@@ -444,7 +444,7 @@ def build_shared_context(stock_code: str, stock_name: str, *, deadline: float | 
     筹码分布已随 issue #46 退休，不再装配。
     """
     from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
-    from src.core.research_run import current_research, ResearchStopped
+    from src.core.research_run import completion_tracker, current_research, ResearchStopped
 
     ctx = SharedContext(
         stock_code=stock_code,
@@ -452,6 +452,7 @@ def build_shared_context(stock_code: str, stock_name: str, *, deadline: float | 
         as_of=datetime.now().isoformat(timespec="seconds"),
     )
     run = current_research.get()
+    tracker = completion_tracker()  # 在途 worker 完成跟踪（语义见 completion_tracker）
     if run is not None:
         run.context = ctx
         run.check()
@@ -476,9 +477,9 @@ def build_shared_context(stock_code: str, stock_name: str, *, deadline: float | 
             "history": pool.submit(copy_context().run, _safe_history, stock_code, 260, workers["history"]),
             "concept_membership": pool.submit(copy_context().run, _safe_concepts, stock_code, stage_deadline, workers["concept_membership"]),
         }
-        if run is not None:
+        if tracker is not None:
             for future in futures.values():
-                run.track(future)
+                tracker(future)
         # Financial IO already has bounded workers/validation. Assemble its timeout
         # evidence here instead of racing its summary against an identical outer timer.
         ctx.fundamental = _safe_fundamental(stock_code, ctx)

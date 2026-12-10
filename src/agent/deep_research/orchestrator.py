@@ -1120,21 +1120,11 @@ def _run_dual_track(
     financial_specialty: Optional[Dict[str, Any]] = None
     sector_specialty: Optional[Dict[str, Any]] = None
     if _fund_specialty_admitted(report_id, dims_filter):
-        try:
-            fund_specialty = _link_specialty("fund", stock_code, stock_name, force_refresh, run)
-            financial_specialty = _link_specialty("financial", stock_code, stock_name, force_refresh, run)
-            sector_specialty = _link_specialty("sector", stock_code, stock_name, force_refresh, run)
-        except ResearchStopped:
-            # 已准入专项阶段的取消（#123 Story11）：没有状态的下游项如实标
-            # 「未启动」——record_specialty_gap 首次写入语义，原已采纳/已登记
-            # 缺口不覆盖；停止沿冻结路径成文。
-            for kind, label in (("fund", "基本面"), ("financial", "财务"), ("sector", "板块")):
-                if run.specialty_snapshot(kind) is None:
-                    run.record_specialty_gap(kind, {
-                        "status": "not_generated",
-                        "reason": f"研究已停止，{label}专项未启动",
-                    })
-            raise
+        # 取消沿调用栈向上（冻结路径接管）；无状态专项的「未启动」缺口统一
+        # 在最终中断路径补登（``run_dual_track`` 的 ResearchStopped 处理）。
+        fund_specialty = _link_specialty("fund", stock_code, stock_name, force_refresh, run)
+        financial_specialty = _link_specialty("financial", stock_code, stock_name, force_refresh, run)
+        sector_specialty = _link_specialty("sector", stock_code, stock_name, force_refresh, run)
 
     # ---- 成文 ----
     _emit(progress_callback, {"type": "thinking", "step": 4, "message": "生成双轨投研报告（模板直灌）..."})
@@ -1657,6 +1647,16 @@ def run_dual_track(
             run.check()
             return result
         except ResearchStopped:
+            # 已准入专项的停止（#123 Story11 / #126 复审）：取消早于专项块时
+            # 冻结报告同样呈现「未启动」缺口——同一准入谓词（raw dims_filter；
+            # quick/custom/无 report_id 不准入）；record_specialty_gap 原子保留
+            # 已采纳/已登记状态，无需预查快照。
+            if _fund_specialty_admitted(report_id, dims_filter):
+                for kind, label in (("fund", "基本面"), ("financial", "财务"), ("sector", "板块")):
+                    run.record_specialty_gap(kind, {
+                        "status": "not_generated",
+                        "reason": f"研究已停止，{label}专项未启动",
+                    })
             return _interrupted_result(run, stock_code, stock_name, expand_dim_selection(dims_filter), report_id)
         finally:
             if existing is None:

@@ -215,6 +215,10 @@ def _ef_call_with_timeout(func, *args, timeout=None, **kwargs):
         _EF_SLOTS.release()
         raise
     future.add_done_callback(lambda _: _EF_SLOTS.release())
+    from src.core.research_run import completion_tracker
+
+    if (tracker := completion_tracker()) is not None:  # 在途跟踪（见 completion_tracker）
+        tracker(future)
     try:
         return future.result(timeout=timeout)
     except FuturesTimeoutError:

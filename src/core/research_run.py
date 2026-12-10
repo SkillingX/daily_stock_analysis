@@ -80,6 +80,29 @@ research_dimension: ContextVar[str] = ContextVar("research_dimension", default="
 parent_cancel_check: ContextVar[Callable[[], None] | None] = ContextVar(
     "parent_cancel_check", default=None
 )
+# issue #126 复审：深研联动专项放弃等待后的在途子任务完成跟踪回调（仅生命
+# 周期，不是来源/留存上下文）。专项在独立身份内运行（current_research 清空），
+# 底层自有超时/线程池边界（bounded_call、_run_with_timeout、build_shared_
+# context、efinance/tushare/CSS 池、agent 工具执行）放弃等待仍在途的子
+# future 经此回调登记进父 run（``ResearchRun.track``）——父 run clean/同键
+# 去重不早于真实收尾；与 parent_cancel_check 同一窄回调形态，不恢复深研
+# 来源/缓存资格，不参与任何数据选择。
+parent_completion_track: ContextVar[Callable[[Future[Any]], None] | None] = ContextVar(
+    "parent_completion_track", default=None
+)
+
+
+def completion_tracker() -> Callable[[Future[Any]], None] | None:
+    """当前上下文的子 future 完成跟踪入口（仅生命周期，非来源/留存资格）。
+
+    深研主流程（current_research 在位）返回该 run 的 ``track``；深研联动专项
+    独立身份内（current_research 已局部清除）返回经 ``standalone_specialty_
+    scope`` 注入的父 run ``track`` 回调；两者皆无（独立普通调用）返回 None，
+    边界行为不变。
+    """
+    if (run := current_research.get()) is not None:
+        return run.track
+    return parent_completion_track.get()
 
 # issue #124/#125：深研联动专项为父 run 保留的收尾余量（秒）：专项截止取
 # min(专项自身预算, 父截止-本余量)，主报告成文/落盘不因专项耗尽预算。
@@ -110,18 +133,22 @@ def standalone_specialty_scope(run: "ResearchRun | None", deadline: float) -> It
     只认该上下文变量，不清除会把独立生成误判为深研收敛（来源阻断根因）；
     父 run 只经显式检查控制开始（``run.check``）与采纳（``adopt_specialty``
     锁内核对），另经仅用于取消/模型准入的 ``parent_cancel_check`` 回调在底
-    层准入边界生效（不是来源/留存上下文——不恢复深研来源/缓存资格）。
+    层准入边界生效（不是来源/留存上下文——不恢复深研来源/缓存资格）；放弃
+    等待仍在途的子任务经仅生命周期的 ``parent_completion_track`` 回调（同一
+    ``run.track``）登记父 run，clean 判定不早于真实收尾（issue #126 复审）。
     外层预算经 ``request_deadline`` 显式传递。
     """
     from src.patches.eastmoney_patch import request_deadline
 
     run_token = current_research.set(None)  # 独立身份：专项内非深研 scope
     check_token = parent_cancel_check.set(run.check if run is not None else None)
+    track_token = parent_completion_track.set(run.track if run is not None else None)
     deadline_token = request_deadline.set(deadline)
     try:
         yield
     finally:
         request_deadline.reset(deadline_token)
+        parent_completion_track.reset(track_token)
         parent_cancel_check.reset(check_token)
         current_research.reset(run_token)  # 父上下文恢复
 

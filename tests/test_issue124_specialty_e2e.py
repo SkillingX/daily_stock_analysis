@@ -530,3 +530,35 @@ class TestCancelledRunBoundary:
         assert "取消前完成的经理标题" in done["markdown"]
         # 结构化成文随返回对象出去（SSE done 消费 DualTrackResult），不只是 Markdown。
         assert done["final_conclusion"] == "取消前已完成的终读结论。"
+
+    def test_early_cancel_before_specialty_block_fills_not_started_gaps(
+        self, specialty_http: Tuple[str, Dict[str, int]], monkeypatch: pytest.MonkeyPatch
+    ):
+        """取消早于专项块（#123 Story11 / #126 复审）：已准入全量报告的冻结
+        渲染补登三个「未启动」缺口（缺口统一在最终中断路径补登）；custom
+        维度子集准入不成立，不发明缺口。"""
+        from src.agent.deep_research import orchestrator
+
+        base, observed = specialty_http
+        fixture_fake = orchestrator._run_dual_track
+
+        def inner_stop_before_specialty(*args: Any, **kwargs: Any):
+            kwargs["pre_specialty"] = lambda run: run.stop("cancelled")
+            return fixture_fake(*args, **kwargs)
+
+        monkeypatch.setattr(orchestrator, "_run_dual_track", inner_stop_before_specialty)
+        with httpx.Client(base_url=base, timeout=30, trust_env=False) as client:
+            done = _full_sse(client)
+        assert done["status"] == "partial"
+        assert done.get("end_reason") == "cancelled"
+        assert "📊 基本面专项报告：**未生成**（研究已停止，基本面专项未启动）" in done["markdown"]
+        assert "📊 财务专项报告：**未生成**（研究已停止，财务专项未启动）" in done["markdown"]
+        assert "📊 板块专项报告：**未生成**（研究已停止，板块专项未启动）" in done["markdown"]
+
+        # quick/custom 维度子集：专项准入不成立（同一准入谓词），不补登缺口
+        result = orchestrator.run_dual_track(
+            "600519", "样本", object(), dims_filter={"phase"}, skip_narrations=True,
+            write_cache=False, report_id="600519_20261209120000",
+        )
+        assert result.status == "partial"
+        assert "专项报告" not in result.markdown

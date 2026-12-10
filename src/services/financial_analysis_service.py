@@ -59,17 +59,21 @@ from src.services.report_body import ReportBodyMissing, read_report_body  # noqa
 
 
 def _known_observation_evidence(fund: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
-    """本轮快照已确证「今天实际观测」且候选存档存在可比证据字段的项。
+    """本轮快照已确证「实际观测日」且候选存档存在可比证据字段的项。
 
-    与省批资格（:func:`_adopted_valuation_fields`，当天 + 三项全齐才省整批
-    出站）**分开**（issue #126 复审）：候选适用性验证按已有字段逐项独立判
-    定——PE（TTM）确证映射到候选 ``analysis.valuation.observed_at``、PB
-    （MRQ）映射到 ``pb_observed_at``（同一 ``_reading_observed_at`` 归一化
-    口径）。观测日接受合格的实际非未来观测（开盘前/非交易日为最近完成
-    交易日），按本轮实际观测日核对候选同日；缺 MV 时 PE/PB 已知项照常可
-    证，不让省批资格缺失绕过旧档验证。MV 无候选侧可比证据字段，不参与
-    同日候选验证（无法公平比较，宁缺勿错）。没有任何可证字段返回 ``None``
-    （独立入口语境，不核观测）。
+    与省批资格（:func:`_adopted_valuation_fields`，当天 + 三项全齐 + 同一
+    Choice 来源身份才省整批出站）**分开**（issue #126 复审）：候选适用性
+    验证按已有字段逐项独立判定——PE（TTM）确证映射到候选 ``analysis.
+    valuation.observed_at``、PB（MRQ）映射到 ``pb_observed_at``（同一
+    ``_reading_observed_at`` 归一化口径）。任何经同一规则资格入口确证合格
+    的实际非未来观测都参与存档核对，不限来源身份——standalone 存储的观测
+    日字段本身来源无关，复用候选另经 ``_same_day_dedup_report`` 的当前路由
+    资格（``annual_routing``）过滤，本轮快照资格不明/口径不匹配的读数不产
+    生证据（宁缺勿错）。观测日接受合格的实际非未来观测（开盘前/非交易日
+    为最近完成交易日），按本轮实际观测日核对候选同日；缺 MV 时 PE/PB 已知
+    项照常可证，不让省批资格缺失绕过旧档验证。MV 无候选侧可比证据字段，
+    不参与同日候选验证（无法公平比较，宁缺勿错）。没有任何可证字段返回
+    ``None``（独立入口语境，不核观测）。
     """
     from datetime import date as _date
 
@@ -87,8 +91,6 @@ def _known_observation_evidence(fund: Optional[Dict[str, Any]]) -> Optional[Dict
         reading = quality.reading if quality.rule_eligible else None
         if reading is None or reading.value is None:
             continue  # 该项本轮不可证：不影响其余已知项
-        if str(getattr(reading, "source", "") or "").lower() != "choice":
-            continue
         if str(getattr(reading, "caliber", "") or "") != expected_caliber:
             continue  # 口径精确匹配（TTM/MRQ，与省批同一判定）
         observed = getattr(reading, "observed_at", None)
@@ -101,7 +103,8 @@ def _known_observation_evidence(fund: Optional[Dict[str, Any]]) -> Optional[Dict
             continue  # 未来观测不成立（时钟漂移防护）
         # 接受合格的真实非未来观测（开盘前/非交易日为最近完成交易日）——
         # 存档核对按本轮实际观测日核对候选；省取资格仍沿 _adopted_valuation_fields
-        # 的「当天 + 三项全合格」窄口径，不把 T-1 扩为省取。
+        # 的「当天 + 三项全合格 + 同一 Choice 来源身份」窄口径，不把 T-1 扩
+        # 为省取，也不随观测核对放宽来源身份。
         evidence[candidate_key] = normalized
     return evidence or None
 
