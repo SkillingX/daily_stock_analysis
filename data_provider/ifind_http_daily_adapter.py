@@ -201,6 +201,8 @@ def _fetch_access_token(refresh_token: str) -> _AccessTokenEntry:
             f"ifind http daily token refresh http status {status}"
         )
     payload = _parse_json_payload(body, label="token refresh")
+    if str(payload.get("errorcode")) == "-1301":
+        raise _HttpAuthError("iFinD HTTP refresh rejected (-1301); check IFIND_HTTP_REFRESH_TOKEN")
     _require_zero_errorcode(payload, "token refresh", access_token=refresh_token)
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -278,7 +280,7 @@ def _redaction_secrets(refresh_token: str, token_used: str) -> Tuple[str, ...]:
 
 
 class _HttpAuthError(DataFetchError):
-    """HTTP 401/403：凭据被供应商拒绝（触发单次刷新重试）。"""
+    """iFinD HTTP 凭据被拒绝（业务请求 401/403，或刷新凭据失效）。"""
 
 
 def _post_history_query_authorized(

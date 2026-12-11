@@ -420,6 +420,23 @@ def test_auth_401_forces_refresh_and_retries_once(finance_env, monkeypatch):
     assert readings["revenue"].source_family == "ths"
 
 
+def test_expired_refresh_rejected_before_financial_query(finance_env, monkeypatch):
+    """The provider's -1301 is an auth failure and no financial call is sent."""
+    requests = []
+
+    def fake_curl(url, headers, body, *, label):
+        requests.append(label)
+        return 200, b'{"errorcode": -1301, "errmsg": "expired sensitive-value"}'
+
+    monkeypatch.setattr(A, "_http_api_curl_post", fake_curl)
+    monkeypatch.setattr(A, "_resolve_access_token", lambda refresh, **_: A._fetch_access_token(refresh).access_token)
+    with pytest.raises(A._HttpAuthError) as error:
+        A.ifind_http_financial_snapshot(CODE, PERIOD, deadline=_real_deadline(10))
+    assert requests == ["token refresh"]
+    assert A._finance_failure_code(error.value) == "authentication_failed"
+    assert "sensitive-value" not in str(error.value)
+
+
 def test_supplier_error_message_redacted(finance_env, monkeypatch):
     """供应商 errmsg 携带凭据形态时脱敏后才进异常消息。"""
     leak_body = json.dumps({

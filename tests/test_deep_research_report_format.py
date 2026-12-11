@@ -19,8 +19,11 @@ def test_financial_table_does_not_consume_following_prose(template, values):
     dims['fundamental'] = build_fundamental_dim(context(values))
     markdown = render_markdown(build_view('样本', '300260', 'fixture', [], dims, []), template_name=template)
     assert '|\n盈利质量：' not in markdown
-    last_row = next(line for line in markdown.splitlines() if line.startswith('| 归母净利同比 |'))
-    assert last_row + '\n\n' in markdown
+    rows = [line for line in markdown.splitlines() if line.startswith('| 归母净利同比 |')]
+    if not values and template == 'deep_research_report_v2.j2':
+        assert not rows
+    else:
+        assert rows and rows[-1] + '\n\n' in markdown
 
 
 def test_saved_financial_table_boundary_is_repaired_without_changing_code_examples():
@@ -107,12 +110,12 @@ def test_partial_report_keeps_useful_content_before_limits_and_reference_in_its_
     dims['ownership'] = dims['ownership'].model_copy(update={'status': 'skipped'})
     md = render_markdown(build_view('样本', '300260', 'fixture', [], dims, []))
     assert '降级占位' not in md and '省钱模式' not in md
-    assert '正常16项' in md and '未完整完成2项' in md and '主动未选1项' in md
+    assert '本次章节：' not in md and '未完整完成2项' not in md
     business = split_dim_sections(md)['business']
     assert business.index('已取得主营产品收入') < business.index('模型请求超时')
     assert '[公司公告](https://example.com/report)' in business
-    assert '尚未完整完成' in business
-    assert '规则作战计划' in md and 'EV：**N/A' in md
+    assert '资料说明：模型请求超时' in business
+    assert '规则作战计划' in md and 'EV：**N/A' not in md
 
 
 def test_known_historical_scope_label_changes_without_inventing_failure_cause():
@@ -191,7 +194,7 @@ def test_single_judgment_outlet_full_report_with_manager():
     assert '■ **现金流平台。**' not in front and '核心论点' not in front
     # 引言块保留：数据截至/现价/综合评级/置信度/估值口径/章节完成状态
     assert '数据截至：2026-11-20' in front and '估值口径：**非估值分析' in front
-    assert '评级：**' in front and '置信度：' in front and '本次章节：' in front
+    assert '评级：**' in front and '置信度：' in front and '本次章节：' not in front
     # 结论节承载合格正文：叙事/概括/论点各恰好一次
     assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
     assert '核心论点' in conclusion and md.count('■ **现金流平台。**') == 1
@@ -342,7 +345,7 @@ def test_single_judgment_outlet_partial_report_note_once():
     score_section = md.split('## 五、评分表')[1].split('## 六、分项依据')[0]
     assert '**可用维度评分 50.0/100，仅作局部研究参考，不形成完整投资判断。**' in score_section
     assert '—— 中性震荡' not in score_section
-    assert '未完整完成1项' in md
+    assert '未完整完成1项' not in md
 
 
 def test_single_judgment_outlet_valid_valuation_report():
@@ -431,7 +434,7 @@ def test_valuation_snapshot_defers_to_same_value_quality_readings():
     assert dim.valuation_detail['pe_ttm'] == dim.data_quality.fields['pe_ratio'].reading.value
     md = _valuation_snapshot(dim)
     assert 'PE(TTM)：' not in md and 'PB：' not in md
-    assert '市值：' in md and '未提供报告期' in md
+    assert '市值：' not in md and '未提供报告期' not in md
     assert '最新披露期' not in md and '估值评价：' in md
     legacy = _valuation_snapshot(dim.model_copy(update={
         'valuation_detail': {**dim.valuation_detail, 'pe_ttm': 25.0},
@@ -441,7 +444,7 @@ def test_valuation_snapshot_defers_to_same_value_quality_readings():
 
 def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
     """无核验读数的旧载荷估值（data_quality 缺席）：PE/PB 独有数值保留在
-    估值快照，零值按数值呈现，市值缺失披露保留，空估值不渲染。"""
+    估值快照，零值按数值呈现，空估值不渲染。"""
     from src.deep_research_dims.render import _valuation_snapshot
     from src.schemas.deep_research_dims import FundamentalDim
 
@@ -454,7 +457,7 @@ def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
         'valuation_detail': {'pe_ttm': None, 'pb': '缺失', 'market_cap': None},
     }))
     assert 'PE(TTM)' not in gaps and 'PB：' not in gaps
-    assert '市值：数据缺失' in gaps
+    assert gaps == ''
     assert _valuation_snapshot(FundamentalDim()) == ''
 
 
@@ -655,10 +658,10 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     dims['data'], dims['scenarios'], dims['signal'] = data, scenarios, signal
     md = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims, []))
     front = md.split('## 一、结论')[0]
-    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in front
+    assert '现价：**' not in front
     assert '｜ 参考价差：' not in front  # 回退收盘不计算/渲染价差段
     assert '机构目标价综合值：**25.0 元**' in front  # 真实机构目标价保留
-    assert '信号未完整完成（当前价格缺失或无效，无法计算参考价差）' in front
+    assert '当前价格缺失或无效，无法计算参考价差' in front
     # 历史行情证据保留：DataDim 叙述/统计中的收盘仍可见，规则对照行标非现价
     from src.deep_research_dims.manager_writeup import plan_has_valid_points
     from src.deep_research_dims.render import _rule_plan_table
@@ -684,16 +687,16 @@ def test_missing_current_price_with_target_keeps_history_but_not_as_front_price(
     md_skip = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_skip, [],
                                          adopted_quote_price=None))
     front_skip = md_skip.split('## 一、结论')[0]
-    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in front_skip
+    assert '现价：**' not in front_skip
     assert '｜ 参考价差：' not in front_skip
     assert '机构目标价综合值：**25.0 元**' in front_skip
-    assert '置信度：不可用（未选信号）' in front_skip
+    assert '置信度：' not in front_skip and '本次未选择生成信号维度' in front_skip
     # 显式传真值形态：缺现价报告同一断言（orchestrator 传入路径的等价入口）
     dims_p = _all_default_dims()
     dims_p['data'], dims_p['scenarios'], dims_p['signal'] = data, scenarios, signal
     md_p = render_markdown(build_view('飞凯材料', '300398', '2026-12-03T15:00:00', [], dims_p, [],
                                       adopted_quote_price=None))
-    assert '现价：**不可用（实时行情未取得，历史收盘不冒充现价）**' in md_p.split('## 一、结论')[0]
+    assert '现价：**' not in md_p.split('## 一、结论')[0]
     # 正常有现价：同一 builders 换有效实时行情，首屏现价/价差照常
     data_ok, scenarios_ok, signal_ok = _builders({'price': 21.0, 'field_meta': {
         'current_price': {'source': 'ifind', 'fetched_at': '2026-12-03T14:59:00+08:00', 'observed_at': '2026-12-03 14:59:00'},
@@ -746,9 +749,9 @@ def test_choice_target_gap_cascade_shown_once_in_worldview_section():
     assert 'Choice 在截至日期的近180日窗口未提供机构目标价' in worldview
     # 首屏核心逻辑与附录信号行：独有原因保留、级联改简短回指
     front = md.split('## 一、结论')[0]
-    assert '信号未完整完成（估值依据不足；主缺口与受影响章节见「三、走势」）' in front
+    assert '未提供综合评级或操作建议（估值依据不足；主缺口与受影响章节见「三、走势」）' in front
     assert cascade not in front
-    assert '信号：未完整完成（估值依据不足；主缺口与受影响章节见「三、走势」）' in md
+    assert md.count('主缺口与受影响章节见「三、走势」') == 1
 
     # 走势未选（skipped）：无走势落点时首屏保留完整主因与受影响章节
     dims_skip = _all_default_dims()

@@ -9,20 +9,24 @@
 
 {% if financial.data_quality %}
 {% set quality = financial.data_quality %}
-> 财务数据：取得 {{ quality.obtained_count }}/6 ｜ 规则可用 {{ quality.rule_usable_count }}/6 ｜ 评分组件 {{ quality.health_components }}/5 ｜ {{ display.label(quality.state) }}
+> 财务数据：取得 {{ quality.obtained_count }}/6 ｜ 规则可用 {{ quality.rule_usable_count }}/6 ｜ 评分组件 {{ quality.health_components }}/5 ｜ {{ display.label(quality.state) }}{% if compact_quality %}。各项的独立核验情况见表；未取得的读数不计入评分。{% endif %}
+{% if not compact_quality %}
 {% for warning in quality.warnings %}
 > - {{ display.failure(warning) }}
 {% endfor %}
+{% endif %}
 
+{% if quality.obtained_count or not compact_quality %}
 | 指标 | 采用值 | 来源 | 实际期间 | 口径 / 单位 / 币种 | 核验状态 | 规则可用 |
 | --- | ---: | --- | --- | --- | --- | --- |
-{% for name, field in quality.fields.items() %}
+{% for name, field in quality.fields.items() if field.reading or not compact_quality %}
 {% set reading = field.reading %}
 {% set raw_obs = (reading.observed_at or '') if reading else '' %}
 {% set observed_cell = (raw_obs[:4] ~ '-' ~ raw_obs[4:6] ~ '-' ~ raw_obs[6:8]) if (raw_obs | length == 8 and raw_obs.isdigit()) else raw_obs %}
 {% set period_cell = (reading.period or ((observed_cell ~ '（观察时点）') if observed_cell else '期间未知')) if reading else '未知' %}
 | {{ {'pe_ratio':'PE','pb_ratio':'PB','roe':'ROE','gross_margin':'毛利率','revenue_yoy':'营收同比','net_profit_yoy':'归母净利同比'}.get(name, name) }} | {{ display.value(reading) }} | {{ reading.source if reading else '未知' }} | {{ period_cell }}{% if reading %} / {{ display.label(reading.period_basis) }}{% endif %} | {% if reading %}{{ display.label(reading.caliber or '未知') }} / {{ display.label(reading.unit or '未知') }} / {{ display.label(reading.currency or '不适用或未知') }}{% else %}未知{% endif %} | {{ display.label(field.quality.status) }}{% if field.source_errors %}；{% for error in field.source_errors %}{{ display.failure(error) }}{{ '；' if not loop.last else '' }}{% endfor %}{% elif field.quality.reason_codes %} / {{ display.reasons(field.quality.reason_codes) }}{% endif %} | {{ '是' if field.rule_eligible else '否' }}{% if field.input_reasons %}：{{ display.reasons(field.input_reasons) }}{% endif %} |
 {% endfor %}
+{% endif %}
 
 {% else %}
 > 财务数据未核验：历史载荷没有字段质量证据，不能据此认定已验证。

@@ -106,7 +106,7 @@ def test_degraded_evidence_cannot_reenter_global_manager_or_final_conclusion():
     markdown = render_markdown(view)
     assert "五亿元" not in markdown and "48.16" not in markdown and "立即加仓" not in markdown
     assert "有独立来源的业务定性" in markdown
-    assert "依据不完整" in markdown
+    assert "未提供综合评级或操作建议" in markdown
     assert manager["section_narratives"]["investment"] == invented
 
 
@@ -533,7 +533,7 @@ class TestInvestorReadableFormatting:
         )
         assert "- ROE（净资产收益率）：7.9%（评价：偏弱）" in md
         assert "- 毛利率：30.93%（评价：中高）" in md
-        assert "营收同比增速：数据缺失" in md
+        assert "营收同比增速：" not in md
         assert "剪刀差（营收-净利增速差）：-3.5%" in md
         assert "score" not in md  # 内部评分不进投资人文本
 
@@ -2269,7 +2269,7 @@ class TestReviewCounterexamples115:
         reason = "暂缺机构目标价。主缺口及受影响章节：缺少可追溯目标价，情景、结论与信号因此受限"
         section = self._worldview_md("暂缺机构目标价", reason)
         assert section.count("暂缺机构目标价") == 1  # 只在降级注记主因处
-        assert "本节研究尚未完整完成" in section
+        assert "资料说明" in section
         assert "主缺口及受影响章节" in section  # 后缀随注记保留
 
     def test_worldview_unique_narrative_kept_alongside_note(self):
@@ -2539,7 +2539,7 @@ class TestThirdRoundReviewFollowups:
         front = md.split("## 一、结论")[0]
         assert "本次未选择生成信号维度" in front
         assert "财务估值或资金依据不完整" not in md
-        assert "置信度：不可用（未选信号）" in front
+        assert "置信度：" not in front
         assert "置信度：中" not in front
         assert "信号：本次未选择生成信号维度" in md
         assert "信号：中性" not in md
@@ -3268,13 +3268,13 @@ class TestPostReviewSettlement113:
         md = render_markdown(view)
         front = md.split("## 一、结论")[0]
         appendix = md.split("## 附录")[1]
-        assert "信号未完整完成（当前价格缺失或无效，无法计算参考价差）" in front
-        assert "综合评级依据不完整" in front
-        assert "置信度：不可用（信号未完整完成）" in front
+        assert "当前价格缺失或无效，无法计算参考价差" in front
+        assert "未提供综合评级或操作建议" in front
+        assert "置信度：" not in front
         assert "置信度：低" not in md
         assert "机构目标价综合值：**32.32 元**" in front  # 估值有效数字保留
         assert "信号：中性 ｜ 低" not in appendix
-        assert "信号：未完整完成（当前价格缺失或无效，无法计算参考价差）" in appendix
+        assert "当前价格缺失或无效，无法计算参考价差" not in appendix
         # skipped 区别保留：主动未选仍是「未选择生成」语义
         dims_skipped = _dims()
         dims_skipped["signal"] = DIM_MODELS["signal"](status="skipped")

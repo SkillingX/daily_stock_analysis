@@ -1474,6 +1474,10 @@ def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, flo
         if declared not in units or param_unit and column_unit and param_unit != column_unit:
             # 无法证明金额单位（缺单位、量/股、外币计价列），或参数与列头声明
             # 互相矛盾（如参数回显「元」而列头标「亿元」）——不按优先级吞掉冲突。
+            logger.warning(
+                "iFinD MCP main inflow amount unit rejected: %s",
+                "unit_conflict" if param_unit in units and column_unit else "unit_unconfirmed",
+            )
             raise SourceReadError("ifind", "invalid_response")
         currency_raw = str(params.get("币种") or "").strip()
         if currency_raw and currency_raw not in rmb_currencies:

@@ -346,7 +346,13 @@ def test_actual_dual_track_templates_share_specialist_f1_quality(template: str) 
     dims["fundamental"] = build_fundamental_dim(context({"revenue_yoy": 10}))
     md = render_markdown(build_view("样本", "600519", "2026-10-09", [], dims, []), template_name=template)
     assert "取得 1/6" in md and "规则可用 1/6" in md and "评分组件 1/5" in md
-    assert "局部" in md and "未核验" in md
+    assert "局部" in md
+    if template == "deep_research_report_v2.j2":
+        assert "各项的独立核验情况见表" in md
+        assert "| 营收同比 |" in md
+        assert "| ROE |" not in md
+    else:
+        assert "未核验" in md
 
 
 @pytest.mark.parametrize("status", ["unverified", "verified", "conflict", "not_comparable"])
