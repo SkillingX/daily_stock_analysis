@@ -5,7 +5,7 @@
 
 | 指标 | 采用值 | 来源 | 实际财期 / 期间 | 单位 / 币种 | 核验状态 | 规则可用 |
 | --- | ---: | --- | --- | --- | --- | --- |
-{% for name, field in snapshot.items() %}
+{% for name, field in snapshot.items() if field.reading or not compact_quality %}
 {% set r = field.reading %}
 | {{ {'revenue':'营业收入','net_profit':'归母净利润','roe':'加权ROE','gross_margin':'销售毛利率','revenue_yoy':'营收同比','net_profit_yoy':'归母净利同比'}.get(name, name) }} | {{ display.value(r) }} | {{ r.source if r else '未知' }} | {{ (r.period or '未知') if r else '未知' }} / {{ display.label(r.period_basis) if r else '未知' }} | {{ display.label(r.unit or '未知') if r else '未知' }} / {{ display.label(r.currency or '不适用或未知') if r else '未知' }} | {{ display.label(field.quality.status) }}{% if field.quality.reason_codes %}：{{ display.reasons(field.quality.reason_codes) }}{% endif %} | {{ '是' if field.rule_eligible else '否' }}{% if field.input_reasons %}：{{ display.reasons(field.input_reasons) }}{% endif %} |
 {% endfor %}

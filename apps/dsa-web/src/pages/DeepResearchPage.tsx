@@ -310,7 +310,7 @@ export function DeepResearchPage() {
               </div>
               {isDualTrackItem(item) ? (
                 <span className="mt-1 inline-block rounded bg-cyan/15 px-1.5 py-0.5 text-[10px] text-cyan">
-                  {item.status === 'partial' ? '部分可用' : '双轨报告'}
+                  双轨报告
                 </span>
               ) : (
                 item.status === 'partial' && (
@@ -571,44 +571,28 @@ export function DeepResearchPage() {
           {/* 报告展示 */}
           {showReport && displayReport && (
             <div className="space-y-3">
-              {!effectiveDims && displayReport.missing_layers && displayReport.missing_layers.length > 0 && (
-                <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
-                  <AlertTriangle className="h-4 w-4 flex-shrink-0" />
-                  <span>
-                    以下章节待补充，请结合已取得的资料阅读：{displayReport.missing_layers.map(dimName).join('、')}
-                  </span>
-                </div>
-              )}
-              {/* 双轨报告：维度完成度 + 护栏事件折叠区 */}
-              {effectiveDims && (
+              {effectiveDims ? (
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="rounded bg-cyan/15 px-2 py-0.5 text-cyan">
-                      {reliableCounts ? `本次研究：正常 ${dimsOkCount} 项 · 未完整完成 ${effectiveDims.dimsDegraded.length} 项 · 主动未选 ${effectiveDims.dimsSkipped.length} 项` : '历史章节状态记录不完整，完成计数不可用'}
-                    </span>
-                    {dualTrack.cacheHit && (
-                      <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-400">
-                        📦 今日缓存命中
-                      </span>
-                    )}
-                    {effectiveDims.dimsDegraded.length > 0 && (
-                      <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-400">
-                        待补充：{effectiveDims.dimsDegraded.map(dimName).join('、')}
-                      </span>
-                    )}
-                    {effectiveDims.dimsSkipped.length > 0 && (
-                      <span className="rounded bg-white/8 px-2 py-0.5 text-muted-text">
-                        未选：{effectiveDims.dimsSkipped.length} 维
-                      </span>
-                    )}
-                    <span className="rounded bg-white/8 px-2 py-0.5 text-muted-text">
-                      结论限制 {effectiveDims.guardrailEvents.length} 条
-                    </span>
-                    <span className="text-muted-text">
-                      生成时间：{displayReport.created_at?.slice(0, 16).replace('T', ' ') ?? '见报告头部'}
-                    </span>
-                  </div>
-                  <p className="text-xs text-muted-text">章节状态表示本次研究进度，不代表数据准确率或股票质量。各项资料的来源与核验状态见正文。</p>
+                  <p className="text-xs text-muted-text">
+                    生成时间：{displayReport.created_at?.slice(0, 16).replace('T', ' ') ?? '见报告头部'}
+                    {dualTrack.cacheHit && ' · 今日缓存'}
+                  </p>
+                  <details className="rounded-lg border border-white/8 bg-white/2 px-3 py-2">
+                    <summary className="cursor-pointer text-xs text-muted-text">数据说明</summary>
+                    <div className="mt-2 space-y-1 text-xs text-muted-text">
+                      <p>
+                        {reliableCounts
+                          ? `研究范围：已完成 ${dimsOkCount} 项 · 资料受限 ${effectiveDims.dimsDegraded.length} 项 · 本次未选 ${effectiveDims.dimsSkipped.length} 项`
+                          : '历史章节状态记录不完整，完成计数不可用'}
+                      </p>
+                      {effectiveDims.dimsDegraded.length > 0 && (
+                        <p>资料受限：{effectiveDims.dimsDegraded.map(dimName).join('、')}</p>
+                      )}
+                      {effectiveDims.dimsSkipped.length > 0 && (
+                        <p>本次未选：{effectiveDims.dimsSkipped.map(dimName).join('、')}</p>
+                      )}
+                    </div>
+                  </details>
                   {effectiveDims.guardrailEvents.length > 0 && (
                     <details className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
                       <summary className="cursor-pointer text-sm font-medium text-amber-300">
@@ -639,6 +623,11 @@ export function DeepResearchPage() {
                     </details>
                   )}
                 </div>
+              ) : !!displayReport.missing_layers?.length && (
+                <details className="rounded-lg border border-white/8 bg-white/2 px-3 py-2 text-xs text-muted-text">
+                  <summary className="cursor-pointer">数据说明</summary>
+                  <p className="mt-2">资料受限：{displayReport.missing_layers.map(dimName).join('、')}</p>
+                </details>
               )}
               {/* 逐维度子报告：仅列出后端确认实际存在的产物（含历史 ownership），直接查看（新标签页）/ 下载 */}
               {displayId && availableDimLinks.length > 0 && (

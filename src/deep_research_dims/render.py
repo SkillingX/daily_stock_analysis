@@ -249,16 +249,15 @@ def _format_metric_block(block: Any) -> str:
             continue
         zh = _FUND_METRIC_ZH.get(key, key)
         if not isinstance(metric, dict):
-            cell = str(metric) if metric not in (None, "") else "数据缺失"
-            lines.append(f"- {zh}：{cell}")
+            if metric not in (None, "", "缺失"):
+                lines.append(f"- {zh}：{metric}")
             continue
         value = metric.get("value")
-        label = str(metric.get("label") or "").strip()
         if value in (None, "", "缺失"):
-            lines.append(f"- {zh}：数据缺失")
-        else:
-            suffix = f"（评价：{label}）" if label and label != "数据缺失" else ""
-            lines.append(f"- {zh}：{value}%{suffix}" if isinstance(value, (int, float)) else f"- {zh}：{value}{suffix}")
+            continue
+        label = str(metric.get("label") or "").strip()
+        suffix = f"（评价：{label}）" if label and label != "数据缺失" else ""
+        lines.append(f"- {zh}：{value}%{suffix}" if isinstance(value, (int, float)) else f"- {zh}：{value}{suffix}")
     scissors = block.get("scissors")
     if scissors not in (None, "", "缺失"):
         lines.append(f"- 剪刀差（营收-净利增速差）：{scissors}%")
@@ -1499,7 +1498,7 @@ def _event_plans_view(
     return out, bool(pending)
 
 
-def _degraded_note(dim: Any, cascade_redirect: bool = False) -> str:
+def _degraded_note(dim: Any, cascade_redirect: bool = False, *, brief: bool = False) -> str:
     """维度降级注记；cascade_redirect 时估值级联主因经同一出口剥级联改回指
     走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。"""
     status = getattr(dim, "status", "ok")
@@ -1507,6 +1506,8 @@ def _degraded_note(dim: Any, cascade_redirect: bool = False) -> str:
         reason = _cascade_redirect_reason(
             _sanitize_reason(getattr(dim, "degraded_reason", None)), cascade_redirect
         )
+        if brief:
+            return f"> 资料说明：{reason.rstrip('。')}。"
         return f"本节研究尚未完整完成：{reason}。结论请结合本节资料及限制阅读。"
     if status == "skipped":
         return "本节未选择生成，未参与本次研究；默认字段不代表分析结论。"
@@ -1743,8 +1744,6 @@ def _valuation_snapshot(fundamental: Any) -> str:
     for label, key, quality_field in _VALUATION_SNAPSHOT_CELLS:
         value = detail.get(key)
         if value in (None, "", "缺失"):
-            if not quality_field:
-                cells.append(f"{label}：数据缺失")
             continue
         if _quality_adopts_same_value(fundamental, quality_field, value):
             continue
@@ -1759,16 +1758,17 @@ def _valuation_snapshot(fundamental: Any) -> str:
         and not isinstance(pe_value, bool)
         and pe_value < 0
     )
-    if not cells and not loss_note:
+    assessment = str(detail.get("assessment") or "").strip()
+    if not cells and not loss_note and detail.get("score") is None:
         return ""
+    market_note = "；市值为估算市场值，未提供报告期" if detail.get("market_cap") not in (None, "", "缺失") else ""
     lines = [
-        "估值快照（PE/PB 期间与核验状态以上方财务核验表为准；市值为估算市场值，未提供报告期）：",
+        f"估值快照（PE/PB 期间与核验状态以上方财务核验表为准{market_note}）：",
         f"- {' ｜ '.join(cells)}" if cells else "",
     ]
     if loss_note:
         lines.append("- PE：亏损不适用（TTM 净利润为负，市盈率倍数无意义）")
     lines = [line for line in lines if line]
-    assessment = str(detail.get("assessment") or "").strip()
     if assessment:
         lines.append(f"- 估值评价：{assessment}")
     return "\n".join(lines)
@@ -2162,7 +2162,6 @@ def build_view(
         front_price = None if missing_current_price else adopted_quote_price
 
     return {
-        "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
         "fund_specialty": fund_specialty,
         "financial_specialty": financial_specialty,
         "sector_specialty": sector_specialty,
@@ -2183,8 +2182,7 @@ def build_view(
                 SIGNAL_NOT_SELECTED_NOTE
                 if getattr(signal, "status", None) == "skipped"
                 else (
-                    f"信号未完整完成（{signal_degraded_reason}）；综合评级依据不完整，"
-                    "操作建议不可用；有效的独立研究见各维度。"
+                    f"本次仅呈现已有研究及观察依据，未提供综合评级或操作建议（{signal_degraded_reason}）。"
                     if signal_degraded_reason
                     else INCOMPLETE_EVIDENCE_NOTE
                 )
@@ -2192,7 +2190,6 @@ def build_view(
         ),
         "final_note": final_note,
         "valuation_cascade_redirect": cascade_redirect,
-        "signal_degraded_reason": signal_degraded_reason,
         "investment_available": investment_available,
         "valuation_label": "机构目标价综合值" if scenarios.valuation_basis == "analyst_consensus" else "期望价值 EV",
         "valuation_price": scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
@@ -2231,7 +2228,6 @@ def build_view(
             )
         ),
         "current_price": front_price,
-        "current_price_unavailable": missing_current_price,
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "valuation_snapshot_md": _valuation_snapshot(fundamental),
         "scenarios_pe_line": _scenarios_pe_line(scenarios, fundamental),

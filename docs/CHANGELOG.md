@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 深度投研优先展示已有研究，页面把章节范围收进「数据说明」。新报告正文和 PDF 省略空指标、占位评级与重复提示，保留实际取数来源和影响结论的限制。
+- [修复] iFinD HTTP 刷新凭据失效按鉴权失败记录，资金流日志区分 HTTP 鉴权拒绝与 MCP 金额单位冲突，保留已有兜底和单位校验。
+
 - [测试] backend-gate 拆分提速：CI 离线 pytest 按 `scripts/pytest_shards.py` 分四片并行（热点历史权重 + 用例数估计，文件内顺序保持，标记过滤仍仅 setup.cfg 一处），`backend-gate` 汇总 job 显式校验确定性检查与四片全 success，Docker 与分片并行、原 smoke 不变；六个曾真实出站的财务/评分/回测/供应链用例补确定性 fixture 并挂 opt-in 出站守卫，conftest 启用 litellm 随包价格快照消除收集期出站。
 - [测试] 默认 pytest 门禁排除 `non_a_share` 标记的专属港/美股、加密货币数据获取用例（仅部署 A 股）：setup.cfg 默认与 `ci_gate.sh`、`network-smoke.yml` 同策略，BTC 真实联网用例补标 `network`，`scripts/test.sh` dry-run/all 收敛为仅 A 股（hk/us/mixed 保持 opt-in）。
 - [修复] 完整个股深研取消或专项超时后，等待在途取数结束再释放同股门禁。部分报告标明未启动的专项，财务复用按合格估值观测日核对旧档。
