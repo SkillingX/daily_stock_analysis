@@ -31,10 +31,12 @@ from typing import List, Tuple
 
 # Resolve the repo root relative to this script so the repository-local
 # ``src`` package stays importable no matter which cwd the packaging
-# pipeline runs the script from.
+# pipeline runs the script from. Insert unconditionally at the front: a
+# pre-set PYTHONPATH may already contain this repo behind an older
+# checkout, and the guard would then leave that stale ``src`` shadowing
+# the one that has ``webui_frontend``.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+sys.path.insert(0, str(_REPO_ROOT))
 
 from src.webui_frontend import resolve_index_asset_refs  # noqa: E402
 

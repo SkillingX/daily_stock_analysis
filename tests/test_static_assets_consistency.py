@@ -167,6 +167,38 @@ def test_packaging_cli_default_path_is_cwd_independent(tmp_path: Path) -> None:
     assert "Traceback" not in result.stdout + result.stderr
 
 
+def test_packaging_cli_repo_root_wins_over_stale_pythonpath(tmp_path: Path) -> None:
+    """A PYTHONPATH listing an older checkout before this repo must not
+    shadow this repo's ``src`` package: the CLI used to skip inserting
+    the repo root whenever it was already on sys.path, then fail with an
+    ImportError on the stale checkout's ``src`` (no ``webui_frontend``).
+    """
+    stale_checkout = tmp_path / "old-repo" / "src"
+    stale_checkout.mkdir(parents=True)
+    (stale_checkout / "__init__.py").write_text("", encoding="utf-8")
+
+    static_dir = tmp_path / "pkg" / "static"
+    static_dir.mkdir(parents=True)
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(stale_checkout.parent), str(_REPO_ROOT)]
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", str(_CLI_SCRIPT), "pkg/static"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == 2
+    assert "index.html not found" in combined
+    assert "Traceback" not in combined
+
+
 def test_create_app_logs_inconsistent_bundle_at_startup(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
