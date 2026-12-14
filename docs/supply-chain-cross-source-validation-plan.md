@@ -1,5 +1,7 @@
 # 供应链报告双源校验方案
 
+> **历史方案，已退役。** 公开双源校验（东方财富概念板块 + 同花顺概念网页探针）已随 #45 退役，`verify_supply_chain_evidence` 工具、公开探针以及 `data_provider/supply_chain/` 下的 `cross_source.py` 判定层和 `concept_board.py` 公开概念取数均已删除（#134）。个股最新概念归属由 `get_stock_info` 的 `concept_membership`（iFinD）提供，现行说明见 [供应链研究](supply-chain-research.md)。本文仅保留为决策历史，文中的实现步骤、测试命令与回滚路径不再适用；回滚只能回到仍关闭公开概念探针的版本。
+
 本文审计并完善供应链分析报告的数据源校验方案。范围限定为 A 股，目标是在不阻断报告生成的前提下，让供应链关键判断至少经过东方财富与同花顺两类来源的结构化校验。
 
 ## 目标
