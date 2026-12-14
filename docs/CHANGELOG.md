@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 政策排雷与产业链报告共用浏览器事件流解码，超时后保留错误提示，主动取消回到空闲（#133）。
 - [chore] 移除已退役搜索实现：删除 Bocha、Brave、SerpAPI、Anspire Search、SearXNG 五个适配器、`html_scrape_news` 公开网页搜索回退模块，以及仅 SerpAPI 使用的 `google-search-results` 依赖。`SearchService` 保留原位置参数、关键字参数、默认值与旧环境变量兼容读取；MiniMax / 智谱套餐搜索、网页正文阅读（`fetch_url_content`）、知识库 URL 导入与 Anspire 大模型网关不变，旧渠道保持零出站。
 - [文档] 纠正现行首页及翻译版、双语部署指南、客户端快速上手、设置帮助、套餐搜索专题、政策排雷指引与配置示例中把已退役搜索渠道或 Anspire 网关写成可用搜索的说明；政策排雷公告检索的不可用提示、工具描述与设置页套餐搜索字段说明改为只指向套餐搜索。
 - [测试] 新增 `tests/test_search_retired_channels.py`：从正常搜索入口离线覆盖默认 MiniMax、明确选择智谱、智谱缺少凭据、仅遗留 Key，以及套餐失败、空结果与遗留参数并存时旧渠道零出站（复用 `offline_egress_guard`），并覆盖政策排雷公告工具经套餐返回原文地址与不可用时「待核验」；旧适配器专属测试随实现退役，`ANSPIRE_API_KEYS` 兼容读取回归改名 `tests/test_anspire_key_config.py`。
