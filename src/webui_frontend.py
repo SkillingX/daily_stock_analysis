@@ -4,12 +4,17 @@ WebUI frontend asset preparation helper.
 
 Default behavior runs startup-time frontend auto build.
 Set WEBUI_AUTO_BUILD=false to disable auto build and only verify artifacts.
+
+Also hosts the shared index.html asset inspection used by the packaging CLI
+(``scripts/check_static_assets.py``) and the backend startup self-check, so
+both callers agree on which ``/assets/*`` references must exist on disk.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +23,14 @@ from typing import Iterable, Sequence
 logger = logging.getLogger(__name__)
 
 _FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
+# Match src="/assets/foo.js" / href="/assets/foo.css" produced by the vite
+# build (vite emits absolute paths by default, ``base: '/'``). Used to detect
+# stale packaging where index.html references hashed bundles that are not on
+# disk (see GitHub #1064 / #1065 / #1050).
+_INDEX_ASSET_REF_PATTERN = re.compile(
+    r"""(?:src|href)\s*=\s*["'](/assets/[^"']+)["']""",
+    re.IGNORECASE,
+)
 _BUILD_INPUT_FILES = (
     "package.json",
     "package-lock.json",
@@ -31,6 +44,35 @@ _BUILD_INPUT_FILES = (
     "index.html",
 )
 _BUILD_INPUT_DIRS = ("src", "public")
+
+
+def resolve_index_asset_refs(
+    index_html: str, static_dir: Path
+) -> tuple[list[str], list[str]]:
+    """
+    Inspect already-read ``index.html`` text against ``static_dir`` and return
+    ``(referenced, missing)``.
+
+    ``referenced`` is the unique list of ``/assets/...`` paths declared in the
+    html (first-occurrence order); ``missing`` is the subset that does not
+    exist on disk. Callers stay in charge of locating and reading
+    ``index.html`` (and of which read errors they tolerate); this function
+    only shares the reference parsing, de-duplication and on-disk probing.
+    """
+    referenced: list[str] = []
+    for match in _INDEX_ASSET_REF_PATTERN.finditer(index_html):
+        ref = match.group(1)
+        if ref not in referenced:
+            referenced.append(ref)
+
+    missing: list[str] = []
+    for ref in referenced:
+        # ref looks like "/assets/index-xxx.js"; strip the leading slash so
+        # it resolves relative to ``static_dir``.
+        candidate = static_dir / ref.lstrip("/")
+        if not candidate.is_file():
+            missing.append(ref)
+    return referenced, missing
 
 
 def _is_truthy_env(var_name: str, default: str = "true") -> bool:
