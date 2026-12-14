@@ -201,11 +201,11 @@ journalctl -u stock-analyzer -f
 | `SCHEDULE_ENABLED` | `false` | Enable scheduled tasks |
 | `SCHEDULE_TIME` | `18:00` | Daily execution time |
 | `MARKET_REVIEW_ENABLED` | `true` | Enable market review |
-| `ANSPIRE_API_KEYS` | - | Anspire LLM and news search (recommended) |
+| `ANSPIRE_API_KEYS` | - | Anspire LLM gateway (recommended) |
 | `AIHUBMIX_KEY` | - | AIHubMix one-key multi-model access (recommended) |
-| `SERPAPI_API_KEYS` | - | SerpAPI realtime financial news search (recommended) |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. Tavily retired. [Setup](coding-plan-search.md). | Optional |
-| `MINIMAX_API_KEYS` | - | MiniMax search (optional) |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. [Setup](coding-plan-search.md). | Optional |
+| `MINIMAX_API_KEYS` | - | MiniMax Coding Plan Web Search (optional) |
+| `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | - | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and never triggers requests (search only; `ANSPIRE_API_KEYS` still feeds the Anspire LLM gateway) |
 
 ---
 
@@ -358,7 +358,7 @@ Add these Secrets:
 
 | Secret Name | Description | Required |
 |------------|------|------|
-| `ANSPIRE_API_KEYS` | Anspire Open API Key (one key for LLM and search) | Recommended |
+| `ANSPIRE_API_KEYS` | Anspire Open API Key (Anspire LLM gateway) | Recommended |
 | `AIHUBMIX_KEY` | AIHubMix API Key (one key for multiple model families) | Recommended |
 | `ANTHROPIC_API_KEY` | Anthropic API Key | Optional |
 | `GEMINI_API_KEY` | Gemini AI API Key | Optional |
@@ -373,11 +373,9 @@ Add these Secrets:
 | `SERVERCHAN3_SENDKEY` | ServerChan v3 Sendkey | Optional* |
 | `CUSTOM_WEBHOOK_URLS` | Custom Webhook (comma-separated for multiple) | Optional* |
 | `STOCK_LIST` | Watchlist, e.g., `600519,300750` | ✅ |
-| `SERPAPI_API_KEYS` | SerpAPI Key | Recommended |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. Tavily retired. [Setup](coding-plan-search.md). | Optional |
-| `BOCHA_API_KEYS` | Bocha Search API Key | Optional |
-| `BRAVE_API_KEYS` | Brave Search API Key | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | Optional |
+| `CODING_PLAN_SEARCH_PROVIDER` / `LLM_ZHIPU_API_KEY` | `minimax` (default) or `zhipu`; `zhipu` reuses `LLM_ZHIPU_API_KEY`; see the [setup guide](coding-plan-search.md) | Optional |
+| `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and never triggers requests (search only; `ANSPIRE_API_KEYS` still feeds the Anspire LLM gateway) | Retired |
 | `TUSHARE_TOKEN` | Tushare Token | Optional |
 | `GEMINI_MODEL` | Model name (default gemini-2.0-flash) | Optional |
 

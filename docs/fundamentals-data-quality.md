@@ -117,13 +117,13 @@ MiniMax 推理级别由 `MINIMAX_REASONING_EFFORT` 配置，默认 `low`，可�
 
 Agent 在明确传入 timeout 时关闭 Router/SDK 内部重试及 Router 隐式 fallback；配置的模型 fallback 仍由 adapter 按剩余时间逐个尝试。模型调用失败、超时、步数耗尽不会按 JSON 格式错误整轮重跑；只有成功返回但 JSON 非法才在剩余预算内修复一次。日志记录模型轮次、调用预算和耗时，不记录凭据或完整提示词。这里约束同步调用与重试预算；底层同步供应商 IO 若不遵守超时，Python 无法强制中断其线程，已发出的供应商请求也无法承诺撤销或退费。超时的取数结果不回写已返回上下文，不再启动后续模型轮次。
 
-综合情报按每个维度尝试配置好的来源；失败或过滤后无有效结果时，才尝试下一个来源，公共 SearXNG 和 HTML 抓取放在后备位置。一次维度内每个来源最多尝试一次（供应商内部原有重试不变）；Agent 工具截止时间到达后不再启动新的维度或来源。HTML 公告抓取无需 API Key，已从基类凭据检查中豁免。
+综合情报按每个维度尝试已配置的套餐搜索来源（默认 MiniMax，选择智谱时为智谱 Coding Plan）；失败或过滤后无有效结果时不切换搜索渠道。公共 SearXNG 与 HTML 抓取后备已删除，残留配置仅兼容读取，不触发请求。一次维度内每个来源最多尝试一次（供应商内部原有重试不变）；Agent 工具截止时间到达后不再启动新的维度或来源。
 
 阶段零财务取数与交叉核验仍共用 `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS`：启用核验时为核验预留不超过单源超时且不超过总预算一半的时间。manager 和后续 Fuyao 补值共用扣除预留后的取数截止时间；取数耗尽后直接进入核验，不允许补值占用预留时间。manager 在已配置 MX 时，为其保留不超过单源超时且不超过 manager 预算三分之一的时间。MX 只补缺失财务及 PE/PB 字段，复用既有批量查询缓存，不覆盖已有零值；财务批次已足够时不再发财务查询。
 
 新浪 `stock_financial_abstract` 的已核实标签 `净资产收益率(ROE)`、`毛利率`、`营业总收入增长率`、`归属母公司净利润增长率` 恢复百分比百分点单位，ROE 明确为加权，来源家族为 sina；该接口报告期序列的年末为 annual、季末为累计 YTD。依据为 [AKShare 关键指标接口说明](https://akshare.akfamily.xyz/data/stock/stock.html)、安装包对新浪 `CompanyFinanceService.getFinanceReport2022` 的调用及 2026-10-12 原始响应的 `ROEWEIGHTED`、`SGPMARGIN`、`TAGRT`、`NPGRT` 字段。仅恢复这四个精确标签的接口契约；其他接口、未知标签和金额单位仍保留 unknown。元数据完整不自动升级为跨源 verified，必须经过实际独立来源比对。
 
-回归：`python -m pytest tests/test_fundamentals_generation_budget.py tests/test_search_comprehensive_intel.py tests/test_fundamentals_data_quality.py tests/test_fundamentals_refresh.py`。包含本机 HTTP 服务拖延响应、真实 LiteLLM Router/SDK 无叠加重试、报告 API 部分结果保存与重开、慢行情不挤占 MX、无 Key 抓取器进入真实抓取入口的受控验证。没有配对英文专题，无需同步 README；无数据库迁移，回滚对应源码并重启即可恢复原行为。
+回归：`python -m pytest tests/test_fundamentals_generation_budget.py tests/test_search_comprehensive_intel.py tests/test_fundamentals_data_quality.py tests/test_fundamentals_refresh.py`。包含本机 HTTP 服务拖延响应、真实 LiteLLM Router/SDK 无叠加重试、报告 API 部分结果保存与重开、慢行情不挤占 MX；套餐搜索（MiniMax / 智谱）的链路与退休回退零出站由 `python -m pytest tests/test_zhipu_search.py tests/test_search_retired_channels.py` 覆盖。没有配对英文专题，无需同步 README；无数据库迁移，回滚对应源码并重启即可恢复原行为。
 
 ### 业务画像的资料边界
 

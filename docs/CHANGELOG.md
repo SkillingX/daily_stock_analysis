@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [chore] 移除已退役搜索实现：删除 Bocha、Brave、SerpAPI、Anspire Search、SearXNG 五个适配器、`html_scrape_news` 公开网页搜索回退模块，以及仅 SerpAPI 使用的 `google-search-results` 依赖。`SearchService` 保留原位置参数、关键字参数、默认值与旧环境变量兼容读取；MiniMax / 智谱套餐搜索、网页正文阅读（`fetch_url_content`）、知识库 URL 导入与 Anspire 大模型网关不变，旧渠道保持零出站。
+- [文档] 纠正现行首页及翻译版、双语部署指南、客户端快速上手、设置帮助、套餐搜索专题、政策排雷指引与配置示例中把已退役搜索渠道或 Anspire 网关写成可用搜索的说明；政策排雷公告检索的不可用提示、工具描述与设置页套餐搜索字段说明改为只指向套餐搜索。
+- [测试] 新增 `tests/test_search_retired_channels.py`：从正常搜索入口离线覆盖默认 MiniMax、明确选择智谱、智谱缺少凭据、仅遗留 Key，以及套餐失败、空结果与遗留参数并存时旧渠道零出站（复用 `offline_egress_guard`），并覆盖政策排雷公告工具经套餐返回原文地址与不可用时「待核验」；旧适配器专属测试随实现退役，`ANSPIRE_API_KEYS` 兼容读取回归改名 `tests/test_anspire_key_config.py`。
 - [测试] backend-gate 拆分提速：CI 离线 pytest 按 `scripts/pytest_shards.py` 分四片并行（热点历史权重 + 用例数估计，文件内顺序保持，标记过滤仍仅 setup.cfg 一处），`backend-gate` 汇总 job 显式校验确定性检查与四片全 success，Docker 与分片并行、原 smoke 不变；六个曾真实出站的财务/评分/回测/供应链用例补确定性 fixture 并挂 opt-in 出站守卫，conftest 启用 litellm 随包价格快照消除收集期出站。
 - [测试] 默认 pytest 门禁排除 `non_a_share` 标记的专属港/美股、加密货币数据获取用例（仅部署 A 股）：setup.cfg 默认与 `ci_gate.sh`、`network-smoke.yml` 同策略，BTC 真实联网用例补标 `network`，`scripts/test.sh` dry-run/all 收敛为仅 A 股（hk/us/mixed 保持 opt-in）。
 - [修复] 完整个股深研取消或专项超时后，等待在途取数结束再释放同股门禁。部分报告标明未启动的专项，财务复用按合格估值观测日核对旧档。

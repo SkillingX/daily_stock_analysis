@@ -28,14 +28,14 @@ If you only plan to use one single model, this is the fastest way. Open the `.en
 
 ### Anspire Open Example:
 
-> 💡 **[Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**: supports Chinese-optimized search and OpenAI-compatible model access using a shared key.
+> 💡 **[Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**: OpenAI-compatible access to popular models with a single key (news search needs the separate [coding-plan search](coding-plan-search.md)).
 > - The following values are configuration examples only; model availability depends on your account and Anspire console.
 > - Documentation examples do not replace connectivity validation; please validate with the Web "Test connection" flow before relying on production traffic.
 
 ```env
 # Anspire Open API keys (multiple keys supported, separated by commas)
 # Get your key at: https://open.anspire.cn/?share_code=QFBC0FYC
-# When no higher-priority OpenAI-compatible source is set, this key is reused for Anspire search + LLM path (example fallback behavior only).
+# When no higher-priority OpenAI-compatible source is set, this key is reused for the Anspire LLM gateway only (example fallback behavior only; not used for news search).
 # Example model: Doubao-Seed-2.0-lite; example gateway: https://open-gateway.anspire.cn/v6
 ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 # Optional: switch example model or gateway according to your Anspire account and official docs.
