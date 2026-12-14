@@ -132,6 +132,16 @@ python main.py --schedule
 nohup python main.py --schedule > /dev/null 2>&1 &
 ```
 
+### 5. One-shot Local Deploy Script and Verification
+
+`scripts/deploy-all.sh` runs the Git sync, frontend build, dependency install and service restart on the host, waits for `/health`, then enters the verification phase and writes `e2e_deployment_test_report.md` at the repository root. Checks fall into three classes, and the terminal output, report table and exit code all come from the same set of results:
+
+- **Required**: home page, API docs, `/health`, `/api/health`, task list, model config, alert rules, strategy skills. A check passes only when both the HTTP status and the JSON field shapes are as expected (model config is validated against the `models` list; an empty list is valid). With admin auth enabled, requests without credentials are reported as auth failures. A required failure still runs the remaining checks and writes the complete report, then exits with code 1; all required checks passing exits 0.
+- **Optional**: history list and current-month history stats. Timeouts or unusable payloads are recorded as skipped and do not affect the exit code.
+- **Observed**: scheduler process, today's trigger, next scheduled run. Recorded only; missing evidence is reported as unknown, does not affect the exit code and does not mean the scheduler is healthy.
+
+The target defaults to `https://agentrade.space` and can be overridden with the `DEPLOY_BASE_URL` environment variable. The script prints only verdicts and count summaries, never credentials or the full model config.
+
 ---
 
 ## Option 3: Systemd Service

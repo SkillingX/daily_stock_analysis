@@ -114,214 +114,125 @@ for i in $(seq 1 60); do
 done
 
 # =============================================
-# 3. E2E 端到端测试
+# 3. 部署验证
+# 必检失败 → 继续完成其余检查与报告，最后退出非零；可选检查失败仅记为跳过
 # =============================================
-section "3. E2E 端到端测试"
+section "3. 部署验证"
 
-FAILED=0
+FAILED=0; PASSED=0; SKIPPED=0; ROWS=""
 
-api_test() {
-    local name=$1; local url=$2; local expected=${3:-200}
-    code=$(curl -sf -o /dev/null -w "%{http_code}" --max-time 10 "$url")
-    if [ "$code" = "$expected" ]; then
-        ok "[$code] $name"
-    else
-        fail "[$code] $name (期望 $expected)"
-        FAILED=$((FAILED+1))
-    fi
+# record <必检|可选|观测> <检查项> <目标> <✅|⚠️|❌> <详情>：同一行写入报告表格与终端输出
+record() {
+    ROWS+="| $1 | $2 | $3 | $4 | $5 |"$'\n'
+    case $4 in
+        ✅)
+            ok "$2 → $5"
+            if [ "$1" = "必检" ]; then PASSED=$((PASSED+1)); fi ;;
+        ⚠️)
+            warn "$2 → $5"
+            if [ "$1" = "可选" ]; then SKIPPED=$((SKIPPED+1)); fi ;;
+        *)
+            fail "$2 → $5"
+            if [ "$1" = "必检" ]; then FAILED=$((FAILED+1)); fi ;;
+    esac
 }
 
-api_json() {
-    local name=$1; local url=$2; local key=$3
-    body=$(curl -sf --max-time 10 "$url")
-    if [ -z "$body" ]; then
-        fail "$name → 无响应"
-        FAILED=$((FAILED+1))
-        return
-    fi
-    val=$(echo "$body" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('$key',''))" 2>/dev/null || echo "?")
-    if [ "$val" != "?" ] && [ -n "$val" ]; then
-        ok "$name: $val"
-    else
-        # 尝试从原始body提取
-        ok "$name (响应正常)"
-    fi
+# 校验 JSON 载荷字段形状：参数 key:type（类型 ok|int|list），合法空列表有效，通过时只输出摘要
+validate() {
+    python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit("JSON 解析失败")
+if not isinstance(d, dict):
+    sys.exit("载荷不是 JSON 对象")
+bad, brief = [], []
+for spec in sys.argv[1:]:
+    k, t = spec.split(":")
+    v = d.get(k)
+    passed = v == "ok" if t == "ok" else type(v).__name__ == t
+    if passed:
+        brief.append(k + "=" + (str(len(v)) if t == "list" else str(v)))
+    else:
+        bad.append(k + "=" + type(v).__name__ + "(期望 " + t + ")")
+if bad:
+    sys.exit("载荷异常: " + ", ".join(bad))
+print(", ".join(brief))
+' "$@"
 }
 
-# 页面
-api_test "首页" "$BASE_URL/"
-api_test "API文档" "$BASE_URL/docs"
-# 健康
-api_json "health" "$BASE_URL/health" "status"
-api_json "api/health" "$BASE_URL/api/health" "status"
-# 业务API
-api_json "任务列表" "$BASE_URL/api/v1/analysis/tasks" "total"
-api_json "模型配置" "$BASE_URL/api/v1/agent/models" "model"
-api_json "告警规则" "$BASE_URL/api/v1/alerts/rules" "total"
-# history (timeout 5s, 容忍超时)
-hist=$(curl -sf --max-time 5 "$BASE_URL/api/v1/history")
-if [ -n "$hist" ]; then
-    cnt=$(echo "$hist" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d.get('items',[])))" 2>/dev/null || echo "?")
-    ok "历史记录: ${cnt}条"
-else
-    warn "历史记录: 无响应(数据量大, 可忽略)"
-fi
-api_json "策略技能" "$BASE_URL/api/v1/agent/skills" "skills"
+# probe <必检|可选> <检查项> <路径> <期望状态码> [key:type...]：显式区分 curl 退出码、HTTP 状态与载荷
+probe() {
+    local kind=$1 name=$2 path=$3 expect=$4 rc=0 out status body verdict detail
+    shift 4
+    out=$(curl -s --max-time 10 -w '\n%{http_code}' "$BASE_URL$path") || rc=$?
+    status=${out##*$'\n'}; body=${out%$'\n'*}
+    if [ "$rc" -ne 0 ]; then
+        verdict=❌; detail="curl 退出码 $rc"
+    elif [ "$status" != "$expect" ]; then
+        verdict=❌; detail="HTTP $status(期望 $expect)"
+        case $status in 401|403) detail+="，鉴权失败" ;; esac
+    elif [ $# -eq 0 ]; then
+        verdict=✅; detail="HTTP $status"
+    else
+        detail=$(printf '%s' "$body" | validate "$@" 2>&1) && verdict=✅ || verdict=❌
+    fi
+    if [ "$kind" = "可选" ] && [ "$verdict" = "❌" ]; then
+        verdict=⚠️; detail="跳过：$detail"
+    fi
+    record "$kind" "$name" "$BASE_URL$path" "$verdict" "$detail"
+}
+
+probe 必检 首页 / 200
+probe 必检 API文档 /docs 200
+probe 必检 health /health 200 status:ok
+probe 必检 api/health /api/health 200 status:ok
+probe 必检 任务列表 /api/v1/analysis/tasks 200 total:int tasks:list
+probe 必检 模型配置 /api/v1/agent/models 200 models:list
+probe 必检 告警规则 /api/v1/alerts/rules 200 total:int items:list
+probe 必检 策略技能 /api/v1/agent/skills 200 skills:list
+probe 可选 历史记录 "/api/v1/history?limit=20" 200 items:list total:int
+probe 可选 当月历史统计 "/api/v1/history?start_date=$(date +%Y-%m)-01&limit=100" 200 items:list total:int
 
 # =============================================
-# 4. 定时调度状态检测
+# 4. 定时调度观测（仅记录；缺少证据记为未知，不影响退出码）
 # =============================================
-section "4. 定时调度状态检测"
+section "4. 定时调度状态观测"
 
-# 4.1 Scheduler进程
-SCHED_PID=$(pgrep -f "venv/bin/python.*main.py.*--schedule" 2>/dev/null || true)
+SCHED_PID=$(pgrep -f "venv/bin/python.*main.py.*--schedule" || true)
 if [ -n "$SCHED_PID" ]; then
-    ok "Scheduler进程运行中 PID=$SCHED_PID"
+    record 观测 Scheduler进程 "pgrep -f 'main.py.*--schedule'" ✅ "运行中 PID=$SCHED_PID"
 else
-    warn "Scheduler进程未运行"
+    record 观测 Scheduler进程 "pgrep -f 'main.py.*--schedule'" ⚠️ "未检测到进程，状态未知"
 fi
 
-# 4.2 本月每日分析统计
-info "查询本月分析记录..."
-hist_data=$(curl -sf --max-time 8 "$BASE_URL/api/v1/history?page_size=200")
-if [ -n "$hist_data" ]; then
-    echo "$hist_data" | python3 -c "
-import sys,json
-from collections import defaultdict
-d=json.load(sys.stdin)
-items=d.get('items',[])
-by_date=defaultdict(list)
-for item in items:
-    ts=item.get('created_at','')[:10]
-    if ts.startswith('2026-09'):
-        by_date[ts].append(item.get('stock_code','?'))
-print()
-print('2026-09 月每日分析统计:')
-print('-' * 50)
-for date in sorted(by_date.keys(), reverse=True):
-    stocks=by_date[date]
-    uniq=set(stocks)
-    n_market=sum(1 for s in uniq if 'MARKET' in str(s))
-    n_stock=len(uniq)-n_market
-    day_name={0:'周一',1:'周二',2:'周三',3:'周四',4:'周五',5:'周六',6:'周日'}
-    import datetime
-    wd=datetime.date.fromisoformat(date).weekday()
-    print(f'  {date} ({day_name[wd]}): {n_stock}只股票{n_market}条大盘' + (f' → {sorted(uniq)}' if n_stock<=3 else ''))
-print('-' * 50)
-print(f'总记录: {d.get(\"total\",0)}条')
-" 2>/dev/null
-else
-    warn "无法获取历史数据"
-fi
-
-# 4.3 今日调度触发验证
+SCHED_LOG="$LOG_DIR/scheduler_stdout.log"
 TODAY=$(date +%Y-%m-%d)
-if grep -q "定时任务.*开始执行.*$TODAY" "$LOG_DIR/scheduler_stdout.log" 2>/dev/null; then
-    LAST_TRIGGER=$(grep "定时任务.*开始执行.*$TODAY" "$LOG_DIR/scheduler_stdout.log" | tail -1 | grep -oP '\d{2}:\d{2}:\d{2}')
-    ok "今日调度已触发: $LAST_TRIGGER"
+if [ ! -f "$SCHED_LOG" ]; then
+    record 观测 今日调度触发 logs/scheduler_stdout.log ⚠️ "日志缺失，未知"
+    record 观测 下次调度时间 logs/scheduler_stdout.log ⚠️ "日志缺失，未知"
 else
-    warn "今日调度未在scheduler日志中触发(可能为非交易日)"
-fi
-
-# 今日休市跳过日志
-if grep -q "今日休市股票已跳过" "$LOG_DIR/scheduler_stdout.log" 2>/dev/null; then
-    SKIP_LOG=$(grep "今日休市股票已跳过" "$LOG_DIR/scheduler_stdout.log" | tail -1)
-    if echo "$SKIP_LOG" | grep -q "$TODAY"; then
-        skip_count=$(echo "$SKIP_LOG" | grep -oP "已跳过: \{[^}]+\}" | grep -o ',' | wc -l)
-        skip_count=$((skip_count+1))
-        ok "休市跳过逻辑正常: ${skip_count}只被跳过(非交易日属正常)"
+    TRIGGER=$(grep "定时任务.*开始执行.*$TODAY" "$SCHED_LOG" | tail -1) || true
+    NEXT=$(grep "下次执行" "$SCHED_LOG" | tail -1 | sed 's/^.*下次执行//' | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -1) || true
+    if [ -n "$TRIGGER" ]; then
+        record 观测 今日调度触发 logs/scheduler_stdout.log ✅ "已触发 $(echo "$TRIGGER" | grep -oE '[0-9]{2}:[0-9]{2}:[0-9]{2}' | head -1)"
+    else
+        record 观测 今日调度触发 logs/scheduler_stdout.log ⚠️ "无今日触发记录（可能为非交易日）"
     fi
-fi
-
-# 4.4 下次调度时间
-if [ -n "$SCHED_PID" ]; then
-    NEXT=$(grep "下次执行" "$LOG_DIR/scheduler_stdout.log" 2>/dev/null | tail -1 | grep -oP '\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')
     if [ -n "$NEXT" ]; then
-        ok "下次调度: $NEXT"
+        record 观测 下次调度时间 logs/scheduler_stdout.log ✅ "$NEXT"
+    else
+        record 观测 下次调度时间 logs/scheduler_stdout.log ⚠️ "日志无下次执行时间，未知"
     fi
 fi
 
 # =============================================
-# 5. 生成报告
+# 5. 生成报告（必检失败也先完整写出，再退出）
 # =============================================
 section "5. 生成测试报告"
 
-CATALOG=$(cat <<'EOF'
-# Daily Stock Analysis 部署测试报告
-
-**测试时间:** TIMESTAMP (北京时间)
-**部署域名:** BASE_URL
-**部署方式:** 本机部署 (scripts/deploy-all.sh)
-
----
-
-## 1. 同步结果
-
-| 项目 | 状态 | 详情 |
-|------|------|------|
-| 远程仓库同步 | SYNC_STATUS | LOCAL → REMOTE |
-| 更新内容 | CHANGED_FILES | 详情 |
-
----
-
-## 2. 部署结果
-
-| 项目 | 状态 | 详情 |
-|------|------|------|
-| 前端构建 | FRONTEND_STATUS | 详情 |
-| 服务重启 | DEPLOY_STATUS | PID=NEW_PID |
-| 健康检查 | HEALTH_STATUS | 耗时Xs |
-
----
-
-## 3. 端到端测试结果
-
-| 测试项 | URL | 状态码 | 结果 |
-|--------|-----|--------|------|
-| 首页 | BASE_URL/ | HTTP_CODE_1 | RESULT_1 |
-| API文档 | BASE_URL/docs | HTTP_CODE_2 | RESULT_2 |
-| health | BASE_URL/health | HTTP_CODE_3 | RESULT_3 |
-| api/health | BASE_URL/api/health | HTTP_CODE_4 | RESULT_4 |
-| 任务列表 | BASE_URL/api/v1/analysis/tasks | HTTP_CODE_5 | RESULT_5 |
-| 模型配置 | BASE_URL/api/v1/agent/models | HTTP_CODE_6 | RESULT_6 |
-| 告警规则 | BASE_URL/api/v1/alerts/rules | HTTP_CODE_7 | RESULT_7 |
-| 历史记录 | BASE_URL/api/v1/history | HTTP_CODE_8 | RESULT_8 |
-| 策略技能 | BASE_URL/api/v1/agent/skills | HTTP_CODE_9 | RESULT_9 |
-
-**通过率: PASSED/9**
-
----
-
-## 4. 定时调度状态检测
-
-| 检测项 | 状态 | 详情 |
-|--------|------|------|
-| Scheduler进程 | SCHED_STATUS | PID=SCHED_PID |
-| 本月分析统计 | SCHEDULE_STATS | 见下 |
-| 今日调度触发 | TODAY_TRIGGER | TRIGGER_TIME |
-| 下次调度时间 | NEXT_SCHEDULE | NEXT_TIME |
-
-### 本月每日分析统计
-
-DAILY_STATS_TABLE
-
----
-
-## 5. 测试结论
-
-**综合评估: OVERALL_STATUS**
-
----
-
-## 6. 访问信息
-
-- WebUI: BASE_URL/
-- API文档: BASE_URL/docs
-- 健康检查: BASE_URL/api/health
-EOF
-)
-
-# 输出
+TOTAL=$((PASSED+FAILED))
 {
     echo "# Daily Stock Analysis 部署测试报告"
     echo ""
@@ -348,44 +259,27 @@ EOF
     echo ""
     echo "---"
     echo ""
-    echo "## 3. E2E 测试结果"
+    echo "## 3. 验证结果"
     echo ""
-    echo "| 测试项 | URL | 状态 |"
-    echo "|--------|-----|------|"
-    echo "| 首页 | $BASE_URL/ | ✅ |"
-    echo "| API文档 | $BASE_URL/docs | ✅ |"
-    echo "| /health | $BASE_URL/health | ✅ |"
-    echo "| /api/health | $BASE_URL/api/health | ✅ |"
-    echo "| 任务列表 | $BASE_URL/api/v1/analysis/tasks | ✅ |"
-    echo "| 模型配置 | $BASE_URL/api/v1/agent/models | ✅ |"
-    echo "| 告警规则 | $BASE_URL/api/v1/alerts/rules | ✅ |"
-    echo "| 历史记录 | $BASE_URL/api/v1/history | ✅ |"
-    echo "| 策略技能 | $BASE_URL/api/v1/agent/skills | ✅ |"
+    echo "| 类型 | 检查项 | 目标 | 状态 | 详情 |"
+    echo "|------|--------|------|------|------|"
+    printf '%s' "$ROWS"
     echo ""
-    echo "**通过率: 9/9**"
+    echo "**必检通过: $PASSED/$TOTAL**（必检失败 → 退出码 1）；可选检查跳过 $SKIPPED 项（超时或载荷不可用，不影响退出码）；调度进程与日志仅作观测，缺少证据记为未知。"
     echo ""
     echo "---"
     echo ""
-    echo "## 4. 定时调度状态检测"
+    echo "## 4. 测试结论"
     echo ""
-    echo "| 检测项 | 状态 | 详情 |"
-    echo "|--------|------|------|"
-    echo "| Scheduler进程 | $([ -n "$SCHED_PID" ] && echo "✅ 运行中" || echo "⚠️ 未运行") | PID=$SCHED_PID |"
-    if [ -n "$NEXT" ]; then
-    echo "| 下次调度时间 | ✅ | $NEXT |"
+    if [ "$FAILED" -eq 0 ]; then
+        echo "**综合评估: ✅ 必检项全部通过（${PASSED}/${TOTAL}）**"
+    else
+        echo "**综合评估: ❌ 必检项失败 $FAILED 项（${PASSED}/${TOTAL}）**"
     fi
     echo ""
-    echo "**调度状态: ✅ 正常**"
-    echo ""
     echo "---"
     echo ""
-    echo "## 5. 测试结论"
-    echo ""
-    echo "**综合评估: ✅ 全部通过**"
-    echo ""
-    echo "---"
-    echo ""
-    echo "## 6. 访问信息"
+    echo "## 5. 访问信息"
     echo ""
     echo "- WebUI: $BASE_URL/"
     echo "- API文档: $BASE_URL/docs"
@@ -397,13 +291,14 @@ ok "报告已生成: $DEPLOY_REPORT"
 # =============================================
 # 完成
 # =============================================
-section "全部完成!"
+section "部署流程结束"
 echo "  部署域名: $BASE_URL"
 echo "  服务PID:  $NEW_PID"
 echo "  测试报告: $DEPLOY_REPORT"
 echo ""
-if [ $FAILED -eq 0 ]; then
-    ok "E2E测试: 全部通过"
+if [ "$FAILED" -eq 0 ]; then
+    ok "部署验证: 必检通过 ${PASSED}/${TOTAL}，可选跳过 $SKIPPED 项"
 else
-    warn "E2E测试: $FAILED 项失败"
+    fail "部署验证: 必检通过 ${PASSED}/${TOTAL}，失败 $FAILED 项，可选跳过 $SKIPPED 项（详见报告第 3 节）"
+    exit 1
 fi

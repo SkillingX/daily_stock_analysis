@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - [修复] 政策排雷与产业链报告共用浏览器事件流解码，超时后保留错误提示，主动取消回到空闲（#133）。
+- [修复] `scripts/deploy-all.sh` 验证阶段改为由同一组检查驱动终端输出、Markdown 报告与退出码（#135）：八项必检（首页、API 文档、两处健康入口、任务列表、模型配置、告警规则、策略技能）显式区分 curl 退出码、HTTP 状态与 JSON 字段形状，模型配置按现行 `models` 列表校验且合法空列表有效，开启管理员认证时未授权请求记为鉴权失败；必检失败后仍完成其余检查并完整写出报告再退出 1，全部通过退出 0，不再出现首页 503 时提前退出无报告或固定误报 9/9。历史列表与当月统计两个可选请求在超时或载荷不可用时分别记为跳过，当月统计改用 `start_date` + API 上限内的 `limit=100` 并只输出汇总；Scheduler 进程与日志仅作观测，缺少证据记为未知且不声称调度健康。移除未使用的重复报告模板与 `grep -P` 依赖，调用方式、报告文件名与 `DEPLOY_BASE_URL` 配置不变。新增 `tests/test_deploy_all_verification.py` 在隔离临时目录用桩替换 Git / npm / pip / curl / pgrep / nohup / date 运行真实脚本，覆盖全通过、503、超时、鉴权拒绝、JSON 错误或缺字段、两个可选请求各自失败、Scheduler 缺席 / 有 PID 无日志 / 无下次时间，并核对退出码、报告完整性与终端一致性；`docs/DEPLOY.md` 与 `docs/DEPLOY_EN.md` 补充必检、可选与观测的区别。
 - [chore] 移除已退役搜索实现：删除 Bocha、Brave、SerpAPI、Anspire Search、SearXNG 五个适配器、`html_scrape_news` 公开网页搜索回退模块，以及仅 SerpAPI 使用的 `google-search-results` 依赖。`SearchService` 保留原位置参数、关键字参数、默认值与旧环境变量兼容读取；MiniMax / 智谱套餐搜索、网页正文阅读（`fetch_url_content`）、知识库 URL 导入与 Anspire 大模型网关不变，旧渠道保持零出站。
 - [文档] 纠正现行首页及翻译版、双语部署指南、客户端快速上手、设置帮助、套餐搜索专题、政策排雷指引与配置示例中把已退役搜索渠道或 Anspire 网关写成可用搜索的说明；政策排雷公告检索的不可用提示、工具描述与设置页套餐搜索字段说明改为只指向套餐搜索。
 - [测试] 新增 `tests/test_search_retired_channels.py`：从正常搜索入口离线覆盖默认 MiniMax、明确选择智谱、智谱缺少凭据、仅遗留 Key，以及套餐失败、空结果与遗留参数并存时旧渠道零出站（复用 `offline_egress_guard`），并覆盖政策排雷公告工具经套餐返回原文地址与不可用时「待核验」；旧适配器专属测试随实现退役，`ANSPIRE_API_KEYS` 兼容读取回归改名 `tests/test_anspire_key_config.py`。
