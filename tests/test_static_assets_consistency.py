@@ -7,6 +7,10 @@ captured in GitHub issues #1064, #1065 and #1050: vite produces a fresh
 ``index.html`` that references ``/assets/index-<hash>.js``, but the
 packaging step copies a stale ``static/assets`` directory, so the bundle
 referenced by ``index.html`` does not exist on disk.
+
+The CLI contract is exercised through real subprocesses (``python -S``, no
+``PYTHONPATH``, unrelated cwd) matching the packaging pipeline's invocation
+mode; the FastAPI side is covered through ``create_app`` and its helper.
 """
 
 from __future__ import annotations
@@ -15,8 +19,10 @@ import importlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Optional
 from unittest.mock import ANY, patch
 
 import pytest
@@ -28,6 +34,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 check_static_assets = importlib.import_module("check_static_assets")
+
+_REPO_ROOT = SCRIPT_DIR.parent
+_CLI_SCRIPT = SCRIPT_DIR / "check_static_assets.py"
 
 
 def _write_index(static_dir: Path, body: str) -> None:
@@ -82,48 +91,96 @@ def test_check_static_dir_raises_when_index_missing(tmp_path: Path) -> None:
         check_static_assets.check_static_dir(static_dir)
 
 
-def test_main_returns_nonzero_when_assets_missing(tmp_path: Path, capsys) -> None:
-    static_dir = tmp_path / "static"
-    (static_dir / "assets").mkdir(parents=True)
-    _write_index(static_dir, _vite_index("index-MISSING.js", "index-MISSING.css"))
-
-    rc = check_static_assets.main(["check_static_assets.py", str(static_dir)])
-
-    captured = capsys.readouterr()
-    assert rc == 1
-    assert "ERROR" in captured.err
-    assert "/assets/index-MISSING.js" in captured.err
-
-
-def test_main_returns_zero_when_consistent(tmp_path: Path) -> None:
-    static_dir = tmp_path / "static"
-    assets = static_dir / "assets"
-    assets.mkdir(parents=True)
-    (assets / "main.js").write_text("// ok", encoding="utf-8")
-    (assets / "main.css").write_text("/* ok */", encoding="utf-8")
-    _write_index(static_dir, _vite_index("main.js", "main.css"))
-
-    rc = check_static_assets.main(["check_static_assets.py", str(static_dir)])
-    assert rc == 0
+def _run_cli(
+    cwd: Path, static_dir_arg: Optional[str] = None
+) -> subprocess.CompletedProcess[str]:
+    """Run the CLI by pathname like the packaging pipeline does: ``python -S``
+    (stdlib only, proving no dependency is needed), no ``PYTHONPATH``."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    command = [sys.executable, "-S", str(_CLI_SCRIPT)]
+    if static_dir_arg is not None:
+        command.append(static_dir_arg)
+    return subprocess.run(
+        command, cwd=str(cwd), env=env, capture_output=True, text=True
+    )
 
 
-def test_backend_startup_check_logs_when_bundle_inconsistent(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
+def _build_cli_static_dir(tmp_path: Path, kind: str) -> None:
+    static_dir = tmp_path / "pkg" / "static"
+    static_dir.mkdir(parents=True)
+    if kind == "missing_index":
+        return
+    assets_dir = static_dir / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "main.js").write_text("// js", encoding="utf-8")
+    if kind == "consistent":
+        (assets_dir / "main.css").write_text("/* css */", encoding="utf-8")
+        _write_index(static_dir, _vite_index("main.js", "main.css"))
+    elif kind == "duplicate_refs":
+        body = (
+            '<script src="/assets/main.js"></script>' * 2
+            + '<link rel="stylesheet" href="/assets/GONE.css">' * 2
+        )
+        _write_index(static_dir, body)
+    elif kind == "missing_assets":
+        _write_index(static_dir, _vite_index("index-NEW.js", "index-NEW.css"))
+    else:  # no_refs
+        _write_index(static_dir, "<!doctype html><html><body></body></html>")
+
+
+@pytest.mark.parametrize(
+    "kind, expected_rc, expected_snippets",
+    [
+        ("consistent", 0, ["OK: 2 asset reference(s)"]),
+        ("duplicate_refs", 1, ["- /assets/GONE.css"]),
+        ("missing_assets", 1, ["/assets/index-NEW.js", "not present on disk"]),
+        ("missing_index", 2, ["index.html not found", "npm run build"]),
+        ("no_refs", 0, ["WARNING", "does not reference any"]),
+    ],
+)
+def test_packaging_cli_contract_via_subprocess(
+    tmp_path: Path, kind: str, expected_rc: int, expected_snippets: list[str]
 ) -> None:
-    from api import app as app_module
+    _build_cli_static_dir(tmp_path, kind)
+    result = _run_cli(cwd=tmp_path, static_dir_arg="pkg/static")
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == expected_rc
+    assert "Traceback" not in combined
+    for snippet in expected_snippets:
+        assert snippet in combined
+    if kind == "duplicate_refs":
+        # Repeated references must be reported exactly once.
+        assert result.stderr.count("- /assets/GONE.css") == 1
+
+
+def test_packaging_cli_default_path_is_cwd_independent(tmp_path: Path) -> None:
+    result = _run_cli(cwd=tmp_path)
+
+    # The default target resolves next to the script, not the cwd. The
+    # exit code is deliberately not asserted: a checkout may legitimately
+    # hold pre-built stale static files (rc=1) or no static/ dir (rc=2).
+    expected = (
+        f"[check_static_assets] inspecting {(_REPO_ROOT / 'static').resolve()}"
+    )
+    assert result.stdout.splitlines()[:1] == [expected]
+    assert "Traceback" not in result.stdout + result.stderr
+
+
+def test_create_app_logs_inconsistent_bundle_at_startup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from api.app import create_app
 
     static_dir = tmp_path / "static"
     (static_dir / "assets").mkdir(parents=True)
     _write_index(static_dir, _vite_index("index-NEW.js", "index-NEW.css"))
 
     with caplog.at_level(logging.ERROR, logger="api.app"):
-        missing = app_module._check_frontend_assets_consistency(static_dir)
+        create_app(static_dir=static_dir)
 
-    assert sorted(missing) == ["/assets/index-NEW.css", "/assets/index-NEW.js"]
     assert any(
-        "Frontend bundle is inconsistent" in record.getMessage()
-        for record in caplog.records
+        "Frontend bundle is inconsistent" in record.getMessage() for record in caplog.records
     )
 
 
@@ -148,6 +205,69 @@ def test_backend_startup_check_silent_when_bundle_consistent(
         "Frontend bundle is inconsistent" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    "index_body",
+    [None, "<!doctype html><html><body><p>no refs</p></body></html>"],
+    ids=["index-missing", "no-asset-refs"],
+)
+def test_backend_startup_check_quiet_without_index_or_asset_refs(
+    tmp_path: Path,
+    index_body: Optional[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from api import app as app_module
+
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    if index_body is not None:
+        _write_index(static_dir, index_body)
+
+    with caplog.at_level(logging.WARNING, logger="api.app"):
+        assert app_module._check_frontend_assets_consistency(static_dir) == []
+
+    assert not caplog.records
+
+
+def test_backend_startup_index_read_failure_vs_asset_probe_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A denied index read degrades to a warning with healthy startup, while
+    an asset-probe OSError must propagate instead of masquerading as an
+    index-read failure."""
+    from api import app as app_module
+    from api.app import create_app
+
+    static_dir = tmp_path / "static"
+    (static_dir / "assets").mkdir(parents=True)
+    _write_index(static_dir, _vite_index("index-abc.js", "index-abc.css"))
+    index_html = static_dir / "index.html"
+    asset_candidate = static_dir / "assets" / "index-abc.js"
+    real_read_text = Path.read_text
+    real_is_file = Path.is_file
+
+    def _deny_index_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == index_html:
+            raise PermissionError("simulated EACCES")
+        return real_read_text(self, *args, **kwargs)
+
+    def _broken_probe(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if self == asset_candidate:
+            raise OSError("simulated probe failure")
+        return real_is_file(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", _deny_index_read), caplog.at_level(
+        logging.WARNING, logger="api.app"
+    ):
+        app = create_app(static_dir=static_dir)
+    assert TestClient(app).get("/api/health").status_code == 200
+    assert any("Failed to read" in record.getMessage() for record in caplog.records)
+
+    with patch.object(Path, "is_file", _broken_probe):
+        with pytest.raises(OSError, match="simulated probe failure"):
+            app_module._check_frontend_assets_consistency(static_dir)
 
 
 def test_missing_asset_returns_safe_404_content_types(tmp_path: Path) -> None:
