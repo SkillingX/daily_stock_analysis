@@ -49,19 +49,19 @@ LEGACY_KEYS = dict(
 class _WireResponse:
     """MiniMax HTTP 终端的离线响应。"""
 
-    def __init__(self, status_code: int = 200, payload: dict | None = None, text: str = ""):
+    def __init__(self, status_code: int = 200, payload: dict[str, object] | None = None, text: str = ""):
         self.status_code = status_code
-        self._payload: dict | None = payload
+        self._payload: dict[str, object] | None = payload
         self.text = text
         self.headers = {
             "content-type": "application/json" if payload is not None else "text/plain"
         }
 
-    def json(self) -> dict | None:
+    def json(self) -> dict[str, object] | None:
         return self._payload
 
 
-def _organic_row(title: str, url: str, days_ago: int = 0) -> dict:
+def _organic_row(title: str, url: str, days_ago: int = 0) -> dict[str, str]:
     return {
         "title": title,
         "link": url,
@@ -70,13 +70,15 @@ def _organic_row(title: str, url: str, days_ago: int = 0) -> dict:
     }
 
 
-def _minimax_ok(*organic: dict) -> _WireResponse:
+def _minimax_ok(*organic: dict[str, str]) -> _WireResponse:
     return _WireResponse(payload={"base_resp": {"status_code": 0}, "organic": list(organic)})
 
 
-def _install_minimax_wire(monkeypatch, *responses: _WireResponse) -> list:
+def _install_minimax_wire(
+    monkeypatch, *responses: _WireResponse
+) -> list[tuple[str, dict[str, str], dict[str, object]]]:
     """只替换 MiniMax HTTP 终端；解析、排序、时效过滤与缓存走真实代码。"""
-    calls = []
+    calls: list[tuple[str, dict[str, str], dict[str, object]]] = []
 
     def post(url, *, headers, json, timeout):
         calls.append((url, headers, json))

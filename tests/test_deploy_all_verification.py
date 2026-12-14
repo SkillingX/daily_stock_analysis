@@ -20,9 +20,11 @@ TODAY = "2026-12-14"
 HISTORY_PATH = "/api/v1/history?limit=20"
 MONTH_STATS_PATH = "/api/v1/history?start_date=2026-12-01&limit=100"
 
-# 规则：路径 → (curl 退出码, HTTP 状态, 响应体)；未命中的 URL 一律返回 200 空响应
+# 规则：路径 → (curl 退出码, HTTP 状态, 响应体)；未命中的 URL 返回 404（curl 带 -f 时非零退出）
 Response = tuple[int, str, str]
 HEALTHY: dict[str, Response] = {
+    "/": (0, "200", "<html>ok</html>"),
+    "/docs": (0, "200", "<html>ok</html>"),
     "/health": (0, "200", '{"status":"ok"}'),
     "/api/health": (0, "200", '{"status":"ok"}'),
     "/api/v1/analysis/tasks": (
@@ -50,13 +52,18 @@ case "$*" in
 esac
 ''',
     "curl": r'''#!/usr/bin/env bash
-# 逐行读取 STUB_CURL_RULES(pattern<TAB>rc<TAB>http<TAB>body)，首个 glob 命中 URL 的规则生效
+# 逐行读取 STUB_CURL_RULES(pattern<TAB>rc<TAB>http<TAB>body)，首个 glob 命中 URL 的规则生效；
+# 启动就绪探测固定放行 http://localhost:8000/health；其余未命中的 URL 按真实语义返回 404（带 -f 时以 22 退出）
 url="${!#}"
+if [ "$url" = "http://localhost:8000/health" ]; then printf '\n200'; exit 0; fi
 while IFS=$'\t' read -r pat rc http body; do
     [ -n "$pat" ] || continue
     if [[ "$url" == "$pat" ]]; then printf '%s\n%s' "$body" "$http"; exit "$rc"; fi
 done < "$STUB_CURL_RULES"
-printf '\n200'
+for arg in "$@"; do
+    [[ "$arg" == -* && "$arg" != --* && "$arg" == *f* ]] && exit 22
+done
+printf '\n404'
 ''',
     # 固定"今天"为 2026-12-14，报告时间戳同样固定
     "date": '''#!/usr/bin/env bash
@@ -325,8 +332,27 @@ def test_both_optional_history_failures_are_skipped(tmp_path: Path) -> None:
             "今日调度触发": ("⚠️", "无今日触发记录（可能为非交易日）"),
             "下次调度时间": ("✅", "2020-01-02 09:30:00"),
         }),
+        # 多 PID 必须渲染在同一物理行：rows() 逐行解析，被换行拆开时详情会缺少第二个 PID
+        ("4242\n4243", HEALTHY_LOG, {
+            "Scheduler进程": ("✅", "运行中 PID=4242, 4243"),
+            "今日调度触发": ("✅", "已触发 09:30:00"),
+            "下次调度时间": ("✅", "2026-12-15 09:30:00"),
+        }),
+        # 进程未运行时今日触发记录仍保留，但旧日志里的下次执行时间不能记为绿色
+        ("", HEALTHY_LOG, {
+            "Scheduler进程": ("⚠️", "未检测到进程，状态未知"),
+            "今日调度触发": ("✅", "已触发 09:30:00"),
+            "下次调度时间": ("⚠️", "进程未运行，日志下次执行时间不可作为依据，未知"),
+        }),
     ],
-    ids=["scheduler_absent", "pid_without_logs", "log_without_next", "log_without_today_trigger"],
+    ids=[
+        "scheduler_absent",
+        "pid_without_logs",
+        "log_without_next",
+        "log_without_today_trigger",
+        "multiple_pids",
+        "no_pid_stale_next_time",
+    ],
 )
 def test_scheduler_evidence_gaps_are_observed_not_fatal(
     tmp_path: Path, sched_pid: str, log: str | None, expected: dict[str, tuple[str, str]]

@@ -201,6 +201,8 @@ probe 可选 当月历史统计 "/api/v1/history?start_date=$(date +%Y-%m)-01&li
 section "4. 定时调度状态观测"
 
 SCHED_PID=$(pgrep -f "venv/bin/python.*main.py.*--schedule" || true)
+# 多个 Scheduler 进程时 pgrep 逐行输出 PID，合并为一行以免拆断报告表格与终端输出
+SCHED_PID=${SCHED_PID//$'\n'/, }
 if [ -n "$SCHED_PID" ]; then
     record 观测 Scheduler进程 "pgrep -f 'main.py.*--schedule'" ✅ "运行中 PID=$SCHED_PID"
 else
@@ -220,7 +222,10 @@ else
     else
         record 观测 今日调度触发 logs/scheduler_stdout.log ⚠️ "无今日触发记录（可能为非交易日）"
     fi
-    if [ -n "$NEXT" ]; then
+    # 进程未运行时日志里的下次执行时间只是历史记录，不能当作调度健康证据
+    if [ -z "$SCHED_PID" ]; then
+        record 观测 下次调度时间 logs/scheduler_stdout.log ⚠️ "进程未运行，日志下次执行时间不可作为依据，未知"
+    elif [ -n "$NEXT" ]; then
         record 观测 下次调度时间 logs/scheduler_stdout.log ✅ "$NEXT"
     else
         record 观测 下次调度时间 logs/scheduler_stdout.log ⚠️ "日志无下次执行时间，未知"

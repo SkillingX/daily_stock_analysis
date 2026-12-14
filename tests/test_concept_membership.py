@@ -101,7 +101,7 @@ class TestConceptMembershipEntry:
         assert exc.value.reason_code == reason
 
 
-def _execute_get_stock_info(monkeypatch: pytest.MonkeyPatch) -> dict:
+def _execute_get_stock_info(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """经真实工具注册表执行 get_stock_info：财务与行情入口用既有替身，概念路径保持真实。"""
     from src.agent.factory import get_tool_registry
     from src.agent.tools import data_tools
