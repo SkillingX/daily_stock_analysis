@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import get_config
 from src.services.report_pdf import get_or_render_pdf
+from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.services.stock_code_utils import normalize_code
 from src.storage import get_db
 
@@ -297,16 +298,7 @@ class PolicyMinesweeperService:
         if max_reports <= 0:
             return
         pruned = get_db().prune_policy_minesweeper_reports(max_reports)
-        for paths in pruned:
-            for key in ("md_path", "pdf_path"):
-                p = paths.get(key)
-                if p:
-                    try:
-                        Path(p).unlink(missing_ok=True)
-                    except OSError as exc:
-                        logger.warning("[PolicyMinesweeper] 清理删除文件失败 %s: %s", p, exc)
-        if pruned:
-            logger.info("[PolicyMinesweeper] 清理超额报告 %d 份", len(pruned))
+        unlink_pruned_report_files(pruned, logger, "PolicyMinesweeper")
 
 
 # 模块级单例（与现有 service 风格一致）
