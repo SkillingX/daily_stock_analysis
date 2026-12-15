@@ -143,6 +143,8 @@ If you prefer modifying files, configuring this in the `.env` file is also very 
 1. **Declare your channels first**: `LLM_CHANNELS=channel_name_1,channel_name_2`
 2. **Provide configurations for each channel** (Note the uppercase): `LLM_{CHANNEL_NAME}_XXX`
 
+Channel credentials are interpreted identically by runtime loading, the setup wizard, and settings validation: `LLM_{CHANNEL_NAME}_API_KEYS` holds a comma-separated key list (blank entries are ignored); `LLM_{CHANNEL_NAME}_API_KEY` is a single key that counts as one credential whenever it contains real characters (commas inside the value are never split); values consisting only of commas and whitespace are treated as unconfigured. A valid key list takes precedence over the single key, and channels without usable credentials never enter the selectable model list.
+
 ### Example: Configuring DeepSeek and a Third-party Relay with Fallbacks
 ```env
 # 1. Enable channel mode, declare two channels here: deepseek and aihubmix

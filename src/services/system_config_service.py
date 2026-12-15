@@ -18,7 +18,6 @@ import requests
 
 from src.llm.concurrency import limited_completion
 from src.config import (
-    ANSPIRE_LLM_BASE_URL_DEFAULT,
     ANSPIRE_LLM_MODEL_DEFAULT,
     SUPPORTED_LLM_CHANNEL_PROTOCOLS,
     Config,
@@ -32,6 +31,7 @@ from src.config import (
     normalize_llm_channel_model,
     parse_env_bool,
     parse_env_int,
+    read_llm_channel_env_fields,
     resolve_news_window_days,
     resolve_llm_channel_protocol,
     setup_env,
@@ -2955,45 +2955,20 @@ class SystemConfigService:
             name = raw_name.strip()
             if not name:
                 continue
-            prefix = f"LLM_{name.upper()}"
-            enabled_raw = effective_map.get(f"{prefix}_ENABLED")
-            if name.lower() == "anspire" and not (enabled_raw or "").strip():
-                enabled_raw = effective_map.get("ANSPIRE_LLM_ENABLED")
-            enabled = parse_env_bool(enabled_raw, default=True)
-            if not enabled:
+            fields = read_llm_channel_env_fields(name, effective_map.get)
+            if not fields.enabled:
                 continue
-
-            base_url = (effective_map.get(f"{prefix}_BASE_URL") or "").strip()
-            if name.lower() == "anspire" and not base_url:
-                base_url = (
-                    effective_map.get("ANSPIRE_LLM_BASE_URL")
-                    or ANSPIRE_LLM_BASE_URL_DEFAULT
-                ).strip()
-            protocol = (effective_map.get(f"{prefix}_PROTOCOL") or "").strip()
-            if name.lower() == "anspire" and not protocol:
-                protocol = "openai"
-            api_key = (effective_map.get(f"{prefix}_API_KEYS") or "").strip() or (
-                effective_map.get(f"{prefix}_API_KEY") or ""
-            ).strip()
-            if name.lower() == "anspire" and not api_key:
-                api_key = (effective_map.get("ANSPIRE_API_KEYS") or "").strip()
-            raw_models = cls._split_csv(effective_map.get(f"{prefix}_MODELS") or "")
-            if name.lower() == "anspire" and not raw_models:
-                raw_models = [
-                    (
-                        effective_map.get("ANSPIRE_LLM_MODEL")
-                        or ANSPIRE_LLM_MODEL_DEFAULT
-                    ).strip()
-                ]
+            base_url = fields.base_url
+            raw_models = fields.raw_models
             resolved_protocol = resolve_llm_channel_protocol(
-                protocol,
+                fields.protocol_raw,
                 base_url=base_url,
                 models=raw_models,
                 channel_name=name,
             )
             if not raw_models or not resolved_protocol:
                 continue
-            if not api_key and not channel_allows_empty_api_key(
+            if not fields.api_keys and not channel_allows_empty_api_key(
                 resolved_protocol, base_url
             ):
                 continue
@@ -4105,36 +4080,12 @@ class SystemConfigService:
 
         for name in normalized_names:
             prefix = f"LLM_{name.upper()}"
-            protocol_value = (effective_map.get(f"{prefix}_PROTOCOL") or "").strip()
-            if name.lower() == "anspire" and not protocol_value:
-                protocol_value = "openai"
-            base_url_value = (effective_map.get(f"{prefix}_BASE_URL") or "").strip()
-            if name.lower() == "anspire" and not base_url_value:
-                base_url_value = (
-                    effective_map.get("ANSPIRE_LLM_BASE_URL")
-                    or ANSPIRE_LLM_BASE_URL_DEFAULT
-                ).strip()
-            api_key_value = (effective_map.get(f"{prefix}_API_KEYS") or "").strip() or (
-                effective_map.get(f"{prefix}_API_KEY") or ""
-            ).strip()
-            if name.lower() == "anspire" and not api_key_value:
-                api_key_value = (effective_map.get("ANSPIRE_API_KEYS") or "").strip()
-            models_value = [
-                model.strip()
-                for model in (effective_map.get(f"{prefix}_MODELS") or "").split(",")
-                if model.strip()
-            ]
-            if name.lower() == "anspire" and not models_value:
-                models_value = [
-                    (
-                        effective_map.get("ANSPIRE_LLM_MODEL")
-                        or ANSPIRE_LLM_MODEL_DEFAULT
-                    ).strip()
-                ]
-            enabled_raw = effective_map.get(f"{prefix}_ENABLED")
-            if name.lower() == "anspire" and not (enabled_raw or "").strip():
-                enabled_raw = effective_map.get("ANSPIRE_LLM_ENABLED")
-            enabled = parse_env_bool(enabled_raw, default=True)
+            fields = read_llm_channel_env_fields(name, effective_map.get)
+            protocol_value = fields.protocol_raw
+            base_url_value = fields.base_url
+            api_key_value = ", ".join(fields.api_keys)
+            models_value = fields.raw_models
+            enabled = fields.enabled
             issues.extend(
                 SystemConfigService._validate_llm_channel_definition(
                     channel_name=name,
@@ -4166,42 +4117,24 @@ class SystemConfigService:
             if not name:
                 continue
 
-            prefix = f"LLM_{name.upper()}"
-            enabled_raw = effective_map.get(f"{prefix}_ENABLED")
-            if name.lower() == "anspire" and not (enabled_raw or "").strip():
-                enabled_raw = effective_map.get("ANSPIRE_LLM_ENABLED")
-            enabled = parse_env_bool(enabled_raw, default=True)
-            if not enabled:
+            fields = read_llm_channel_env_fields(name, effective_map.get)
+            if not fields.enabled:
                 continue
-
-            base_url_value = (effective_map.get(f"{prefix}_BASE_URL") or "").strip()
-            if name.lower() == "anspire" and not base_url_value:
-                base_url_value = (
-                    effective_map.get("ANSPIRE_LLM_BASE_URL")
-                    or ANSPIRE_LLM_BASE_URL_DEFAULT
-                ).strip()
-            protocol_value = (effective_map.get(f"{prefix}_PROTOCOL") or "").strip()
-            if name.lower() == "anspire" and not protocol_value:
-                protocol_value = "openai"
-            raw_models = [
-                model.strip()
-                for model in (effective_map.get(f"{prefix}_MODELS") or "").split(",")
-                if model.strip()
-            ]
-            if name.lower() == "anspire" and not raw_models:
-                raw_models = [
-                    (
-                        effective_map.get("ANSPIRE_LLM_MODEL")
-                        or ANSPIRE_LLM_MODEL_DEFAULT
-                    ).strip()
-                ]
+            base_url_value = fields.base_url
             resolved_protocol = resolve_llm_channel_protocol(
-                protocol_value,
+                fields.protocol_raw,
                 base_url=base_url_value,
-                models=raw_models,
+                models=fields.raw_models,
                 channel_name=name,
             )
-            for model in raw_models:
+            # A declared channel only contributes selectable models when the
+            # runtime would actually load it: effective credentials present or
+            # the endpoint runs without a key.
+            if not fields.api_keys and not channel_allows_empty_api_key(
+                resolved_protocol, base_url_value
+            ):
+                continue
+            for model in fields.raw_models:
                 normalized_model = normalize_llm_channel_model(
                     model, resolved_protocol, base_url_value
                 )
