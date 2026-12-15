@@ -39,12 +39,13 @@ _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
 
 
 def _meaningful_text(value: Any) -> bool:
-    """#139 复用门专用：非空且非 null/none/占位符的可展示文本。"""
+    """#139 复用门专用：非空且非 null/none/unknown/[]/占位符的可展示文本。"""
     if not isinstance(value, str):
         return False
     stripped = value.strip()
-    return stripped.lower() not in ("", "null", "none") and stripped not in (
-        _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
+    return (
+        stripped.lower() not in ("", "null", "none", "unknown", "[]")
+        and stripped not in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
     )
 
 
@@ -53,7 +54,9 @@ def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
 
     按归一化后的实际形态逐字段判定：company_position 与文本列表
     （upstream/downstream/industry_drivers）需非空且逐项有意义；
-    chokepoints 需非空且每项 description 有意义；us_china_chain 需
+    chokepoints 需非空且每项 type 与 description 各自有意义（type 缺失时
+    归一化默认 "unknown"，与 ""/null 一样视为不满足复用，避免 Web 展示
+    残缺的卡点类型）；us_china_chain 需
     role / sanction_risk / dual_chain_impact 三个展示键各自有意义
     （避免 any(values) 放过部分空心的映射）。空心内容（["null"]、
     空白项、空 description、归一化成 "None" 的风险值等）一律不复用，
@@ -73,7 +76,9 @@ def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
     if not isinstance(chokepoints, list) or not chokepoints:
         return False
     for cp in chokepoints:
-        if not isinstance(cp, dict) or not _meaningful_text(cp.get("description")):
+        if not isinstance(cp, dict) or not (
+            _meaningful_text(cp.get("type")) and _meaningful_text(cp.get("description"))
+        ):
             return False
     us_china = sc_data.get("us_china_chain")
     if not isinstance(us_china, dict):

@@ -86,7 +86,7 @@ src/services/policy_minesweeper_service.py (编排: 校验→生成→存盘→�
 
 **系统依赖**：PDF 生成复用 `src/md2pdf.py`（WeasyPrint / Pango+Cairo 渲染，正确处理 CJK、emoji、表格、列表项目符号）。macOS 自动探测 Homebrew lib 路径；Docker/CI 需装 `pango`/`cairo`/`fonts-noto-cjk`（已在后端镜像与 CI 中配置）。渲染失败时优雅降级（返回 404，不影响报告生成主流程）。
 
-**nginx（生产）**：SSE 长连接由共享事件流每 30s 发送心跳保活，需 `proxy_read_timeout` 大于预期生成时长（建议 ≥ 960s）+ `proxy_buffering off`。
+**nginx（生产）**：SSE 长连接由共享事件流每 30s 发送心跳保活。建议保留 `proxy_read_timeout` ≥ 960s，并关闭 `proxy_buffering`。
 
 ## 6. 存储与清理
 

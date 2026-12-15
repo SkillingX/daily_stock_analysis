@@ -98,9 +98,10 @@ def _run(
     result: SimpleNamespace | None = None,
     knowledge_base: Dict[str, Any] | None = None,
     enrich_return: Dict[str, Any] | None = None,
+    cached_report: Dict[str, Any] | None = None,
 ) -> Any:
     monkeypatch.setattr(scs, "limited_completion", boundary)
-    monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: None)
+    monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: dict(cached_report) if cached_report else None)
     monkeypatch.setattr(
         scs.SupplyChainDataService,
         "_fetch_from_knowledge_base",
@@ -115,10 +116,22 @@ def _run(
     return rf.integrate_research_framework(result or _result(), {})
 
 
-def test_same_run_reuses_single_base_inference(monkeypatch, scoring_capture):
+@pytest.mark.parametrize(
+    "serenity_cache_hit", [False, True], ids=["cache-miss", "cache-hit"]
+)
+def test_same_run_reuses_single_base_inference(
+    monkeypatch, scoring_capture, serenity_cache_hit
+):
     """评分回填 + 展示共用一次取数：基础推断 2 -> 1，输入与展示字段不降级。"""
+    cached_report = None
+    if serenity_cache_hit:
+        cached_report = {
+            "id": "rpt-139",
+            "md_path": "reports/serenity/600519.md",
+            "created_at": "2026-12-01T00:00:00",
+        }
     boundary = _Boundary([_FULL_BODY])
-    result = _run(monkeypatch, boundary, knowledge_base={})
+    result = _run(monkeypatch, boundary, knowledge_base={}, cached_report=cached_report)
 
     assert len(boundary.base_calls) == 1, boundary.calls
     # 评分回填来自同一次取数
@@ -128,6 +141,12 @@ def test_same_run_reuses_single_base_inference(monkeypatch, scoring_capture):
     assert sc["company_position"] == _FULL_BODY["company_position"]
     assert sc["upstream"] == _FULL_BODY["upstream"]
     assert "llm" in sc["data_sources"]
+    if serenity_cache_hit:
+        # 缓存命中路径同样复用同一次取数，并叠加报告字段
+        assert sc["report_id"] == "rpt-139"
+        assert sc["report_url"] == "reports/serenity/600519.md"
+        assert sc["report_generated_at"] == "2026-12-01T00:00:00"
+        assert "serenity" in sc["data_sources"]
 
 
 def test_structured_scoring_input_keeps_priority(monkeypatch, scoring_capture):
@@ -243,6 +262,16 @@ _EMPTY_EVIDENCE_OVERRIDES: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = [
         {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}]},
     ),
     (
+        "chokepoints-missing-type",
+        {"chokepoints": [{"description": "制程瓶颈"}]},
+        {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}]},
+    ),
+    (
+        "chokepoints-empty-type",
+        {"chokepoints": [{"type": "", "description": "制程瓶颈"}]},
+        {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}]},
+    ),
+    (
         "company-position-placeholder-padding",
         {"company_position": " 待挖掘 "},
         {"company_position": "产业链上游核心环节"},
@@ -251,6 +280,11 @@ _EMPTY_EVIDENCE_OVERRIDES: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = [
         "us-china-null-sanction-risk",
         {"us_china_chain": {"role": "供应商", "sanction_risk": None, "dual_chain_impact": "显著"}},
         {"us_china_chain": {"sanction_risk": "低"}},
+    ),
+    (
+        "us-china-empty-array-role",
+        {"us_china_chain": {"role": [], "sanction_risk": "低", "dual_chain_impact": "可替代"}},
+        {"us_china_chain": {"role": "供应商"}},
     ),
 ]
 
@@ -270,8 +304,10 @@ def test_empty_evidence_display_refetches(monkeypatch, scoring_capture, label, o
     sc = result.supply_chain
     for key, expected in restored.items():
         if key == "chokepoints":
-            assert [cp["description"] for cp in sc["chokepoints"]] == [
-                cp["description"] for cp in expected
+            # #139 blocker：type 与 description 都必须恢复，缺 type 的归一化
+            # "unknown" 不得通过复用门泄漏到展示
+            assert [(cp["type"], cp["description"]) for cp in sc["chokepoints"]] == [
+                (cp["type"], cp["description"]) for cp in expected
             ]
         elif isinstance(expected, dict):
             assert all(sc[key].get(k) == v for k, v in expected.items())
