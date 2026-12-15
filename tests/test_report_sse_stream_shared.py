@@ -139,17 +139,32 @@ def _drive_asgi(app, url: str, payload: Dict[str, Any], on_chunk) -> None:
 
 
 @pytest.mark.parametrize("url,payload,service_target", ROUTES)
-def test_heartbeat_while_waiting_then_done(
+def test_heartbeat_rewaits_full_interval_after_progress(
     app, monkeypatch, fast_sse_timings, url, payload, service_target
 ):
     monkeypatch.setattr("src.config.Config.is_agent_available", lambda self: True)
-    # 等待期超过心跳间隔：生成线程发出首个进度后，等真实心跳出现在
-    # ASGI send 才发 done，避免依赖 time.sleep 的时长假设
+    # 确定性验证「进度之后重新等待一个完整心跳间隔」：包装 asyncio.wait_for，
+    # 只拦 Queue.get 协程调用并记录请求的 timeout。看到 thinking 帧后标记
+    # 已记录的等待数，心跳帧出现前必须又发起过一次 timeout == 完整
+    # HEARTBEAT_INTERVAL_S 的 queue.get 等待（固定周期 / 不重置的实现在
+    # 这里会在无新等待的情况下提前发心跳，被直接拒绝）。
+    interval = sse_mod.HEARTBEAT_INTERVAL_S
+    get_wait_timeouts: List[Any] = []
+    orig_wait_for = asyncio.wait_for
+
+    def probing_wait_for(aw: Any, timeout: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(aw, "cr_code", None) is asyncio.Queue.get.__code__:
+            get_wait_timeouts.append(timeout)
+        return orig_wait_for(aw, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", probing_wait_for)
+
     heartbeat_seen = threading.Event()
+    waits_after_thinking: Dict[str, Any] = {}
 
     def fake_generate(*, progress_callback, **_kw):
         progress_callback({"type": "thinking"})
-        assert heartbeat_seen.wait(timeout=10), "等待期未观察到心跳"
+        assert heartbeat_seen.wait(timeout=10), "进度之后未观察到重新等待的心跳"
         progress_callback({"type": "done", "report_id": "r1", "status": "success"})
         return {"report_id": "r1"}
 
@@ -159,15 +174,24 @@ def test_heartbeat_while_waiting_then_done(
 
     def on_chunk(chunk: bytes) -> None:
         frames.append(chunk)
-        if b"heartbeat" in chunk:
+        if b"thinking" in chunk:
+            waits_after_thinking.setdefault("mark", len(get_wait_timeouts))
+        elif b"heartbeat" in chunk and "mark" in waits_after_thinking:
+            waits_after_thinking.setdefault(
+                "waits_at_heartbeat", len(get_wait_timeouts)
+            )
             heartbeat_seen.set()
 
     _drive_asgi(app, url, payload, on_chunk)
     types = [e["type"] for e in _parse_sse(b"".join(frames).decode("utf-8"))]
-    assert types[0] == "thinking"
+    assert "thinking" in types
     assert "heartbeat" in types
     assert types[-1] == "done"
     assert types.index("heartbeat") < types.index("done")
+    # 进度之后、心跳之前：发起了新的 queue.get 等待且请求完整心跳间隔
+    mark = waits_after_thinking["mark"]
+    assert waits_after_thinking["waits_at_heartbeat"] > mark, get_wait_timeouts
+    assert get_wait_timeouts[mark] == interval, get_wait_timeouts
 
 
 # ============================================================

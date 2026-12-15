@@ -225,6 +225,13 @@ def test_parse_empty_fields_display_refetches(monkeypatch, scoring_capture):
         ({"upstream": ["null"]}, 2, ["knowledge_base"]),
         # 占位符子串形态（“待分析（暂无信息）”）：同样判无证据，触发展示再取数
         ({"upstream": ["待分析（暂无信息）"]}, 2, ["knowledge_base"]),
+        # #139 类型错误反例：布尔 / 对象 / null 不得 str() 强转成
+        # "True"/"{}" 假证据（无合法证据 + 完整 KB 形态）
+        ({"upstream": [True]}, 2, ["knowledge_base"]),
+        ({"us_china_chain": {"role": {}}}, 2, ["knowledge_base"]),
+        ({"chokepoints": [{"type": None, "description": "制程瓶颈"}]}, 2, ["knowledge_base"]),
+        # 供应商直接发送字符串 "{}"：与既有空数组字面量同判无证据
+        ({"company_position": "{}"}, 2, ["knowledge_base"]),
         # 真实模型证据：记 llm 来源，KB 完整 + 证据成立时复用仍为 1 次
         (_FULL_BODY, 1, ["knowledge_base", "llm"]),
     ],
@@ -232,6 +239,10 @@ def test_parse_empty_fields_display_refetches(monkeypatch, scoring_capture):
         "empty-reply-placeholder-only",
         "hollow-list-item-no-evidence",
         "placeholder-substring-no-evidence",
+        "bool-list-no-evidence",
+        "object-role-no-evidence",
+        "null-chokepoint-type-no-evidence",
+        "empty-object-string-no-evidence",
         "full-model-evidence",
     ],
 )
@@ -247,6 +258,8 @@ def test_full_kb_placeholder_reply_not_reused(
     assert len(boundary.base_calls) == expect_calls, boundary.calls
     assert result.supply_chain["data_sources"] == expected_sources
     assert result.supply_chain["upstream"] == _FULL_BODY["upstream"]
+    # 评分回填未被类型错误中止（chokepoint type=null 不再触发 .lower() 崩溃）
+    assert scoring_capture[0].get("chain_position") in ("upstream", "midstream")
 
 
 def test_distinct_runs_do_not_share(monkeypatch, scoring_capture):
@@ -319,6 +332,38 @@ _EMPTY_EVIDENCE_OVERRIDES: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = [
         {"us_china_chain": {"role": [], "sanction_risk": "低", "dual_chain_impact": "可替代"}},
         {"us_china_chain": {"role": "供应商"}},
     ),
+    # #139 类型错误反例：基本完整但坏字段（部分证据 ≠ 完整可复用），
+    # 展示第二次真实取数恢复受影响字段
+    (
+        "mixed-bool-upstream",
+        {"upstream": ["供应商A", True]},
+        {"upstream": ["供应商A"]},
+    ),
+    (
+        "mixed-false-item-upstream",
+        {"upstream": ["供应商A", False]},
+        {"upstream": ["供应商A"]},
+    ),
+    (
+        "mixed-empty-container-downstream",
+        {"downstream": ["用户B", {}]},
+        {"downstream": ["用户B"]},
+    ),
+    (
+        "object-role-partial-evidence",
+        {"us_china_chain": {"role": {}, "sanction_risk": "低", "dual_chain_impact": "可替代"}},
+        {"us_china_chain": {"role": "供应商"}},
+    ),
+    (
+        "mixed-bool-chokepoint-item",
+        {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}, True]},
+        {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}]},
+    ),
+    (
+        "all-illegal-chokepoint-items",
+        {"chokepoints": [True]},
+        {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}]},
+    ),
 ]
 
 
@@ -346,3 +391,40 @@ def test_empty_evidence_display_refetches(monkeypatch, scoring_capture, label, o
             assert all(sc[key].get(k) == v for k, v in expected.items())
         else:
             assert sc[key] == expected
+    # #139：类型错误项不得被 str() 强转成 "True"/"{}" 假文本写入展示
+    assert "True" not in str(sc)
+
+
+@pytest.mark.parametrize(
+    "label,override,expect_moat",
+    [
+        # 全非法卡点（仅哨兵）：不推断 moat，坏数据不进入评分输入
+        pytest.param(
+            "all-illegal-no-moat",
+            {"chokepoints": [True]},
+            None,
+            id="all-illegal-no-moat",
+        ),
+        # 混合卡点：合法 dict 保留并按其真实内容推断（technology / weak）
+        pytest.param(
+            "mixed-keeps-valid-moat",
+            {"chokepoints": [{"type": "技术", "description": "制程瓶颈"}, True]},
+            ("technology", "weak"),
+            id="mixed-keeps-valid-moat",
+        ),
+    ],
+)
+def test_strict_chokepoint_sentinel_scoring_inputs(
+    monkeypatch, scoring_capture, label, override, expect_moat
+):
+    """#139 blocker：strict 坏卡点 None 哨兵不得被评分当成真实卡点推断。"""
+    degraded = {**_FULL_BODY, **override}
+    boundary = _Boundary([degraded, _FULL_BODY])
+    _run(monkeypatch, boundary, knowledge_base={})
+    assert len(boundary.base_calls) == 2, boundary.calls
+    if expect_moat is None:
+        assert "moat_type" not in scoring_capture[0]
+        assert "moat_strength" not in scoring_capture[0]
+    else:
+        assert scoring_capture[0].get("moat_type") == expect_moat[0]
+        assert scoring_capture[0].get("moat_strength") == expect_moat[1]

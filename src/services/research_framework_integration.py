@@ -6,49 +6,32 @@ Research Framework Integration Helper.
 """
 
 import logging
-from typing import Callable, Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple
 
 from src.analyzer import AnalysisResult
+from src.services.supply_chain_data_service import (
+    SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS as _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS,
+)
+from src.services.supply_chain_data_service import (
+    meaningful_supply_chain_chokepoint as _meaningful_chokepoint,
+)
+from src.services.supply_chain_data_service import (
+    meaningful_supply_chain_text as _meaningful_text,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _llm_has_normalized_evidence(llm_data: Dict[str, Any]) -> bool:
-    """#139 评分取数专用：归一化后的 LLM 结果是否含任一被识别字段的真实证据。
-
-    归一化会给 ``us_china_chain`` 等键填「待分析」占位、空回复也会得到
-    非空 dict；仅凭 truthiness 记 ``llm`` 来源，会让 KB 合并后的完整结果
-    被同轮复用门误判可复用、跳过展示取数。这里按归一化后的实际字段值
-    判定（占位符 / "null" / 空白 / 空卡点均无证据），任一有意义即算有
-    证据；合并后的完整形态仍由复用门单独把关。
-    """
-    if _meaningful_text(llm_data.get("company_position")):
-        return True
-    for key in ("upstream", "downstream", "industry_drivers"):
-        items = llm_data.get(key)
-        if isinstance(items, list) and any(_meaningful_text(v) for v in items):
-            return True
-    chokepoints = llm_data.get("chokepoints")
-    if isinstance(chokepoints, list) and any(
-        _meaningful_chokepoint(cp) for cp in chokepoints
-    ):
-        return True
-    us_china = llm_data.get("us_china_chain")
-    return isinstance(us_china, dict) and any(
-        _meaningful_text(us_china.get(key))
-        for key in ("role", "sanction_risk", "dual_chain_impact")
-    )
 
 
 def _fetch_base_supply_chain(
     result: AnalysisResult,
     *,
-    llm_evidence: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    require_llm_evidence: bool = False,
 ) -> Dict[str, Any]:
     """同轮评分回填与展示共用的基础产业链取数（#139）。
 
-    参数组装唯一真源；异常由调用方原有边界处理。``llm_evidence`` 仅由
-    评分取数路径提供，展示回退取数保持默认（不改旧调用方行为）。
+    参数组装唯一真源；异常由调用方原有边界处理。``require_llm_evidence``
+    仅由评分取数路径开启（内部复用模式），展示取数保持默认（不改旧
+    调用方行为）。
     """
     from src.services.supply_chain_data_service import SupplyChainDataService
 
@@ -58,33 +41,7 @@ def _fetch_base_supply_chain(
         fundamental_analysis=result.fundamental_analysis or "",
         market=_infer_market(result.code),
         enable_serenity=False,
-        llm_evidence=llm_evidence,
-    )
-
-
-# 产业链占位符关键词（company_position 原始精确匹配 + 复用门 stripped 匹配共用）
-_SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
-    "待分析",
-    "待详细",
-    "待评估",
-    "待挖掘",
-)
-
-
-def _meaningful_text(value: Any) -> bool:
-    """#139 复用门专用：非空且非 null/none/unknown/[]/占位符的可展示文本。"""
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    return stripped.lower() not in ("", "null", "none", "unknown", "[]") and not any(
-        word in stripped for word in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
-    )
-
-
-def _meaningful_chokepoint(cp: Any) -> bool:
-    """#139 共用：卡点项的 type 与 description 各自有意义（复用门 + 证据判定）。"""
-    return isinstance(cp, dict) and _meaningful_text(cp.get("type")) and _meaningful_text(
-        cp.get("description")
+        require_llm_evidence=require_llm_evidence,
     )
 
 
@@ -231,9 +188,12 @@ def _build_supply_chain_from_analysis(
             cached_report.get("id"),
             cached_report.get("created_at"),
         )
-        supply_chain_data = _build_supply_chain_base(
-            result, context, raw_data, sc_base_data
-        )
+
+    supply_chain_data = _build_supply_chain_base(
+        result, context, raw_data, sc_base_data
+    )
+
+    if cached_report is not None:
         sources = list(supply_chain_data.get("data_sources") or [])
         if "serenity" not in sources:
             sources.append("serenity")
@@ -243,10 +203,6 @@ def _build_supply_chain_from_analysis(
         supply_chain_data["report_id"] = cached_report.get("id")
         supply_chain_data["report_generated_at"] = cached_report.get("created_at") or ""
         return supply_chain_data
-
-    supply_chain_data = _build_supply_chain_base(
-        result, context, raw_data, sc_base_data
-    )
 
     if result.fundamental_analysis and len(result.fundamental_analysis) > 50:
         has_placeholders = _has_supply_chain_placeholders(supply_chain_data)
@@ -331,8 +287,6 @@ def _build_supply_chain_base(
         "industry_drivers": _extract_industry_drivers(result, context),
         "chain_map": _build_chain_map_from_context(context),
     }
-
-    return supply_chain_data
 
 
 def _has_supply_chain_placeholders(supply_chain_data: Dict[str, Any]) -> bool:
@@ -1304,9 +1258,7 @@ def _fallback_supply_chain_from_knowledge_base(
             return None
 
     try:
-        sc_data = _fetch_base_supply_chain(
-            result, llm_evidence=_llm_has_normalized_evidence
-        )
+        sc_data = _fetch_base_supply_chain(result, require_llm_evidence=True)
     except Exception:
         return None
 
@@ -1328,9 +1280,13 @@ def _fallback_supply_chain_from_knowledge_base(
     raw_data["chain_position"] = inferred_chain
 
     # ---- moat_type / moat_strength: 从 chokepoints 文本推断 ----
-    chokepoints = sc_data.get("chokepoints") or []
-    if chokepoints:
-        types = [c.get("type", "") for c in chokepoints if isinstance(c, dict)]
+    # #139：strict 归一化的坏卡点以 None 哨兵占位，这里一次选出真 dict；
+    # 全非法（仅哨兵）时不推断，避免假数据进入评分输入
+    chokepoint_dicts = [
+        c for c in (sc_data.get("chokepoints") or []) if isinstance(c, dict)
+    ]
+    if chokepoint_dicts:
+        types = [c.get("type", "") for c in chokepoint_dicts]
         type_text = " ".join(t.lower() for t in types)
         if "技术" in type_text or "专利" in type_text:
             inferred_moat = "technology"
@@ -1341,9 +1297,7 @@ def _fallback_supply_chain_from_knowledge_base(
         else:
             inferred_moat = "technology"
 
-        confidences = [
-            c.get("confidence", "") for c in chokepoints if isinstance(c, dict)
-        ]
+        confidences = [c.get("confidence", "") for c in chokepoint_dicts]
         high_count = sum(1 for cf in confidences if cf.lower() == "high")
         if high_count >= 2:
             inferred_strength = "strong"
@@ -1356,23 +1310,21 @@ def _fallback_supply_chain_from_knowledge_base(
         raw_data["moat_strength"] = inferred_strength
 
     # ---- chokepoint_type ----
-    if chokepoints:
-        first = None
-        for c in chokepoints:
-            if isinstance(c, dict):
-                t = c.get("type", "")
-                if t == "技术":
-                    first = "tech"
-                elif t == "资质":
-                    first = "cert"
-                elif t == "设备":
-                    first = "capacity"
-                elif t == "材料":
-                    first = "capacity"
-                if first:
-                    break
+    first = None
+    for c in chokepoint_dicts:
+        t = c.get("type", "")
+        if t == "技术":
+            first = "tech"
+        elif t == "资质":
+            first = "cert"
+        elif t == "设备":
+            first = "capacity"
+        elif t == "材料":
+            first = "capacity"
         if first:
-            raw_data["chokepoint_type"] = first
+            break
+    if first:
+        raw_data["chokepoint_type"] = first
 
     # ---- us_china_risk: 从 us_china_chain.sanction_risk 映射 ----
     us_chain = sc_data.get("us_china_chain") or {}

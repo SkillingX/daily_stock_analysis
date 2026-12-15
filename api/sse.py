@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from typing import Any, AsyncIterator, Callable, Dict
 
 from src.services.task_queue import try_submit_long_task
@@ -45,13 +44,16 @@ async def report_event_stream(
     收到 ``done`` / ``error`` 终态后结束响应，并在 ``CLEANUP_WAIT_S`` 内
     等待执行线程收尾（超时/取消静默放过，仅异常清理错误记 debug 日志）。
     心跳与清理间隔直接读模块常量，测试可 monkeypatch 缩短。
+
+    ``wait_for`` 的单调时钟超时本身就是完整的等待计时：每个事件（含进度）
+    消费后重新等待一个完整 ``HEARTBEAT_INTERVAL_S`` 才输出心跳，不叠加
+    墙钟差值判断（#137：重复计时遇系统时间回拨会抑制心跳）。
     """
     fut_sync = try_submit_long_task(run_sync)
     if fut_sync is None:
         yield _encode({"type": "error", "message": "长任务线程池已满，请稍后重试"})
         return
     fut = asyncio.wrap_future(fut_sync)
-    last_event_time = time.time()
     try:
         while True:
             try:
@@ -59,10 +61,8 @@ async def report_event_stream(
                     queue.get(), timeout=HEARTBEAT_INTERVAL_S
                 )
             except asyncio.TimeoutError:
-                if time.time() - last_event_time >= HEARTBEAT_INTERVAL_S:
-                    yield _encode({"type": "heartbeat"})
+                yield _encode({"type": "heartbeat"})
                 continue
-            last_event_time = time.time()
             yield _encode(event)
             if event.get("type") in ("done", "error"):
                 break
