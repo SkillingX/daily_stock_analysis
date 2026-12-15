@@ -83,8 +83,9 @@ CI_STATUS_LABELS = {
 }
 CI_STATUS_UNKNOWN = '❓ 未知'
 # The only check identities the prompt may report, matching the current
-# workflow definitions: PR Review only runs auto-check on pull_request
-# (not pull_request_target), and CI runs backend-gate on pull_request.
+# workflow definitions: PR Review runs auto-check for PRs via the
+# pull_request event (workflow_dispatch also exists but yields no PR
+# evidence), and CI runs backend-gate on pull_request.
 CI_STATIC_JOB = ('PR Review', 'pull_request', 'auto-check')
 # CI pull_request jobs only activate for the main base, so a backend-gate
 # row can never speak for a PR targeting another branch (e.g. dev).
@@ -151,11 +152,13 @@ def _build_ci_context() -> str:
     steps = steps if isinstance(steps, dict) else {}
 
     def component_label(name: str) -> str:
+        # A successfully matched static job that knows there are no Python
+        # changes outranks any stale step statuses attached to it.
+        if static and static['conclusion'] == 'success' and static.get('no_python_changes') is True:
+            return CI_STATUS_LABELS['skipped']
         status = steps.get(name)
         if isinstance(status, str) and status in CI_STATUS_LABELS:
             return CI_STATUS_LABELS[status]
-        if static and static['conclusion'] == 'success' and static.get('no_python_changes') is True:
-            return CI_STATUS_LABELS['skipped']
         return CI_STATUS_UNKNOWN
 
     lines = ["\n## CI 检查状态（按当前证据汇总）"]
@@ -207,7 +210,7 @@ def build_prompt(diff_content: str, files: list[str], truncated: bool, pr_title:
 1. 必要性（Necessity）：是否有明确问题/业务价值，避免无效重构。
 2. 关联性（Traceability）：是否有关联 Issue（Fixes/Refs）；自然语言关联（如"关联 issue 为 #xxx"）也可接受，不因格式问题判定不通过。无 Issue 时是否给出动机与验收标准。
 3. 类型判定（Type）：fix/feat/refactor/docs/chore/test 是否匹配。
-4. 描述完整性（Description Completeness）：是否包含背景、范围、验证命令与结果、兼容性风险、回滚方案。判断验证是否充分时，必须与上方"CI 检查状态"段落使用相同口径：（a）仅当某检查对当前受检提交显示"✅ 通过"时才可认定该检查通过，PR 描述可引用该结果而不必重复贴对应本地输出；（b）显示"❓ 未知"或"⏳ 未完成"的检查不得假设其已通过，验证充分性应标注为"无法确认"；（c）静态检查通过仅确认其自身覆盖范围，不等价于主 CI 后端门禁（backend-gate，含 `./scripts/ci_gate.sh` 的 syntax/flake8/deterministic 与离线测试分片）通过；（d）对 Python 后端改动，若主 CI 后端门禁未显示通过且 PR 描述未说明补充验证，应列入建议项。
+4. 描述完整性（Description Completeness）：是否包含背景、范围、验证命令与结果、兼容性风险、回滚方案。判断验证是否充分时，必须与上方"CI 检查状态"段落使用相同口径：（a）仅当某检查对当前受检提交显示"✅ 通过"时才可认定该检查通过，PR 描述可引用该结果而不必重复贴对应本地输出；（b）显示"❓ 未知"或"⏳ 未完成"的检查不得假设其已通过，验证充分性应标注为"无法确认"；（c）静态检查通过仅确认其自身覆盖范围，不等价于主 CI 后端门禁（backend-gate，含 `./scripts/ci_gate.sh` 的 syntax/flake8/deterministic 与离线测试分片）通过；（d）对 Python 后端改动，验证证据的充分性按下方"阻断 vs 建议的判定标准"中对主 CI 后端门禁的统一分类执行。
 5. 合入判定（Merge Readiness）：给出 Ready / Not Ready，并列出阻断项。
 6. 若涉及用户可见能力，检查 README.md 与 docs/CHANGELOG.md 是否同步。
 
@@ -221,7 +224,7 @@ def build_prompt(diff_content: str, files: list[str], truncated: bool, pr_title:
 以下问题仅放入建议项，不影响合入判定：
 - issue 关联格式不规范
 - 语法/Flake8 验证证据缺失，但上方"CI 检查状态"对当前受检提交显示对应分项"✅ 通过"或"⏭️ 跳过"
-- Python 后端改动的 PR 描述未说明主 CI 后端门禁的执行情况（当其显示"❓ 未知"或"⏳ 未完成"时）
+- Python 后端改动中主 CI 后端门禁的证据缺口：显示"❓ 未知"、"⏳ 未完成"或"⏭️ 跳过"且 PR 描述未说明补充的本地或其他验证时，建议补充验证证据；显示"✅ 通过"时无需重复本地证据；显示"❌ 失败"时不属建议项，按上方阻断项处理
 - 描述中非关键性措辞或格式问题
 - 注释语言风格、无关锁文件变更等
 

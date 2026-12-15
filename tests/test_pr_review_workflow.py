@@ -229,10 +229,12 @@ def test_explicit_step_statuses_beat_inference_and_partial_stays_unknown(monkeyp
     assert '❌ 失败' in _line_with(section, 'Flake8')
     assert CI_SECTION_UNKNOWN in _line_with(section, 'Python 语法检查')
 
-    evidence = _snapshot(static=_job(no_python_changes=True, steps={'python-syntax': 'skipped', 'flake8': 'pending'}))
+    # A successfully matched static job that knows there are no Python changes
+    # makes both components skipped, even over stale step statuses.
+    evidence = _snapshot(static=_job(no_python_changes=True, steps={'python-syntax': 'success', 'flake8': 'pending'}))
     section = _ci_section(_build_prompt(monkeypatch, evidence=evidence))
     assert '⏭️ 跳过' in _line_with(section, 'Python 语法检查')
-    assert '⏳ 未完成' in _line_with(section, 'Flake8')
+    assert '⏭️ 跳过' in _line_with(section, 'Flake8')
 
 
 def test_dev_base_pr_cannot_inherit_main_backend_gate(monkeypatch):
@@ -264,6 +266,22 @@ def test_blocking_rule_keeps_other_required_ci_gates(monkeypatch):
     # imply it is the only blocking CI check in the repository.
     assert '唯一自动阻断项' in blocking
     assert '其他必需 CI 门禁' in blocking
+
+
+def test_backend_gate_classification_is_single_sourced_across_prompt(monkeypatch):
+    prompt = _build_prompt(monkeypatch, evidence={})
+    rules = prompt[prompt.index('## 必须对齐的审查规则'):prompt.index('## 阻断 vs 建议的判定标准')]
+    suggestions = prompt[prompt.index('以下问题仅放入建议项'):]
+    # Rule 4 defers to the authoritative classification instead of restating it.
+    assert '未显示通过' not in rules
+    # Suggestion scope: missing/pending/skipped evidence without documented
+    # verification; a verified pass needs no duplicate local evidence; a
+    # confirmed failure is handled by the blocking section, not here.
+    suggestion_line = _line_with(suggestions, '主 CI 后端门禁')
+    for status in ('❓ 未知', '⏳ 未完成', '⏭️ 跳过'):
+        assert status in suggestion_line
+    assert '✅ 通过' in suggestion_line
+    assert '❌ 失败' in suggestion_line and '阻断' in suggestion_line
 
 
 def test_review_rules_use_same_evidence_wording_as_ci_section(monkeypatch):
