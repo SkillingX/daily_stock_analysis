@@ -3,7 +3,8 @@
 
 政策排雷与产业链报告共用：有界长任务提交、事件 JSON 编码（UTF-8 中文）、
 等待期心跳、``done`` / ``error`` 终态结束、限时清理。各路由保留自己的请求校验、
-队列 / 回调与异常映射。心跳间隔需配合 nginx ``proxy_read_timeout``（≥ 960s）。
+队列 / 回调与异常映射。心跳间隔需配合 nginx ``proxy_read_timeout``（读超时应覆盖
+心跳间隔；具体调优值见各报告文档）。
 """
 
 from __future__ import annotations
