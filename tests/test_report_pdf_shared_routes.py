@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterator, List, Tuple
 from urllib.parse import unquote
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -35,7 +36,7 @@ def render_calls(monkeypatch: pytest.MonkeyPatch) -> RenderCalls:
     """替换共享渲染器：记录精确 (markdown_text, output_path) 并写真实 PDF 字节。"""
     calls: RenderCalls = []
 
-    def _fake_render(markdown_text: str, output_path: str):
+    def _fake_render(markdown_text: str, output_path: str) -> str:
         calls.append((markdown_text, output_path))
         Path(output_path).write_bytes(b"%PDF-1.4\nfake report pdf\n")
         return output_path
@@ -54,7 +55,9 @@ def file_db(tmp_path: Path) -> Iterator[DatabaseManager]:
 
 
 @pytest.fixture
-def client(tmp_path: Path, file_db: DatabaseManager, monkeypatch: pytest.MonkeyPatch):
+def client(
+    tmp_path: Path, file_db: DatabaseManager, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
     """真实 api.v1.router 挂 /api/v1；报告目录指向临时目录。"""
     policy_dir = tmp_path / "policy_minesweeper"
     sc_dir = tmp_path / "supply_chain"
@@ -97,7 +100,7 @@ def _save_supply_chain(
     )
 
 
-def _assert_pdf_response(resp) -> None:
+def _assert_pdf_response(resp: httpx.Response) -> None:
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/pdf"
     assert resp.content.startswith(b"%PDF-1.4")
@@ -108,7 +111,6 @@ def _assert_pdf_response(resp) -> None:
 
 
 # 三类报告：政策排雷 / 供应链单股 / 供应链主题（URL、落库与文件名断言）。
-LifecycleCase = Tuple[str, str, str, str, bool]  # (kind, report_id, dir, filename_frag, with_stock)
 LIFECYCLE_CASES = [
     ("policy", "002957_202606301200", "policy_minesweeper", "科瑞技术（002957）政策与公告排雷报告", False),
     ("sc_stock", "sc_202606301200", "supply_chain", "贵州茅台（600519）供应链分析报告", True),
@@ -124,16 +126,28 @@ def _pdf_url(kind: str, report_id: str) -> str:
 class TestPdfLifecycle:
     @pytest.mark.parametrize("kind,report_id,dirname,filename_frag,with_stock", LIFECYCLE_CASES)
     def test_generate_cache_regenerate_lifecycle(
-        self, client, file_db, render_calls, tmp_path,
-        kind, report_id, dirname, filename_frag, with_stock,
-    ):
+        self,
+        client: TestClient,
+        file_db: DatabaseManager,
+        render_calls: RenderCalls,
+        tmp_path: Path,
+        kind: str,
+        report_id: str,
+        dirname: str,
+        filename_frag: str,
+        with_stock: bool,
+    ) -> None:
         md_text = "# 报告正文\n\n内容"
         md_file = tmp_path / dirname / f"{report_id}.md"
         md_file.write_text(md_text, encoding="utf-8")
         if kind == "policy":
             _save_policy(file_db, md_file, report_id)
+            get_report = file_db.get_policy_minesweeper_report
+            set_pdf_path = file_db.set_policy_minesweeper_pdf_path
         else:
             _save_supply_chain(file_db, md_file, report_id, with_stock=with_stock)
+            get_report = file_db.get_supply_chain_report
+            set_pdf_path = file_db.set_supply_chain_pdf_path
         pdf_file = md_file.with_suffix(".pdf")
         url = _pdf_url(kind, report_id)
 
@@ -144,8 +158,7 @@ class TestPdfLifecycle:
         assert filename_frag in filename and ".pdf" in filename
         assert len(render_calls) == 1
         assert pdf_file.exists()
-        rec = file_db.get_policy_minesweeper_report(report_id) if kind == "policy" \
-            else file_db.get_supply_chain_report(report_id)
+        rec = get_report(report_id)
         assert rec is not None and rec.pdf_path == str(pdf_file)
 
         # 第二次请求：直接复用已生成 PDF，不重渲染
@@ -155,28 +168,27 @@ class TestPdfLifecycle:
         # PDF 文件被删且 DB 路径已过期（种子为另一个不存在的路径）：
         # 重新生成并覆盖回写为正确路径
         stale = str(tmp_path / "stale" / f"{report_id}.pdf")
-        if kind == "policy":
-            assert file_db.set_policy_minesweeper_pdf_path(report_id, stale)
-        else:
-            assert file_db.set_supply_chain_pdf_path(report_id, stale)
+        assert set_pdf_path(report_id, stale)
         pdf_file.unlink()
         _assert_pdf_response(client.get(url))
         assert len(render_calls) == 2
         assert pdf_file.exists()
-        rec = file_db.get_policy_minesweeper_report(report_id) if kind == "policy" \
-            else file_db.get_supply_chain_report(report_id)
+        rec = get_report(report_id)
         assert rec is not None and rec.pdf_path == str(pdf_file)
 
         # 渲染器收到的始终是 .md 原文（未改动、未预处理）
-        assert [c[0] for c in render_calls] == [md_text, md_text]
-        assert {c[1] for c in render_calls} == {str(pdf_file)}
+        assert render_calls == [(md_text, str(pdf_file)), (md_text, str(pdf_file))]
         assert md_file.read_text(encoding="utf-8") == md_text
 
 
 class TestPdfFailurePaths:
     def test_cached_pdf_downloadable_when_renderer_import_fails(
-        self, client, file_db, tmp_path, monkeypatch
-    ):
+        self,
+        client: TestClient,
+        file_db: DatabaseManager,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """渲染器不可导入：已缓存 PDF 仍可下载（缓存命中先于惰性导入）。"""
         report_id = "002957_202606301300"
         md_file = tmp_path / "policy_minesweeper" / f"{report_id}.md"
@@ -191,9 +203,20 @@ class TestPdfFailurePaths:
         assert resp.status_code == 200
         assert resp.content == b"%PDF-1.4\ncached\n"
 
+        # 缓存文件被删后：仍不可渲染（导入持续失败）→ 404，DB 路径原样保留
+        cached.unlink()
+        assert client.get(_pdf_url("policy", report_id)).status_code == 404
+        rec = file_db.get_policy_minesweeper_report(report_id)
+        assert rec is not None and rec.pdf_path == str(cached)
+
     def test_absent_markdown_and_failed_render_keep_stored_path(
-        self, client, file_db, render_calls, tmp_path, monkeypatch
-    ):
+        self,
+        client: TestClient,
+        file_db: DatabaseManager,
+        render_calls: RenderCalls,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Markdown 缺失 / 渲染失败：不回写元数据，DB 中已存路径原样保留。"""
         # 场景 1：md 文件不存在
         report_id = "002957_202606301400"
@@ -218,7 +241,9 @@ class TestPdfFailurePaths:
         rec2 = file_db.get_supply_chain_report(report_id2)
         assert rec2 is not None and rec2.pdf_path == stale2
 
-    def test_policy_pdf_outside_root_rejected(self, client, file_db, tmp_path):
+    def test_policy_pdf_outside_root_rejected(
+        self, client: TestClient, file_db: DatabaseManager, tmp_path: Path
+    ) -> None:
         """policy root guard：缓存命中的文件在报告目录外 → 404。"""
         report_id = "002957_202606301500"
         md_file = tmp_path / "policy_minesweeper" / f"{report_id}.md"

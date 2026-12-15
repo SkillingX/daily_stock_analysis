@@ -3,8 +3,9 @@
 
 模块导入只用标准库，因此可以先做缓存命中判断，再惰性导入真实渲染器
 ``src.md2pdf.markdown_to_pdf_file``（可选依赖：导入失败时已缓存的 PDF
-仍可下载）。报告行查找、报告 ID 与下载文件名由各 service 决定，本模块
-只负责：缓存命中 → 读 Markdown 原文 → 渲染 → 回写生成路径。
+仍可下载）。报告行查找与报告 ID 由各 service 决定，下载文件名
+（``Content-Disposition``）由各下载路由自行设置；本模块只负责：
+缓存命中 → 读 Markdown 原文 → 渲染 → 回写生成路径。
 """
 
 from __future__ import annotations

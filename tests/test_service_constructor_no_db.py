@@ -19,7 +19,7 @@ from src.storage import DatabaseManager
 
 
 @pytest.fixture
-def db_singleton_probe(monkeypatch):
+def db_singleton_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """构造期若触碰 DatabaseManager 单例，则直接失败。"""
     monkeypatch.setattr(DatabaseManager, "_instance", None)
 
@@ -32,7 +32,9 @@ def db_singleton_probe(monkeypatch):
 
 
 @pytest.mark.parametrize("service_cls", [AnalysisService, StockService])
-def test_service_constructor_skips_db_singleton(db_singleton_probe, service_cls):
+def test_service_constructor_skips_db_singleton(
+    db_singleton_probe: None, service_cls: type
+) -> None:
     service_cls()
 
 
@@ -41,7 +43,7 @@ def test_service_constructor_skips_db_singleton(db_singleton_probe, service_cls)
 STOCK_CODE = "600519"
 
 
-def test_get_realtime_quote_maps_unified_dto(monkeypatch):
+def test_get_realtime_quote_maps_unified_dto(monkeypatch: pytest.MonkeyPatch) -> None:
     quote = UnifiedRealtimeQuote(
         code=STOCK_CODE,
         name="贵州茅台",
@@ -70,7 +72,9 @@ def test_get_realtime_quote_maps_unified_dto(monkeypatch):
     assert result["prev_close"] == pytest.approx(1688.0)
 
 
-def test_get_history_data_maps_daily_dataframe(monkeypatch):
+def test_get_history_data_maps_daily_dataframe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     df = pd.DataFrame(
         {
             "date": [datetime(2024, 1, 2), datetime(2024, 1, 3)],

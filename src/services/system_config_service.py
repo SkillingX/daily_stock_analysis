@@ -2948,12 +2948,6 @@ class SystemConfigService:
         return cls._provider_has_setup_credentials(provider, effective_map)
 
     @classmethod
-    def _collect_setup_channel_models(cls, effective_map: Dict[str, str]) -> List[str]:
-        return SystemConfigService._collect_llm_channel_models_from_map(
-            effective_map, require_resolved_protocol=True
-        )
-
-    @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(
             effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")
@@ -3003,7 +2997,7 @@ class SystemConfigService:
     ) -> Tuple[str, str]:
         explicit_model = (effective_map.get("LITELLM_MODEL") or "").strip()
         yaml_models = self._collect_yaml_models_from_map(effective_map)
-        channel_models = self._collect_setup_channel_models(effective_map)
+        channel_models = self._collect_llm_channel_models_from_map(effective_map)
 
         if explicit_model:
             if _uses_direct_env_provider(explicit_model):
@@ -3013,7 +3007,9 @@ class SystemConfigService:
             )
             if yaml_models and explicit_model not in set(yaml_models):
                 return "", "主模型未出现在当前 LiteLLM YAML model_list 中"
-            if channel_models and explicit_model not in set(channel_models):
+            if not yaml_models and channel_models and explicit_model not in set(
+                channel_models
+            ):
                 return "", "主模型未出现在当前启用渠道模型列表中"
             if yaml_models or channel_models or has_direct_source:
                 return explicit_model, "explicit"
@@ -3087,7 +3083,7 @@ class SystemConfigService:
 
         configured_models = set(
             self._collect_yaml_models_from_map(effective_map)
-            or self._collect_setup_channel_models(effective_map)
+            or self._collect_llm_channel_models_from_map(effective_map)
         )
         agent_model = normalize_agent_litellm_model(
             agent_model_raw, configured_models=configured_models
@@ -4074,18 +4070,16 @@ class SystemConfigService:
 
     @staticmethod
     def _collect_llm_channel_models_from_map(
-        effective_map: Dict[str, str],
-        *,
-        require_resolved_protocol: bool = False,
+        effective_map: Dict[str, str]
     ) -> List[str]:
         """Collect normalized model names from channel-style env values.
 
         A declared channel only contributes selectable models when the runtime
-        would actually load it: effective credentials present or the endpoint
-        runs without a key. ``require_resolved_protocol`` keeps the setup
-        wizard's stricter rule of only offering models whose channel protocol
-        resolved; validation retains qualified direct-provider model names even
-        when the channel protocol cannot resolve.
+        would actually load it: enabled, effective credentials present or the
+        endpoint runs without a key. When the channel protocol did not
+        resolve, only already-qualified model names (``provider/model``) are
+        offered — the same rule validation applies — while bare names stay
+        out until PROTOCOL/BASE_URL resolves them.
         """
         raw_channels = (effective_map.get("LLM_CHANNELS") or "").strip()
         if not raw_channels:
@@ -4093,23 +4087,17 @@ class SystemConfigService:
 
         models: List[str] = []
         seen: Set[str] = set()
-        for raw_name in SystemConfigService._split_csv(raw_channels):
-            name = raw_name.strip()
-            if not name:
-                continue
-
+        for name in SystemConfigService._split_csv(raw_channels):
             fields = read_llm_channel_env_fields(name, effective_map.get)
             if not fields.enabled:
                 continue
             base_url_value = fields.base_url
             resolved_protocol = fields.resolved_protocol()
-            if require_resolved_protocol and (
-                not resolved_protocol or not fields.raw_models
-            ):
-                continue
             if not fields.has_credentials_or_allows_empty(resolved_protocol):
                 continue
             for model in fields.raw_models:
+                if not resolved_protocol and "/" not in model:
+                    continue
                 normalized_model = normalize_llm_channel_model(
                     model, resolved_protocol, base_url_value
                 )
