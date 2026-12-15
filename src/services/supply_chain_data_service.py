@@ -443,10 +443,7 @@ class SupplyChainDataService:
         if llm_data:
             # #139：谓词仅收紧「是否记 llm 来源」；合并仍按字段有效性进行，
             # 无证据时本就不会覆盖知识库字段。
-            llm_sourced = (
-                llm_evidence(llm_data) if llm_evidence is not None else True
-            )
-            if llm_sourced:
+            if llm_evidence is None or llm_evidence(llm_data):
                 result["data_sources"].append("llm")
             self._merge_llm_into_result(result, llm_data)
 

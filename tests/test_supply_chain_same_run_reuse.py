@@ -221,10 +221,16 @@ def test_parse_empty_fields_display_refetches(monkeypatch, scoring_capture):
     [
         # 空回复归一化后仅剩占位符：不记 llm 来源，复用门不放行，展示再次取数
         ({}, 2, ["knowledge_base"]),
+        # 形态非空但全空心（["null"]）：按实际字段值判无证据，不被 KB 掩盖
+        ({"upstream": ["null"]}, 2, ["knowledge_base"]),
         # 真实模型证据：记 llm 来源，KB 完整 + 证据成立时复用仍为 1 次
         (_FULL_BODY, 1, ["knowledge_base", "llm"]),
     ],
-    ids=["empty-reply-placeholder-only", "full-model-evidence"],
+    ids=[
+        "empty-reply-placeholder-only",
+        "hollow-list-item-no-evidence",
+        "full-model-evidence",
+    ],
 )
 def test_full_kb_placeholder_reply_not_reused(
     monkeypatch, scoring_capture, first_reply, expect_calls, expected_sources

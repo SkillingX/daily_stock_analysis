@@ -16,16 +16,27 @@ logger = logging.getLogger(__name__)
 def _llm_has_normalized_evidence(llm_data: Dict[str, Any]) -> bool:
     """#139 评分取数专用：归一化后的 LLM 结果是否含任一被识别字段的真实证据。
 
-    归一化会给 ``us_china_chain`` 等键填「待分析」占位，空回复也会得到
+    归一化会给 ``us_china_chain`` 等键填「待分析」占位、空回复也会得到
     非空 dict；仅凭 truthiness 记 ``llm`` 来源，会让 KB 合并后的完整结果
-    被同轮复用门误判可复用、跳过展示取数。逐字段复用服务端既有的
-    有效性判定（占位符 / 空集合均视为无证据）。
+    被同轮复用门误判可复用、跳过展示取数。这里按归一化后的实际字段值
+    判定（占位符 / "null" / 空白 / 空卡点均无证据），任一有意义即算有
+    证据；合并后的完整形态仍由复用门单独把关。
     """
-    from src.services.supply_chain_data_service import SupplyChainDataService
-
-    return any(
-        SupplyChainDataService._has_valid_data(llm_data, field)
-        for field in SupplyChainDataService._LLM_MERGE_FIELDS
+    if _meaningful_text(llm_data.get("company_position")):
+        return True
+    for key in ("upstream", "downstream", "industry_drivers"):
+        items = llm_data.get(key)
+        if isinstance(items, list) and any(_meaningful_text(v) for v in items):
+            return True
+    chokepoints = llm_data.get("chokepoints")
+    if isinstance(chokepoints, list) and any(
+        _meaningful_chokepoint(cp) for cp in chokepoints
+    ):
+        return True
+    us_china = llm_data.get("us_china_chain")
+    return isinstance(us_china, dict) and any(
+        _meaningful_text(us_china.get(key))
+        for key in ("role", "sanction_risk", "dual_chain_impact")
     )
 
 
@@ -71,6 +82,13 @@ def _meaningful_text(value: Any) -> bool:
     )
 
 
+def _meaningful_chokepoint(cp: Any) -> bool:
+    """#139 共用：卡点项的 type 与 description 各自有意义（复用门 + 证据判定）。"""
+    return isinstance(cp, dict) and _meaningful_text(cp.get("type")) and _meaningful_text(
+        cp.get("description")
+    )
+
+
 def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
     """#139 同轮复用判定：llm 基础推断成功，且各展示字段形态完整、内容有意义、无占位符。
 
@@ -98,9 +116,7 @@ def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
     if not isinstance(chokepoints, list) or not chokepoints:
         return False
     for cp in chokepoints:
-        if not isinstance(cp, dict) or not (
-            _meaningful_text(cp.get("type")) and _meaningful_text(cp.get("description"))
-        ):
+        if not _meaningful_chokepoint(cp):
             return False
     us_china = sc_data.get("us_china_chain")
     if not isinstance(us_china, dict):
