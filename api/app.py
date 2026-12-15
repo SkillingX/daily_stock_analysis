@@ -19,12 +19,11 @@ import asyncio
 import logging
 import mimetypes
 import os
-import re
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
-from typing import List, Optional
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,13 +35,6 @@ from starlette.types import Scope
 
 logger = logging.getLogger(__name__)
 
-# Match src="/assets/foo.js" / href="/assets/foo.css" produced by the
-# vite build. Used by the startup self-check to surface packaging
-# mismatches early (see GitHub #1064 / #1065 / #1050).
-_INDEX_ASSET_REF_PATTERN = re.compile(
-    r"""(?:src|href)\s*=\s*["'](/assets/[^"']+)["']""",
-    re.IGNORECASE,
-)
 _SAFE_MISSING_ASSET_MEDIA_TYPES = frozenset({"text/css", "text/javascript"})
 _FRONTEND_INDEX_NO_CACHE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
@@ -58,15 +50,19 @@ def _frontend_index_response(static_dir: Path) -> FileResponse:
     )
 
 
-def _check_frontend_assets_consistency(static_dir: Path) -> List[str]:
+def _check_frontend_assets_consistency(static_dir: Path) -> list[str]:
     """
     Verify that ``index.html`` only references assets that actually exist
     under ``static_dir``. Returns the list of missing references; an empty
     list means the bundle is consistent.
 
-    Logs an actionable error when a mismatch is detected so the root cause
-    is visible in ``logs/desktop.log`` instead of surfacing as a silent
-    blank page.
+    The reference parsing / de-duplication / on-disk probing is shared with
+    the packaging CLI via ``src.webui_frontend.resolve_index_asset_refs``.
+    Only the index read is guarded here, so an absent index returns
+    quietly while an index read failure emits a warning; unexpected
+    asset-probe errors still propagate. Logs an actionable error when a
+    mismatch is detected so the root cause is visible in ``logs/desktop.log``
+    instead of surfacing as a silent blank page.
     """
     index_html = static_dir / "index.html"
     if not index_html.is_file():
@@ -77,13 +73,7 @@ def _check_frontend_assets_consistency(static_dir: Path) -> List[str]:
         logger.warning("Failed to read %s for asset check: %s", index_html, exc)
         return []
 
-    missing: List[str] = []
-    for match in _INDEX_ASSET_REF_PATTERN.finditer(html):
-        ref = match.group(1)
-        candidate = static_dir / ref.lstrip("/")
-        if not candidate.is_file() and ref not in missing:
-            missing.append(ref)
-
+    _, missing = resolve_index_asset_refs(html, static_dir)
     if missing:
         logger.error(
             "Frontend bundle is inconsistent: index.html references %d asset(s) "
@@ -139,6 +129,7 @@ from api.v1 import api_v1_router
 from api.middlewares.auth import add_auth_middleware
 from api.middlewares.error_handler import add_error_handlers
 from src.config import get_config
+from src.webui_frontend import resolve_index_asset_refs
 from api.v1.schemas.common import HealthResponse
 from src.auth import is_auth_enabled
 from src.data.stock_index_loader import find_existing_stock_index_path

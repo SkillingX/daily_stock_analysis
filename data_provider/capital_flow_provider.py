@@ -206,7 +206,11 @@ def _ifind_main_inflow_cumulative(
     # 日历不足 2 个完成交易日时无法锚定 T-1 后备请求：HTTP 整体不参与（不发
     # 任何出站），落通用 MCP 原路径（该形态下的首次 MCP，窗口按既有缺口披露）。
     if http_financial_participation_active() and len(expected) >= 2:
-        from data_provider.ifind_http_daily_adapter import _finance_api_deadline, _finance_failure_code, ifind_http_main_inflow_series
+        from data_provider.ifind_http_daily_adapter import (
+            _finance_api_deadline,
+            _finance_failure_code,
+            ifind_http_main_inflow_series,
+        )
         from data_provider.base import DataFetchError as _FlowDFE
         from data_provider.cross_source_validator import SourceReadError as _FlowSRE
         from src.core.research_run import ResearchStopped as _FlowRS

@@ -348,7 +348,7 @@ def test_actual_dual_track_templates_share_specialist_f1_quality(template: str) 
     assert "取得 1/6" in md and "规则可用 1/6" in md and "评分组件 1/5" in md
     assert "局部" in md
     if template == "deep_research_report_v2.j2":
-        assert "各项的独立核验情况见表" in md
+        assert "字段核验情况及规则资格见表" in md
         assert "| 营收同比 |" in md
         assert "| ROE |" not in md
     else:
@@ -448,3 +448,95 @@ def test_fuyao_fallback_preserves_verification_budget(monkeypatch: pytest.Monkey
     shared._safe_fundamental("300260", SharedContext("300260", "fixture", "fixture"))
     assert fallback_budgets == ([3.0] if fetch_elapsed == 2.0 else [])
     assert verification_budgets == [5.0]
+
+
+def _v2_markdown(fundamental_ctx: SharedContext) -> str:
+    from tests.test_deep_research_dims import _all_default_dims
+    from src.deep_research_dims.render import build_view, render_markdown
+    dims = _all_default_dims()
+    dims["fundamental"] = build_fundamental_dim(fundamental_ctx)
+    return render_markdown(build_view("样本", "600519", "2026-10-09", [], dims, []), template_name="deep_research_report_v2.j2")
+
+
+@pytest.mark.parametrize("template", ["deep_research_dual_track.j2", "deep_research_report_v2.j2"])
+def test_no_readings_keeps_persisted_failures_without_empty_table(template: str) -> None:
+    """#129 复审：压缩态零读数时不渲染空表、不宣称见表/评分覆盖可用输入，
+    但已持久化的字段级来源失败与既有核验限制仍以诊断标签保留。"""
+    ctx = SharedContext("600519", "样本", "2026-10-09", fundamental={"field_meta": {
+        "pe_ratio": {"source_errors": [{"source": "choice", "reason_code": "authentication_failed"}]},
+        "roe": {"source_errors": [{"source": "ifind", "reason_code": "timeout"}]},
+    }})
+    dim = build_fundamental_dim(ctx)
+    assert dim.data_quality.obtained_count == 0 and dim.data_quality.health_components == 0
+    from tests.test_deep_research_dims import _all_default_dims
+    from src.deep_research_dims.render import build_view, render_markdown
+    dims = _all_default_dims()
+    dims["fundamental"] = dim
+    md = render_markdown(build_view("样本", "600519", "2026-10-09", [], dims, []), template_name=template)
+    assert "取得 0/6" in md and "评分组件 0/5" in md
+    assert "Choice：登录验证未通过" in md and "iFinD：数据查询超时" in md
+    assert "局部评估" in md  # 既有 warnings 的限制语义保留
+    assert "估值快照（" not in md  # 无估值读数时不渲染空表头
+    if template == "deep_research_report_v2.j2":
+        assert "| PE |" not in md and "| ROE |" not in md  # 不渲染空指标行/空表
+        assert "字段核验情况及规则资格见表" not in md
+        assert "六项财务评分指标均未取得读数，本节无可用评分输入" in md
+        assert "资料缺口：" in md  # 同一行保留实际缺口，不宣称影响评分组件
+        assert "资料说明：" in md  # 实际降级原因不被通用文案顶替
+
+
+def test_v2_valid_reading_keeps_pe_source_failure_without_empty_row() -> None:
+    """#129 复审：有有效读数时紧凑态保留表与「见表」承诺，快照不覆盖的
+    PE 来源失败仍以诊断标签出现，但不渲染无读数的 PE 空行。"""
+    ctx = context({"revenue_yoy": 10})
+    error = {"source": "ifind", "reason_code": "timeout"}
+    ctx.fundamental["field_meta"]["roe"] = {"source_errors": [error]}
+    ctx.fundamental["field_meta"]["pe_ratio"] = {"source_errors": [error]}
+    md = _v2_markdown(ctx)
+    assert "取得 1/6" in md and "字段核验情况及规则资格见表" in md
+    assert "| 营收同比 |" in md and "| PE |" not in md
+    assert "ROE数据查询未完成：iFinD：数据查询超时" in md
+    assert "PE：尚未取得；iFinD：数据查询超时" in md
+
+
+def test_v2_partial_snapshot_without_roe_still_shows_its_source_error() -> None:
+    """#129 复审：历史载荷快照只含部分字段（缺 ROE）时，压缩态不预设快照
+    覆盖范围——ROE 的来源失败按实际打印差集保留，不因启发式遗漏。"""
+    ctx = context({"revenue_yoy": 10})
+    ctx.fundamental["field_meta"]["roe"] = {
+        "source_errors": [{"source": "ifind", "reason_code": "timeout"}],
+    }
+    dim = build_fundamental_dim(ctx)
+    dim = dim.model_copy(update={"financial_snapshot": {
+        key: value for key, value in dim.financial_snapshot.items() if key != "roe"
+    }})
+    from tests.test_deep_research_dims import _all_default_dims
+    from src.deep_research_dims.render import build_view, render_markdown
+    dims = _all_default_dims()
+    dims["fundamental"] = dim
+    md = render_markdown(build_view("样本", "600519", "2026-10-09", [], dims, []),
+                         template_name="deep_research_report_v2.j2")
+    assert "| 营收同比 |" in md and "字段核验情况及规则资格见表" in md
+    assert "ROE：尚未取得" in md and "iFinD：数据查询超时" in md
+    assert "| ROE |" not in md
+
+
+def test_v2_summary_lines_keep_real_newlines_and_market_only_header() -> None:
+    """#129 复审：汇总行与 '> - ' 诊断行不因 trim_blocks 合并；仅有估算
+    市值时表头不再宣称 PE/PB 见核验表，也不输出「估值数据缺失」填充。"""
+    ctx = SharedContext("600519", "样本", "2026-10-09", fundamental={"market_cap": 5.2e10})
+    md = _v2_markdown(ctx)
+    assert "。> - " not in md  # 汇总行后保留真实换行
+    assert "六项财务评分指标均未取得读数" in md  # market_cap 不属六项评分指标
+    assert "估值快照（市值为估算市场值，未提供报告期）：" in md
+    assert "估值快照（PE/PB" not in md and "估值数据缺失" not in md
+
+@pytest.mark.parametrize("values", [{}, {"revenue_yoy": 10}])
+def test_v2_snapshot_keeps_amount_reason_without_rendering_an_empty_row(values: dict[str, float]) -> None:
+    ctx = context(values)
+    ctx.fundamental["field_meta"]["net_profit"] = {
+        "quality": {"status": "conflict", "reason_codes": ["unit_conflict"]},
+    }
+    md = _v2_markdown(ctx)
+    assert "归母净利核验限制：原始单位含义冲突" in md
+    assert "| 归母净利润 |" not in md

@@ -8,7 +8,7 @@
 
 1. Windows 或 macOS 电脑。
 2. 一个模型服务密钥（Key），推荐从下面任选一个：
-   - [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)：支持全球主流模型，一个 Key 可同时用于模型和新闻搜索，第一次配置最省事。
+   - [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)：支持全球主流模型，一个 Key 即可开始，第一次配置最省事。
    - [AIHubMix](https://aihubmix.com/?aff=CfMq)：支持全球主流模型，适合想在一个平台切换多种模型的用户。
 3. 想分析的股票代码，例如 `600519,hk00700,AAPL`。
 
@@ -93,10 +93,12 @@ macOS 用户升级前建议先导出一次配置备份：基础配置未完成�
 
 `系统设置 -> 数据源`
 
-按你的模型服务选择：
+新闻搜索需要单独选择服务商（默认 MiniMax）；已在用智谱的，可复用现有智谱 Key：
 
-1. 用 Anspire Open：找到 `Anspire API Keys`，填入同一个 Anspire Key，保存成功后即可。
-2. 用 AIHubMix：可申请 [SerpAPI](https://serpapi.com/baidu-search-api?utm_source=github_daily_stock_analysis) 的 Key，填到 `SerpAPI API Keys` 并保存。Tavily 已停用；使用智谱套餐替代 MiniMax 搜索时，见[套餐搜索配置](coding-plan-search.md)。
+1. 默认用 MiniMax：找到 `MiniMax API Keys`，填入 MiniMax Coding Plan 的 Key，保存成功后即可。
+2. 已有智谱 Coding Plan：在 `.env` 或部署配置中设置 `CODING_PLAN_SEARCH_PROVIDER=zhipu` 并复用 `LLM_ZHIPU_API_KEY`（此项不从设置页修改），详见[套餐搜索配置](coding-plan-search.md)。
+
+Anspire Open、SerpAPI、Bocha、Brave、SearXNG 等旧搜索渠道已停用，残留配置仅兼容读取，不触发请求。
 
 想先试用也可以跳过新闻源，客户端仍然能生成基础分析。
 

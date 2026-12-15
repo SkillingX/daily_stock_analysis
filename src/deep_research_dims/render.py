@@ -1498,16 +1498,27 @@ def _event_plans_view(
     return out, bool(pending)
 
 
-def _degraded_note(dim: Any, cascade_redirect: bool = False, *, brief: bool = False) -> str:
+def _degraded_note(
+    dim: Any, cascade_redirect: bool = False, *, brief: bool = False, include_gaps: bool = False
+) -> str:
     """维度降级注记；cascade_redirect 时估值级联主因经同一出口剥级联改回指
-    走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。"""
+    走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。
+
+    include_gaps（brief 态）：同一行追加该维度 data_gaps 的真实缺口名，
+    替代以通用缺口文案顶替实际降级原因的做法（#129 复审）。"""
     status = getattr(dim, "status", "ok")
     if status == "degraded":
         reason = _cascade_redirect_reason(
             _sanitize_reason(getattr(dim, "degraded_reason", None)), cascade_redirect
         )
         if brief:
-            return f"> 资料说明：{reason.rstrip('。')}。"
+            note = f"> 资料说明：{reason.rstrip('。')}。"
+            gaps = getattr(dim, "data_gaps", None) if include_gaps else None
+            if gaps:
+                # 「资料缺口」而非「未纳入评分」：data_gaps 含资产负债结构等
+                # 从不进入五个评分组件的条目，不能宣称其直接影响评分。
+                note += f"资料缺口：{'、'.join(map(str, gaps))}。"
+            return note
         return f"本节研究尚未完整完成：{reason}。结论请结合本节资料及限制阅读。"
     if status == "skipped":
         return "本节未选择生成，未参与本次研究；默认字段不代表分析结论。"
@@ -1741,6 +1752,7 @@ def _valuation_snapshot(fundamental: Any) -> str:
     if not isinstance(detail, dict) or not detail:
         return ""
     cells: List[str] = []
+    has_standalone_multiple = False
     for label, key, quality_field in _VALUATION_SNAPSHOT_CELLS:
         value = detail.get(key)
         if value in (None, "", "缺失"):
@@ -1752,6 +1764,7 @@ def _valuation_snapshot(fundamental: Any) -> str:
         else:
             cell = str(value)
         cells.append(f"{label}：{cell}")
+        has_standalone_multiple = has_standalone_multiple or key != "market_cap"
     pe_value = detail.get("pe_ttm")
     loss_note = (
         isinstance(pe_value, (int, float))
@@ -1759,17 +1772,25 @@ def _valuation_snapshot(fundamental: Any) -> str:
         and pe_value < 0
     )
     assessment = str(detail.get("assessment") or "").strip()
-    if not cells and not loss_note and detail.get("score") is None:
+    if not cells and not loss_note:
+        # 无任何估值读数时不渲染空表头，也不输出「估值数据缺失」类填充
+        # 评价（#129 复审：无输入的填充文案由 F1 缺口行承载）。
+        if detail.get("score") is not None and assessment:
+            return f"- 估值评价：{assessment}"
         return ""
-    market_note = "；市值为估算市场值，未提供报告期" if detail.get("market_cap") not in (None, "", "缺失") else ""
+    has_market_cap = detail.get("market_cap") not in (None, "", "缺失")
+    market_note = "市值为估算市场值，未提供报告期"
+    header = f"估值快照（{market_note}）：" if has_market_cap else "估值快照："
     lines = [
-        f"估值快照（PE/PB 期间与核验状态以上方财务核验表为准{market_note}）：",
+        header,
         f"- {' ｜ '.join(cells)}" if cells else "",
     ]
     if loss_note:
         lines.append("- PE：亏损不适用（TTM 净利润为负，市盈率倍数无意义）")
     lines = [line for line in lines if line]
-    if assessment:
+    # 无 PE/PB 读数且无估值分时不输出「估值数据缺失」填充评价（#129 复审：
+    # 该缺口已由 F1 缺口行如实承载，快照不重复空占位）。
+    if assessment and (detail.get("score") is not None or has_standalone_multiple):
         lines.append(f"- 估值评价：{assessment}")
     return "\n".join(lines)
 

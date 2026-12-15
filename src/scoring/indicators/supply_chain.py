@@ -229,7 +229,6 @@ def score_supply_chain_with_data(
     Score supply chain with real data from P2 data providers.
 
     This function fetches data from:
-    - ConceptBoardProvider: for concept board performance
     - InstitutionalHoldingsProvider: for institutional score
     - NorthboundFlowProvider: for capital flow data
 

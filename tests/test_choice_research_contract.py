@@ -57,10 +57,19 @@ def test_financial_query_errors_reach_only_affected_fields(choice_transport, mon
         assert dim.data_quality.obtained_count == 0 and dim.health_score is None
         dims = _all_default_dims()
         dims['fundamental'] = dim
-        markdown = render_markdown(build_view(ctx.stock_name, ctx.stock_code, ctx.as_of, [], dims, []))
-        assert 'Choice：登录验证未通过' in markdown
-        assert 'source_error' not in markdown and 'authentication_failed' not in markdown
-        rows = [line for line in split_dim_sections(markdown)['fundamental'].splitlines() if line.startswith(('| PE |', '| PB |', '| ROE |', '| 毛利率 |', '| 营收同比 |', '| 归母净利同比 |'))]
+        view = build_view(ctx.stock_name, ctx.stock_code, ctx.as_of, [], dims, [])
+        compact = split_dim_sections(render_markdown(view))['fundamental']
+        detailed = split_dim_sections(render_markdown(view, template_name='deep_research_dual_track.j2'))['fundamental']
+        labels = ('PE', 'PB', 'ROE', '毛利率', '营收同比', '归母净利同比')
+        for label in labels:
+            prefixes = (f'> - {label}：', f'> {label}数据查询未完成：')
+            assert any(line.startswith(prefixes) and 'Choice：登录验证未通过' in line
+                       for line in compact.splitlines()), label
+            assert f'| {label} |' not in compact
+        for markdown in (compact, detailed):
+            assert 'source_error' not in markdown and 'authentication_failed' not in markdown
+        rows = [line for line in detailed.splitlines()
+                if line.startswith(tuple(f'| {label} |' for label in labels))]
         assert len(rows) == 6 and all(row.count('|') == 8 and row.endswith(' 否 |') for row in rows)
 
 

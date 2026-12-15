@@ -1495,6 +1495,11 @@ def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, flo
             for key in ("unit", "单位"):
                 row_unit = str(row.get(key) or "").strip()
                 if row_unit and row_unit != declared:
+                    # 行级声明与列头/参数确认的单位矛盾：与列头/参数冲突同一
+                    # 诊断口径（unit_conflict，不携带原始数据），仍整批拒绝。
+                    logger.warning(
+                        "iFinD MCP main inflow row unit rejected: unit_conflict"
+                    )
                     raise SourceReadError("ifind", "invalid_response")
             raw_date = normalize_report_period(row.get(date_column))[0]
             if raw_date is None or not str(row.get(value_column, "")).strip():

@@ -10,7 +10,7 @@
 > 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
 {% set summary_fields -%}
 {% if investment_available %}评级：**{{ signal.rating }}** ｜ 置信度：{{ signal.confidence }}{% endif %}
-{%- if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}{% if investment_available %} ｜ {% endif %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% elif valuation_price is not none %}{% if investment_available %} ｜ {% endif %}{{ valuation_label }}：**{{ valuation_price|round(2) }} 元**{% endif %}
+{%- if non_valuation %}{% if investment_available %} ｜ {% endif %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% elif valuation_price is not none %}{% if investment_available %} ｜ {% endif %}{{ valuation_label }}：**{{ valuation_price|round(2) }} 元**{% endif %}
 {%- if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %}
 {%- endset %}
 {% if summary_fields %}> {{ summary_fields }}
@@ -414,11 +414,7 @@
 {% endif %}
 {% endif %}
 
-{% if s.id == 'fundamental' and s.env.data_quality and s.env.status == 'degraded' and s.env.data_gaps %}
-> 本节评分仅覆盖可用指标。未纳入：{{ s.env.data_gaps|join('、') }}。
-{% else %}
-{{ degraded_note(s.env, valuation_cascade_redirect, brief=true) }}
-{% endif %}
+{{ degraded_note(s.env, valuation_cascade_redirect, brief=true, include_gaps=s.id == 'fundamental') }}
 {% endfor %}
 
 ---
@@ -438,7 +434,7 @@
 {% if signal.status == 'skipped' %}
 - 信号：本次未选择生成信号维度
 {% elif signal.status == 'ok' %}
-- 信号：{{ signal.rating }} ｜ {{ signal.confidence }} ｜ 期望值 {{ signal.expected_value or 'N/A' }}
+- 信号：{{ signal.rating }} ｜ {{ signal.confidence }}{{ (' ｜ 期望值 ' ~ signal.expected_value) if signal.expected_value is not none else '' }}
 {% endif %}
 {% if phase.phase %}
 - 窗口：{{ phase.phase.action_window }} ｜ 下次检查：{{ phase.phase.next_check_time }}

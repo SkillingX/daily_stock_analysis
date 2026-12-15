@@ -340,6 +340,9 @@ def test_non_valuation_scope_stated_once_in_new_report(source: str, reason: str)
     assert "后续观察/催化" in markdown and "年报披露（2027-04）" in markdown, "催化保留"
     assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "独立技术计划说明保留"
     assert "估值口径：**非估值分析（无目标价，不提供收益空间）**" in markdown, "首屏短口径保留"
+    # 附录交易参考：非估值观察不虚构「期望值 N/A」，评级/置信度照常保留
+    assert "期望值 N/A" not in markdown
+    assert f"- 信号：{signal.rating} ｜ {signal.confidence}" in markdown
     # 维度载荷原文逐字不变
     assert signal.narrative == (
         f"{NON_VALUATION_SCOPE}{NEUTRAL_OBSERVATION_NOTE}独立技术计划仍按其原有证据与守卫执行。"

@@ -442,6 +442,18 @@ def test_valuation_snapshot_defers_to_same_value_quality_readings():
     assert 'PE(TTM)：25.00 倍' in legacy and 'PB：' not in legacy
 
 
+
+def test_valuation_snapshot_keeps_loss_note_without_claiming_market_cap() -> None:
+    from src.deep_research_dims.fundamental_dim import build_fundamental_dim
+    from src.deep_research_dims.render import _valuation_snapshot
+    from tests.test_f1_financial_quality import context
+
+    snapshot = _valuation_snapshot(build_fundamental_dim(context({"pe_ratio": -5.0})))
+
+    assert "亏损不适用" in snapshot
+    assert "市值" not in snapshot
+
+
 def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
     """无核验读数的旧载荷估值（data_quality 缺席）：PE/PB 独有数值保留在
     估值快照，零值按数值呈现，空估值不渲染。"""
@@ -453,6 +465,7 @@ def test_valuation_snapshot_keeps_legacy_valuation_without_quality_readings():
     }))
     assert 'PE(TTM)：0.00 倍' in md and 'PB：0.00 倍' in md and '市值：0.00 亿元' in md
     assert '数据缺失' not in md and '估值评价：零值口径' in md
+    assert '以上方财务核验表为准' not in md
     gaps = _valuation_snapshot(FundamentalDim().model_copy(update={
         'valuation_detail': {'pe_ttm': None, 'pb': '缺失', 'market_cap': None},
     }))

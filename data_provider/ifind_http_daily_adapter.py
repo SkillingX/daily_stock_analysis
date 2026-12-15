@@ -201,9 +201,9 @@ def _fetch_access_token(refresh_token: str) -> _AccessTokenEntry:
             f"ifind http daily token refresh http status {status}"
         )
     payload = _parse_json_payload(body, label="token refresh")
-    if str(payload.get("errorcode")) == "-1301":
-        raise _HttpAuthError("iFinD HTTP refresh rejected (-1301); check IFIND_HTTP_REFRESH_TOKEN")
-    _require_zero_errorcode(payload, "token refresh", access_token=refresh_token)
+    _require_zero_errorcode(
+        payload, "token refresh", access_token=refresh_token, auth_error_codes=(-1301,)
+    )
     data = payload.get("data")
     if not isinstance(data, dict):
         raise DataFetchError("ifind http daily token refresh response carries no data object")
@@ -866,12 +866,15 @@ def _require_zero_errorcode(
     *,
     access_token: str,
     extra_secrets: Tuple[str, ...] = (),
+    auth_error_codes: Tuple[int, ...] = (),
 ) -> None:
     """errorcode=0 才继续；非 0 按供应商错误拒绝并保留脱敏 errmsg。
 
     errmsg 是供应商文本，进入异常消息（随后的日志/诊断/报告路径）前按本机
     全部凭据值（access_token、refresh_token 与缓存 token）脱敏，防止供应商
-    裸回显任一凭据落日志。
+    裸回显任一凭据落日志。``auth_error_codes`` 仅由 token refresh 入口传入：
+    命中的供应商码按鉴权失败分类（不携带供应商 errmsg，维持既有脱敏边界），
+    其余调用方不传，行为不变。
     """
     raw_code = payload.get("errorcode")
     numeric: Optional[int] = None
@@ -883,6 +886,10 @@ def _require_zero_errorcode(
     if numeric is None:
         raise DataFetchError(f"ifind http daily {identity} response errorcode missing")
     if numeric != 0:
+        if numeric in auth_error_codes:
+            raise _HttpAuthError(
+                f"iFinD HTTP refresh rejected ({numeric}); check IFIND_HTTP_REFRESH_TOKEN"
+            )
         message = _redact_token(
             str(payload.get("errmsg") or "").strip(), access_token, *extra_secrets
         )

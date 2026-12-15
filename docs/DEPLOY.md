@@ -142,6 +142,16 @@ python main.py --webui-only
 python main.py --webui
 ```
 
+### 5. 本机一键部署脚本与验收
+
+`scripts/deploy-all.sh` 在本机依次完成 Git 同步、前端构建、依赖安装、服务重启，等待 `/health` 就绪后进入验证阶段，并在仓库根目录生成 `e2e_deployment_test_report.md`。验证分三类，终端输出、报告表格与退出码来自同一组检查：
+
+- **必检**：首页、API 文档、`/health`、`/api/health`、任务列表、模型配置、告警规则、策略技能。HTTP 状态与 JSON 字段形状都符合预期才通过（模型配置按 `models` 列表校验，合法空列表有效）；开启管理员认证时，未带凭据的请求记为鉴权失败。任一必检失败仍会跑完其余检查并完整写出报告，最后以退出码 1 结束；全部通过退出 0。
+- **可选**：历史记录、当月历史统计。超时或载荷不可用只记为跳过，不影响退出码。
+- **观测**：Scheduler 进程、今日调度触发、下次调度时间。仅记录，缺少证据记为未知，不影响退出码，也不代表调度健康。
+
+目标地址默认 `https://agentrade.space`，可用环境变量 `DEPLOY_BASE_URL` 覆盖；脚本只输出验证结果与条数摘要，不输出凭据或完整模型配置。
+
 > 不知道怎么访问？→ [云服务器 Web 界面访问指南](deploy-webui-cloud.md)
 
 ---
@@ -213,11 +223,11 @@ journalctl -u stock-analyzer -f
 | `SCHEDULE_ENABLED` | `false` | 是否启用定时任务 |
 | `SCHEDULE_TIME` | `18:00` | 每日执行时间 |
 | `MARKET_REVIEW_ENABLED` | `true` | 是否启用大盘复盘 |
-| `ANSPIRE_API_KEYS` | - | Anspire 大模型与新闻搜索（推荐） |
+| `ANSPIRE_API_KEYS` | - | Anspire 大模型网关（推荐） |
 | `AIHUBMIX_KEY` | - | AIHubMix 一 Key 多模型（推荐） |
-| `SERPAPI_API_KEYS` | - | SerpAPI 实时金融新闻搜索（推荐） |
 | `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
-| `MINIMAX_API_KEYS` | - | MiniMax 搜索（可选） |
+| `MINIMAX_API_KEYS` | - | MiniMax Coding Plan Web Search（可选） |
+| `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | - | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求（仅指搜索；`ANSPIRE_API_KEYS` 仍用于 Anspire 大模型网关） |
 
 ---
 
@@ -400,7 +410,7 @@ git push -u origin main
 
 | Secret 名称 | 说明 | 必填 |
 |------------|------|------|
-| `ANSPIRE_API_KEYS` | Anspire Open API Key（一 Key 启用大模型与搜索） | 推荐 |
+| `ANSPIRE_API_KEYS` | Anspire Open API Key（Anspire 大模型网关） | 推荐 |
 | `AIHUBMIX_KEY` | AIHubMix API Key（一 Key 多模型） | 推荐 |
 | `ANTHROPIC_API_KEY` | Anthropic API Key | 可选 |
 | `GEMINI_API_KEY` | Gemini AI API Key | 可选 |
@@ -415,13 +425,9 @@ git push -u origin main
 | `SERVERCHAN3_SENDKEY` | Server酱³ Sendkey | 可选* |
 | `CUSTOM_WEBHOOK_URLS` | 自定义 Webhook（多个逗号分隔） | 可选* |
 | `STOCK_LIST` | 自选股列表，如 `600519,300750` | ✅ |
-| `SERPAPI_API_KEYS` | SerpAPI Key | 推荐 |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
-| `BOCHA_API_KEYS` | 博查搜索 API Key | 可选 |
-| `BRAVE_API_KEYS` | Brave Search API Key | 可选 |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | 可选 |
-| `SEARXNG_BASE_URLS` | SearXNG 自建实例（无配额兜底，需在 settings.yml 启用 format: json）；留空时默认自动发现公共实例 | 可选 |
-| `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `true`） | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` / `LLM_ZHIPU_API_KEY` | `minimax`（默认）或 `zhipu`；`zhipu` 复用 `LLM_ZHIPU_API_KEY`，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求（仅指搜索；`ANSPIRE_API_KEYS` 仍用于 Anspire 大模型网关） | 已停用 |
 | `TUSHARE_TOKEN` | Tushare Token | 可选 |
 | `GEMINI_MODEL` | 模型名称（默认 gemini-2.0-flash） | 可选 |
 

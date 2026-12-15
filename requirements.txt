@@ -40,9 +40,6 @@ tiktoken>=0.8.0,<0.12.0    # BPE tokenizer for LLM token counting (pin <0.12 to 
 openai>=1.0.0               # OpenAI SDK (transitive dependency of litellm, kept explicit)
 PyYAML>=6.0                 # YAML parser for LITELLM_CONFIG support
 
-# Search engines for stock news
-google-search-results>=2.4.0  # SerpAPI
-
 # Type-safety / contract / data validation layer
 pydantic>=2.0.0             # Data validation and serialization
 icontract>=2.6.0            # Design-by-contract pre/post-conditions and invariants
