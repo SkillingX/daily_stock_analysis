@@ -5,10 +5,6 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 from src.config import (
     ANSPIRE_LLM_BASE_URL_DEFAULT,
     ANSPIRE_LLM_MODEL_DEFAULT,

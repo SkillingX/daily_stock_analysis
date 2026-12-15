@@ -23,12 +23,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import get_config
+from src.services.report_pdf import get_or_render_pdf
 from src.storage import get_db
 
 if TYPE_CHECKING:
     # 仅类型检查期导入（from __future__ annotations 使运行期注解为字符串，无循环 import）
     from src.agent.supply_chain_executor import SupplyChainExecutor
-    from src.storage import SupplyChainReport
 
 logger = logging.getLogger(__name__)
 
@@ -551,39 +551,16 @@ class SupplyChainReportService:
     # ------------------------------------------------------------------
 
     def get_pdf_path(self, report_id: str) -> Optional[str]:
-        """返回报告 PDF 路径；未生成则触发惰性生成。"""
-        record = get_db().get_supply_chain_report(report_id)
+        """返回报告 PDF 路径；未生成则触发惰性生成（共享 src/services/report_pdf）。"""
+        db = get_db()
+        record = db.get_supply_chain_report(report_id)
         if record is None:
             return None
-        if record.pdf_path and Path(record.pdf_path).exists():
-            return record.pdf_path
-        return self._generate_pdf(record)
-
-    def _generate_pdf(self, record: "SupplyChainReport") -> Optional[str]:
-        """惰性生成 PDF（复用 src/md2pdf.py）。
-
-        彩色 emoji 剥离由 ``src.md2pdf`` 内部统一处理（按
-        docs/pdf-generation-unification-plan.md §6.4 下沉），本 service 不再
-        局部剥离，避免与共享渲染器重复。``.md`` 原文不被修改。
-        """
-        try:
-            from src.md2pdf import markdown_to_pdf_file
-        except ImportError:
-            logger.warning("[SupplyChainReport] md2pdf 不可用，PDF 暂不可用")
-            return None
-
-        md_path = Path(record.md_path)
-        if not md_path.exists():
-            return None
-        # 直接读取 markdown 原文传给共享渲染器（emoji 剥离由 md2pdf 内部处理）
-        markdown = md_path.read_text(encoding="utf-8")
-        pdf_path = str(md_path.with_suffix(".pdf"))
-
-        result_path = markdown_to_pdf_file(markdown, pdf_path)
-        if result_path:
-            get_db().set_supply_chain_pdf_path(record.id, result_path)
-            return result_path
-        return None
+        return get_or_render_pdf(
+            record.md_path,
+            record.pdf_path,
+            lambda path: db.set_supply_chain_pdf_path(record.id, path),
+        )
 
     # ------------------------------------------------------------------
     # 清理

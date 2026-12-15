@@ -17,7 +17,7 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, cast
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 from urllib.parse import quote, unquote, urlparse
 from dotenv import load_dotenv, dotenv_values
 from dataclasses import dataclass, field
@@ -564,6 +564,113 @@ def channel_allows_empty_api_key(
         return True
     parsed = urlparse(base_url or "")
     return parsed.hostname in {"127.0.0.1", "localhost", "0.0.0.0"}
+
+
+def llm_channel_effective_api_keys(
+    api_keys_value: Optional[str], api_key_value: Optional[str]
+) -> List[str]:
+    """Interpret a channel's key list and single key with one shared rule.
+
+    - ``LLM_{NAME}_API_KEYS`` wins when its CSV yields any substantive entry;
+      blank entries are dropped.
+    - ``LLM_{NAME}_API_KEY`` counts only when it contains substantive text
+      (not just commas and whitespace) and then stays a single credential,
+      commas included.
+    """
+    keys = [k.strip() for k in (api_keys_value or "").split(",") if k.strip()]
+    if keys:
+        return keys
+    single_key = (api_key_value or "").strip()
+    if any(segment.strip() for segment in single_key.split(",")):
+        return [single_key]
+    return []
+
+
+@dataclass(frozen=True)
+class LLMChannelEnvFields:
+    """Declared environment fields of one LLM channel, shared by all consumers."""
+
+    name: str
+    base_url: str
+    protocol_raw: str
+    enabled: bool
+    raw_models: List[str]
+    api_keys: List[str]
+
+    def resolved_protocol(self) -> str:
+        """Channel protocol after env fallbacks, auto-detection and name hints."""
+        return resolve_llm_channel_protocol(
+            self.protocol_raw,
+            base_url=self.base_url,
+            models=self.raw_models,
+            channel_name=self.name,
+        )
+
+    def allows_empty_api_key(self, protocol: str) -> bool:
+        """True when the endpoint can run without a key (ollama / local host)."""
+        return channel_allows_empty_api_key(protocol, self.base_url or None)
+
+    def has_credentials_or_allows_empty(self, protocol: str) -> bool:
+        """True when effective credentials exist or the endpoint runs keyless."""
+        return bool(self.api_keys) or self.allows_empty_api_key(protocol)
+
+
+def read_llm_channel_env_fields(
+    channel_name: str, get_value: Callable[[str], Optional[str]]
+) -> LLMChannelEnvFields:
+    """Read one channel's declared env fields through ``get_value(key)``.
+
+    ``get_value`` is ``os.getenv`` for runtime loading and an effective-map
+    lookup for the settings wizard and validation, so both sides apply the
+    same defaults (Anspire fallbacks) and the same credential rule.
+    """
+    ch_lower = channel_name.lower()
+    ch_upper = channel_name.upper()
+    is_anspire = ch_lower == "anspire"
+
+    base_url = (get_value(f"LLM_{ch_upper}_BASE_URL") or "").strip()
+    if is_anspire and not base_url:
+        base_url = (
+            get_value("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT or ""
+        ).strip()
+    protocol_raw = (get_value(f"LLM_{ch_upper}_PROTOCOL") or "").strip()
+    if is_anspire and not protocol_raw:
+        protocol_raw = "openai"
+    enabled_raw = get_value(f"LLM_{ch_upper}_ENABLED")
+    if is_anspire and (enabled_raw is None or not enabled_raw.strip()):
+        enabled_raw = get_value("ANSPIRE_LLM_ENABLED")
+    enabled = parse_env_bool(enabled_raw, default=True)
+
+    api_keys = llm_channel_effective_api_keys(
+        get_value(f"LLM_{ch_upper}_API_KEYS"), get_value(f"LLM_{ch_upper}_API_KEY")
+    )
+    if not api_keys and is_anspire:
+        api_keys = [
+            k.strip()
+            for k in (get_value("ANSPIRE_API_KEYS") or "").split(",")
+            if k.strip()
+        ]
+
+    raw_models = [
+        m.strip()
+        for m in (get_value(f"LLM_{ch_upper}_MODELS") or "").split(",")
+        if m.strip()
+    ]
+    if not raw_models and is_anspire:
+        anspire_model = (
+            get_value("ANSPIRE_LLM_MODEL") or ANSPIRE_LLM_MODEL_DEFAULT or ""
+        ).strip()
+        if anspire_model:
+            raw_models = [anspire_model]
+
+    return LLMChannelEnvFields(
+        name=channel_name,
+        base_url=base_url,
+        protocol_raw=protocol_raw,
+        enabled=enabled,
+        raw_models=raw_models,
+        api_keys=api_keys,
+    )
 
 
 def normalize_llm_channel_model(
@@ -2791,47 +2898,15 @@ class Config:
             ch_name = raw_name.strip()
             if not ch_name:
                 continue
-            ch_lower = ch_name.lower()
             ch_upper = ch_name.upper()
 
-            base_url = os.getenv(f"LLM_{ch_upper}_BASE_URL", "").strip() or None
-            if ch_lower == "anspire" and not base_url:
-                base_url = (
-                    os.getenv("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT
-                ).strip() or None
-            protocol_raw = os.getenv(f"LLM_{ch_upper}_PROTOCOL", "").strip()
-            if ch_lower == "anspire" and not protocol_raw:
-                protocol_raw = "openai"
-            enabled_raw = os.getenv(f"LLM_{ch_upper}_ENABLED")
-            if ch_lower == "anspire" and (
-                enabled_raw is None or not enabled_raw.strip()
-            ):
-                enabled_raw = os.getenv("ANSPIRE_LLM_ENABLED")
-            enabled = parse_env_bool(enabled_raw, default=True)
-
-            # API keys: LLM_{NAME}_API_KEYS (multi) > LLM_{NAME}_API_KEY (single)
-            api_keys_raw = os.getenv(f"LLM_{ch_upper}_API_KEYS", "")
-            api_keys = [k.strip() for k in api_keys_raw.split(",") if k.strip()]
-            if not api_keys:
-                single_key = os.getenv(f"LLM_{ch_upper}_API_KEY", "").strip()
-                if single_key:
-                    api_keys = [single_key]
-            if not api_keys and ch_lower == "anspire":
-                anspire_keys_raw = os.getenv("ANSPIRE_API_KEYS", "")
-                api_keys = [k.strip() for k in anspire_keys_raw.split(",") if k.strip()]
-
-            # Models
-            models_raw = os.getenv(f"LLM_{ch_upper}_MODELS", "")
-            raw_models = [m.strip() for m in models_raw.split(",") if m.strip()]
-            if not raw_models and ch_lower == "anspire":
-                anspire_model = (
-                    os.getenv("ANSPIRE_LLM_MODEL") or ANSPIRE_LLM_MODEL_DEFAULT
-                ).strip()
-                if anspire_model:
-                    raw_models = [anspire_model]
-            protocol = resolve_llm_channel_protocol(
-                protocol_raw, base_url=base_url, models=raw_models, channel_name=ch_name
-            )
+            fields = read_llm_channel_env_fields(ch_name, os.getenv)
+            base_url = fields.base_url or None
+            protocol_raw = fields.protocol_raw
+            enabled = fields.enabled
+            api_keys = list(fields.api_keys)
+            raw_models = fields.raw_models
+            protocol = fields.resolved_protocol()
             models = [
                 normalize_llm_channel_model(m, protocol, base_url) for m in raw_models
             ]
@@ -2863,7 +2938,7 @@ class Config:
                     protocol or "unknown",
                 )
 
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and fields.allows_empty_api_key(protocol):
                 api_keys = [""]
 
             if not api_keys:

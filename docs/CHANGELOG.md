@@ -614,6 +614,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] Chanlun DataFetcher 测试 vs 实现契约不一致（3 个失败）：`ChanlunDataFetcher` 缺类属性 `CRYPTO_SYMBOLS`（仅模块级）；缺 `_normalize_yfinance_df` 方法。补 `CRYPTO_SYMBOLS = CRYPTO_SYMBOLS` 类属性别名 + `_normalize_yfinance_df` 标准化 yfinance 风格（Open/High/Low/Close/Volume → 小写 + date 由索引推断）。
 - [修复] 个股历史代码归一化：测试期望用任一写法（`.SH`/`.SS`/无后缀/`HK` 前缀/补 0）查询应返回**全部变体**的历史记录，但 `get_history_list` 只取 `candidates[0]` 单一查询。改为 `candidates` 多于 1 时传 `List[str]` 触发 `IN` 查询（`get_analysis_history_paginated` 已支持）。4 个 `test_history_list_matches_*` 用例全过。
 - [修复] PDF 文件名日期漂移：endpoint 在 record 缺 `created_at` 字段（如测试 mock / 历史数据迁移）时回退到今天，违反 `docs/pdf-download-filename-plan.md` "日期取 `created_at` 而非下载当天"。改为从 `report_id`（格式 `{code}_{YYYYMMDDHHmm}[_seq]`）推断日期兜底。`test_no_store_coexists_with_content_disposition` 通过。
+- [修复] 统一环境变量模型渠道的密钥判定。设置遵循 LiteLLM YAML 优先级，按对应级别提示不可用模型，保留本地免密和已有直连凭据，Anspire 共享密钥为空时提示配置（#142）。
 
 ## [3.22.0] - 2026-06-13
 

@@ -10,14 +10,14 @@
 - 改为从 ``src.md2pdf`` 导入 ``strip_emoji_for_pdf``（同时验证 supply_chain service
   不再持有该函数定义）。
 - 保留 10 个 strip_* 纯函数用例（断言无需大改）。
-- 保留 2 个渲染回归用例：验证共享 ``md2pdf`` 在 ``_generate_pdf`` 流程里仍正确
-  剥离 emoji、``_generate_pdf`` 不再手动调用 ``strip_emoji_for_pdf``、``.md`` 原文
+- 保留 2 个渲染回归用例：验证共享 ``md2pdf`` 在 ``get_pdf_path`` 流程里仍正确
+  剥离 emoji、``get_pdf_path`` 不再手动调用 ``strip_emoji_for_pdf``、``.md`` 原文
   不动。
 
 覆盖：
 - ``strip_emoji_for_pdf`` 纯函数：剥 emoji、保信息性字符、None/空安全。
 - service 内部不再定义 ``strip_emoji_for_pdf``（迁移到 md2pdf）。
-- 渲染回归：含 ⚠️ 的 md 经 ``_generate_pdf`` → PDF 文本层无 ⚠、正文保留。
+- 渲染回归：含 ⚠️ 的 md 经 ``get_pdf_path`` → PDF 文本层无 ⚠、正文保留。
 """
 
 from __future__ import annotations
@@ -139,13 +139,13 @@ class TestStripEmojiForPdf:
 
 
 # --------------------------------------------------------------------------- #
-# 渲染回归：_generate_pdf 对 emoji md 剥离后生成无 ⚠ 的 PDF
+# 渲染回归：get_pdf_path 对 emoji md 剥离后生成无 ⚠ 的 PDF
 # --------------------------------------------------------------------------- #
 
 
 @skip_no_weasy
 def test_generate_pdf_strips_emoji_from_render(tmp_path, monkeypatch):
-    """含 ⚠️ 的 md → _generate_pdf → PDF 文本层不含 ⚠、正文保留。"""
+    """含 ⚠️ 的 md → get_pdf_path → PDF 文本层不含 ⚠、正文保留。"""
     md_file = tmp_path / "r.md"
     md_file.write_text(
         "# 供应链报告\n\n## 题材炒作信号\n\n⚠️ **这是最关键的风险信号。**\n\n"
@@ -154,12 +154,13 @@ def test_generate_pdf_strips_emoji_from_render(tmp_path, monkeypatch):
     )
     record = SimpleNamespace(id="sc_test_emoji", md_path=str(md_file), pdf_path=None)
 
-    # 避免 DB：set_supply_chain_pdf_path 走 mock
+    # 避免 DB：报告行查找与 set_supply_chain_pdf_path 走 mock
     mock_db = MagicMock()
+    mock_db.get_supply_chain_report.return_value = record
     mock_db.set_supply_chain_pdf_path.return_value = True
     monkeypatch.setattr(svc, "get_db", lambda: mock_db)
 
-    pdf_path = SupplyChainReportService()._generate_pdf(record)
+    pdf_path = SupplyChainReportService().get_pdf_path("sc_test_emoji")
 
     assert pdf_path == str(md_file.with_suffix(".pdf"))
     assert Path(pdf_path).exists()
@@ -181,11 +182,13 @@ def test_generate_pdf_md_file_not_untouched(tmp_path, monkeypatch):
     original = "# 报告\n\n⚠️ 警告内容 📈\n"
     md_file.write_text(original, encoding="utf-8")
     record = SimpleNamespace(id="sc_test", md_path=str(md_file), pdf_path=None)
+    mock_db = MagicMock()
+    mock_db.get_supply_chain_report.return_value = record
     monkeypatch.setattr(
-        svc, "get_db", lambda: MagicMock(set_supply_chain_pdf_path=lambda *a: True)
+        svc, "get_db", lambda: mock_db
     )
 
-    SupplyChainReportService()._generate_pdf(record)
+    SupplyChainReportService().get_pdf_path("sc_test")
 
     # .md 文件内容原样保留（含 emoji）
     assert md_file.read_text(encoding="utf-8") == original
