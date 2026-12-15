@@ -12,10 +12,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 from src.analyzer import AnalysisResult
 from src.services.task_service import TaskService
 
@@ -52,7 +48,8 @@ class TestTaskService(unittest.TestCase):
         fake_main.StockAnalysisPipeline = _FakePipeline
 
         with patch.dict("sys.modules", {"main": fake_main}), patch(
-            "src.config.get_config", return_value=SimpleNamespace()
+            "src.config.Config.get_instance",
+            return_value=SimpleNamespace(enabled_markets=("cn",)),
         ):
             result = service._run_analysis(code="600519", task_id="task-1")
 
