@@ -147,8 +147,9 @@ python scripts/check_ai_assets.py
 - 核心职责：
   - `src/core/`：主流程编排
   - `src/services/`：业务服务层
+  - `src/services/report_pdf.py`：政策排雷与产业链两条报告路由（`api/v1/endpoints/policy_minesweeper.py`、`api/v1/endpoints/supply_chain_reports.py`，各自 `GET /reports/{id}/pdf`）共用的普通 PDF 缓存命中、生成与回写；回归 `python -m pytest tests/test_report_pdf_shared_routes.py`
+  - `src/config.py`：运行时配置；`read_llm_channel_env_fields` / `llm_channel_effective_api_keys` 是模型渠道凭据的共享判定，设置校验与首次设置向导（`api/v1/endpoints/system_config.py` 背后的 `src/services/system_config_service.py`）经 effective-map 复用同一规则；回归 `python -m pytest tests/test_llm_channel_credentials.py`
   - `src/repositories/`：数据访问层
-  - `src/reports/`：报告生成
   - `src/schemas/`：Schema / 数据结构
   - `data_provider/`：多数据源适配与 fallback
   - `api/`：FastAPI API
