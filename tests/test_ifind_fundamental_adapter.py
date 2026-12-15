@@ -364,6 +364,20 @@ class TestParseMainInflowSeries(unittest.TestCase):
         with self.assertRaises(SourceReadError):
             _parse_main_inflow_series(self._env(self._YI_TABLE), "688486")
 
+    def test_row_unit_conflict_rejected_with_distinct_diagnostic(self):
+        """行级「单位」声明与列头/参数确认单位矛盾：同样 unit_conflict 诊断
+        （不携带原始数据）后整批拒绝（#129 复审：补齐行级缺口）。"""
+        text = (
+            "|证券代码|日期|单位|主力净流入额（单位：元）|\n"
+            "|---|---|---|---|\n"
+            "|688486.SH|20260625|万元|-8481311.6|\n"
+        )
+        with self.assertLogs("data_provider.ifind_fundamental_adapter", level="WARNING") as logs:
+            with self.assertRaises(SourceReadError):
+                _parse_main_inflow_series(self._env(text), "688486")
+        self.assertTrue(any("unit_conflict" in message for message in logs.output))
+        self.assertFalse(any("8481311" in message for message in logs.output))
+
     def test_wan_column_annotated_scaled_once(self):
         """列头「单位：万元」且参数不回显单位：一次换算成元。"""
         text = self._YI_TABLE.replace("主力净流入额（单位：亿元）", "主力净流入额（单位：万元）")

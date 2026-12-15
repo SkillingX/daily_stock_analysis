@@ -547,4 +547,4 @@ def test_missing_valuation_explains_cascade_without_clearing_limits():
     markdown = render_markdown(build_view("行云科技", "300209", ctx.as_of, [], dims, events))
     assert VALUATION_CASCADE in markdown
     assert "已触发归一化" not in markdown
-    assert "未完整完成" in markdown
+    assert "未提供综合评级或操作建议" in markdown

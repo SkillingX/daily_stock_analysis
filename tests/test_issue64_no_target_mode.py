@@ -340,6 +340,9 @@ def test_non_valuation_scope_stated_once_in_new_report(source: str, reason: str)
     assert "后续观察/催化" in markdown and "年报披露（2027-04）" in markdown, "催化保留"
     assert "独立技术计划仍按其原有证据与守卫执行。" in markdown, "独立技术计划说明保留"
     assert "估值口径：**非估值分析（无目标价，不提供收益空间）**" in markdown, "首屏短口径保留"
+    # 附录交易参考：非估值观察不虚构「期望值 N/A」，评级/置信度照常保留
+    assert "期望值 N/A" not in markdown
+    assert f"- 信号：{signal.rating} ｜ {signal.confidence}" in markdown
     # 维度载荷原文逐字不变
     assert signal.narrative == (
         f"{NON_VALUATION_SCOPE}{NEUTRAL_OBSERVATION_NOTE}独立技术计划仍按其原有证据与守卫执行。"
@@ -1115,7 +1118,7 @@ def test_scope_note_without_neutral_claim_when_signal_not_displayable(signal_sta
     assert markdown.count("未取得可追溯目标价") == 1
     assert "> ⚠️ **范围说明**：" + NON_VALUATION_SCOPE + "\n" in markdown, "范围说明保留完整限制且不带中性解释"
     assert "不代表看多或看空" not in markdown and "不表示看多或看空" not in markdown
-    assert "评级：**依据不足**" in markdown, "首屏不把未完整完成/未选的信号当评级"
+    assert "评级：**" not in markdown, "无可发布信号时不渲染评级"
     assert "近180日窗口无可追溯机构目标价。" in markdown, "情景回退的独有来源理由保留"
 
 
@@ -1737,8 +1740,8 @@ def test_no_target_real_orchestration_service_vertical(
         neg_md = negative["markdown"]
         assert "调用额度受限" in neg_md, "真实失败原因渲染可见"
         # 首屏回退复用信号真实降级原因（估值依据不足）并说明评级/操作建议不可用
-        assert "信号未完整完成（估值依据不足" in neg_md, "证据链不完整说明可见"
-        assert "综合评级依据不完整" in neg_md, "证据链不完整说明可见"
+        assert "未提供综合评级或操作建议（估值依据不足" in neg_md, "证据链不完整说明可见"
+        assert "评级：**" not in neg_md.split("## 一、结论")[0]
         assert "无目标价下的资金观察" not in neg_md, "证据链不完整时经理终稿不伪造"
         with TestClient(app) as client:
             data2 = client.get(f"/reports/{rid2}").json()["data"]
@@ -1888,7 +1891,7 @@ def test_interrupted_render_receives_stage0_adopted_quote_price():
     result = _interrupted_result(run, "300398", "飞凯材料", {"data", "scenarios", "signal"}, None)
     assert result.status == "partial" and result.markdown
     front = result.markdown.split("## 一、结论")[0]
-    assert "现价：**不可用（实时行情未取得，历史收盘不冒充现价）**" in front
+    assert "现价：**" not in front
     assert "｜ 参考价差：" not in front
 
 

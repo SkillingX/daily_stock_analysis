@@ -420,6 +420,31 @@ def test_auth_401_forces_refresh_and_retries_once(finance_env, monkeypatch):
     assert readings["revenue"].source_family == "ths"
 
 
+@pytest.mark.parametrize("errorcode", [-1301, "-1301", " -1301 ", -1301.0])
+def test_expired_refresh_rejected_before_financial_query(monkeypatch, errorcode):
+    """The provider's -1301 is an auth failure and no financial call is sent.
+
+    走真实 token 解析/缓存路径（仅 mock 出站 curl），并覆盖 errorcode 的合法
+    编码形态（JSON Decimal 数值、字符串与空白填充）：分类在数值解析之后
+    进行，不因 str 等比较误判为一般供应商错误；失败结果不写入 token 缓存。"""
+    requests = []
+    http_enabled_config(monkeypatch, enabled=True, mcp_enabled=True)
+    monkeypatch.setattr(A, "_token_cache", {})
+
+    def fake_curl(url, headers, body, *, label):
+        requests.append(label)
+        return 200, json.dumps({"errorcode": errorcode, "errmsg": "expired sensitive-value"}).encode("utf-8")
+
+    monkeypatch.setattr(A, "_http_api_curl_post", fake_curl)
+    with pytest.raises(A._HttpAuthError) as error:
+        A.ifind_http_financial_snapshot(CODE, PERIOD, deadline=_real_deadline(10))
+    assert requests == ["token refresh"]
+    assert A._finance_failure_code(error.value) == "authentication_failed"
+    assert "sensitive-value" not in str(error.value)
+    assert "long-lived-refresh-token" not in str(error.value)
+    assert A._token_cache == {}  # 失败不缓存，下次调用重新刷新
+
+
 def test_supplier_error_message_redacted(finance_env, monkeypatch):
     """供应商 errmsg 携带凭据形态时脱敏后才进异常消息。"""
     leak_body = json.dumps({
