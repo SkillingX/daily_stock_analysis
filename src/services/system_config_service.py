@@ -2949,38 +2949,9 @@ class SystemConfigService:
 
     @classmethod
     def _collect_setup_channel_models(cls, effective_map: Dict[str, str]) -> List[str]:
-        models: List[str] = []
-        seen: Set[str] = set()
-        for raw_name in cls._split_csv(effective_map.get("LLM_CHANNELS") or ""):
-            name = raw_name.strip()
-            if not name:
-                continue
-            fields = read_llm_channel_env_fields(name, effective_map.get)
-            if not fields.enabled:
-                continue
-            base_url = fields.base_url
-            raw_models = fields.raw_models
-            resolved_protocol = resolve_llm_channel_protocol(
-                fields.protocol_raw,
-                base_url=base_url,
-                models=raw_models,
-                channel_name=name,
-            )
-            if not raw_models or not resolved_protocol:
-                continue
-            if not fields.api_keys and not channel_allows_empty_api_key(
-                resolved_protocol, base_url
-            ):
-                continue
-
-            for raw_model in raw_models:
-                normalized_model = normalize_llm_channel_model(
-                    raw_model, resolved_protocol, base_url
-                )
-                if normalized_model and normalized_model not in seen:
-                    seen.add(normalized_model)
-                    models.append(normalized_model)
-        return models
+        return SystemConfigService._collect_llm_channel_models_from_map(
+            effective_map, require_resolved_protocol=True
+        )
 
     @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
@@ -4104,15 +4075,25 @@ class SystemConfigService:
     @staticmethod
     def _collect_llm_channel_models_from_map(
         effective_map: Dict[str, str],
+        *,
+        require_resolved_protocol: bool = False,
     ) -> List[str]:
-        """Collect normalized model names from channel-style env values."""
+        """Collect normalized model names from channel-style env values.
+
+        A declared channel only contributes selectable models when the runtime
+        would actually load it: effective credentials present or the endpoint
+        runs without a key. ``require_resolved_protocol`` keeps the setup
+        wizard's stricter rule of only offering models whose channel protocol
+        resolved; validation retains qualified direct-provider model names even
+        when the channel protocol cannot resolve.
+        """
         raw_channels = (effective_map.get("LLM_CHANNELS") or "").strip()
         if not raw_channels:
             return []
 
         models: List[str] = []
         seen: Set[str] = set()
-        for raw_name in raw_channels.split(","):
+        for raw_name in SystemConfigService._split_csv(raw_channels):
             name = raw_name.strip()
             if not name:
                 continue
@@ -4121,18 +4102,12 @@ class SystemConfigService:
             if not fields.enabled:
                 continue
             base_url_value = fields.base_url
-            resolved_protocol = resolve_llm_channel_protocol(
-                fields.protocol_raw,
-                base_url=base_url_value,
-                models=fields.raw_models,
-                channel_name=name,
-            )
-            # A declared channel only contributes selectable models when the
-            # runtime would actually load it: effective credentials present or
-            # the endpoint runs without a key.
-            if not fields.api_keys and not channel_allows_empty_api_key(
-                resolved_protocol, base_url_value
+            resolved_protocol = fields.resolved_protocol()
+            if require_resolved_protocol and (
+                not resolved_protocol or not fields.raw_models
             ):
+                continue
+            if not fields.has_credentials_or_allows_empty(resolved_protocol):
                 continue
             for model in fields.raw_models:
                 normalized_model = normalize_llm_channel_model(

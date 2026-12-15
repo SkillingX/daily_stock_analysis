@@ -13,10 +13,13 @@ from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
+from api.v1.endpoints.system_config import get_setup_status, validate_system_config
+from api.v1.schemas.system_config import (
+    SetupStatusResponse,
+    SystemConfigUpdateItem,
+    ValidateSystemConfigRequest,
+    ValidateSystemConfigResponse,
+)
 from src.config import Config
 from src.core.config_manager import ConfigManager
 from src.services.system_config_service import SystemConfigService
@@ -64,10 +67,18 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         ):
             Config.reset_instance()
             service = SystemConfigService(manager=ConfigManager(env_path=self.env_path))
-            status = service.get_setup_status()
-            checks = {check["key"]: check for check in status["checks"]}
-            validation = service.validate(
-                items=[{"key": key, "value": value} for key, value in values.items()]
+            # Exercise the public setup-status and validation route handlers with
+            # the real request/response schemas and this service instance.
+            status: SetupStatusResponse = get_setup_status(service=service)
+            checks = {check.key: check for check in status.checks}
+            validation: ValidateSystemConfigResponse = validate_system_config(
+                request=ValidateSystemConfigRequest(
+                    items=[
+                        SystemConfigUpdateItem(key=key, value=value)
+                        for key, value in values.items()
+                    ]
+                ),
+                service=service,
             )
             config = Config.get_instance()
             runtime = {
@@ -77,10 +88,10 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         return {
             "checks": checks,
             "issues": sorted(
-                (issue["key"], issue["code"], issue["severity"])
-                for issue in validation["issues"]
+                (issue.key, issue.code, issue.severity)
+                for issue in validation.issues
             ),
-            "valid": validation["valid"],
+            "valid": validation.valid,
             "runtime": runtime,
             "primary": config.litellm_model,
         }
@@ -90,7 +101,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
             {"LLM_CHANNELS": "bad", **channel_env("bad", API_KEYS=BLANK)}
         )
         self.assertEqual(
-            (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
+            (result["checks"]["llm_primary"].status, result["checks"]["llm_agent"].status),
             ("needs_action", "needs_action"),
         )
         self.assertEqual(
@@ -108,7 +119,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
             }
         )
         self.assertEqual(
-            (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
+            (result["checks"]["llm_primary"].status, result["checks"]["llm_agent"].status),
             ("configured", "inherited"),
         )
         self.assertEqual(result["issues"], [])
@@ -139,9 +150,10 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(result["runtime"], {})
         self.assertEqual(
-            (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
+            (result["checks"]["llm_primary"].status, result["checks"]["llm_agent"].status),
             ("needs_action", "needs_action"),
         )
+
     def test_interleaved_whitespace_single_key_is_treated_as_empty(self) -> None:
         result = self._probe(
             {
@@ -151,7 +163,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(result["runtime"], {})
         self.assertEqual(
-            (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
+            (result["checks"]["llm_primary"].status, result["checks"]["llm_agent"].status),
             ("needs_action", "needs_action"),
         )
         self.assertEqual(
@@ -192,8 +204,8 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
                 result = self._probe(self._mixed({role: BAD}))
                 self.assertEqual(
                     (
-                        result["checks"]["llm_primary"]["status"],
-                        result["checks"]["llm_agent"]["status"],
+                        result["checks"]["llm_primary"].status,
+                        result["checks"]["llm_agent"].status,
                     ),
                     expectations[role],
                 )
@@ -237,7 +249,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         self.assertEqual(result["runtime"], {"anspire": [SHARED]})
         self.assertEqual(result["issues"], [])
         self.assertEqual(
-            (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
+            (result["checks"]["llm_primary"].status, result["checks"]["llm_agent"].status),
             ("configured", "inherited"),
         )
 

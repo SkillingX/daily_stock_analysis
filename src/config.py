@@ -597,6 +597,24 @@ class LLMChannelEnvFields:
     raw_models: List[str]
     api_keys: List[str]
 
+    def resolved_protocol(self) -> str:
+        """Channel protocol after env fallbacks, auto-detection and name hints."""
+        return resolve_llm_channel_protocol(
+            self.protocol_raw,
+            base_url=self.base_url,
+            models=self.raw_models,
+            channel_name=self.name,
+        )
+
+    def allows_empty_api_key(self, protocol: Optional[str] = None) -> bool:
+        """True when the endpoint can run without a key (ollama / local host)."""
+        resolved = self.resolved_protocol() if protocol is None else protocol
+        return channel_allows_empty_api_key(resolved, self.base_url or None)
+
+    def has_credentials_or_allows_empty(self, protocol: Optional[str] = None) -> bool:
+        """True when effective credentials exist or the endpoint runs keyless."""
+        return bool(self.api_keys) or self.allows_empty_api_key(protocol)
+
 
 def read_llm_channel_env_fields(
     channel_name: str, get_value: Callable[[str], Optional[str]]
@@ -2889,9 +2907,7 @@ class Config:
             enabled = fields.enabled
             api_keys = list(fields.api_keys)
             raw_models = fields.raw_models
-            protocol = resolve_llm_channel_protocol(
-                protocol_raw, base_url=base_url, models=raw_models, channel_name=ch_name
-            )
+            protocol = fields.resolved_protocol()
             models = [
                 normalize_llm_channel_model(m, protocol, base_url) for m in raw_models
             ]
@@ -2923,7 +2939,7 @@ class Config:
                     protocol or "unknown",
                 )
 
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url):
+            if not api_keys and fields.allows_empty_api_key(protocol):
                 api_keys = [""]
 
             if not api_keys:
