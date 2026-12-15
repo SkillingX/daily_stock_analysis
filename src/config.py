@@ -606,12 +606,11 @@ class LLMChannelEnvFields:
             channel_name=self.name,
         )
 
-    def allows_empty_api_key(self, protocol: Optional[str] = None) -> bool:
+    def allows_empty_api_key(self, protocol: str) -> bool:
         """True when the endpoint can run without a key (ollama / local host)."""
-        resolved = self.resolved_protocol() if protocol is None else protocol
-        return channel_allows_empty_api_key(resolved, self.base_url or None)
+        return channel_allows_empty_api_key(protocol, self.base_url or None)
 
-    def has_credentials_or_allows_empty(self, protocol: Optional[str] = None) -> bool:
+    def has_credentials_or_allows_empty(self, protocol: str) -> bool:
         """True when effective credentials exist or the endpoint runs keyless."""
         return bool(self.api_keys) or self.allows_empty_api_key(protocol)
 

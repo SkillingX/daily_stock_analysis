@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [修复] 环境变量模型渠道的凭据解析在运行时加载、设置向导与设置校验间统一规则：空密钥列表只保留有效项，有效列表优先于单密钥，单密钥只含逗号或空白视为空、含实际字符时整体作为一个凭据，Anspire 渠道空白值回退共享密钥；没有可用凭据的渠道不再计入向导与校验的可用模型（本地免密端点如 Ollama 或 localhost OpenAI 兼容服务除外），主/Agent/回退/视觉模型选中不可用渠道时恢复对应级别诊断；渠道协议未解析时带 `provider/model` 前缀的完整模型名对向导与校验同样计入可用列表（裸模型名仍按既有字段诊断视为不完整），可用 LiteLLM YAML 优先于环境渠道的既有选择顺序不变（#142）。
 - [改进] 常规分析内嵌长线的评分回填与报告展示在同一次分析内复用同一份产业链基础取数，LLM 基础推断成功且各展示字段完整、内容有意义（无 null/空白/占位空心项）时由两次降为一次；取数失败、解析为空、字段不完整或内容空心时展示仍按原路径取数恢复，结构化评分输入优先级、Serenity 缓存链接与独立占位补查行为不变（#139）。
 - [修复] 政策排雷与产业链报告共用浏览器事件流解码，超时后保留错误提示，主动取消回到空闲（#133）。
 - [修复] `scripts/deploy-all.sh` 验证阶段改为由同一组检查驱动终端输出、Markdown 报告与退出码（#135）：八项必检（首页、API 文档、两处健康入口、任务列表、模型配置、告警规则、策略技能）显式区分 curl 退出码、HTTP 状态与 JSON 字段形状，模型配置按现行 `models` 列表校验且合法空列表有效，开启管理员认证时未授权请求记为鉴权失败；必检失败后仍完成其余检查并完整写出报告再退出 1，全部通过退出 0，不再出现首页 503 时提前退出无报告或固定误报 9/9。历史列表与当月统计两个可选请求在超时或载荷不可用时分别记为跳过，当月统计改用 `start_date` + API 上限内的 `limit=100` 并只输出汇总；Scheduler 进程与日志仅作观测，缺少证据记为未知且不声称调度健康。移除未使用的重复报告模板与 `grep -P` 依赖，调用方式、报告文件名与 `DEPLOY_BASE_URL` 配置不变。新增 `tests/test_deploy_all_verification.py` 在隔离临时目录用桩替换 Git / npm / pip / curl / pgrep / nohup / date 运行真实脚本，覆盖全通过、503、超时、鉴权拒绝、JSON 错误或缺字段、两个可选请求各自失败、Scheduler 缺席 / 有 PID 无日志 / 无下次时间，并核对退出码、报告完整性与终端一致性；`docs/DEPLOY.md` 与 `docs/DEPLOY_EN.md` 补充必检、可选与观测的区别。
@@ -612,6 +611,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] Chanlun DataFetcher 测试 vs 实现契约不一致（3 个失败）：`ChanlunDataFetcher` 缺类属性 `CRYPTO_SYMBOLS`（仅模块级）；缺 `_normalize_yfinance_df` 方法。补 `CRYPTO_SYMBOLS = CRYPTO_SYMBOLS` 类属性别名 + `_normalize_yfinance_df` 标准化 yfinance 风格（Open/High/Low/Close/Volume → 小写 + date 由索引推断）。
 - [修复] 个股历史代码归一化：测试期望用任一写法（`.SH`/`.SS`/无后缀/`HK` 前缀/补 0）查询应返回**全部变体**的历史记录，但 `get_history_list` 只取 `candidates[0]` 单一查询。改为 `candidates` 多于 1 时传 `List[str]` 触发 `IN` 查询（`get_analysis_history_paginated` 已支持）。4 个 `test_history_list_matches_*` 用例全过。
 - [修复] PDF 文件名日期漂移：endpoint 在 record 缺 `created_at` 字段（如测试 mock / 历史数据迁移）时回退到今天，违反 `docs/pdf-download-filename-plan.md` "日期取 `created_at` 而非下载当天"。改为从 `report_id`（格式 `{code}_{YYYYMMDDHHmm}[_seq]`）推断日期兜底。`test_no_store_coexists_with_content_disposition` 通过。
+- [修复] 统一环境变量模型渠道的密钥判定。设置遵循 LiteLLM YAML 优先级，按对应级别提示不可用模型，保留本地免密和已有直连凭据，Anspire 共享密钥为空时提示配置（#142）。
 
 ## [3.22.0] - 2026-06-13
 

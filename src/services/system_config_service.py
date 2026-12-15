@@ -29,6 +29,7 @@ from src.config import (
     normalize_agent_litellm_model,
     normalize_news_strategy_profile,
     normalize_llm_channel_model,
+    llm_channel_effective_api_keys,
     parse_env_bool,
     parse_env_int,
     read_llm_channel_env_fields,
@@ -2858,6 +2859,10 @@ class SystemConfigService:
         saved_map = self._build_display_config_map(self._manager.read_config_map())
         effective_map = dict(saved_map)
         registered_keys = {key.upper() for key in get_registered_field_keys()}
+        registered_keys.update(
+            key for names in self._DIRECT_PROVIDER_CREDENTIAL_ENV.values() for key in names
+        )
+        registered_keys.update(self._AWS_STATIC_CREDENTIAL_ENV)
 
         for raw_key, raw_value in os.environ.items():
             key = str(raw_key).upper()
@@ -2901,6 +2906,21 @@ class SystemConfigService:
         return True
 
     @classmethod
+    def _anspire_legacy_shared_keys(cls, effective_map: Dict[str, str]) -> List[str]:
+        """Parsed shared Anspire LLM keys while the legacy gateway path is enabled.
+
+        Uses the shared channel key parser so a comma/whitespace-only
+        ``ANSPIRE_API_KEYS`` counts as uncredentialed everywhere (runtime
+        channel loading already applies the same rule via
+        ``read_llm_channel_env_fields``).
+        """
+        if not cls._anspire_legacy_llm_enabled(effective_map):
+            return []
+        return llm_channel_effective_api_keys(
+            effective_map.get("ANSPIRE_API_KEYS"), None
+        )
+
+    @classmethod
     def _provider_has_setup_credentials(
         cls, provider: str, effective_map: Dict[str, str]
     ) -> bool:
@@ -2924,9 +2944,7 @@ class SystemConfigService:
                 effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")
             ):
                 return True
-            if cls._anspire_legacy_llm_enabled(
-                effective_map
-            ) and cls._has_any_config_value(effective_map, ("ANSPIRE_API_KEYS",)):
+            if cls._anspire_legacy_shared_keys(effective_map):
                 return True
             base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip()
             return channel_allows_empty_api_key("openai", base_url)
@@ -2974,9 +2992,7 @@ class SystemConfigService:
                 effective_map.get("OPENAI_MODEL") or "MiniMax-M3.1-Flash"
             ).strip()
             return model if "/" in model else f"openai/{model}"
-        if cls._anspire_legacy_llm_enabled(effective_map) and cls._has_any_config_value(
-            effective_map, ("ANSPIRE_API_KEYS",)
-        ):
+        if cls._anspire_legacy_shared_keys(effective_map):
             model = (
                 effective_map.get("ANSPIRE_LLM_MODEL")
                 or effective_map.get("OPENAI_MODEL")
@@ -2996,22 +3012,32 @@ class SystemConfigService:
         self, effective_map: Dict[str, str]
     ) -> Tuple[str, str]:
         explicit_model = (effective_map.get("LITELLM_MODEL") or "").strip()
-        yaml_models = self._collect_yaml_models_from_map(effective_map)
-        channel_models = self._collect_llm_channel_models_from_map(effective_map)
+        # Source priority mirrors runtime loading: a usable LiteLLM YAML wins
+        # and env channels (and legacy provider detection) are not consulted
+        # at all, so broken env values cannot break a YAML-backed setup.
+        source, settings_models, declared_unavailable = (
+            SystemConfigService._resolve_llm_settings_models(effective_map)
+        )
+        yaml_models = settings_models if source == "yaml" else []
+        channel_models = settings_models if source == "channel" else []
 
         if explicit_model:
-            if _uses_direct_env_provider(explicit_model):
-                return explicit_model, "explicit"
-            has_direct_source = self._has_setup_runtime_source_for_model(
-                explicit_model, effective_map
-            )
-            if yaml_models and explicit_model not in set(yaml_models):
-                return "", "主模型未出现在当前 LiteLLM YAML model_list 中"
-            if not yaml_models and channel_models and explicit_model not in set(
-                channel_models
+            if SystemConfigService._direct_model_available(
+                explicit_model, declared_unavailable, effective_map
             ):
+                return explicit_model, "explicit"
+            if yaml_models:
+                if explicit_model not in set(yaml_models):
+                    return "", "主模型未出现在当前 LiteLLM YAML model_list 中"
+                return explicit_model, "explicit"
+            if channel_models and explicit_model not in set(channel_models):
                 return "", "主模型未出现在当前启用渠道模型列表中"
-            if yaml_models or channel_models or has_direct_source:
+            if channel_models or (
+                not _uses_direct_env_provider(explicit_model)
+                and self._has_setup_runtime_source_for_model(
+                    explicit_model, effective_map
+                )
+            ):
                 return explicit_model, "explicit"
             return "", "主模型缺少可用渠道或匹配的 API Key"
 
@@ -3081,14 +3107,16 @@ class SystemConfigService:
                 "请先补齐 LLM 主渠道配置。",
             )
 
-        configured_models = set(
-            self._collect_yaml_models_from_map(effective_map)
-            or self._collect_llm_channel_models_from_map(effective_map)
+        _source, settings_models, declared_unavailable = (
+            SystemConfigService._resolve_llm_settings_models(effective_map)
         )
+        configured_models = set(settings_models)
         agent_model = normalize_agent_litellm_model(
             agent_model_raw, configured_models=configured_models
         )
-        if _uses_direct_env_provider(agent_model):
+        if SystemConfigService._direct_model_available(
+            agent_model, declared_unavailable, effective_map
+        ):
             return self._setup_check(
                 "llm_agent",
                 "Agent 渠道",
@@ -3099,6 +3127,7 @@ class SystemConfigService:
             )
         if (
             not configured_models
+            and not _uses_direct_env_provider(agent_model)
             and self._has_setup_runtime_source_for_model(agent_model, effective_map)
         ) or agent_model in configured_models:
             return self._setup_check(
@@ -4069,44 +4098,73 @@ class SystemConfigService:
         return issues
 
     @staticmethod
-    def _collect_llm_channel_models_from_map(
+    def _collect_llm_channel_model_availability(
         effective_map: Dict[str, str]
-    ) -> List[str]:
-        """Collect normalized model names from channel-style env values.
+    ) -> Tuple[List[str], Set[str]]:
+        """One pass over channel-style env values, mirroring runtime loading.
 
-        A declared channel only contributes selectable models when the runtime
-        would actually load it: enabled, effective credentials present or the
-        endpoint runs without a key. When the channel protocol did not
-        resolve, only already-qualified model names (``provider/model``) are
-        offered — the same rule validation applies — while bare names stay
-        out until PROTOCOL/BASE_URL resolves them.
+        Returns ``(available, declared_unavailable)``: normalized models from
+        channels the runtime would load (enabled, credentials present or the
+        endpoint runs keyless), and normalized models explicitly declared by
+        enabled channels whose credentials are missing — the runtime keeps
+        skipping those channels, but their declarations still pin the model
+        to that channel. Channels without models are skipped before any URL
+        or keyless check, and a model available from any credentialed channel
+        wins over its uncredentialed declaration. When the channel protocol
+        did not resolve, only already-qualified names (``provider/model``)
+        are collected — the same rule validation applies.
         """
         raw_channels = (effective_map.get("LLM_CHANNELS") or "").strip()
         if not raw_channels:
-            return []
+            return [], set()
 
         models: List[str] = []
         seen: Set[str] = set()
+        declared: Set[str] = set()
         for name in SystemConfigService._split_csv(raw_channels):
             fields = read_llm_channel_env_fields(name, effective_map.get)
             if not fields.enabled:
                 continue
-            base_url_value = fields.base_url
-            resolved_protocol = fields.resolved_protocol()
-            if not fields.has_credentials_or_allows_empty(resolved_protocol):
+            if not fields.raw_models:
                 continue
+            resolved_protocol = fields.resolved_protocol()
+            usable = fields.has_credentials_or_allows_empty(resolved_protocol)
             for model in fields.raw_models:
                 if not resolved_protocol and "/" not in model:
                     continue
                 normalized_model = normalize_llm_channel_model(
-                    model, resolved_protocol, base_url_value
+                    model, resolved_protocol, fields.base_url
                 )
-                if not normalized_model or normalized_model in seen:
+                if not normalized_model:
                     continue
-                seen.add(normalized_model)
-                models.append(normalized_model)
+                if usable:
+                    if normalized_model not in seen:
+                        seen.add(normalized_model)
+                        models.append(normalized_model)
+                else:
+                    declared.add(normalized_model)
 
-        return models
+        return models, declared - seen
+
+    @staticmethod
+    def _resolve_llm_settings_models(
+        effective_map: Dict[str, str]
+    ) -> Tuple[str, List[str], Set[str]]:
+        """Resolve the authoritative selectable-model source for settings views.
+
+        A usable LiteLLM YAML wins and env channels are skipped entirely;
+        otherwise env channels supply the available list plus the models
+        declared by enabled channels that are missing credentials. Returns
+        ``(source, models, declared_unavailable)`` with source ``"yaml"``,
+        ``"channel"`` or ``""``.
+        """
+        yaml_models = SystemConfigService._collect_yaml_models_from_map(effective_map)
+        if yaml_models:
+            return "yaml", yaml_models, set()
+        models, declared = SystemConfigService._collect_llm_channel_model_availability(
+            effective_map
+        )
+        return ("channel" if models else ""), models, declared
 
     @staticmethod
     def _uses_litellm_yaml(effective_map: Dict[str, str]) -> bool:
@@ -4150,20 +4208,100 @@ class SystemConfigService:
                 (effective_map.get("OPENAI_API_KEYS") or "").strip()
                 or (effective_map.get("AIHUBMIX_KEY") or "").strip()
                 or (effective_map.get("OPENAI_API_KEY") or "").strip()
-                or (
-                    SystemConfigService._anspire_legacy_llm_enabled(effective_map)
-                    and (effective_map.get("ANSPIRE_API_KEYS") or "").strip()
-                )
+                or SystemConfigService._anspire_legacy_shared_keys(effective_map)
             )
         return False
 
+    # Explicit AWS environment credentials shared by Bedrock and SageMaker.
+    _AWS_STATIC_CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+
+    # Exceptions to the conventional <PROVIDER>_API_KEY name in LiteLLM.
+    _DIRECT_PROVIDER_CREDENTIAL_ENV: Dict[str, Tuple[str, ...]] = {
+        "together_ai": (
+            "TOGETHERAI_API_KEY",
+            "TOGETHER_API_KEY",
+            "TOGETHER_AI_TOKEN",
+            "TOGETHER_AI_API_KEY",
+        ),
+        "fireworks_ai": (
+            "FIREWORKS_API_KEY",
+            "FIREWORKSAI_API_KEY",
+            "FIREWORKS_AI_TOKEN",
+            "FIREWORKS_AI_API_KEY",
+        ),
+        "friendliai": ("FRIENDLI_TOKEN", "FRIENDLIAI_API_KEY"),
+        "azure": ("AZURE_OPENAI_API_KEY", "AZURE_API_KEY", "AZURE_AD_TOKEN"),
+        "azure_ai": ("AZURE_AI_API_KEY", "AZURE_AD_TOKEN"),
+        "replicate": ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY"),
+        "huggingface": ("HF_TOKEN", "HUGGINGFACE_API_KEY"),
+        "bedrock": ("AWS_BEARER_TOKEN_BEDROCK",),
+        "sagemaker": (),
+        "text_completion_openai": ("OPENAI_API_KEY",),
+        "cohere": ("COHERE_API_KEY", "CO_API_KEY"),
+    }
+
+    @classmethod
+    def _provider_has_direct_llm_key(
+        cls, provider: str, effective_map: Dict[str, str]
+    ) -> bool:
+        """Whether a direct env provider has a genuine provider-level LLM key.
+
+        Only singular provider keys count — the confirmed names above, or the
+        conventional ``<PROVIDER>_API_KEY`` singleton for providers without
+        an entry. Plural keys such as ``MINIMAX_API_KEYS`` belong to search
+        and never qualify. Lookup is presence-sensitive: a key present in
+        ``effective_map`` — including a deliberately cleared proposal — wins
+        over the process fallback, and separator-only values count as empty
+        via the shared single-key rule. Process-only values are read through
+        a targeted ``os.getenv`` fallback and never exposed elsewhere.
+        """
+        normalized = canonicalize_llm_channel_protocol(provider)
+        keys = cls._DIRECT_PROVIDER_CREDENTIAL_ENV.get(
+            normalized, (f"{normalized.upper()}_API_KEY",)
+        )
+
+        def has_key(key: str) -> bool:
+            value = effective_map[key] if key in effective_map else os.getenv(key)
+            return bool(llm_channel_effective_api_keys(None, value))
+
+        if any(has_key(key) for key in keys):
+            return True
+        return normalized in {"bedrock", "sagemaker"} and all(
+            has_key(key) for key in cls._AWS_STATIC_CREDENTIAL_ENV
+        )
+
+    @staticmethod
+    def _direct_model_available(
+        model: str, declared_unavailable: Set[str], effective_map: Dict[str, str]
+    ) -> bool:
+        """Scoped direct-env exemption for one selected model.
+
+        A direct env provider model passes when it is standalone (not declared
+        by an enabled channel that is missing credentials), or when the
+        provider has a genuine provider-level LLM key. Models declared by an
+        uncredentialed enabled channel fail so diagnostics surface them.
+        """
+        if not _uses_direct_env_provider(model):
+            return False
+        if model not in declared_unavailable:
+            return True
+        return SystemConfigService._provider_has_direct_llm_key(
+            _get_litellm_provider(model), effective_map
+        )
+
     @staticmethod
     def _has_runtime_source_for_model(
-        model: str, effective_map: Dict[str, str]
+        model: str,
+        effective_map: Dict[str, str],
+        declared_unavailable: Set[str],
     ) -> bool:
         """Whether the selected model still has a backing runtime source."""
-        if not model or _uses_direct_env_provider(model):
+        if not model:
             return True
+        if _uses_direct_env_provider(model):
+            return SystemConfigService._direct_model_available(
+                model, declared_unavailable, effective_map
+            )
         provider = _get_litellm_provider(model)
         return SystemConfigService._has_legacy_key_for_provider(provider, effective_map)
 
@@ -4174,9 +4312,9 @@ class SystemConfigService:
         """Validate selected primary/fallback/vision models against configured channels."""
         issues: List[Dict[str, Any]] = []
 
-        available_models = SystemConfigService._collect_yaml_models_from_map(
-            effective_map
-        ) or SystemConfigService._collect_llm_channel_models_from_map(effective_map)
+        _source, available_models, declared_unavailable = (
+            SystemConfigService._resolve_llm_settings_models(effective_map)
+        )
         available_model_set = set(available_models)
         if not available_model_set:
             raw_channels = (effective_map.get("LLM_CHANNELS") or "").strip()
@@ -4192,7 +4330,7 @@ class SystemConfigService:
             )
             primary_model = (effective_map.get("LITELLM_MODEL") or "").strip()
             if primary_model and not SystemConfigService._has_runtime_source_for_model(
-                primary_model, effective_map
+                primary_model, effective_map, declared_unavailable
             ):
                 issues.append(
                     {
@@ -4215,6 +4353,7 @@ class SystemConfigService:
                 and not SystemConfigService._has_runtime_source_for_model(
                     configured_agent_model,
                     effective_map,
+                    declared_unavailable,
                 )
             ):
                 issues.append(
@@ -4243,7 +4382,7 @@ class SystemConfigService:
                 model
                 for model in fallback_models
                 if not SystemConfigService._has_runtime_source_for_model(
-                    model, effective_map
+                    model, effective_map, declared_unavailable
                 )
             ]
             if invalid_fallbacks:
@@ -4263,7 +4402,7 @@ class SystemConfigService:
 
             vision_model = (effective_map.get("VISION_MODEL") or "").strip()
             if vision_model and not SystemConfigService._has_runtime_source_for_model(
-                vision_model, effective_map
+                vision_model, effective_map, declared_unavailable
             ):
                 issues.append(
                     {
@@ -4285,7 +4424,9 @@ class SystemConfigService:
         if (
             primary_model
             and primary_model not in available_model_set
-            and not _uses_direct_env_provider(primary_model)
+            and not SystemConfigService._direct_model_available(
+                primary_model, declared_unavailable, effective_map
+            )
         ):
             issues.append(
                 {
@@ -4313,7 +4454,9 @@ class SystemConfigService:
             configured_agent_model_raw
             and configured_agent_model
             and configured_agent_model not in available_model_set
-            and not _uses_direct_env_provider(configured_agent_model)
+            and not SystemConfigService._direct_model_available(
+                configured_agent_model, declared_unavailable, effective_map
+            )
         ):
             issues.append(
                 {
@@ -4338,7 +4481,10 @@ class SystemConfigService:
         invalid_fallbacks = [
             model
             for model in fallback_models
-            if model not in available_model_set and not _uses_direct_env_provider(model)
+            if model not in available_model_set
+            and not SystemConfigService._direct_model_available(
+                model, declared_unavailable, effective_map
+            )
         ]
         if invalid_fallbacks:
             issues.append(
@@ -4359,7 +4505,9 @@ class SystemConfigService:
         if (
             vision_model
             and vision_model not in available_model_set
-            and not _uses_direct_env_provider(vision_model)
+            and not SystemConfigService._direct_model_available(
+                vision_model, declared_unavailable, effective_map
+            )
         ):
             issues.append(
                 {
