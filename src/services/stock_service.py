@@ -10,13 +10,10 @@
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, Dict, Any, List
 
-import pandas as pd
 from pandas import isna as pd_isna
-
-from src.repositories.stock_repo import StockRepository
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +27,6 @@ class StockService:
 
     def __init__(self):
         """初始化股票数据服务"""
-        self.repo = StockRepository()
 
     def get_realtime_quote(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """
