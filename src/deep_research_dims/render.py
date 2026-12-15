@@ -1498,27 +1498,16 @@ def _event_plans_view(
     return out, bool(pending)
 
 
-def _degraded_note(
-    dim: Any, cascade_redirect: bool = False, *, brief: bool = False, include_gaps: bool = False
-) -> str:
+def _degraded_note(dim: Any, cascade_redirect: bool = False, *, brief: bool = False) -> str:
     """维度降级注记；cascade_redirect 时估值级联主因经同一出口剥级联改回指
-    走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。
-
-    include_gaps（brief 态）：同一行追加该维度 data_gaps 的真实缺口名，
-    替代以通用缺口文案顶替实际降级原因的做法（#129 复审）。"""
+    走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。"""
     status = getattr(dim, "status", "ok")
     if status == "degraded":
         reason = _cascade_redirect_reason(
             _sanitize_reason(getattr(dim, "degraded_reason", None)), cascade_redirect
         )
         if brief:
-            note = f"> 资料说明：{reason.rstrip('。')}。"
-            gaps = getattr(dim, "data_gaps", None) if include_gaps else None
-            if gaps:
-                # 「资料缺口」而非「未纳入评分」：data_gaps 含资产负债结构等
-                # 从不进入五个评分组件的条目，不能宣称其直接影响评分。
-                note += f"资料缺口：{'、'.join(map(str, gaps))}。"
-            return note
+            return f"> 资料说明：{reason.rstrip('。')}。"
         return f"本节研究尚未完整完成：{reason}。结论请结合本节资料及限制阅读。"
     if status == "skipped":
         return "本节未选择生成，未参与本次研究；默认字段不代表分析结论。"

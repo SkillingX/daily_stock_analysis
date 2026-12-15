@@ -414,7 +414,10 @@
 {% endif %}
 {% endif %}
 
-{{ degraded_note(s.env, valuation_cascade_redirect, brief=true, include_gaps=s.id == 'fundamental') }}
+{{ degraded_note(s.env, valuation_cascade_redirect, brief=true) }}
+{% if s.id == 'fundamental' and s.env.status != 'skipped' and s.env.data_gaps %}
+> 资料缺口：{{ s.env.data_gaps|join('、') }}。
+{% endif %}
 {% endfor %}
 
 ---
