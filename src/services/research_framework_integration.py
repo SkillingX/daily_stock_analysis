@@ -13,6 +13,79 @@ from src.analyzer import AnalysisResult
 logger = logging.getLogger(__name__)
 
 
+def _fetch_base_supply_chain(result: AnalysisResult) -> Dict[str, Any]:
+    """同轮评分回填与展示共用的基础产业链取数（#139）。
+
+    参数组装唯一真源；异常由调用方原有边界处理。
+    """
+    from src.services.supply_chain_data_service import SupplyChainDataService
+
+    return SupplyChainDataService().fetch_all(
+        stock_code=result.code,
+        stock_name=result.name,
+        fundamental_analysis=result.fundamental_analysis or "",
+        market=_infer_market(result.code),
+        enable_serenity=False,
+    )
+
+
+# 产业链占位符关键词（company_position 原始精确匹配 + 复用门 stripped 匹配共用）
+_SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
+    "待分析",
+    "待详细",
+    "待评估",
+    "待挖掘",
+)
+
+
+def _meaningful_text(value: Any) -> bool:
+    """#139 复用门专用：非空且非 null/none/占位符的可展示文本。"""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return stripped.lower() not in ("", "null", "none") and stripped not in (
+        _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
+    )
+
+
+def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
+    """#139 同轮复用判定：llm 基础推断成功，且各展示字段形态完整、内容有意义、无占位符。
+
+    按归一化后的实际形态逐字段判定：company_position 与文本列表
+    （upstream/downstream/industry_drivers）需非空且逐项有意义；
+    chokepoints 需非空且每项 description 有意义；us_china_chain 需
+    role / sanction_risk / dual_chain_impact 三个展示键各自有意义
+    （避免 any(values) 放过部分空心的映射）。空心内容（["null"]、
+    空白项、空 description、归一化成 "None" 的风险值等）一律不复用，
+    让展示按原路径再次取数。仅作用于本复用门，不改全局归一化/合并。
+    """
+    if not sc_data or "llm" not in (sc_data.get("data_sources") or []):
+        return False
+    if not _meaningful_text(sc_data.get("company_position")):
+        return False
+    for key in ("upstream", "downstream", "industry_drivers"):
+        items = sc_data.get(key)
+        if not isinstance(items, list) or not items:
+            return False
+        if not all(_meaningful_text(v) for v in items):
+            return False
+    chokepoints = sc_data.get("chokepoints")
+    if not isinstance(chokepoints, list) or not chokepoints:
+        return False
+    for cp in chokepoints:
+        if not isinstance(cp, dict) or not _meaningful_text(cp.get("description")):
+            return False
+    us_china = sc_data.get("us_china_chain")
+    if not isinstance(us_china, dict):
+        return False
+    if not all(
+        _meaningful_text(us_china.get(key))
+        for key in ("role", "sanction_risk", "dual_chain_impact")
+    ):
+        return False
+    return not _has_supply_chain_placeholders(sc_data)
+
+
 def integrate_research_framework(
     result: AnalysisResult,
     context: Dict[str, Any],
@@ -50,7 +123,8 @@ def integrate_research_framework(
         _enrich_raw_data_from_llm_output(raw_data, result)
 
         # fallback: 当 LLM 未产出产业链定位字段时，从知识库推导
-        _fallback_supply_chain_from_knowledge_base(raw_data, result)
+        # #139: 评分回填的这一次取数在同轮内提供给展示复用（基础推断 2 -> 1）
+        sc_base_data = _fallback_supply_chain_from_knowledge_base(raw_data, result)
 
         scoring_service = ResearchScoringService()
         scoring_result = scoring_service.process_with_p2_enrichment(
@@ -65,7 +139,7 @@ def integrate_research_framework(
         result.research_framework = scoring_result.get("framework_score")
         result.bayesian_framework = scoring_result.get("bayesian_result")
         result.supply_chain = _build_supply_chain_from_analysis(
-            result, context, raw_data
+            result, context, raw_data, sc_base_data
         )
         result.value_scenarios = _build_value_scenarios_from_analysis(
             result, context, scoring_result
@@ -94,6 +168,7 @@ def _build_supply_chain_from_analysis(
     result: AnalysisResult,
     context: Dict[str, Any],
     raw_data: Dict[str, Any],
+    sc_base_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """从分析结果构建产业链解读数据
 
@@ -114,7 +189,9 @@ def _build_supply_chain_from_analysis(
             cached_report.get("id"),
             cached_report.get("created_at"),
         )
-        supply_chain_data = _build_supply_chain_base(result, context, raw_data)
+        supply_chain_data = _build_supply_chain_base(
+            result, context, raw_data, sc_base_data
+        )
         sources = list(supply_chain_data.get("data_sources") or [])
         if "serenity" not in sources:
             sources.append("serenity")
@@ -125,7 +202,9 @@ def _build_supply_chain_from_analysis(
         supply_chain_data["report_generated_at"] = cached_report.get("created_at") or ""
         return supply_chain_data
 
-    supply_chain_data = _build_supply_chain_base(result, context, raw_data)
+    supply_chain_data = _build_supply_chain_base(
+        result, context, raw_data, sc_base_data
+    )
 
     if result.fundamental_analysis and len(result.fundamental_analysis) > 50:
         has_placeholders = _has_supply_chain_placeholders(supply_chain_data)
@@ -158,22 +237,15 @@ def _build_supply_chain_base(
     result: AnalysisResult,
     context: Dict[str, Any],
     raw_data: Dict[str, Any],
+    sc_base_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """原有 _build_supply_chain_from_analysis 的核心逻辑（不含 Serenity 缓存检查）。"""
     try:
-        from src.services.supply_chain_data_service import SupplyChainDataService
-
-        market = _infer_market(result.code)
-        fundamental_text = result.fundamental_analysis or ""
-
-        sc_service = SupplyChainDataService()
-        sc_data = sc_service.fetch_all(
-            stock_code=result.code,
-            stock_name=result.name,
-            fundamental_analysis=fundamental_text,
-            market=market,
-            enable_serenity=False,
-        )
+        # #139: 同一次分析内评分回填已取数且结果完整可用时复用，基础推断 2 -> 1；
+        # 不完整或失败时展示按原路径取数（各恰好一次）。
+        sc_data = sc_base_data if _sc_base_reusable(sc_base_data) else None
+        if sc_data is None:
+            sc_data = _fetch_base_supply_chain(result)
 
         supply_chain_data = {
             "data_sources": sc_data.get("data_sources", []),
@@ -223,33 +295,31 @@ def _build_supply_chain_base(
 
 def _has_supply_chain_placeholders(supply_chain_data: Dict[str, Any]) -> bool:
     """检查产业链数据是否包含占位符值"""
-    placeholder_keywords = ["待分析", "待详细", "待评估", "待挖掘"]
-
-    if supply_chain_data.get("company_position") in placeholder_keywords:
+    if supply_chain_data.get("company_position") in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS:
         return True
 
     for key in ["upstream", "downstream"]:
         values = supply_chain_data.get(key, [])
         if isinstance(values, list):
             for v in values:
-                if any(pk in str(v) for pk in placeholder_keywords):
+                if any(pk in str(v) for pk in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS):
                     return True
 
     chokepoints = supply_chain_data.get("chokepoints", [])
     for cp in chokepoints:
         if isinstance(cp, dict):
             desc = cp.get("description", "")
-            if any(pk in str(desc) for pk in placeholder_keywords):
+            if any(pk in str(desc) for pk in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS):
                 return True
 
     us_china = supply_chain_data.get("us_china_chain", {})
     for v in us_china.values():
-        if any(pk in str(v) for pk in placeholder_keywords):
+        if any(pk in str(v) for pk in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS):
             return True
 
     drivers = supply_chain_data.get("industry_drivers", [])
     for d in drivers:
-        if any(pk in str(d) for pk in placeholder_keywords):
+        if any(pk in str(d) for pk in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS):
             return True
 
     return False
@@ -1166,12 +1236,16 @@ def _enrich_raw_data_from_llm_output(
 
 
 def _fallback_supply_chain_from_knowledge_base(
-    raw_data: Dict[str, Any], result: "AnalysisResult"
-) -> None:
+    raw_data: Dict[str, Any],
+    result: "AnalysisResult",
+) -> Optional[Dict[str, Any]]:
     """当 LLM 未产出可靠的产业链定位字段时，从知识库推导。
 
     只有当 LLM 输出结构化的 six_dimension_inputs（JSON 直接解析得到）时
     才信任 LLM 的产业链字段；文本回退恢复出的值允许被知识库覆盖。
+
+    返回本次基础取数结果（#139 供同轮展示复用）；跳过回填或取数失败时
+    返回 None。
     """
     llm_produced_reliable = isinstance(
         getattr(result, "six_dimension_inputs", None), dict
@@ -1185,25 +1259,16 @@ def _fallback_supply_chain_from_knowledge_base(
             "chokepoint_type",
         )
         if any(raw_data.get(k) for k in _SCORE_KEYS):
-            return
+            return None
 
     try:
-        from src.services.supply_chain_data_service import SupplyChainDataService
-
-        sc_service = SupplyChainDataService()
-        sc_data = sc_service.fetch_all(
-            stock_code=result.code,
-            stock_name=result.name,
-            fundamental_analysis=result.fundamental_analysis or "",
-            market=_infer_market(result.code),
-            enable_serenity=False,
-        )
+        sc_data = _fetch_base_supply_chain(result)
     except Exception:
-        return
+        return None
 
     kb_pos = (sc_data.get("company_position") or "").strip()
     if not kb_pos:
-        return
+        return sc_data
 
     # ---- chain_position: 从 company_position 文本中提取 ----
     pos_lower = kb_pos.lower()
@@ -1275,6 +1340,8 @@ def _fallback_supply_chain_from_knowledge_base(
             raw_data["us_china_risk"] = "medium"
         elif "低" in sanction_raw:
             raw_data["us_china_risk"] = "low"
+
+    return sc_data
 
 
 def _merge_six_dim(raw_data: Dict[str, Any], six: Dict[str, Any]) -> None:
