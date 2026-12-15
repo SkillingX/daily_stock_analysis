@@ -20,27 +20,20 @@ from src.storage import DatabaseManager
 
 @pytest.fixture
 def db_singleton_probe(monkeypatch):
-    """以 DatabaseManager.get_instance 为探针，记录构造期是否触碰数据库单例。"""
-    calls: list[str] = []
+    """构造期若触碰 DatabaseManager 单例，则直接失败。"""
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
 
-    def _recording_get_instance(cls):
-        calls.append("get_instance")
+    def _forbidden_get_instance(cls):
         raise AssertionError("service constructor must not touch the db singleton")
 
     monkeypatch.setattr(
-        DatabaseManager, "get_instance", classmethod(_recording_get_instance)
+        DatabaseManager, "get_instance", classmethod(_forbidden_get_instance)
     )
-    return calls
 
 
-def test_analysis_service_constructor_skips_db_singleton(db_singleton_probe):
-    AnalysisService()
-    assert db_singleton_probe == []
-
-
-def test_stock_service_constructor_skips_db_singleton(db_singleton_probe):
-    StockService()
-    assert db_singleton_probe == []
+@pytest.mark.parametrize("service_cls", [AnalysisService, StockService])
+def test_service_constructor_skips_db_singleton(db_singleton_probe, service_cls):
+    service_cls()
 
 
 # ---------- 正常行情路径（供应商边界注入 DTO） ----------

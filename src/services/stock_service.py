@@ -25,9 +25,6 @@ class StockService:
     封装股票数据获取的业务逻辑
     """
 
-    def __init__(self):
-        """初始化股票数据服务"""
-
     def get_realtime_quote(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """
         获取股票实时行情
