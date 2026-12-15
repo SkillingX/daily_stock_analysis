@@ -4,6 +4,7 @@ AI code review script used by GitHub Actions PR Review workflow.
 """
 import json
 import os
+import re
 import subprocess
 from typing import Any
 
@@ -35,33 +36,70 @@ def run_git(args):
     return result.stdout.strip()
 
 
-def get_diff():
+def _event_payload() -> dict[str, Any]:
+    """Load the trusted GitHub event payload the runner provides, if any."""
+    event_path = os.environ.get('GITHUB_EVENT_PATH')
+    if not event_path:
+        return {}
+    try:
+        with open(event_path, 'r', encoding='utf-8') as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _trusted_base_sha(payload: dict[str, Any]) -> str:
+    """Extract the PR base commit SHA from a trusted event payload.
+
+    Only a canonical full commit SHA (40 lowercase hex chars) is accepted, so
+    a malformed event string can never resolve as a moving revision.
+    """
+    pr = payload.get('pull_request')
+    base = pr.get('base') if isinstance(pr, dict) else None
+    sha = base.get('sha') if isinstance(base, dict) else None
+    if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
+        return sha
+    return ''
+
+
+def _merge_range() -> str:
+    """Review range pinned to the trusted event base SHA on the PR path.
+
+    Falls back to the live base branch ref only when no trusted event base is
+    available (manual/local historical entry), mirroring the workflow which
+    checks out the exact base commit.
+    """
+    head = os.environ.get('GITHUB_HEAD_SHA', 'HEAD')
+    base_sha = _trusted_base_sha(_event_payload())
+    if base_sha:
+        return f'{base_sha}...{head}'
+    return f'origin/{os.environ.get("GITHUB_BASE_REF", "main")}...{head}'
+
+
+def get_diff() -> tuple[str, bool]:
     """Get PR diff content for review-relevant files."""
-    base_ref = os.environ.get('GITHUB_BASE_REF', 'main')
-    diff = run_git(['git', 'diff', f'origin/{base_ref}...{os.environ.get("GITHUB_HEAD_SHA", "HEAD")}', '--', *REVIEW_PATHS])
+    diff = run_git(['git', 'diff', _merge_range(), '--', *REVIEW_PATHS])
     truncated = len(diff) > MAX_DIFF_LENGTH
     return diff[:MAX_DIFF_LENGTH], truncated
 
 
-def get_changed_files():
+def get_changed_files() -> list[str]:
     """Get changed file list for review-relevant files."""
-    base_ref = os.environ.get('GITHUB_BASE_REF', 'main')
-    output = run_git(['git', 'diff', '--name-only', f'origin/{base_ref}...{os.environ.get("GITHUB_HEAD_SHA", "HEAD")}', '--', *REVIEW_PATHS])
+    output = run_git(['git', 'diff', '--name-only', _merge_range(), '--', *REVIEW_PATHS])
     return output.split('\n') if output else []
 
 
-def get_pr_context():
+def get_pr_context() -> tuple[str, str]:
     """Read PR title/body from GitHub event payload when available."""
-    event_path = os.environ.get('GITHUB_EVENT_PATH')
-    if not event_path or not os.path.exists(event_path):
+    pr = _event_payload().get('pull_request')
+    if not isinstance(pr, dict):
         return '', ''
-    try:
-        with open(event_path, 'r', encoding='utf-8') as f:
-            payload = json.load(f)
-        pr = payload.get('pull_request', {})
-        return (pr.get('title') or '').strip(), (pr.get('body') or '').strip()
-    except Exception:
-        return '', ''
+
+    def text(value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ''
+
+    return text(pr.get('title')), text(pr.get('body'))
 
 
 def classify_files(files):
@@ -87,23 +125,15 @@ CI_STATUS_UNKNOWN = '❓ 未知'
 # pull_request event (workflow_dispatch also exists but yields no PR
 # evidence), and CI runs backend-gate on pull_request.
 CI_STATIC_JOB = ('PR Review', 'pull_request', 'auto-check')
-# CI pull_request jobs only activate for the main base, so a backend-gate
-# row can never speak for a PR targeting another branch (e.g. dev).
-CI_MAIN_BACKEND_JOB = ('CI', 'pull_request', 'backend-gate', 'main')
+CI_MAIN_BACKEND_JOB = ('CI', 'pull_request', 'backend-gate')
 
 
-def _matched_job(snapshot: dict[str, Any], key: str, identity: tuple[str, ...]) -> dict[str, Any] | None:
-    """Return the snapshot's job entry only if it matches the exact identity.
-
-    The identity may end with a required base ref, checked against the trusted
-    runner environment's GITHUB_BASE_REF.
-    """
+def _matched_job(snapshot: dict[str, Any], key: str, identity: tuple[str, str, str]) -> dict[str, Any] | None:
+    """Return the snapshot's job entry only if it matches the exact identity."""
     job = snapshot.get(key)
     if not isinstance(job, dict):
         return None
-    if (job.get('workflow'), job.get('event'), job.get('job')) != identity[:3]:
-        return None
-    if len(identity) > 3 and os.environ.get('GITHUB_BASE_REF', '') != identity[3]:
+    if (job.get('workflow'), job.get('event'), job.get('job')) != identity:
         return None
     conclusion = job.get('conclusion')
     if not isinstance(conclusion, str) or conclusion not in CI_STATUS_LABELS:
@@ -114,15 +144,18 @@ def _matched_job(snapshot: dict[str, Any], key: str, identity: tuple[str, ...]) 
 def _load_ci_snapshot() -> dict[str, Any]:
     """Load the optional CI evidence snapshot from CI_CHECK_EVIDENCE.
 
-    The snapshot is only trusted when its repository, head SHA and base ref
-    match the trusted runner environment; any mismatch, malformed shape or
-    missing input yields an empty dict so every check renders as unknown.
+    The snapshot is only trusted when its repository, head SHA, base ref and
+    the exact base commit SHA all match the trusted runner environment (the
+    event payload's pull_request.base.sha). Without a verifiable trusted base
+    SHA, or on any mismatch, malformed shape or missing input, an empty dict
+    is returned so every check renders as unknown.
     """
     raw = os.environ.get('CI_CHECK_EVIDENCE', '')
     repo = os.environ.get('GITHUB_REPOSITORY', '')
     head_sha = os.environ.get('GITHUB_HEAD_SHA', '')
     base_ref = os.environ.get('GITHUB_BASE_REF', '')
-    if not raw or not repo or not head_sha or not base_ref:
+    base_sha = _trusted_base_sha(_event_payload())
+    if not raw or not repo or not head_sha or not base_ref or not base_sha:
         return {}
     try:
         snapshot = json.loads(raw)
@@ -132,7 +165,7 @@ def _load_ci_snapshot() -> dict[str, Any]:
         return {}
     base = snapshot.get('base_ref')
     base = base.removeprefix('refs/heads/') if isinstance(base, str) else None
-    if (snapshot.get('repository'), snapshot.get('head_sha'), base) != (repo, head_sha, base_ref):
+    if (snapshot.get('repository'), snapshot.get('head_sha'), base, snapshot.get('base_sha')) != (repo, head_sha, base_ref, base_sha):
         return {}
     return snapshot
 
@@ -141,7 +174,13 @@ def _build_ci_context() -> str:
     """Build CI evidence section from the optional trusted snapshot."""
     snapshot = _load_ci_snapshot()
     static = _matched_job(snapshot, 'static', CI_STATIC_JOB)
-    main_backend = _matched_job(snapshot, 'main_backend', CI_MAIN_BACKEND_JOB)
+    # CI pull_request jobs only activate for the main base, so a backend-gate
+    # row can never speak for a PR targeting another branch (e.g. dev).
+    main_backend = (
+        _matched_job(snapshot, 'main_backend', CI_MAIN_BACKEND_JOB)
+        if os.environ.get('GITHUB_BASE_REF', '') == 'main'
+        else None
+    )
 
     def label(job: dict[str, Any] | None) -> str:
         return CI_STATUS_LABELS[job['conclusion']] if job else CI_STATUS_UNKNOWN
@@ -152,14 +191,26 @@ def _build_ci_context() -> str:
     steps = steps if isinstance(steps, dict) else {}
 
     def component_label(name: str) -> str:
-        # A successfully matched static job that knows there are no Python
-        # changes outranks any stale step statuses attached to it.
-        if static and static['conclusion'] == 'success' and static.get('no_python_changes') is True:
+        if static is None:
+            return CI_STATUS_UNKNOWN
+        overall = static['conclusion']
+        # A conclusively skipped job never ran either component, and a
+        # successfully matched job that knows there are no Python changes
+        # outranks any stale step statuses attached to it.
+        if overall == 'skipped' or (overall == 'success' and static.get('no_python_changes') is True):
             return CI_STATUS_LABELS['skipped']
         status = steps.get(name)
-        if isinstance(status, str) and status in CI_STATUS_LABELS:
-            return CI_STATUS_LABELS[status]
-        return CI_STATUS_UNKNOWN
+        if not isinstance(status, str) or status not in CI_STATUS_LABELS:
+            return CI_STATUS_UNKNOWN
+        # Terminal jobs cannot carry pending step evidence, and an overall
+        # success contradicts a failed or still-pending component; keep the
+        # overall result and mark the conflicting component unknown instead
+        # of surfacing impossible values.
+        if overall != 'pending' and status == 'pending':
+            return CI_STATUS_UNKNOWN
+        if overall == 'success' and status == 'failure':
+            return CI_STATUS_UNKNOWN
+        return CI_STATUS_LABELS[status]
 
     lines = ["\n## CI 检查状态（按当前证据汇总）"]
     if static or main_backend:
@@ -223,7 +274,6 @@ def build_prompt(diff_content: str, files: list[str], truncated: bool, pr_title:
 
 以下问题仅放入建议项，不影响合入判定：
 - issue 关联格式不规范
-- 语法/Flake8 验证证据缺失，但上方"CI 检查状态"对当前受检提交显示对应分项"✅ 通过"或"⏭️ 跳过"
 - Python 后端改动中主 CI 后端门禁的证据缺口：显示"❓ 未知"、"⏳ 未完成"或"⏭️ 跳过"且 PR 描述未说明补充的本地或其他验证时，建议补充验证证据；显示"✅ 通过"时无需重复本地证据；显示"❌ 失败"时不属建议项，按上方阻断项处理
 - 描述中非关键性措辞或格式问题
 - 注释语言风格、无关锁文件变更等
