@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """iFinD 最新概念归属适配（issue #45）。
 
-确定性反例：公开概念探针（东财/同花顺）一旦被调用即失败；
+确定性反例：真实 get_stock_info 的个股概念路径在成功、缺口、供应商错误与
+未配置可用服务时，公开概念探针（东财/同花顺）零出站；
 概念归属只证明最新时点，不补造日期、不混用行业分类。
 """
 from __future__ import annotations
@@ -100,15 +101,98 @@ class TestConceptMembershipEntry:
         assert exc.value.reason_code == reason
 
 
+def _execute_get_stock_info(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """经真实工具注册表执行 get_stock_info：财务与行情入口用既有替身，概念路径保持真实。"""
+    from src.agent.factory import get_tool_registry
+    from src.agent.tools import data_tools
+    from tests.test_data_tools_get_stock_info import _DummyManager
+
+    monkeypatch.setattr(data_tools, "_get_fetcher_manager", lambda: _DummyManager())
+    monkeypatch.setattr(data_tools, "build_cross_validation_block", lambda *args, **kwargs: None)
+    return get_tool_registry().execute("get_stock_info", stock_code="300260")
+
+
+def _stub_ifind_concepts(
+    monkeypatch: pytest.MonkeyPatch, reply: object, *, mcp_enabled: bool = True, configured: bool = True
+) -> list[tuple[str, str]]:
+    """只放行 iFinD 概念出站并记录实际问句（不联网）；reply 为表格正文或应抛出的供应商错误。"""
+    from data_provider.ifind_fundamental_adapter import IfindFetcher
+    from src.config import get_config
+
+    config = get_config()
+    monkeypatch.setattr(config, "enable_ifind_http_api", False, raising=False)
+    monkeypatch.setattr(config, "enable_ifind_mcp", mcp_enabled, raising=False)
+    monkeypatch.setattr(config, "ifind_mcp_endpoint", "https://fixture.invalid" if configured else None, raising=False)
+    monkeypatch.setattr(config, "ifind_mcp_token", "fixture-token-value" if configured else None, raising=False)
+    asked: list[tuple[str, str]] = []
+
+    async def fake(self, tool, question, *, deadline=None):
+        asked.append((tool, question))
+        if isinstance(reply, Exception):
+            raise reply
+        return {"code": 1, "msg": "success", "data": {"answer": reply}}
+
+    monkeypatch.setattr(IfindFetcher, "_async_query", fake)
+    return asked
+
+
+@pytest.mark.usefixtures("offline_egress_guard")
+class TestConceptPathStaysOffPublicProbes:
+    """真实 get_stock_info 的个股概念路径：成功、缺口、供应商错误与未配置可用服务时，
+    旧公开概念探针零出站（出站守卫在 teardown 断言，供应商吞掉异常也会留下记录）。"""
+
+    @pytest.mark.parametrize(
+        "reply, expected_error, expected_concepts",
+        [
+            ("|证券代码|所属概念|\n|---|---|\n|300260.SZ|液冷服务器,芯片设备|\n", None, ["液冷服务器", "芯片设备"]),
+            ("|证券代码|所属概念|\n|---|---|\n|600519.SH|白酒概念|\n", "security_mismatch", []),
+            (SourceReadError("ifind", "timeout"), "timeout", []),
+        ],
+        ids=["ifind-success", "gap-security-mismatch", "supplier-error"],
+    )
+    def test_vendor_outcome_keeps_security_source_and_error(
+        self, monkeypatch, reply, expected_error: str | None, expected_concepts: list[str]
+    ) -> None:
+        asked = _stub_ifind_concepts(monkeypatch, reply)
+        membership = _execute_get_stock_info(monkeypatch)["concept_membership"]
+        assert [tool for tool, _ in asked] == ["get_stock_info"]
+        assert "300260.SZ" in asked[0][1] and "所属概念" in asked[0][1]
+        assert membership == {
+            "concepts": [
+                {"name": name, "source": "ifind", "as_of_nature": "latest"}
+                for name in expected_concepts
+            ],
+            "source": "ifind",
+            "as_of_nature": "latest",
+            "error": expected_error,
+        }
+
+    @pytest.mark.parametrize(
+        "mcp_enabled, expected_error",
+        [(False, "ifind_disabled"), (True, "invalid_configuration")],
+        ids=["switches-off", "credentials-missing"],
+    )
+    def test_no_available_service_makes_no_outbound(
+        self, monkeypatch, mcp_enabled: bool, expected_error: str
+    ) -> None:
+        asked = _stub_ifind_concepts(
+            monkeypatch,
+            "|证券代码|所属概念|\n|---|---|\n|300260.SZ|芯片概念|\n",
+            mcp_enabled=mcp_enabled,
+            configured=False,
+        )
+        membership = _execute_get_stock_info(monkeypatch)["concept_membership"]
+        assert asked == []
+        assert membership == {
+            "concepts": [],
+            "source": "ifind",
+            "as_of_nature": "latest",
+            "error": expected_error,
+        }
+
+
 class TestPublicProbeRetirement:
     """退休探针一旦被生产路径触达即失败（确定性反例）。"""
-
-    def test_default_validator_removed(self) -> None:
-        import data_provider.supply_chain.cross_source as cross_source
-
-        assert not hasattr(cross_source, "get_default_validator")
-        assert not hasattr(cross_source, "EastMoneyProbe")
-        assert not hasattr(cross_source, "ThsAkshareProbe")
 
     def test_tool_registry_has_no_probe_tool(self) -> None:
         from src.agent.tools.supply_chain_tools import ALL_SUPPLY_CHAIN_TOOLS

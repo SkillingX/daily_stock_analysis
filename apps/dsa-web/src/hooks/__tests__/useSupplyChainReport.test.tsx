@@ -7,37 +7,17 @@ vi.mock('../../api/supplyChainReports', () => ({
 }));
 
 import { useSupplyChainReport } from '../useSupplyChainReport';
+import {
+  SAMPLE_SSE,
+  byteChunks,
+  chunkResponse,
+  eventResponse,
+  sseEvent,
+  stalledResponse,
+  timedResponse,
+} from '../../test/sseStream';
 
-const encoder = new TextEncoder();
-
-/** 构造一个一次性 SSE Response（同步 enqueue 所有行后 close）。每行按真实 SSE 用 \n\n 终止。 */
-function createStreamResponse(lines: string[]): Response {
-  return new Response(
-    new ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode(lines.map((l) => l + '\n\n').join('')));
-        controller.close();
-      },
-    }),
-    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-  );
-}
-
-/** 构造一个永不 enqueue、永不 close 的 Response（模拟断线/挂起）。 */
-function createStalledResponse(): Response {
-  return new Response(
-    new ReadableStream({
-      start() {
-        // 故意什么都不做
-      },
-    }),
-    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-  );
-}
-
-function data(line: object): string {
-  return `data: ${JSON.stringify(line)}`;
-}
+const TIMEOUT_ERROR = '连接超时中断。若报告已生成，可在左侧历史列表查看。';
 
 describe('useSupplyChainReport', () => {
   beforeEach(() => {
@@ -51,10 +31,10 @@ describe('useSupplyChainReport', () => {
 
   it('done 事件（带 report_id）→ status done，report 含 topic/markdown', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([
-        data({ type: 'thinking', step: 1, message: '调研中' }),
-        data({ type: 'tool_done', tool: 'score_supply_chain_bottleneck', display_name: '瓶颈打分', success: true }),
-        data({ type: 'done', success: true, report_id: 'sc_202606271530_1', status: 'success', markdown: '# 报告', total_steps: 24 }),
+      eventResponse([
+        { type: 'thinking', step: 1, message: '调研中' },
+        { type: 'tool_done', tool: 'score_supply_chain_bottleneck', display_name: '瓶颈打分', success: true },
+        { type: 'done', success: true, report_id: 'sc_202606271530_1', status: 'success', markdown: '# 报告', total_steps: 24 },
       ]),
     );
 
@@ -74,7 +54,7 @@ describe('useSupplyChainReport', () => {
 
   it('done 事件无 report_id → status error', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'done', success: false, report_id: null, message: '生成失败' })]),
+      eventResponse([{ type: 'done', success: false, report_id: null, message: '生成失败' }]),
     );
 
     const { result } = renderHook(() => useSupplyChainReport());
@@ -87,9 +67,7 @@ describe('useSupplyChainReport', () => {
   });
 
   it('error 事件 → status error', async () => {
-    generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'error', message: '后端炸了' })]),
-    );
+    generateStream.mockResolvedValueOnce(eventResponse([{ type: 'error', message: '后端炸了' }]));
 
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -102,10 +80,10 @@ describe('useSupplyChainReport', () => {
 
   it('heartbeat 不进入进度步骤（仅重置 watchdog）', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([
-        data({ type: 'heartbeat' }),
-        data({ type: 'heartbeat' }),
-        data({ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' }),
+      eventResponse([
+        { type: 'heartbeat' },
+        { type: 'heartbeat' },
+        { type: 'done', success: true, report_id: 'sc_x', markdown: '# x' },
       ]),
     );
 
@@ -120,11 +98,11 @@ describe('useSupplyChainReport', () => {
 
   it('thinking/tool_start/generating 进入进度步骤', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([
-        data({ type: 'thinking', message: '分析' }),
-        data({ type: 'tool_start', tool: 't', display_name: '工具' }),
-        data({ type: 'generating', message: '生成中' }),
-        data({ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' }),
+      eventResponse([
+        { type: 'thinking', message: '分析' },
+        { type: 'tool_start', tool: 't', display_name: '工具' },
+        { type: 'generating', message: '生成中' },
+        { type: 'done', success: true, report_id: 'sc_x', markdown: '# x' },
       ]),
     );
 
@@ -140,8 +118,94 @@ describe('useSupplyChainReport', () => {
     ]);
   });
 
+  it('分块字节流：中文与单行 JSON 跨网络块，进度与报告完整', async () => {
+    // 每 5 字节一块：与 3 字节的中文不整除，必切在字符中间
+    generateStream.mockResolvedValueOnce(chunkResponse(byteChunks(SAMPLE_SSE, 5)));
+
+    const { result } = renderHook(() => useSupplyChainReport());
+    await act(async () => {
+      await result.current.generate('光模块产业链', 'CPO 上游');
+    });
+
+    expect(result.current.status).toBe('done');
+    expect(result.current.error).toBeNull();
+    expect(result.current.reportId).toBe('sample_202606271530');
+    expect(result.current.report).toMatchObject({
+      markdown: '# 报告正文',
+      status: 'success',
+      topic: '光模块产业链',
+      research_hint: 'CPO 上游',
+      total_steps: 24,
+      total_tokens: 1234,
+      provider: 'minimax',
+    });
+    // 心跳、非 data 行与畸形 JSON 不入进度
+    expect(result.current.progressSteps).toMatchObject([
+      { type: 'thinking', message: '调研中：光模块产业链' },
+      { type: 'tool_start', display_name: '瓶颈打分' },
+      { type: 'generating', message: '撰写报告正文' },
+    ]);
+  });
+
+  it('每个数据行（含无法解析的行）都续时，心跳与畸形行不进进度', async () => {
+    vi.useFakeTimers();
+    // 相邻数据行间隔 60s：任一行不续时，90s watchdog 都会超时
+    generateStream.mockImplementationOnce((_payload, { signal }) =>
+      timedResponse(signal, [
+        [0, sseEvent({ type: 'thinking', message: '开始调研' })],
+        [60_000, 'data: {not json\n\n'],
+        [120_000, sseEvent({ type: 'heartbeat' })],
+        [180_000, sseEvent({ type: 'done', report_id: 'sc_x', markdown: '# x' })],
+      ]),
+    );
+
+    const { result } = renderHook(() => useSupplyChainReport());
+    await act(async () => {
+      result.current.generate('主题');
+      await vi.advanceTimersByTimeAsync(180_000);
+    });
+
+    expect(result.current.status).toBe('done');
+    expect(result.current.progressSteps.map((s) => s.message)).toEqual(['开始调研']);
+  });
+
+  it('未以换行结束的尾行不作为事件：按提前 EOF 处理', async () => {
+    generateStream.mockResolvedValueOnce(
+      chunkResponse(['data: {"type":"done","report_id":"sc_x","markdown":"# x"}']),
+    );
+
+    const { result } = renderHook(() => useSupplyChainReport());
+    await act(async () => {
+      await result.current.generate('主题');
+    });
+
+    expect(result.current.status).toBe('error');
+    expect(result.current.error).toContain('历史列表');
+    expect(result.current.report).toBeNull();
+  });
+
+  it('终态后同块剩余事件不再改变结果', async () => {
+    generateStream.mockResolvedValueOnce(
+      chunkResponse([
+        sseEvent({ type: 'done', report_id: 'sc_x', status: 'success', markdown: '# x' }) +
+          sseEvent({ type: 'thinking', message: '迟到的进度' }) +
+          sseEvent({ type: 'error', message: '迟到的错误' }),
+      ]),
+    );
+
+    const { result } = renderHook(() => useSupplyChainReport());
+    await act(async () => {
+      await result.current.generate('主题');
+    });
+
+    expect(result.current.status).toBe('done');
+    expect(result.current.reportId).toBe('sc_x');
+    expect(result.current.error).toBeNull();
+    expect(result.current.progressSteps).toHaveLength(0);
+  });
+
   it('SSE 提前关闭无 done/error → status error（提示去历史列表）', async () => {
-    generateStream.mockResolvedValueOnce(createStreamResponse([data({ type: 'thinking', message: 'x' })]));
+    generateStream.mockResolvedValueOnce(eventResponse([{ type: 'thinking', message: 'x' }]));
 
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -152,9 +216,15 @@ describe('useSupplyChainReport', () => {
     expect(result.current.error).toContain('历史列表');
   });
 
-  it('90s watchdog：挂起连接 → 超时中断 error', async () => {
+  it('90s 无数据行（非 data 行不续时）：中止读取后仍是超时文案与 error 状态', async () => {
     vi.useFakeTimers();
-    generateStream.mockReturnValueOnce(createStalledResponse());
+    generateStream.mockImplementationOnce((_payload, { signal }) =>
+      timedResponse(signal, [
+        [0, sseEvent({ type: 'thinking', message: '开始调研' })],
+        [60_000, ': keep-alive\n\n'],
+        [100_000, sseEvent({ type: 'done', report_id: 'sc_x', markdown: '# x' })],
+      ]),
+    );
 
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -163,11 +233,12 @@ describe('useSupplyChainReport', () => {
     });
 
     expect(result.current.status).toBe('error');
-    expect(result.current.error).toContain('连接超时中断');
+    expect(result.current.error).toBe(TIMEOUT_ERROR);
+    expect(result.current.report).toBeNull();
   });
 
-  it('cancel 取消生成 → status idle', async () => {
-    generateStream.mockReturnValueOnce(createStalledResponse());
+  it('主动取消：中止读取抛出 AbortError → 回到 idle', async () => {
+    generateStream.mockImplementationOnce((_payload, { signal }) => stalledResponse(signal));
 
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -175,15 +246,16 @@ describe('useSupplyChainReport', () => {
     });
     expect(result.current.status).toBe('generating');
 
-    act(() => {
+    await act(async () => {
       result.current.cancel();
     });
     expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
   });
 
   it('reset 清空全部状态', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' })]),
+      eventResponse([{ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' }]),
     );
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -201,7 +273,7 @@ describe('useSupplyChainReport', () => {
   });
 
   it('卸载时清理不抛错', async () => {
-    generateStream.mockReturnValueOnce(createStalledResponse());
+    generateStream.mockImplementationOnce((_payload, { signal }) => stalledResponse(signal));
     const { result, unmount } = renderHook(() => useSupplyChainReport());
     await act(async () => {
       result.current.generate('主题');
@@ -211,7 +283,7 @@ describe('useSupplyChainReport', () => {
 
   it('generateStream 传 signal（AbortController）', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' })]),
+      eventResponse([{ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' }]),
     );
     const { result } = renderHook(() => useSupplyChainReport());
     await act(async () => {
@@ -246,7 +318,7 @@ describe('useSupplyChainReport', () => {
 
   it('等待 generating 状态切到 done（waitFor 行为验证）', async () => {
     generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' })]),
+      eventResponse([{ type: 'done', success: true, report_id: 'sc_x', markdown: '# x' }]),
     );
     const { result } = renderHook(() => useSupplyChainReport());
 

@@ -144,17 +144,13 @@ Dockerfile 已采用多阶段构建，前端会在镜像构建时自动打包。
 
 | 变量名 | 说明 |
 |--------|------|
-| `ANSPIRE_API_KEYS` | Anspire Open API 密钥（大模型与搜索共用，推荐） |
+| `ANSPIRE_API_KEYS` | Anspire Open API 密钥（Anspire 大模型网关，推荐） |
 | `AIHUBMIX_KEY` | AIHubMix API 密钥（一 Key 多模型，推荐） |
 | `GEMINI_API_KEY` | Gemini API 密钥 |
 | `OPENAI_API_KEY` | OpenAI 兼容 API 密钥 |
-| `SERPAPI_API_KEYS` | SerpAPI 密钥（推荐） |
-| `SERPAPI_API_KEYS` | SerpAPI API 密钥（用逗号分隔） |
-| `BOCHA_API_KEYS` | Bocha API 密钥（用逗号分隔） |
-| `BRAVE_API_KEYS` | Brave Search API 密钥（用逗号分隔） |
-| `MINIMAX_API_KEYS` | MiniMax API 密钥（用逗号分隔） |
-| `SEARXNG_BASE_URLS` | SearXNG 实例地址（逗号分隔，无配额兜底，需在 settings.yml 启用 format: json）；留空时默认自动发现公共实例 |
-| `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `true`） |
+| `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search API 密钥（用逗号分隔） |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；`zhipu` 复用 `LLM_ZHIPU_API_KEY`，详见[套餐搜索配置](../coding-plan-search.md) |
+| `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求（仅指搜索；`ANSPIRE_API_KEYS` 仍用于 Anspire 大模型网关） |
 
 ### 5.4 配置方法
 

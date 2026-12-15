@@ -35,14 +35,14 @@
 
 ### Anspire Open 示例：
 
-> 💡 **推荐 [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**：支持中文优化的联网搜索与 OpenAI-compatible 路径一体化体验，适合只准备一个 Key 的用户。
+> 💡 **推荐 [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**：通过 OpenAI-compatible 路径使用全球热门大模型，适合只准备一个 Key 的用户（新闻搜索需另配套餐搜索，见[套餐搜索配置](coding-plan-search.md)）。
 > - 以下为配置示例，模型与网关可用性以账号权限和 Anspire 控制台为准；文档示例不替代实际连通性验证。
 > - 建议在 Web 设置页点击“测试连接”进行实际鉴权与模型可用性检查，避免以文档默认值直接当作可用性承诺。
 
 ```env
 # Anspire Open API Keys（支持多个，逗号分隔）
 # 获取: https://open.anspire.cn/?share_code=QFBC0FYC
-# 满足默认优先级条件时，系统会复用该 Key 处理搜索与 LLM（仅限示例兜底路径）。
+# 满足默认优先级条件时，系统会复用该 Key 走 Anspire 大模型网关（仅限示例兜底路径，不用于新闻搜索）。
 # 示例模型：Doubao-Seed-2.0-lite；示例网关：https://open-gateway.anspire.cn/v6
 ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 # 可选：按控制台可用性切换模型或网关

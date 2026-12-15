@@ -1023,19 +1023,20 @@ class Config:
     vision_provider_priority: str = "gemini,anthropic,openai"
 
     # === 搜索引擎配置（支持多 Key 负载均衡）===
-    anspire_api_keys: List[str] = field(default_factory=list)  # Anspire Search API Keys
-    bocha_api_keys: List[str] = field(default_factory=list)  # Bocha API Keys
+    # 已停用渠道的 Key/实例字段仅为兼容读取保留：不构成搜索能力，也不触发请求。
+    anspire_api_keys: List[str] = field(default_factory=list)  # Anspire API Keys (LLM gateway only)
+    bocha_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     minimax_api_keys: List[str] = field(default_factory=list)  # MiniMax API Keys
     tavily_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax"
     zhipu_api_key: Optional[str] = None  # Reuses LLM_ZHIPU_API_KEY; explicit search opt-in.
-    brave_api_keys: List[str] = field(default_factory=list)  # Brave Search API Keys
-    serpapi_keys: List[str] = field(default_factory=list)  # SerpAPI Keys
+    brave_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
+    serpapi_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     searxng_base_urls: List[str] = field(
         default_factory=list
-    )  # SearXNG instance URLs (self-hosted, no quota)
+    )  # Retired; ignored by search.
     searxng_public_instances_enabled: bool = (
-        True  # Auto-discover public SearXNG instances when base URLs are absent
+        True  # Retired; public SearXNG instance discovery no longer runs.
     )
 
     # === 新闻与分析筛选配置 ===
