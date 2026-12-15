@@ -51,8 +51,7 @@ import os
 import platform
 import re
 import threading
-from pathlib import Path
-from typing import Callable, Optional, cast
+from typing import Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -277,26 +276,3 @@ def markdown_to_pdf_file(markdown_text: str, output_path: str) -> Optional[str]:
 
     finally:
         _pdf_lock.release()
-
-
-def render_report_pdf_from_md(
-    md_path: str,
-    on_generated: Callable[[str], None],
-) -> Optional[str]:
-    """普通报告 PDF 惰性生成（政策排雷 / 供应链共用）。
-
-    读取 ``md_path`` 指向的 Markdown 原文（不修改原文），渲染到同目录同名
-    ``.pdf``；成功时调用 ``on_generated(result_path)`` 回写生成路径，失败或
-    Markdown 缺失返回 ``None``。报告 ID、文件归属与下载文件名由各调用方决定。
-    """
-    md = Path(md_path)
-    if not md.exists():
-        return None
-    markdown = md.read_text(encoding="utf-8")
-    pdf_path = str(md.with_suffix(".pdf"))
-
-    result_path = markdown_to_pdf_file(markdown, pdf_path)
-    if result_path:
-        on_generated(result_path)
-        return result_path
-    return None
