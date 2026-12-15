@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import cast, Any, Dict, List, Optional, Tuple
+from typing import cast, Any, Callable, Dict, List, Optional, Tuple
 
 from src.llm.concurrency import limited_completion
 from src.config import get_config
@@ -393,6 +393,8 @@ class SupplyChainDataService:
         fundamental_analysis: str = "",
         market: str = "cn",
         enable_serenity: bool = False,
+        *,
+        llm_evidence: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> Dict[str, Any]:
         """
         获取完整供应链数据 (B链路 + C链路 + 知识库)
@@ -403,6 +405,10 @@ class SupplyChainDataService:
             fundamental_analysis: 基本面分析文本
             market: 市场 (cn/hk/us)
             enable_serenity: 是否启用 Serenity 深度分析 (耗时较长)
+            llm_evidence: 可选谓词，作用于归一化后的 LLM 结果；提供时仅当
+                存在真实证据才把 ``llm`` 记入 data_sources（#139：空回复
+                归一化后仍非空，truthiness 会误记来源）。默认 None 保持
+                原有行为，不影响旧调用方。
 
         Returns:
             Dict with supply chain data from all sources
@@ -435,7 +441,13 @@ class SupplyChainDataService:
         # C链路: LLM 推断 (补充而非覆盖知识库 - 只有当知识库数据为空时才使用LLM数据)
         llm_data = self._fetch_from_llm(stock_code, stock_name, fundamental_analysis)
         if llm_data:
-            result["data_sources"].append("llm")
+            # #139：谓词仅收紧「是否记 llm 来源」；合并仍按字段有效性进行，
+            # 无证据时本就不会覆盖知识库字段。
+            llm_sourced = (
+                llm_evidence(llm_data) if llm_evidence is not None else True
+            )
+            if llm_sourced:
+                result["data_sources"].append("llm")
             self._merge_llm_into_result(result, llm_data)
 
         # B链路: Serenity 深度分析 (可选，耗时较长)

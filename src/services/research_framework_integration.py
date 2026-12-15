@@ -6,17 +6,38 @@ Research Framework Integration Helper.
 """
 
 import logging
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Callable, Dict, Any, Optional, List, Tuple
 
 from src.analyzer import AnalysisResult
 
 logger = logging.getLogger(__name__)
 
 
-def _fetch_base_supply_chain(result: AnalysisResult) -> Dict[str, Any]:
+def _llm_has_normalized_evidence(llm_data: Dict[str, Any]) -> bool:
+    """#139 评分取数专用：归一化后的 LLM 结果是否含任一被识别字段的真实证据。
+
+    归一化会给 ``us_china_chain`` 等键填「待分析」占位，空回复也会得到
+    非空 dict；仅凭 truthiness 记 ``llm`` 来源，会让 KB 合并后的完整结果
+    被同轮复用门误判可复用、跳过展示取数。逐字段复用服务端既有的
+    有效性判定（占位符 / 空集合均视为无证据）。
+    """
+    from src.services.supply_chain_data_service import SupplyChainDataService
+
+    return any(
+        SupplyChainDataService._has_valid_data(llm_data, field)
+        for field in SupplyChainDataService._LLM_MERGE_FIELDS
+    )
+
+
+def _fetch_base_supply_chain(
+    result: AnalysisResult,
+    *,
+    llm_evidence: Optional[Callable[[Dict[str, Any]], bool]] = None,
+) -> Dict[str, Any]:
     """同轮评分回填与展示共用的基础产业链取数（#139）。
 
-    参数组装唯一真源；异常由调用方原有边界处理。
+    参数组装唯一真源；异常由调用方原有边界处理。``llm_evidence`` 仅由
+    评分取数路径提供，展示回退取数保持默认（不改旧调用方行为）。
     """
     from src.services.supply_chain_data_service import SupplyChainDataService
 
@@ -26,6 +47,7 @@ def _fetch_base_supply_chain(result: AnalysisResult) -> Dict[str, Any]:
         fundamental_analysis=result.fundamental_analysis or "",
         market=_infer_market(result.code),
         enable_serenity=False,
+        llm_evidence=llm_evidence,
     )
 
 
@@ -1267,7 +1289,9 @@ def _fallback_supply_chain_from_knowledge_base(
             return None
 
     try:
-        sc_data = _fetch_base_supply_chain(result)
+        sc_data = _fetch_base_supply_chain(
+            result, llm_evidence=_llm_has_normalized_evidence
+        )
     except Exception:
         return None
 

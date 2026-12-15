@@ -216,6 +216,30 @@ def test_parse_empty_fields_display_refetches(monkeypatch, scoring_capture):
     assert result.supply_chain["downstream"] == _FULL_BODY["downstream"]
 
 
+@pytest.mark.parametrize(
+    "first_reply,expect_calls,expected_sources",
+    [
+        # 空回复归一化后仅剩占位符：不记 llm 来源，复用门不放行，展示再次取数
+        ({}, 2, ["knowledge_base"]),
+        # 真实模型证据：记 llm 来源，KB 完整 + 证据成立时复用仍为 1 次
+        (_FULL_BODY, 1, ["knowledge_base", "llm"]),
+    ],
+    ids=["empty-reply-placeholder-only", "full-model-evidence"],
+)
+def test_full_kb_placeholder_reply_not_reused(
+    monkeypatch, scoring_capture, first_reply, expect_calls, expected_sources
+):
+    """完整 KB + 供应商首答空心/真实两种形态的来源与复用行为（#139 追溯）。"""
+    script: List[Any] = [first_reply]
+    if expect_calls == 2:
+        script.append(RuntimeError("synthetic supplier error"))
+    boundary = _Boundary(script)
+    result = _run(monkeypatch, boundary, knowledge_base=dict(_FULL_BODY))
+    assert len(boundary.base_calls) == expect_calls, boundary.calls
+    assert result.supply_chain["data_sources"] == expected_sources
+    assert result.supply_chain["upstream"] == _FULL_BODY["upstream"]
+
+
 def test_distinct_runs_do_not_share(monkeypatch, scoring_capture):
     """两次独立分析各自取数，仅一次共享不跨轮生效。"""
     boundary = _Boundary([_FULL_BODY, _FULL_BODY])
