@@ -4,7 +4,9 @@ AI code review script used by GitHub Actions PR Review workflow.
 """
 import json
 import os
+import re
 import subprocess
+from typing import Any
 
 
 MAX_DIFF_LENGTH = 18000
@@ -34,33 +36,70 @@ def run_git(args):
     return result.stdout.strip()
 
 
-def get_diff():
+def _event_payload() -> dict[str, Any]:
+    """Load the trusted GitHub event payload the runner provides, if any."""
+    event_path = os.environ.get('GITHUB_EVENT_PATH')
+    if not event_path:
+        return {}
+    try:
+        with open(event_path, 'r', encoding='utf-8') as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _trusted_base_sha(payload: dict[str, Any]) -> str:
+    """Extract the PR base commit SHA from a trusted event payload.
+
+    Only a canonical full commit SHA (40 lowercase hex chars) is accepted, so
+    a malformed event string can never resolve as a moving revision.
+    """
+    pr = payload.get('pull_request')
+    base = pr.get('base') if isinstance(pr, dict) else None
+    sha = base.get('sha') if isinstance(base, dict) else None
+    if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
+        return sha
+    return ''
+
+
+def _merge_range() -> str:
+    """Review range pinned to the trusted event base SHA on the PR path.
+
+    Falls back to the live base branch ref only when no trusted event base is
+    available (manual/local historical entry), mirroring the workflow which
+    checks out the exact base commit.
+    """
+    head = os.environ.get('GITHUB_HEAD_SHA', 'HEAD')
+    base_sha = _trusted_base_sha(_event_payload())
+    if base_sha:
+        return f'{base_sha}...{head}'
+    return f'origin/{os.environ.get("GITHUB_BASE_REF", "main")}...{head}'
+
+
+def get_diff() -> tuple[str, bool]:
     """Get PR diff content for review-relevant files."""
-    base_ref = os.environ.get('GITHUB_BASE_REF', 'main')
-    diff = run_git(['git', 'diff', f'origin/{base_ref}...{os.environ.get("GITHUB_HEAD_SHA", "HEAD")}', '--', *REVIEW_PATHS])
+    diff = run_git(['git', 'diff', _merge_range(), '--', *REVIEW_PATHS])
     truncated = len(diff) > MAX_DIFF_LENGTH
     return diff[:MAX_DIFF_LENGTH], truncated
 
 
-def get_changed_files():
+def get_changed_files() -> list[str]:
     """Get changed file list for review-relevant files."""
-    base_ref = os.environ.get('GITHUB_BASE_REF', 'main')
-    output = run_git(['git', 'diff', '--name-only', f'origin/{base_ref}...{os.environ.get("GITHUB_HEAD_SHA", "HEAD")}', '--', *REVIEW_PATHS])
+    output = run_git(['git', 'diff', '--name-only', _merge_range(), '--', *REVIEW_PATHS])
     return output.split('\n') if output else []
 
 
-def get_pr_context():
+def get_pr_context() -> tuple[str, str]:
     """Read PR title/body from GitHub event payload when available."""
-    event_path = os.environ.get('GITHUB_EVENT_PATH')
-    if not event_path or not os.path.exists(event_path):
+    pr = _event_payload().get('pull_request')
+    if not isinstance(pr, dict):
         return '', ''
-    try:
-        with open(event_path, 'r', encoding='utf-8') as f:
-            payload = json.load(f)
-        pr = payload.get('pull_request', {})
-        return (pr.get('title') or '').strip(), (pr.get('body') or '').strip()
-    except Exception:
-        return '', ''
+
+    def text(value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ''
+
+    return text(pr.get('title')), text(pr.get('body'))
 
 
 def classify_files(files):
@@ -74,32 +113,121 @@ def classify_files(files):
     return py_files, doc_files, frontend_files, ci_files, config_files
 
 
-def _build_ci_context():
-    """Build CI context section from environment variables set by the workflow."""
-    auto_check_result = os.environ.get('CI_AUTO_CHECK_RESULT', '')
-    syntax_ok = os.environ.get('CI_SYNTAX_OK', '')
-    has_py = os.environ.get('CI_HAS_PY_CHANGES', 'false')
+CI_STATUS_LABELS = {
+    'success': '✅ 通过',
+    'failure': '❌ 失败',
+    'pending': '⏳ 未完成',
+    'skipped': '⏭️ 跳过',
+}
+CI_STATUS_UNKNOWN = '❓ 未知'
+# The only check identities the prompt may report, matching the current
+# workflow definitions: PR Review runs auto-check for PRs via the
+# pull_request event (workflow_dispatch also exists but yields no PR
+# evidence), and CI runs backend-gate on pull_request.
+CI_STATIC_JOB = ('PR Review', 'pull_request', 'auto-check')
+CI_MAIN_BACKEND_JOB = ('CI', 'pull_request', 'backend-gate')
 
-    if not auto_check_result:
-        return """
-## CI 检查状态
-> ⚠️ 未获取到 CI 检查结果。审查时不得假设 CI 已通过，验证相关判断应标注为"无法确认"。
-"""
 
-    lines = ["\n## CI 检查状态（来自本次 PR 的自动化流水线）"]
-    lines.append(f"- 静态检查总体结果: **{'✅ 通过' if auto_check_result == 'success' else '❌ 失败'}**")
-    if has_py == 'true':
-        lines.append(f"- Python 语法检查 (py_compile): **{'✅ 通过' if syntax_ok == 'true' else '❌ 失败' if syntax_ok == 'false' else '⏭️ 未执行'}**")
-        lines.append("- Flake8 严重错误检查 (E9/F63/F7/F82): **✅ 通过**（若未通过则静态检查总体会失败）")
+def _matched_job(snapshot: dict[str, Any], key: str, identity: tuple[str, str, str]) -> dict[str, Any] | None:
+    """Return the snapshot's job entry only if it matches the exact identity."""
+    job = snapshot.get(key)
+    if not isinstance(job, dict):
+        return None
+    if (job.get('workflow'), job.get('event'), job.get('job')) != identity:
+        return None
+    conclusion = job.get('conclusion')
+    if not isinstance(conclusion, str) or conclusion not in CI_STATUS_LABELS:
+        return None
+    return job
+
+
+def _load_ci_snapshot() -> dict[str, Any]:
+    """Load the optional CI evidence snapshot from CI_CHECK_EVIDENCE.
+
+    The snapshot is only trusted when its repository, head SHA, base ref and
+    the exact base commit SHA all match the trusted runner environment (the
+    event payload's pull_request.base.sha). Without a verifiable trusted base
+    SHA, or on any mismatch, malformed shape or missing input, an empty dict
+    is returned so every check renders as unknown.
+    """
+    raw = os.environ.get('CI_CHECK_EVIDENCE', '')
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    head_sha = os.environ.get('GITHUB_HEAD_SHA', '')
+    base_ref = os.environ.get('GITHUB_BASE_REF', '')
+    base_sha = _trusted_base_sha(_event_payload())
+    if not raw or not repo or not head_sha or not base_ref or not base_sha:
+        return {}
+    try:
+        snapshot = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(snapshot, dict):
+        return {}
+    base = snapshot.get('base_ref')
+    base = base.removeprefix('refs/heads/') if isinstance(base, str) else None
+    if (snapshot.get('repository'), snapshot.get('head_sha'), base, snapshot.get('base_sha')) != (repo, head_sha, base_ref, base_sha):
+        return {}
+    return snapshot
+
+
+def _build_ci_context() -> str:
+    """Build CI evidence section from the optional trusted snapshot."""
+    snapshot = _load_ci_snapshot()
+    static = _matched_job(snapshot, 'static', CI_STATIC_JOB)
+    # CI pull_request jobs only activate for the main base, so a backend-gate
+    # row can never speak for a PR targeting another branch (e.g. dev).
+    main_backend = (
+        _matched_job(snapshot, 'main_backend', CI_MAIN_BACKEND_JOB)
+        if os.environ.get('GITHUB_BASE_REF', '') == 'main'
+        else None
+    )
+
+    def label(job: dict[str, Any] | None) -> str:
+        return CI_STATUS_LABELS[job['conclusion']] if job else CI_STATUS_UNKNOWN
+
+    # Step statuses and the no-Python flag only count when attached to the
+    # matched static job; detached values are never inferred from elsewhere.
+    steps = static.get('steps') if static else None
+    steps = steps if isinstance(steps, dict) else {}
+
+    def component_label(name: str) -> str:
+        if static is None:
+            return CI_STATUS_UNKNOWN
+        overall = static['conclusion']
+        # A conclusively skipped job never ran either component, and a
+        # successfully matched job that knows there are no Python changes
+        # outranks any stale step statuses attached to it.
+        if overall == 'skipped' or (overall == 'success' and static.get('no_python_changes') is True):
+            return CI_STATUS_LABELS['skipped']
+        status = steps.get(name)
+        if not isinstance(status, str) or status not in CI_STATUS_LABELS:
+            return CI_STATUS_UNKNOWN
+        # Terminal jobs cannot carry pending step evidence, and an overall
+        # success contradicts a failed or still-pending component; keep the
+        # overall result and mark the conflicting component unknown instead
+        # of surfacing impossible values.
+        if overall != 'pending' and status == 'pending':
+            return CI_STATUS_UNKNOWN
+        if overall == 'success' and status == 'failure':
+            return CI_STATUS_UNKNOWN
+        return CI_STATUS_LABELS[status]
+
+    lines = ["\n## CI 检查状态（按当前证据汇总）"]
+    if static or main_backend:
+        lines.append("> 仅显示能对应\"当前受检提交 + 对应检查任务\"的证据；显示未知的项目不代表通过或失败。")
     else:
-        lines.append("- Python 文件: 无变更，语法检查已跳过")
+        lines.append("> ⚠️ 当前未获得任何能对应本次受检提交的 CI 证据。以下各项均为未知，审查时不得假设任何 CI 已通过，验证相关判断应标注为\"无法确认\"。")
+    lines.append(f"- PR 静态检查 (PR Review / auto-check，仅覆盖本 PR 变更 Python 文件的 py_compile 与 flake8 E9/F63/F7/F82): **{label(static)}**")
+    lines.append(f"- 主 CI 后端门禁 (CI / backend-gate：聚合 ai-governance、backend-gate-deterministic（执行 `./scripts/ci_gate.sh syntax/flake8/deterministic`）及 4 个离线 pytest 分片 backend-tests-shard): **{label(main_backend)}**")
+    lines.append(f"- Python 语法检查 (py_compile): **{component_label('python-syntax')}**")
+    lines.append(f"- Flake8 严重错误检查 (E9/F63/F7/F82): **{component_label('flake8')}**")
     lines.append("")
-    lines.append("> 以上 CI 仅覆盖语法正确性（py_compile）和致命 lint 错误（flake8 E9/F63/F7/F82）。`./scripts/ci_gate.sh` **未包含在 CI 中**：对 Python 后端改动，若 PR 描述未说明该 gate 是否执行（或给出跳过原因），应在建议项中注明，但不构成阻断。语法/flake8 已通过则无需重复贴对应本地输出。")
+    lines.append("> 判读规则：静态检查通过只确认其自身覆盖范围，不等价于主 CI 后端门禁通过；主 CI 后端门禁按上句描述的实际覆盖理解。总体失败而缺少分项证据时，保留总体失败并把分项标为未知，不得推断 Flake8 或语法检查通过。\"⏳ 未完成\"表示检查尚在运行，\"⏭️ 跳过\"表示该检查明确未执行，两者与未知不同。本段所述检查中，只有主 CI 后端门禁显示\"❌ 失败\"构成自动 CI 合入阻断；仓库其他必需 CI 门禁照常按各自规则适用，本段不替代它们。静态检查失败属辅助证据，按其覆盖范围处理，除非构成具体正确性缺陷。")
     lines.append("")
     return '\n'.join(lines)
 
 
-def build_prompt(diff_content, files, truncated, pr_title, pr_body):
+def build_prompt(diff_content: str, files: list[str], truncated: bool, pr_title: str, pr_body: str) -> str:
     """Build AI review prompt aligned with AGENTS.md requirements."""
     truncate_notice = ''
     if truncated:
@@ -133,21 +261,20 @@ def build_prompt(diff_content, files, truncated, pr_title, pr_body):
 1. 必要性（Necessity）：是否有明确问题/业务价值，避免无效重构。
 2. 关联性（Traceability）：是否有关联 Issue（Fixes/Refs）；自然语言关联（如"关联 issue 为 #xxx"）也可接受，不因格式问题判定不通过。无 Issue 时是否给出动机与验收标准。
 3. 类型判定（Type）：fix/feat/refactor/docs/chore/test 是否匹配。
-4. 描述完整性（Description Completeness）：是否包含背景、范围、验证命令与结果、兼容性风险、回滚方案。判断验证是否充分时，必须参考上方"CI 检查状态"段落：（a）若 py_compile 和 flake8 已通过，PR 描述中可引用 CI 结果而不必贴对应本地输出；（b）`./scripts/ci_gate.sh` 不在 CI 覆盖范围，对 Python 后端改动需检查 PR 描述是否说明了该 gate 的执行情况，若未说明应列为建议项；（c）若未提供 CI 结果，则不得假设 CI 已通过，验证充分性应标注为"无法确认"。
+4. 描述完整性（Description Completeness）：是否包含背景、范围、验证命令与结果、兼容性风险、回滚方案。判断验证是否充分时，必须与上方"CI 检查状态"段落使用相同口径：（a）仅当某检查对当前受检提交显示"✅ 通过"时才可认定该检查通过，PR 描述可引用该结果而不必重复贴对应本地输出；（b）显示"❓ 未知"或"⏳ 未完成"的检查不得假设其已通过，验证充分性应标注为"无法确认"；（c）静态检查通过仅确认其自身覆盖范围，不等价于主 CI 后端门禁（backend-gate，含 `./scripts/ci_gate.sh` 的 syntax/flake8/deterministic 与离线测试分片）通过；（d）对 Python 后端改动，验证证据的充分性按下方"阻断 vs 建议的判定标准"中对主 CI 后端门禁的统一分类执行。
 5. 合入判定（Merge Readiness）：给出 Ready / Not Ready，并列出阻断项。
 6. 若涉及用户可见能力，检查 README.md 与 docs/CHANGELOG.md 是否同步。
 
 ## 阻断 vs 建议的判定标准
 仅以下问题可判定为 Not Ready（阻断项/必改项）：
 - 代码存在正确性或安全性问题（逻辑错误、异常吞没、安全漏洞等）
-- CI 检查未通过
+- 主 CI 后端门禁（backend-gate）在上方"CI 检查状态"中显示"❌ 失败"（本提示所述检查中唯一自动阻断项，仓库其他必需 CI 门禁照常按各自规则适用；PR Review 静态检查失败属辅助证据，按其覆盖范围列入建议项，除非构成具体正确性缺陷）
 - PR 描述与实际改动内容存在实质性矛盾
 - 缺少回滚方案
 
 以下问题仅放入建议项，不影响合入判定：
 - issue 关联格式不规范
-- 语法/flake8 验证证据缺失但上方"CI 检查状态"显示 py_compile 和 flake8 均通过
-- Python 后端改动的 PR 描述未说明 `./scripts/ci_gate.sh` 是否执行或给出跳过原因
+- Python 后端改动中主 CI 后端门禁的证据缺口：显示"❓ 未知"、"⏳ 未完成"或"⏭️ 跳过"且 PR 描述未说明补充的本地或其他验证时，建议补充验证证据；显示"✅ 通过"时无需重复本地证据；显示"❌ 失败"时不属建议项，按上方阻断项处理
 - 描述中非关键性措辞或格式问题
 - 注释语言风格、无关锁文件变更等
 
