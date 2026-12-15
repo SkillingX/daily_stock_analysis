@@ -21,7 +21,6 @@ SSE 线程池包装与供应链工具中文显示名。旧 chat 端点保留不�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from pathlib import Path
@@ -31,6 +30,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.sse import SSE_RESPONSE_HEADERS, report_event_stream
 from src.config import get_config
 from src.services.supply_chain_report_service import (
     SupplyChainReportInputError,
@@ -44,15 +44,10 @@ from src.services.report_filename import (
 
 # 复用旧 supply_chain 端点的工具中文显示名（供应链共享问股工具集 + 专属打分工具）
 from api.v1.endpoints.supply_chain import SUPPLY_CHAIN_TOOL_DISPLAY_NAMES
-from src.services.task_queue import try_submit_long_task
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-# SSE event 间隔 timeout（9 步深度调研长任务，与旧 supply_chain chat 一致 1200s）
-STREAM_QUEUE_TIMEOUT_S = 1200.0
-HEARTBEAT_INTERVAL_S = 30.0
 
 # report_id 白名单：sc_{YYYYMMDDHHmm}，可选 _序号 后缀
 _REPORT_ID_RE = re.compile(r"^sc_\d{12}(_\d+)?$")
@@ -149,7 +144,8 @@ async def generate_stream(request: SupplyChainGenerateRequest) -> StreamingRespo
     入口由 Pydantic 校验 topic 长度/非空（畸形 422，不浪费 SSE 连接）；
     语义级空主题校验在 service.generate_report 内，run_sync 捕获后发 error 事件。
     通过后在线程池跑 ``supply_chain_report_service.generate_report``，
-    progress_callback 把事件塞入 asyncio.Queue，event_generator 消费并加 30s 心跳。
+    progress_callback 把事件塞入 asyncio.Queue，由 ``api.sse.report_event_stream``
+    共用事件流消费并加 30s 心跳。
     """
     config = get_config()
     _require_agent(config)
@@ -186,58 +182,10 @@ async def generate_stream(request: SupplyChainGenerateRequest) -> StreamingRespo
                 queue.put({"type": "error", "message": f"生成失败：{exc}"}), loop
             )
 
-    async def event_generator():
-        import time
-
-        fut_sync = try_submit_long_task(run_sync)
-        if fut_sync is None:
-            yield (
-                "data: "
-                + json.dumps(
-                    {"type": "error", "message": "长任务线程池已满，请稍后重试"},
-                    ensure_ascii=False,
-                )
-                + "\n\n"
-            )
-            return
-        fut = asyncio.wrap_future(fut_sync)
-        last_event_time = time.time()
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        queue.get(), timeout=HEARTBEAT_INTERVAL_S
-                    )
-                except asyncio.TimeoutError:
-                    if time.time() - last_event_time >= HEARTBEAT_INTERVAL_S:
-                        yield (
-                            "data: "
-                            + json.dumps({"type": "heartbeat"}, ensure_ascii=False)
-                            + "\n\n"
-                        )
-                    continue
-                last_event_time = time.time()
-                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-                if event.get("type") in ("done", "error"):
-                    break
-        finally:
-            try:
-                await asyncio.wait_for(fut, timeout=5.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-            except Exception as exc:
-                logger.debug(
-                    "[SupplyChainReport] executor cleanup error (ignored): %s", exc
-                )
-
     return StreamingResponse(
-        event_generator(),
+        report_event_stream(run_sync, queue, log_tag="[SupplyChainReport]"),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # nginx 关缓冲，配合 proxy_read_timeout >= 1200s
-            "Connection": "keep-alive",
-        },
+        headers=dict(SSE_RESPONSE_HEADERS),
     )
 
 

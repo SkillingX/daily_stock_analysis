@@ -39,7 +39,7 @@ def _result() -> SimpleNamespace:
 def test_cache_hit_preserves_base_fields(monkeypatch):
     monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: dict(_CACHED))
     monkeypatch.setattr(
-        rf, "_build_supply_chain_base", lambda result, context, raw_data: dict(_BASE)
+        rf, "_build_supply_chain_base", lambda result, context, raw_data, sc_base_data=None: dict(_BASE)
     )
 
     data = rf._build_supply_chain_from_analysis(_result(), {}, {})
@@ -64,7 +64,7 @@ def test_cache_hit_appends_serenity_once(monkeypatch):
     base = dict(_BASE, data_sources=["knowledge_base", "serenity"])
     monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: dict(_CACHED))
     monkeypatch.setattr(
-        rf, "_build_supply_chain_base", lambda result, context, raw_data: dict(base)
+        rf, "_build_supply_chain_base", lambda result, context, raw_data, sc_base_data=None: dict(base)
     )
 
     data = rf._build_supply_chain_from_analysis(_result(), {}, {})
@@ -75,7 +75,7 @@ def test_cache_miss_writes_no_pending_placeholder(monkeypatch):
     """P1：pending 占位无任何消费方，未命中路径不得再写。"""
     monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: None)
     monkeypatch.setattr(
-        rf, "_build_supply_chain_base", lambda result, context, raw_data: dict(_BASE)
+        rf, "_build_supply_chain_base", lambda result, context, raw_data, sc_base_data=None: dict(_BASE)
     )
 
     data = rf._build_supply_chain_from_analysis(_result(), {}, {})
