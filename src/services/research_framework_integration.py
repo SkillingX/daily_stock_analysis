@@ -76,9 +76,8 @@ def _meaningful_text(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     stripped = value.strip()
-    return (
-        stripped.lower() not in ("", "null", "none", "unknown", "[]")
-        and stripped not in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
+    return stripped.lower() not in ("", "null", "none", "unknown", "[]") and not any(
+        word in stripped for word in _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS
     )
 
 

@@ -223,12 +223,15 @@ def test_parse_empty_fields_display_refetches(monkeypatch, scoring_capture):
         ({}, 2, ["knowledge_base"]),
         # 形态非空但全空心（["null"]）：按实际字段值判无证据，不被 KB 掩盖
         ({"upstream": ["null"]}, 2, ["knowledge_base"]),
+        # 占位符子串形态（“待分析（暂无信息）”）：同样判无证据，触发展示再取数
+        ({"upstream": ["待分析（暂无信息）"]}, 2, ["knowledge_base"]),
         # 真实模型证据：记 llm 来源，KB 完整 + 证据成立时复用仍为 1 次
         (_FULL_BODY, 1, ["knowledge_base", "llm"]),
     ],
     ids=[
         "empty-reply-placeholder-only",
         "hollow-list-item-no-evidence",
+        "placeholder-substring-no-evidence",
         "full-model-evidence",
     ],
 )
