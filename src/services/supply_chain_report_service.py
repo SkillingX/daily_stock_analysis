@@ -567,23 +567,15 @@ class SupplyChainReportService:
         局部剥离，避免与共享渲染器重复。``.md`` 原文不被修改。
         """
         try:
-            from src.md2pdf import markdown_to_pdf_file
+            from src.md2pdf import render_report_pdf_from_md
         except ImportError:
             logger.warning("[SupplyChainReport] md2pdf 不可用，PDF 暂不可用")
             return None
 
-        md_path = Path(record.md_path)
-        if not md_path.exists():
-            return None
-        # 直接读取 markdown 原文传给共享渲染器（emoji 剥离由 md2pdf 内部处理）
-        markdown = md_path.read_text(encoding="utf-8")
-        pdf_path = str(md_path.with_suffix(".pdf"))
-
-        result_path = markdown_to_pdf_file(markdown, pdf_path)
-        if result_path:
-            get_db().set_supply_chain_pdf_path(record.id, result_path)
-            return result_path
-        return None
+        return render_report_pdf_from_md(
+            record.md_path,
+            lambda path: get_db().set_supply_chain_pdf_path(record.id, path),
+        )
 
     # ------------------------------------------------------------------
     # 清理

@@ -286,24 +286,17 @@ class PolicyMinesweeperService:
         return self._generate_pdf(record)
 
     def _generate_pdf(self, record: PolicyMinesweeperReport) -> Optional[str]:
-        """惰性生成 PDF（复用 src/md2pdf.py）。"""
+        """惰性生成 PDF（复用 src/md2pdf.py 共享的报告 PDF 处理）。"""
         try:
-            from src.md2pdf import markdown_to_pdf_file
+            from src.md2pdf import render_report_pdf_from_md
         except ImportError:
             logger.warning("[PolicyMinesweeper] md2pdf 不可用，PDF 暂不可用")
             return None
 
-        md_path = Path(record.md_path)
-        if not md_path.exists():
-            return None
-        markdown = md_path.read_text(encoding="utf-8")
-        pdf_path = str(md_path.with_suffix(".pdf"))
-
-        result_path = markdown_to_pdf_file(markdown, pdf_path)
-        if result_path:
-            get_db().set_policy_minesweeper_pdf_path(record.id, result_path)
-            return result_path
-        return None
+        return render_report_pdf_from_md(
+            record.md_path,
+            lambda path: get_db().set_policy_minesweeper_pdf_path(record.id, path),
+        )
 
     # ------------------------------------------------------------------
     # 清理
