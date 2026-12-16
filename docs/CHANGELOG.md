@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] Windows 与 macOS 桌面后端打包共用同一份 PyInstaller 隐藏导入清单：新增 `scripts/pyinstaller-hidden-imports.txt`（41 项，每行一个模块名，`#` 为注释），`scripts/build-backend.ps1` 与 `scripts/build-backend-macos.sh` 按脚本自身位置读取并各自生成 `--hidden-import=` 参数，清单缺失或为空时明确失败；PyInstaller 其余参数、资产收集、打包探针、签名与发布流程不变（#158）。
 - [文档] 仓库速览新增普通 PDF 与模型渠道凭据两条定位指针，含 API 入口和可直接运行的定向回归命令（#148）。
 - [修复] PR 审查提示按当前工作流实际覆盖描述 CI 检查，仅采纳匹配受检提交与检查身份的可信快照证据，无证据或证据不匹配时显示未知，不再宣称 ci_gate.sh 未纳入 CI 或推断 Flake8 通过（#146）。
 - [改进] 深度投研优先展示已有研究，页面把章节范围收进「数据说明」。新报告正文和 PDF 省略空指标、占位评级与重复提示，保留实际取数来源和影响结论的限制。

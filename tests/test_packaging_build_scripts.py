@@ -6,9 +6,21 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+SHARED_HIDDEN_IMPORTS_FILE = "pyinstaller-hidden-imports.txt"
+
 
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _read_hidden_import_modules(path: Path) -> list[str]:
+    modules = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.rstrip("\r")
+        if not stripped or stripped.startswith("#"):
+            continue
+        modules.append(stripped)
+    return modules
 
 
 def test_windows_backend_build_script_collects_alphasift_adapter() -> None:
@@ -47,3 +59,48 @@ def test_macos_backend_build_script_collects_alphasift_adapter() -> None:
     assert 'normalized.startswith("alphasift/dsa_adapter.")' not in script
     assert "DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE" in main_py
     assert 'importlib.import_module("alphasift.dsa_adapter")' in main_py
+
+
+def test_shared_hidden_import_list_file_is_well_formed() -> None:
+    list_path = REPO_ROOT / "scripts" / SHARED_HIDDEN_IMPORTS_FILE
+    modules = _read_hidden_import_modules(list_path)
+
+    assert modules
+    assert len(modules) == len(set(modules))
+    for module in modules:
+        assert module == module.strip()
+        assert not module.startswith(("'", '"'))
+    for expected in (
+        "multipart.multipart",
+        "tiktoken_ext.openai_public",
+        "api.v1.endpoints.alphasift",
+        "alphasift.dsa_adapter",
+        "src.services.task_queue",
+        "uvicorn.lifespan.on",
+    ):
+        assert expected in modules
+
+
+def test_backend_scripts_read_shared_hidden_import_list() -> None:
+    ps_script = _read_text(REPO_ROOT / "scripts" / "build-backend.ps1")
+    sh_script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")
+
+    assert SHARED_HIDDEN_IMPORTS_FILE in ps_script
+    assert SHARED_HIDDEN_IMPORTS_FILE in sh_script
+    assert "$PSScriptRoot" in ps_script
+    assert "${SCRIPT_DIR}" in sh_script
+
+    assert 'hidden_imports=(\n' not in sh_script
+    assert "'multipart.multipart'," not in ps_script
+
+    assert '"--hidden-import=$_"' in ps_script
+    assert '"--hidden-import=${module}"' in sh_script
+
+    assert "hidden imports list not found" in ps_script
+    assert "hidden imports list is empty" in ps_script
+    assert "hidden imports list not found" in sh_script
+    assert "hidden imports list is empty" in sh_script
+
+    # Literal-path reads: checkout paths with '[', ']' or spaces must not be treated as wildcards.
+    assert "Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf" in ps_script
+    assert "Get-Content -LiteralPath $hiddenImportsFile" in ps_script

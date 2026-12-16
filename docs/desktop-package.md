@@ -285,7 +285,7 @@ win-unpacked/
 
 ### 后端启动报 ModuleNotFoundError
 
-PyInstaller 打包时缺少模块，需要在 `scripts/build-backend.ps1` 中增加 `--hidden-import`。
+PyInstaller 打包时缺少模块，在 `scripts/pyinstaller-hidden-imports.txt` 中增加一行模块名（该清单由 `scripts/build-backend.ps1` 与 `scripts/build-backend-macos.sh` 共同读取，每行一个模块名，`#` 开头为注释）。
 
 ### UI 加载空白
 
