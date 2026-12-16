@@ -17,9 +17,6 @@ import pytest
 # 默认门禁排除（策略见 setup.cfg markers）。
 pytestmark = pytest.mark.non_a_share
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 try:
     import json_repair  # noqa: F401
 except ImportError:

@@ -19,10 +19,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 _ENV_BEFORE_MAIN_IMPORT = dict(os.environ)
 import main
 from src.config import Config

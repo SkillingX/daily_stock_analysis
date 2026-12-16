@@ -61,6 +61,30 @@ assert CustomStreamWrapper is not None
             id="realtime-quote-fallback-#157",
         ),
         pytest.param("tests.test_run_flow", id="run-flow-#157"),
+        pytest.param("tests.test_agent_registry", id="agent-registry-#163"),
+        pytest.param("tests.test_agent_sse_cleanup", id="agent-sse-cleanup-#163"),
+        pytest.param("tests.test_main_schedule_mode", id="main-schedule-mode-#163"),
+        pytest.param(
+            "tests.test_market_review_runtime", id="market-review-runtime-#163"
+        ),
+        pytest.param(
+            "tests.test_akshare_history_timeout", id="akshare-history-timeout-#163"
+        ),
+        pytest.param(
+            "tests.test_hk_stock_name_fallback", id="hk-stock-name-fallback-#163"
+        ),
+        pytest.param(
+            "tests.test_tushare_fetcher_followups",
+            id="tushare-fetcher-followups-#163",
+        ),
+        pytest.param(
+            "tests.test_tushare_fetcher_get_stock_list",
+            id="tushare-fetcher-get-stock-list-#163",
+        ),
+        pytest.param(
+            "tests.test_tushare_fetcher_http_client",
+            id="tushare-fetcher-http-client-#163",
+        ),
     ],
 )
 def test_collection_keeps_real_litellm_submodules_importable(
