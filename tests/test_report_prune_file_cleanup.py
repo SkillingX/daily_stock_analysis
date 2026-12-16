@@ -11,10 +11,11 @@ from __future__ import annotations
 import errno
 import logging
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 from unittest.mock import patch
 
 import pytest
@@ -153,10 +154,11 @@ def test_prune_scenario_matrix(
             f"UPDATE {table} SET created_at = ? WHERE id = ?",
             [(f"{year}-01-01 00:00:00", rid) for rid, year in SEED_YEARS.items()],
         )
-        if rollback:  # 仅回滚场景注入删除触发器
+        if rollback:  # 仅回滚场景注入删除触发器（FAIL 在已删行后中断语句，
+            # 已删行只能靠 _run_write_transaction 的应用层回滚恢复）
             reader.execute(
                 f"CREATE TRIGGER reject_prune AFTER DELETE ON {table} "
-                "BEGIN SELECT RAISE(ABORT, 'forced prune rollback'); END"
+                "BEGIN SELECT RAISE(FAIL, 'forced prune rollback'); END"
             )
     if blank_pdf:  # pdf_path 置 NULL（模拟字段为空，文件保留为孤儿）
         with closing(sqlite3.connect(db_file)) as writer, writer:
@@ -181,8 +183,24 @@ def test_prune_scenario_matrix(
                 raise PermissionError(errno.EACCES, "injected unlink failure", str(path))
         real_unlink(path, *a, **kw)
 
+    # 透明包装真实 prune 方法：调用原实现并捕获返回的路径列表（不 mock 数据库/文件系统）
+    pruned_paths: list[dict[str, Optional[str]]] = []
+    prune_name = (
+        "prune_policy_minesweeper_reports"
+        if kind == "policy"
+        else "prune_supply_chain_reports"
+    )
+    original_prune = getattr(DatabaseManager, prune_name)
+
+    def capture_prune(db_self: DatabaseManager, max_reports: int) -> object:
+        result = original_prune(db_self, max_reports)
+        pruned_paths.extend(result)
+        return result
+
     progress: list[dict[str, object]] = []
-    with caplog.at_level(logging.WARNING), patch.object(Path, "unlink", new=observe_unlink):
+    with caplog.at_level(logging.WARNING), patch.object(
+        Path, "unlink", new=observe_unlink
+    ), patch.object(DatabaseManager, prune_name, capture_prune):
         output = service.generate_report(*args, progress_callback=progress.append)
 
     new_id = output["report_id"]
@@ -204,6 +222,20 @@ def test_prune_scenario_matrix(
     else:
         assert not attempts, "cleanup ran without a committed prune"
     assert {p.stem for p in attempts} == deleted
+    # prune 实际返回值：数量（含多重性）与每个被删 id 的 (md, pdf) 路径对一致；
+    # 空字段 PDF 返回 NULL；缺失 PDF 文件的路径仍被返回。顺序按既有契约不校验。
+    expected_pairs = Counter(
+        (
+            str(root / f"{rid}.md"),
+            None if rid == blank_pdf else str(root / f"{rid}.pdf"),
+        )
+        for rid in deleted
+    )
+    assert len(pruned_paths) == expect_deleted
+    actual_pairs = Counter(
+        (paths["md_path"], paths["pdf_path"]) for paths in pruned_paths
+    )
+    assert actual_pairs == expected_pairs
     if blank_pdf:  # 空字段 PDF 不进入删除尝试；缺失文件的 PDF 仍被静默尝试
         assert root / f"{blank_pdf}.pdf" not in attempts
         assert root / f"{missing_pdf}.pdf" in attempts
