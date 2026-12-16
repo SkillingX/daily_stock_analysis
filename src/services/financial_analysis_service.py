@@ -57,6 +57,10 @@ class FinancialReportInProgressError(RuntimeError):
 # 的既有形态不变。
 from src.services.report_body import ReportBodyMissing, read_report_body  # noqa: E402
 
+# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现，
+# ID 形状/候选规则/耗尽日志仍由各服务持有。
+from src.services.report_file_claim import claim_report_file  # noqa: E402
+
 
 def _known_observation_evidence(fund: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
     """本轮快照已确证「实际观测日」且候选存档存在可比证据字段的项。
@@ -216,41 +220,26 @@ def _release_dedup_lock(code: str) -> None:
 
 
 def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
-    """原子独占创建报告文件，返回 (报告 id, 路径)；占用满返回 ``None``。
+    """原子独占分配报告 ID 与文件（共享原语，issue #159），占用满返回 ``None``。
 
-    O_CREAT|O_EXCL 独占 ID 与文件（issue #125 对齐基本面/板块既有存档边界）：
-    同秒并发不共享文件；后缀用 14 位随机数——删除（DB 行与文件同删）后随即
-    生成拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的
-    旧 ID」（DB 行在）经查库跳过，不在其上覆盖重建。后缀长度约束在既有
-    ``max_length=32`` ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。随机后缀
-    极小概率冲突由循环重试兜底（不是无碰撞保证），耗尽返回 ``None``。
+    ID 形状仍由本服务持有（issue #125 对齐基本面/板块既有存档边界）：
+    后缀用 14 位随机数——删除（DB 行与文件同删）后随即生成拿到全新 ID，
+    收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」（DB 行在）
+    经查库跳过，不在其上覆盖重建。后缀长度约束在既有 ``max_length=32``
+    ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。原子独占创建、数据库
+    冲突探测与本请求预占清理的共享语义见
+    ``report_file_claim.claim_report_file``；耗尽日志保留本服务。
     """
-    import os
-
     from src.storage import get_db
 
-    dir_ = get_report_dir()
-    for _ in range(0, 100):
-        rid = f"{base}_{uuid4().int % 10**14}"
-        path = dir_ / f"{rid}.md"
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            continue
-        # open 成功即关描述符（独占声明已生效，后续经 Path 写正文）；
-        # 查库占用/抛错时同样清掉刚预占的空文件。
-        os.close(fd)
-        try:
-            db_occupied = get_db().get_financial_analysis_report(rid) is not None
-        except Exception:  # noqa: BLE001 - 查库故障：不留预占空文件
-            path.unlink(missing_ok=True)
-            raise
-        if db_occupied:
-            path.unlink(missing_ok=True)
-            continue
-        return rid, path
-    logger.warning("[FinAnalysis] 秒级 ID 随机后缀耗尽，存档放弃: %s", base)
-    return None
+    claimed = claim_report_file(
+        get_report_dir(),
+        lambda: f"{base}_{uuid4().int % 10**14}",
+        lambda rid: get_db().get_financial_analysis_report(rid) is not None,
+    )
+    if claimed is None:
+        logger.warning("[FinAnalysis] 秒级 ID 随机后缀耗尽，存档放弃: %s", base)
+    return claimed
 
 
 def _band(value: Optional[float], bands: list) -> tuple[Optional[float], str]:
