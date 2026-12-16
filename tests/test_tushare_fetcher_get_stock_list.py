@@ -2,8 +2,10 @@
 """Unit tests for TushareFetcher.get_stock_list(), _fetch_raw_data(), _normalize_data().
 
 This test file is intentionally isolated from other test modules.
-It loads repo-root `.env` and stubs optional runtime deps so it can run
-in minimal CI environments without network calls.
+API access is mocked at test level (``_init_api`` patched out, ``_api`` replaced
+with a ``MagicMock``); no network calls, no repo-root ``.env`` loading, and no
+collection-time ``sys.modules`` stubs — fake_useragent and json_repair are
+required dependencies per requirements.txt.
 
 Run (repo root):
 
@@ -12,8 +14,8 @@ Run (repo root):
 - Without pytest: ``python3 tests/test_tushare_fetcher_get_stock_list.py``
 """
 
-import importlib.util
 import os
+import subprocess
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
@@ -24,26 +26,8 @@ if _PROJECT_ROOT not in sys.path:
 
 import pandas as pd
 
-try:
-    json_repair_available = importlib.util.find_spec("json_repair") is not None
-except ValueError:
-    json_repair_available = "json_repair" in sys.modules
-
-if not json_repair_available and "json_repair" not in sys.modules:
-    sys.modules["json_repair"] = MagicMock()
-
-if "fake_useragent" not in sys.modules:
-    sys.modules["fake_useragent"] = MagicMock()
-
 from data_provider.base import DataFetchError, RateLimitError
 from data_provider.tushare_fetcher import TushareFetcher
-
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
-except ImportError:
-    pass
 
 
 class TestTushareFetcherGetStockList(unittest.TestCase):
@@ -260,6 +244,31 @@ class TestTushareFetcherNormalizeData(unittest.TestCase):
         self.assertEqual(out.iloc[0]["amount"], 50000.0)
 
 
+
+
+class TestCollectionIsolation(unittest.TestCase):
+    """冷进程收集本模块：不直读 .env，eastmoney_patch 的 UserAgent 保持真实。"""
+
+    def test_cold_import_never_loads_env_and_keeps_real_useragent(self) -> None:
+        script = (
+            "from unittest.mock import patch\n"
+            "with patch('dotenv.load_dotenv') as load_dotenv:\n"
+            "    import tests.test_tushare_fetcher_get_stock_list\n"
+            "from src.patches.eastmoney_patch import ua\n"
+            "assert not load_dotenv.called, 'collection called load_dotenv'\n"
+            "assert isinstance(ua.random, str), f'ua.random is {ua.random!r}'\n"
+        )
+        env = dict(os.environ)
+        env["ENV_FILE"] = os.devnull
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=_PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
