@@ -36,6 +36,31 @@ assert CustomStreamWrapper is not None
             "tests.test_pipeline_market_phase_context",
             id="market-phase-context-#154",
         ),
+        pytest.param(
+            "tests.test_pipeline_prefetch_dry_run", id="prefetch-dry-run-#157"
+        ),
+        pytest.param(
+            "tests.test_pipeline_notification_image_routing",
+            id="notification-image-routing-#157",
+        ),
+        pytest.param(
+            "tests.test_pipeline_single_stock_notify",
+            id="single-stock-notify-#157",
+        ),
+        pytest.param(
+            "tests.test_pipeline_single_notify_thread_safety",
+            id="single-notify-thread-safety-#157",
+        ),
+        pytest.param(
+            "tests.test_agent_orchestrator_sniper_fallback",
+            id="agent-sniper-fallback-#157",
+        ),
+        pytest.param("tests.test_market_review", id="market-review-#157"),
+        pytest.param(
+            "tests.test_realtime_quote_fallback_logging",
+            id="realtime-quote-fallback-#157",
+        ),
+        pytest.param("tests.test_run_flow", id="run-flow-#157"),
     ],
 )
 def test_collection_keeps_real_litellm_submodules_importable(

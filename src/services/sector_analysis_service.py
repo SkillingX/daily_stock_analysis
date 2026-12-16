@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -53,6 +52,8 @@ from src.schemas.sector_vendor import (
     TencentMemberRow,
     Trends2Response,
 )
+# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现。
+from src.services.report_file_claim import claim_report_file
 
 if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
     from src.core.research_run import ResearchRun
@@ -1264,44 +1265,26 @@ def get_report_dir() -> Path:
 
 
 def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
-    """原子独占创建报告文件（O_CREAT|O_EXCL），返回 (报告 id, 路径)。
+    """原子独占分配报告 ID 与文件（共享原语，issue #159），返回 (id, 路径)。
 
-    创建成功者独占该 ID 与文件：同分钟并发请求不会共享同一文件
-    （先 exists 后 write 的竞态会让失败方 unlink 掉成功方的存档）。
-    后缀用 17 位随机数**直接接在分钟级时间之后**（`sa_{YYYYMMDDHHMM}{n}`，
-    issue #125 定点复审：无额外下划线——dev 既有白名单（12 位时间后接
-    纯数字/字母后缀）直接接受，回滚后旧接口仍可读/删新档；
-    总长仍在 ``max_length=32`` 内）：删除（DB 行与文件同删）后随即生成
-    拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」
-    （DB 行在而文件不在）经查库跳过，不在其上覆盖重建。随机后缀极小概率
-    冲突由循环重试兜底（不是无碰撞保证），耗尽返回 None。
-    只清理本函数返回路径的文件——失败方 unlink 的是自己独占创建的文件。
+    本服务只持有 ID 形状：分钟级时间**直接拼接** 17 位随机十进制后缀
+    （``sa_{YYYYMMDDHHMM}{n}``，无额外下划线——issue #125 定点复审：dev
+    既有白名单（12 位时间后接纯数字/字母后缀）直接接受，回滚后旧接口
+    仍可读/删新档；总长在 ``max_length=32`` 内）。原子独占创建、查库跳过
+    「仅剩记录的旧 ID」与本请求预占清理的共享语义见
+    ``report_file_claim.claim_report_file``；占用探测用 strict 读取（契约见
+    ``storage.get_sector_analysis_report``）；耗尽日志保留本服务。
     """
     from src.storage import get_db
 
-    dir_ = get_report_dir()
-    for _ in range(0, 100):
-        candidate = f"{base}{uuid4().int % 10**17}"
-        path = dir_ / f"{candidate}.md"
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            os.close(fd)
-        except FileExistsError:
-            continue
-        # open 成功即关描述符（独占声明已生效，后续经 Path 写正文）；
-        # 查库占用/抛错时同样清掉刚预占的空文件（不删他人文件——该路径
-        # 由本请求 O_EXCL 独占创建，删除只涉及本请求的预占）。
-        try:
-            db_occupied = get_db().get_sector_analysis_report(candidate) is not None
-        except Exception:  # noqa: BLE001 - 查库故障：不留预占空文件
-            path.unlink(missing_ok=True)
-            raise
-        if db_occupied:
-            path.unlink(missing_ok=True)
-            continue
-        return candidate, path
-    logger.warning("[SectorAnalysis] 分钟级 ID 随机后缀耗尽，存档放弃: %s", base)
-    return None
+    claimed = claim_report_file(
+        get_report_dir(),
+        lambda: f"{base}{uuid4().int % 10**17}",
+        lambda rid: get_db().get_sector_analysis_report(rid, strict=True) is not None,
+    )
+    if claimed is None:
+        logger.warning("[SectorAnalysis] 分钟级 ID 随机后缀耗尽，存档放弃: %s", base)
+    return claimed
 
 
 # ---------------------------------------------------------------------------

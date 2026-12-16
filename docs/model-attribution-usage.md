@@ -111,6 +111,87 @@ LiteLLM 会把供应商未返回的 usage 合成为全零 `Usage` 对象，归�
 
 `scripts/model_workflow_baseline.py`（阶段一由第二施工者收敛，见其交付说明）在本地回环供应商 + 冻结样本上重跑旧流程编排，输出版本、事实身份、规则输入、模型/推理强度、维度选择、缓存条件、逐次尝试、重复查询与模型占用；产物默认写 `.claude/reviews/stage1-baseline/`（非入库证据）。本地回环仅作计量 dry-run；真实质量与性能对照由维护者在同模型/推理强度/证据/缓存/并发条件下交错旧新各三次执行。
 
+## #161 离线单轮与共享流式预检（2026-12-16）
+
+issue #161 的可复跑离线验收记录，只验收该子票。本节新增的顶层验收变体只有两个（下表前两行，`tests/test_report_usage_attribution.py` 内，均走 `/generate/stream` 正常入口）；其余列为补充证据，各自入口不同，并非都经这一个端点。所有场景替换外部服务响应（本地回环模型服务 + 既有合成 Choice SDK 夹具），覆盖真实编排、准入、SDK 流式传输、解析、采纳、SQLite 审计、sidecar、保存与历史读；阶段 0 共享上下文为测试注入的冻结资料，不验证数据装配本身；冻结的成功夹具只证明结构化文本的真实采纳链路，不证明财务数字准确性。不发真实付费调用。
+
+可复跑命令（干净 checkout，无需真实网络与凭据；六文件合计 70 用例，2026-12-16 观测全过）：
+
+```bash
+ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py tests/test_model_concurrency.py tests/test_agent_stream_lifecycle.py tests/test_deep_research_lifecycle.py tests/test_single_pass_pilots.py tests/test_issue66_manager_evidence.py -q
+```
+
+| 层级 | 用例/文件 | 入口 | 证明 |
+| --- | --- | --- | --- |
+| 顶层新增·充分资料 | `test_report_usage_attribution.py::test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report` | `/generate/stream` | 技术面深度分析/资金面深度分析各恰好一次流式出站；服务端逐请求任务标记记录（未识别请求不归入两维）与同 run 产品账本对账；两维采纳进 `{report_id}_dims.json`、`/reports/{id}` 与 Markdown |
+| 顶层新增·无合格资料 | `test_report_usage_attribution.py::test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps` | `/generate/stream` | 技术行情/日线与资金交易日历窗口返回值整体不可达；服务端 HTTP 请求为零、账本出站为零（`outbound == 0`、`completeness == "no_outbound"`），两维保留真实缺口 |
+| 补充证据（既有，未改断言） | `test_model_http_reject_keeps_prepared_facts_in_saved_report` | 同一 `/generate/stream` | HTTP 429 拒绝后阶段 0 事实保留、报告诚实 partial |
+| 补充证据（既有） | `tests/test_agent_stream_lifecycle.py` | 适配器层（非报告端点） | 流式首块/正文聚合、尾部用量、失败/取消清理、后续请求继续 |
+| 补充证据（既有） | `tests/test_deep_research_lifecycle.py` | 同一 `/generate/stream` + `/runs/{run_id}/cancel` | 真实取消等待清理、断连续跑、同股票去重、queued 请求未派发 |
+| 补充证据（既有） | `tests/test_single_pass_pilots.py` | 研究员单元级 | 单轮门控、部分资料、事实保留 |
+| 补充证据（既有） | `tests/test_issue66_manager_evidence.py` | 报告呈现（模型适配器为替身，无实际传输） | 最终 Markdown/PDF 保留技术资金正确内容；传输证据以上各行单列 |
+
+### 本机离线观测记录（2026-12-16，PR #162 树）
+
+两个顶层 pilot 用例经 JUnit `record_property` 输出轻量验收证据，可复跑并自动采集（`-o junit_family=xunit1` 落 JUnit XML，逐属性读回）：
+
+```bash
+ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py \
+  -k "pilot_single_pass_success or pilot_missing_qualified_material" \
+  -o junit_family=xunit1 --junitxml=evidence.xml -q
+```
+
+版本身份（精确 rev-parse，分别记录不混用）：
+
+| 版本 | rev-parse | 说明 |
+| --- | --- | --- |
+| 精确 dev 基线（回归确认树） | `db8573ddb24429ccbfee2f13226cde4e082fef90` | 独立审查者在其 git archive 生产树上确认 #160 晚到报价违例（生产字节相同） |
+| 本节观测运行的生产源码 revision | `9ec56878ec47b3e1c7944071017037be97b765fb`（base `d50ea1825a0a164339addb69b440fe58aa880342` + #159 返修） | 生产源码即此 revision；`_record_pilot_evidence` 采集代码在本次交付的 PR 工作树夹具中（严格 9ec 提交内不含），复跑须使用本 PR 交付的测试树 |
+| 旧对照 | `ae820e012951a20e1bdc803f98434b89d9ae04cf` | 该树尚无 `src/llm/attempt.py`，同条件比较需独立验证测量方式与源码内容身份（与 db8573dd 为不同历史点，不混用） |
+
+单轮观测值（`record_property` 逐项；排队/占用为产品账本合计口径，报告墙钟为 HTTP 入口至响应完成的同一单调时钟，`first_visible_delta_seconds` 如实 unknown——首块时延只能在同一 SDK/适配器边界同钟两点观测，报告页时间不替代）：
+
+| 场景 | outbound | 排队(s) | 模型占用(s) | 报告墙钟(s) | usage 完整性 | 首块 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 充分资料（技术/资金各一次） | 2 | 0.0 | 1.715 | 0.9988 | complete | unknown |
+| 缺资料（零外发） | 0 | 0 | 0 | 0.1114 | no_outbound | unknown |
+| 充分资料·pre-fix d50 对照（`pilot-probe-initial.log`，一次观测） | 2 | 0.0 | 2.125 | 1.3197 | complete | unknown |
+| 缺资料·pre-fix d50 对照（同上） | 0 | 0 | 0 | 0.1141 | no_outbound | unknown |
+
+两轮观测都是单次样本（非分组样本/中位），且并行调用的合计模型占用与报告墙钟本属不同指标——只如实记录，不据此宣称性能损失或收益。
+
+历史基线缺失披露（不宣称旧基线可用、不宣称真实 A5/A6 已完成；上表 pre-fix 对照是 d50 单次观察的真实遥测值，不是同条件历史 A5 基线）：`scripts/model_workflow_baseline.py` 的 `--label old/new` 只影响报告标签，**不会自行切换源码树**——协调者在完整 `d50ea1825a0a164339addb69b440fe58aa880342` 树上分别运行 `--label old` 与 `--label new --samples sufficient --runs 1 --provider fixture`，两者都复现同一确定性失败（`frozen_fundamental` 旧签名不接受现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），因此把该旧标签命令称为「可用旧基线」不成立。可复跑的 dry-run 失败见证（固定 `d50ea1825a0a164339addb69b440fe58aa880342` 树 + 显式 `--provider fixture`，零真实出站；预期以该确定性失败收场；精确 dev `db8573dd` 是 #160 取消 baseline 的独立重放证据，与本脚本测试无关）：
+
+```bash
+ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --label old --runs 1 --provider fixture
+```
+
+### A5/A6 授权执行清单（真实付费对照，保持原判）
+
+权威来源：[#53](https://github.com/SkillingX/daily_stock_analysis/issues/53)、[#56](https://github.com/SkillingX/daily_stock_analysis/issues/56)、[#57](https://github.com/SkillingX/daily_stock_analysis/issues/57)、[#161](https://github.com/SkillingX/daily_stock_analysis/issues/161)。阶段边界与完整规格以原 issue 为准，本节只给可执行步骤；须待维护者确认模型/接口/推理强度/样本/额度后执行，本节离线证据不替代、不改变其准入。
+
+A5 旧新交错对照（每轮按下方模板记一行）：
+
+1. 冻结样本三类各备齐：资料充分 / 关键资料缺失 / 新闻与治理证据矛盾（#55 冻结口径；冷/热取数分开，冻结输入与真实在线证据分开）。
+2. 每类旧实现与新实现交错执行各 ≥3 次；单轮对照固定同种传输，流式对照固定相同研究逻辑；其他维度/研究员配置保持不变。
+3. 每次记录身份字段：代码 revision、模型与接口、推理强度、缓存模式、预算/超时、并发、股票、时间、单位口径、所选维度。
+4. 判据：两个试点请求数应比旧基线减少（原本已是一轮的样本保持一轮）且合计模型占用中位数不高于基线，质量门槛全部通过；证据不足或供应商波动如实标注不足，单有请求减少不得宣称整体提速。
+5. 计量四项：排队等待（`model_wait_seconds`）、首个非空可见正文块、模型执行（`model_exec_seconds`）、报告墙钟（API 接收至 `done`）。首块等待只在受权且可观测时，于**同一 SDK/适配器边界、同一时钟**分别记录「模型派发」与「首个非空可见内容增量」两点后相减得到；公开账本只暴露 queue/exec，内部 `started_at` 是单调时钟，报告页/SSE 不逐模型发增量——页面/SSE 墙钟只作报告级时延，不得与账本出站起点相减。两个观测点任一不可观测时该格如实记未知而非零。既有首块协议证明见 `tests/test_model_attempt_ledger.py`：流式尝试在输出消费完成前保持 `in_flight`、显式提前 close 记 `truncated` 不记 ok（`test_explicit_early_close_is_truncated_not_ok`、`test_stream_success_releases_permit_and_records_usage_unknown`），首块不冒充终态。
+6. usage 逐次与合计一致：known / unknown / partial / 确认零分别记录（既有分类回归同在 `tests/test_model_attempt_ledger.py`：`test_absent_usage_stays_unknown_vs_confirmed_zero`、`test_confirmed_zero_plus_absent_usage_is_partial`、`test_partial_usage_fields_are_partial_not_complete`、`test_confirmed_zero_usage_writes_audit_row`）；恢复与失败独立归属，不漏计、不双计。质量门槛按同一核对口径执行：采纳事实的来源、实际日期（观测时点/财期）与单位逐项可溯，真实缺口如实填入备注列，规则侧结论与模型正文一致才计通过。
+
+A6 完整报告（授权后一次）：
+
+- 原 19 项完整质量验证：生成、页面、历史、维度数据、Markdown/PDF 有效内容与状态一致；逐项解释真实缺口，区分目标价实际无覆盖与模型/代码失败，不凭保存成功或 partial 判全量通过。
+- 当前产品默认 18 项的结果单独记录（#64 ownership 退役），阶段门槛不因此调整。
+
+结果行模板（A5 每轮一行；A6 另起表，列改为 19/18 项逐项核对与缺口说明）：
+
+```text
+| 样本类 | 旧/新 | revision | 模型/接口 | 推理 | 缓存 | 预算 | 并发 | 股票 | 时间 | 单位口径 | 维度 | 请求数 | 模型占用(s)/中位 | 排队(s) | 首有效块 | 报告墙钟(s) | usage 完整性 | 质量门槛 | 缺口/备注 |
+```
+
+历史基线缺失与 `--label` 语义见上「本机离线观测记录」的披露段：baseline 脚本标签不切换源码树，`d50ea1825a0a164339addb69b440fe58aa880342` 全树 dry run 的确定性失败与三版本 rev-parse 都在该段记录，此处不重复展开。
+
 ## 回滚
 
 回滚本链路实现改动即可恢复旧行为：runner 恢复自身的逐次持久化点、报告不再携带 `model_usage`、页面恢复纯数值显示。历史报告、`llm_usage` 审计行与 `_dims.json` 均为追加数据，回滚不删除任何用量记录。

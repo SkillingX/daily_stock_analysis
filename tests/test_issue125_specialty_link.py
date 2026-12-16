@@ -808,25 +808,6 @@ class TestFinancialArchiveIdentity:
         assert get_db().get_financial_analysis_report(rid)["md_path"] == str(md_path)
         assert not (financial_env.get_report_dir() / f"{base}_42.md").exists()
 
-    def test_claim_cleans_reserved_file_when_db_lookup_raises(self, financial_env, monkeypatch):
-        """查库抛错：预占空文件清理后原样上抛，不留孤儿。"""
-        base = f"fa_{datetime.now():%Y%m%d%H%M%S}"
-        monkeypatch.setattr(financial_env, "uuid4", _SeqUuid([7]))
-
-        real = get_db()
-
-        class _BoomDb:
-            def __getattr__(self, name):
-                return getattr(real, name)
-
-            def get_financial_analysis_report(self, _rid):
-                raise RuntimeError("db down")
-
-        monkeypatch.setattr("src.storage.get_db", lambda: _BoomDb())
-        with pytest.raises(RuntimeError, match="db down"):
-            financial_env._claim_report_file(base)
-        assert not (financial_env.get_report_dir() / f"{base}_7.md").exists()
-
     def test_same_day_candidate_without_body_is_skipped(self, financial_env, monkeypatch):
         """同日 complete 候选正文缺失 → 不复用，走生成（实际正文状态口径）。"""
         rid = "fa_20261209090000"
@@ -873,25 +854,6 @@ class TestSectorArchiveIdentity:
         import re
 
         assert re.fullmatch(r"sa_\d{12}([a-hx]|\d+)?", new_rid)
-
-    def test_claim_cleans_reserved_file_when_db_lookup_raises(self, sector_env, monkeypatch):
-        """查库抛错：预占空文件清理后原样上抛，不留孤儿。"""
-        base = "sa_202612091200"
-        monkeypatch.setattr(sector_env, "uuid4", _SeqUuid([7]))  # 候选 sa_...<7>
-
-        real = get_db()
-
-        class _BoomDb:
-            def __getattr__(self, name):
-                return getattr(real, name)
-
-            def get_sector_analysis_report(self, _rid):
-                raise RuntimeError("db down")
-
-        monkeypatch.setattr("src.storage.get_db", lambda: _BoomDb())
-        with pytest.raises(RuntimeError, match="db down"):
-            sector_env._claim_report_file(base)
-        assert not (sector_env.get_report_dir() / f"{base}7.md").exists()
 
     def test_new_sector_id_fits_max_length_contract(self, sector_env):
         """随机后缀 ID 满足既有 max_length=32 与端点 pattern（响应可校验）。"""

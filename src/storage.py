@@ -3278,9 +3278,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning("[Storage] save_financial_analysis_report failed: %s", exc)
             return False
 
-    def get_financial_analysis_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    def get_financial_analysis_report(self, report_id: str,
+                                      *, strict: bool = False) -> Optional[Dict[str, Any]]:
+        """默认 False 保持历史读取既有吞错契约不变。
+
+        ``strict=True`` 仅用于文件预占占用探测（issue #159 边界缺口返修）：
+        返回 None 只表示无记录，查库失败/会话不可用改为抛窄安全 RuntimeError
+        （底层异常保留为 cause，消息不得带 SQL/路径——财务生成 API 反射异常
+        文本）。吞错契约不能给预占当占用判定：查库失败会把仅剩记录的旧 ID
+        当空闲抢占，旧链接在 INSERT 唯一键拒绝前的写入窗口会短暂看到新正文。
+        """
         session_local = self._SessionLocal
         if session_local is None:
+            if strict:
+                raise RuntimeError("报告数据库不可用，无法安全分配存档 ID")
             return None
         try:
             db = session_local()
@@ -3295,6 +3306,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             finally:
                 db.close()
         except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise RuntimeError("报告数据库探测失败，无法安全分配存档 ID") from exc
             logger.warning("[Storage] get_financial_analysis_report failed: %s", exc)
             return None
 
@@ -3448,9 +3461,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning("[Storage] save_sector_analysis_report failed: %s", exc)
             return False
 
-    def get_sector_analysis_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    def get_sector_analysis_report(self, report_id: str,
+                                   *, strict: bool = False) -> Optional[Dict[str, Any]]:
+        """默认 False 保持历史读取既有吞错契约不变；``strict=True`` 语义同
+        ``get_financial_analysis_report``（issue #159：仅用于文件预占占用
+        探测，查库失败/会话不可用抛窄安全 RuntimeError、cause 保留）。"""
         session_local = self._SessionLocal
         if session_local is None:
+            if strict:
+                raise RuntimeError("报告数据库不可用，无法安全分配存档 ID")
             return None
         try:
             db = session_local()
@@ -3465,6 +3484,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             finally:
                 db.close()
         except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise RuntimeError("报告数据库探测失败，无法安全分配存档 ID") from exc
             logger.warning("[Storage] get_sector_analysis_report failed: %s", exc)
             return None
 
