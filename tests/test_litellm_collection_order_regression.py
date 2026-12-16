@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""#145/#151 回归：测试模块先收集不得破坏真实 LiteLLM 子模块导入。
-
-用冷进程复现真实收集缝隙：先导入历史上会安装模块级 LiteLLM 替身的
-测试模块（模拟 pytest 先收集 tests/test_analysis_api_contract.py 或
-tests/test_task_service.py），再做真实子模块导入。历史上模块级 stub
-曾让后者 ImportError；修复后应保持可导入。
-"""
+"""在冷进程中确认先收集任一测试模块后仍能导入真实 LiteLLM 子模块。"""
 
 import os
 import subprocess
@@ -35,6 +29,13 @@ assert CustomStreamWrapper is not None
     [
         pytest.param("tests.test_analysis_api_contract", id="analysis-#145"),
         pytest.param("tests.test_task_service", id="task-service-#151"),
+        pytest.param(
+            "tests.test_compass_pipeline", id="compass-pipeline-#154"
+        ),
+        pytest.param(
+            "tests.test_pipeline_market_phase_context",
+            id="market-phase-context-#154",
+        ),
     ],
 )
 def test_collection_keeps_real_litellm_submodules_importable(
