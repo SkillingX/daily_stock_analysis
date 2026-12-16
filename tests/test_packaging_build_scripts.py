@@ -100,3 +100,7 @@ def test_backend_scripts_read_shared_hidden_import_list() -> None:
     assert "hidden imports list is empty" in ps_script
     assert "hidden imports list not found" in sh_script
     assert "hidden imports list is empty" in sh_script
+
+    # Literal-path reads: checkout paths with '[', ']' or spaces must not be treated as wildcards.
+    assert "Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf" in ps_script
+    assert "Get-Content -LiteralPath $hiddenImportsFile" in ps_script

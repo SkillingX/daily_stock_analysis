@@ -71,10 +71,10 @@ if (Test-Path 'build\stock_analysis') {
 
 # Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
 $hiddenImportsFile = Join-Path $PSScriptRoot 'pyinstaller-hidden-imports.txt'
-if (!(Test-Path $hiddenImportsFile)) {
+if (!(Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf)) {
   throw "PyInstaller hidden imports list not found: $hiddenImportsFile"
 }
-$hiddenImports = @(Get-Content $hiddenImportsFile | Where-Object { $_ -and -not $_.StartsWith('#') })
+$hiddenImports = @(Get-Content -LiteralPath $hiddenImportsFile | Where-Object { $_ -and -not $_.StartsWith('#') })
 if ($hiddenImports.Count -eq 0) {
   throw "PyInstaller hidden imports list is empty: $hiddenImportsFile"
 }
