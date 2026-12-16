@@ -39,7 +39,10 @@ from tests.test_ifind_http_daily_adapter import (  # noqa: F401 — pytest fixtu
     synthetic_payload,
     token_payload,
 )
-from tests.test_ifind_http_daily_routing import _LegacyFetcher
+from tests.test_ifind_http_daily_routing import (  # noqa: F401 — provider_runs: pytest fixture
+    _LegacyFetcher,
+    provider_runs,
+)
 from tests.test_realtime_eastmoney_last_order import (
     _EastmoneyFetcher,
     _MultiSourceFetcher,
@@ -77,7 +80,12 @@ def install_window_dispatch(
         except ValueError:
             request = {}
         cps = str((request.get("functionpara") or {}).get("CPS") or "")
-        calls.append({"label": label, "cps": cps, "identity": str(request.get("codes") or "")})
+        calls.append({
+            "label": label, "cps": cps,
+            "identity": str(request.get("codes") or ""),
+            "window": f"{request.get('startdate')}~{request.get('enddate')}"
+                      if request.get("startdate") else "",
+        })
         if url == H._TOKEN_ENDPOINT:
             counter["n"] += 1
             return 200, json_dumps(token_payload(f"auto-token-{counter['n']}", int(time.time()) + 86400)).encode()
@@ -236,13 +244,19 @@ def _data_curl_calls(preflight: Preflight) -> List[dict]:
     return [call for call in preflight.curl_calls if call.get("label") == "history"]
 
 
+def _token_curl_calls(preflight: Preflight) -> List[dict]:
+    return [call for call in preflight.curl_calls if call.get("label") == "token refresh"]
+
+
 # ---------------------------------------------------------------------------
 # 参数化报告场景：优选来源 / 有界兜底；冷跑 + 同日暖命中
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("source_preflight", ["primary", "fallback"], indirect=True)
-def test_deep_research_report_records_adopted_source_and_dispatch_evidence(source_preflight: Preflight) -> None:
+def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
+    source_preflight: Preflight, provider_runs: List[dict],
+) -> None:
     preflight = source_preflight
     terminal = preflight.generate()
 
@@ -275,9 +289,6 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(sourc
         assert data_dim["daily_history_as_of"] == LATEST_SESSION.isoformat()
         assert len(history) >= 20 and history[-1]["date"] == LATEST_SESSION.isoformat()
         assert preflight.adapters["legacy"].calls == []
-        # 派发边界：一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口
-        assert [call["cps"] for call in _data_curl_calls(preflight)] == ["6", "1"]
-        assert all(call["identity"] == "600519.SH" for call in _data_curl_calls(preflight))
     else:
         # 有界兜底：腾讯失败派发 → 新浪采纳（adapter 假源）；iFinD 3 会话
         # 短窗真实派发后被整窗资格拒绝 → 既有候选链兜底被采纳（非 iFinD
@@ -286,16 +297,41 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(sourc
         assert preflight.adapters["efinance"].calls == []
         assert quote["price"] == 1688.0  # 夹具行情价：唯一成功源（新浪）提供
         assert quote["field_meta"]["current_price"]["source"] == "akshare_sina"
-        assert [call["cps"] for call in _data_curl_calls(preflight)] == ["6", "1"]
         assert preflight.adapters["legacy"].calls, "兜底候选必须真实派发"
         assert data_dim["daily_history_source"] == "LegacyOneFetcher"
         assert data_dim["daily_history_as_of"] is not None
         assert not data_dim["daily_price_mode"]
         # iFinD 短窗：真实派发后未采纳（资格拒绝）——报告如实降级为部分报告
         assert terminal["status"] == "partial"
+        # 生产结构化诊断边界（record_provider_run）：iFinD 历史尝试因缺少
+        # 交易日整窗拒绝，失败记录指向实际兜底源
+        ifind_failures = [
+            run for run in provider_runs
+            if run.get("data_type") == "daily_data"
+            and run.get("provider") == "IfindHttpDailyFetcher"
+            and not run.get("success")
+        ]
+        assert len(ifind_failures) == 1, ifind_failures
+        failure = ifind_failures[0]
+        assert "完整窗口缺少交易日" in failure.get("error_message", "")
+        assert "整窗不采纳" in failure.get("error_message", "")
+        assert failure.get("fallback_to") == "LegacyOneFetcher"
 
-    # 报告落库可读（公开产物）
+    # 派发边界：一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口
+    assert len(_token_curl_calls(preflight)) == 1
+    data_calls = _data_curl_calls(preflight)
+    assert [call["cps"] for call in data_calls] == ["6", "1"]
+    assert all(call["identity"] == "600519.SH" for call in data_calls)
+    windows = {call["window"] for call in data_calls}
+    assert len(windows) == 1 and "" not in windows, windows  # 同一实际请求窗口
+
+    # 报告落库可读，且 /reports/{id}/dims 持久化维度与终态一致
     assert preflight.client.get(f"/reports/{report_id}").status_code == 200
+    persisted = preflight.client.get(f"/reports/{report_id}/dims")
+    assert persisted.status_code == 200, persisted.text
+    persisted_dim = (persisted.json()["data"].get("dimensions") or {}).get("data") or {}
+    for field in ("daily_history_source", "daily_price_mode", "daily_history_as_of"):
+        assert persisted_dim[field] == data_dim[field]
 
     # ── 暖命中：同标的同维度同日、新 run id —— 零新增派发（仅可缓存场景）──
     if terminal["status"] != "success":

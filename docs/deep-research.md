@@ -248,19 +248,44 @@ iFinD 标准 HTTP 换取访问凭据时返回 `-1301`，财务与资金流的业
 
 ## 行情来源与东财出站离线预检（issue #160）
 
-深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`/`_EastmoneyFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher`），iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷）。
+深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`/`_EastmoneyFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷）。
 
-复跑（空 `ENV_FILE`，进程内仅回环）：
+复跑命令（干净 checkout 即可；`ENV_FILE=/dev/null` 不读本机 `.env`）。新端点场景与承接逐域名 wire/代理/排序契约的既有分层模块分别运行，各自独立成立：
 
 ```bash
-ENV_FILE=/dev/null \
-PYTHONPATH="<repo>/loopback-probe:$PWD" \
-python -m pytest tests/test_deep_research_source_preflight.py
+ENV_FILE=/dev/null python -m pytest tests/test_deep_research_source_preflight.py
+ENV_FILE=/dev/null python -m pytest tests/test_realtime_eastmoney_last_order.py tests/test_ifind_http_daily_routing.py tests/test_ifind_daily_provenance_export.py tests/test_sector_eastmoney_egress.py
 ```
+
+可选测试隔离：在 `PYTHONPATH` 前置一个含 `sitecustomize.py` 的回环审计目录（拦截非回环 DNS/连接）可额外兜底「进程内零真实外部出站」，属可选的 test-only 限制，非复跑必需——所有供应商传输已在补丁缝（curl 边界、fetcher 替身）拦截，命令不加该前缀同样通过。
 
 参数化场景与证据契约：
 
-- **primary（优选来源）**：腾讯行情字段齐全即采纳，东财替身零调用；iFinD 标准 HTTP 完整窗口（一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口）经真实资格后整窗采纳，落库数据维度携带 `daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日；概念批次经同一传输边界取得。冷跑成功报告落库后，同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id，且任何替身派发记录零新增（暖层身份）。
-- **fallback（有界兜底）**：腾讯失败派发 → 新浪采纳（`field_meta` 来源如实）；iFinD 短窗真实派发后被完整窗口资格整窗拒绝（派发 ≠ 采纳，报告如实降级为部分报告，不伪造暖命中）→ 既有候选链兜底被采纳，非 iFinD 来源不发明复权口径。
+- **primary（优选来源）**：腾讯行情字段齐全即采纳，东财替身零调用；iFinD 标准 HTTP 完整窗口（恰好一次 token 换取 + CPS=6 取数 + CPS=1 单位对照，同身份同一实际请求窗口）经真实资格后整窗采纳，落库数据维度携带 `daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日；概念批次经同一传输边界取得。冷跑成功报告落库后，同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id，且任何替身派发记录零新增（暖层身份）。
+- **fallback（有界兜底）**：腾讯失败派发 → 新浪采纳（`field_meta` 来源如实）；iFinD 短窗真实派发后因缺少交易日被整窗拒绝——`record_provider_run` 结构化诊断记录一条 `daily_data`/`IfindHttpDailyFetcher` 失败（`完整窗口缺少交易日`+`整窗不采纳`，`fallback_to=LegacyOneFetcher`）——既有候选链兜底被采纳，非 iFinD 来源不发明复权口径，报告如实降级为部分报告、不伪造暖命中。
+- 两场景都核对真实 `/reports/{id}/dims` 端点的持久化维度载荷：`daily_history_source`/`daily_price_mode`/`daily_history_as_of` 与 SSE 终态逐一一致。
 
-已知边界：替身只能观察 adapter 级派发，本场景**不**断言逐域名直连/代理等 wire 结论——东财域名出站、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由既有用例分别承接（`tests/test_sector_eastmoney_egress.py`、`tests/test_ifind_http_daily_routing.py`、`tests/test_realtime_eastmoney_last_order.py`，合计离线 33 项）。真实供应商冷暖采样与逐域名实出站计数需独立授权，按 #92 收尾回填，不在本预检范围。
+边界（adapter 与实际 wire 分开）：替身只能观察 adapter 级派发，本场景**不**断言逐域名直连/代理等 wire 结论——东财域名出站、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由上面第二条命令的既有模块分别承接。真实供应商冷暖采样与逐域名实出站计数需独立授权，按 #92 收尾回填，不在本预检范围。
+
+### #92 真实执行步骤与结果表模板（授权后回填原工单）
+
+前置：维护者确认授权范围（本机环境、样本证券与额度）；固定版本/模型配置、交易日、视图与缓存条件；不做真实模型调用以外的任何未授权出站。
+
+1. 记录运行身份：仓库精确 revision、模型/渠道配置版本、样本证券与市场日、输入日期窗口与复权/单位口径。
+2. 冷跑：清空相关缓存后从深研入口生成一次，保存 report id 与 done 终态。
+3. 暖跑：同标的同维度同日以新 run id 复请求，核对 `cache_hit` 同一 report id；另以同 run 内短窗口复用举证同轮复用身份（两类缓存身份分别记录，不混算）。
+4. 采集派发证据：逐域名 + 来源家族/传输记录实际出站（含重试/失败/取消次数、被派发但被拒的候选及原因）、iFinD 请求种类（token/日线 CPS=6/单位对照/概念/财务）分别计数；模拟发送边界记录与真实供应商次数分开。
+5. 核对报告：最终采用来源、行情时间/时效、单位、日线完整同源窗口与复权基准、报告缺项与限制注记。
+6. 只有存在同条件旧基线时才计算减量；单版本采样只给当前计数并注明对照缺口。
+
+| 记录项 | 值（模板） |
+| --- | --- |
+| revision / 配置版本 | |
+| 样本 / 市场日 / 窗口与单位 | |
+| 冷跑 report id / 终态缺项 | |
+| 暖跑 cache_hit（同 report id？） | |
+| 东财各域名实出站（直连/代理、重试/失败/取消） | |
+| 被拒候选（派发后未采纳及原因） | |
+| iFinD 请求分类计数（token / CPS=6 / CPS=1 / 概念） | |
+| 最终来源 / 行情时间 / 口径 / 缺项 | |
+| 与旧基线减量（仅同条件基线存在时） | |
