@@ -5,14 +5,8 @@
 ``sector_analysis_service._claim_report_file``，issue #125 建立的对齐边界）
 原各自内联同一段循环；本模块合并为单一实现，减少修复存档冲突时要改的
 入口。caller 继续持有各自的 ID 形状/候选规则（``make_candidate``）、占用
-查询绑定（``db_occupied``）与耗尽日志——本原语只承载共享语义：
-
-- ``O_CREAT|O_EXCL`` 原子独占创建：同秒/同分钟并发请求不共享同一文件；
-- 打开成功即关描述符（独占声明已生效，正文由调用方经返回的 Path 写入）；
-- ``db_occupied`` 记录占用探测：已有 DB 记录的候选直接跳过（分配不重用
-  有记录但缺正文的 ID），查询故障时清掉本轮预占的空文件后原样上抛；
-- 只清理本请求独占创建的路径，不动他人存档；
-- 重试耗尽返回 ``None``（耗尽日志按各服务既有文案由 caller 记录）。
+查询绑定（``db_occupied``）与耗尽日志；行为契约只在一处承载，见
+:func:`claim_report_file`。
 """
 
 from __future__ import annotations
@@ -40,9 +34,6 @@ def claim_report_file(
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             continue
-        # open 成功即关描述符（独占声明已生效，后续经 Path 写正文）；
-        # 查库占用/抛错时同样清掉刚预占的空文件（不删他人文件——该路径
-        # 由本请求 O_EXCL 独占创建，删除只涉及本请求的预占）。
         os.close(fd)
         try:
             occupied = db_occupied(candidate)

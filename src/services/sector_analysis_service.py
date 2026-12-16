@@ -52,8 +52,7 @@ from src.schemas.sector_vendor import (
     TencentMemberRow,
     Trends2Response,
 )
-# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现，
-# ID 形状/候选规则/耗尽日志仍由各服务持有。
+# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现。
 from src.services.report_file_claim import claim_report_file
 
 if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
@@ -1268,15 +1267,12 @@ def get_report_dir() -> Path:
 def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     """原子独占分配报告 ID 与文件（共享原语，issue #159），返回 (id, 路径)。
 
-    ID 形状仍由本服务持有：后缀用 17 位随机数**直接接在分钟级时间之后**
-    （`sa_{YYYYMMDDHHMM}{n}`，issue #125 定点复审：无额外下划线——dev
+    本服务只持有 ID 形状：分钟级时间**直接拼接** 17 位随机十进制后缀
+    （``sa_{YYYYMMDDHHMM}{n}``，无额外下划线——issue #125 定点复审：dev
     既有白名单（12 位时间后接纯数字/字母后缀）直接接受，回滚后旧接口
-    仍可读/删新档；总长仍在 ``max_length=32`` 内）：删除（DB 行与文件
-    同删）后随即生成拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；
-    「仅剩记录的旧 ID」（DB 行在而文件不在）经查库跳过，不在其上覆盖
-    重建。原子独占创建（同分钟并发不共享文件）、数据库冲突探测与本请求
-    预占清理的共享语义见 ``report_file_claim.claim_report_file``；
-    耗尽日志保留本服务。
+    仍可读/删新档；总长在 ``max_length=32`` 内）。原子独占创建、查库跳过
+    「仅剩记录的旧 ID」与本请求预占清理的共享语义见
+    ``report_file_claim.claim_report_file``；耗尽日志保留本服务。
     """
     from src.storage import get_db
 

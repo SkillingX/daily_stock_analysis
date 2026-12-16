@@ -57,8 +57,7 @@ class FinancialReportInProgressError(RuntimeError):
 # 的既有形态不变。
 from src.services.report_body import ReportBodyMissing, read_report_body  # noqa: E402
 
-# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现，
-# ID 形状/候选规则/耗尽日志仍由各服务持有。
+# 文件预占共享原语（issue #159）：财务与板块共用同一原子独占实现。
 from src.services.report_file_claim import claim_report_file  # noqa: E402
 
 
@@ -222,13 +221,12 @@ def _release_dedup_lock(code: str) -> None:
 def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     """原子独占分配报告 ID 与文件（共享原语，issue #159），占用满返回 ``None``。
 
-    ID 形状仍由本服务持有（issue #125 对齐基本面/板块既有存档边界）：
-    后缀用 14 位随机数——删除（DB 行与文件同删）后随即生成拿到全新 ID，
-    收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」（DB 行在）
-    经查库跳过，不在其上覆盖重建。后缀长度约束在既有 ``max_length=32``
-    ID 契约内（fa_ + 14 位时间戳 + 后缀 ≤ 32）。原子独占创建、数据库
-    冲突探测与本请求预占清理的共享语义见
-    ``report_file_claim.claim_report_file``；耗尽日志保留本服务。
+    本服务只持有 ID 形状：``fa_`` + 14 位秒级时间戳 + 下划线 + 14 位随机
+    十进制后缀（issue #125 对齐既有存档边界；总长在 ``max_length=32`` 内）
+    ——删除（DB 行与文件同删）后随即生成拿到全新 ID，收到旧链接/PDF 的人
+    不会打开不同正文。原子独占创建、查库跳过「仅剩记录的旧 ID」与本请求
+    预占清理的共享语义见 ``report_file_claim.claim_report_file``；
+    耗尽日志保留本服务。
     """
     from src.storage import get_db
 

@@ -4,17 +4,22 @@
 真实入口（HTTP ``POST /api/v1/deep-research/generate/stream`` →
 ``DeepResearchService.generate_report`` → ``run_dual_track`` →
 ``build_shared_context``）下保留真实 DataFetcherManager 选择/聚合、阶段 0
-并发装配、运行绑定、日线窗口认领与报告落库/日缓存；供应商替身复用既有
-分层用例的夹具（``_MultiSourceFetcher``/``_EastmoneyFetcher``/
-``_LegacyFetcher`` 与既有 ``install_cps_dispatch``），并在同一 curl 传输
-边界加一个按请求窗口合成完整会话的薄分发（完整同源窗口需要 ≥20 根 K 线，
-既有 3 会话合成载荷覆盖不到）。
+并发装配、运行绑定、日线窗口认领与报告落库/日缓存。供应商替身复用既有
+分层用例的夹具（``_MultiSourceFetcher``/``_LegacyFetcher`` 与既有
+``install_cps_dispatch``），同时注册**真实生产 ``EfinanceFetcher``**（仅
+实时行情能力）：东财 push2 出站脚本化在真实 ``requests.Session.send``
+终端——生产请求构造链（efinance SDK → ``Session.request``，含
+``eastmoney_patch`` 预算/取消上下文）保持真实，替身只按请求 query 合成
+clist 响应并对其他出站直接失败；iFinD 标准 HTTP 在同一 curl 传输边界按
+请求窗口合成完整会话（完整同源窗口需要 ≥20 根 K 线，既有 3 会话合成
+载荷覆盖不到）。
 
 采纳与派发分开断言：最终来源、口径、截止日与字段来源读自落库报告与 run
-上下文（生产事实）；替身只能观察 adapter 级派发——逐域名直连/代理等
-wire 结论由既有分层用例承接（实时排序、日线路由、板块出站代理），不在
-本场景冒称已观测。冷跑后同标的同维度同日以新 run id 复请求：暖命中必须
-同一 report id 且零新增派发；不可缓存的兜底场景不做暖命中断言。
+上下文（生产事实）；东财 send 终端只记录净化后的 method/域名/路径、pn、
+生效代理模式与脚本化结果——连接级 wire 结论由既有分层用例承接（实时
+排序、日线路由、板块出站代理、真实取消生命周期），不在本场景冒称已
+观测。冷跑后同标的同维度同日以新 run id 复请求：暖命中必须同一 report
+id 且零新增派发；不可缓存的兜底场景不做暖命中断言。
 """
 
 from __future__ import annotations
@@ -23,12 +28,15 @@ import json
 import time
 from datetime import date
 from decimal import Decimal
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
+import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from requests.utils import select_proxy
 
 from data_provider.base import DataFetcherManager
 from data_provider.realtime_types import CircuitBreaker
@@ -44,7 +52,6 @@ from tests.test_ifind_http_daily_routing import (  # noqa: F401 — provider_run
     provider_runs,
 )
 from tests.test_realtime_eastmoney_last_order import (
-    _EastmoneyFetcher,
     _MultiSourceFetcher,
     _make_quote,
 )
@@ -53,7 +60,13 @@ from data_provider.realtime_types import RealtimeSource
 STOCK_CODE = "600519"
 STOCK_NAME = "贵州茅台"
 TENCENT_PRICE = 1688.0
+EASTMONEY_PRICE = 1700
 CONCEPTS = ["沪股通", "融资融券", "白酒概念"]
+# 环境代理 fixture URL（仅回环地址；send 终端被脚本化，代理永不被拨号）
+AMBIENT_PROXY_URL = "http://127.0.0.1:8090"
+# 东财 push2 clist 接口（真实 efinance SDK 的实时行情出站目标）
+CLIST_HOST = "push2.eastmoney.com"
+CLIST_PATH = "/api/qt/clist/get"
 
 
 # ---------------------------------------------------------------------------
@@ -124,16 +137,60 @@ def _window_payload(identity: str, sessions: List[date], *, cps: str) -> dict:
     ]}
 
 
+def install_eastmoney_send_seam(
+    monkeypatch: pytest.MonkeyPatch, sends: List[dict], *, ambient_proxy: Optional[str],
+) -> None:
+    """真实 ``requests.Session.send`` 终端替身缝（issue #160）。
+
+    生产请求构造链保持真实（efinance SDK → ``Session.request``，含
+    ``eastmoney_patch`` 的预算/取消上下文）；替身只对东财 push2 clist
+    接口按请求 query 的 fields 合成单页响应，并记录净化后的
+    method/域名/路径、pn、``select_proxy`` 读出的生效代理与脚本化结果。
+    任何其他出站直接失败，保证进程内零真实外部流量。``ambient_proxy``
+    非空时以回环 fixture URL 模拟环境代理（``get_environ_proxies``），
+    不读操作系统代理发现。"""
+    if ambient_proxy is not None:
+        monkeypatch.setattr(
+            requests.sessions, "get_environ_proxies",
+            lambda url, no_proxy=None: {"http": ambient_proxy, "https": ambient_proxy},
+        )
+
+    def scripted_send(session, request, **kwargs):
+        url = urlsplit(request.url)
+        if url.hostname != CLIST_HOST or url.path != CLIST_PATH:
+            raise AssertionError(
+                f"unexpected outbound dispatch: {request.method} {url.hostname}{url.path}"
+            )
+        query = parse_qs(url.query)
+        payload = dict.fromkeys(query["fields"][0].split(","), 1.0)
+        payload.update(f12="600519", f14="贵州茅台", f2=EASTMONEY_PRICE,
+                       f124=1793948403, f297=20261106)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"data": {"total": 1, "diff": [payload]}}).encode()
+        sends.append({
+            "method": request.method, "host": url.hostname, "path": url.path,
+            "pn": query["pn"][0],
+            "proxy": select_proxy(request.url, kwargs.get("proxies") or {}),
+            "outcome": "ok",
+        })
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", scripted_send)
+
+
 # ---------------------------------------------------------------------------
 # 夹具：真实入口 + 真实 manager + 隔离的存储与无关聚合
 # ---------------------------------------------------------------------------
 
 
 class Preflight:
-    def __init__(self, client: TestClient, adapters: Dict[str, Any], curl_calls: List[dict], scenario: str):
+    def __init__(self, client: TestClient, adapters: Dict[str, Any], curl_calls: List[dict],
+                 em_sends: List[dict], scenario: str):
         self.client = client
         self.adapters = adapters
         self.curl_calls = curl_calls
+        self.em_sends = em_sends
         self.scenario = scenario
 
     def generate(self, force_refresh: bool = False) -> Dict[str, Any]:
@@ -206,16 +263,29 @@ def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: py
         monkeypatch.delenv(var, raising=False)
 
     curl_calls: List[dict] = []
+    em_sends: List[dict] = []
     multi = _MultiSourceFetcher(
         {"tencent": _make_quote(RealtimeSource.TENCENT, provider_timestamp="2026-11-06T07:00:03+00:00")}
         if scenario == "primary"
         else {
             "tencent": RuntimeError("tencent unavailable"),
-            "sina": _make_quote(RealtimeSource.AKSHARE_SINA),
+            "sina": RuntimeError("sina unavailable"),
         }
     )
-    efinance = _EastmoneyFetcher()
-    install_window_dispatch(monkeypatch, curl_calls, short=(scenario == "fallback"))
+    # 真实生产 EfinanceFetcher（东财实时兜底）：出站在 requests.Session.send
+    # 终端被脚本化；专属实时缓存清空、频控/UA 延迟关闭（防封禁休眠不在断言范围）
+    import data_provider.efinance_fetcher as efinance_fetcher_module
+
+    monkeypatch.setattr(efinance_fetcher_module, "_realtime_cache",
+                        {"data": None, "timestamp": 0, "ttl": 600})
+    monkeypatch.setattr(EfinanceFetcher, "_set_random_user_agent", lambda self: None)
+    monkeypatch.setattr(EfinanceFetcher, "_enforce_rate_limit", lambda self: None)
+    install_eastmoney_send_seam(
+        monkeypatch, em_sends,
+        ambient_proxy=AMBIENT_PROXY_URL if scenario == "fallback_ambient_proxy" else None,
+    )
+    efinance = EfinanceFetcher()
+    install_window_dispatch(monkeypatch, curl_calls, short=(scenario != "primary"))
     legacy = _LegacyFetcher()
     # 逐日声明能力边界（manager 既有契约）：替身只承担实时或日线一侧
     multi.is_available_for_request = lambda capability="": capability == "realtime_quote"
@@ -236,7 +306,7 @@ def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: py
     app = FastAPI()
     app.include_router(endpoint.router)
     with TestClient(app) as client:
-        yield Preflight(client, {"multi": multi, "efinance": efinance, "legacy": legacy}, curl_calls, scenario)
+        yield Preflight(client, {"multi": multi, "legacy": legacy}, curl_calls, em_sends, scenario)
 
 
 def _data_curl_calls(preflight: Preflight) -> List[dict]:
@@ -249,11 +319,11 @@ def _token_curl_calls(preflight: Preflight) -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 参数化报告场景：优选来源 / 有界兜底；冷跑 + 同日暖命中
+# 参数化报告场景：优选来源 / 有界兜底（直连与环境代理）；冷跑 + 同日暖命中
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("source_preflight", ["primary", "fallback"], indirect=True)
+@pytest.mark.parametrize("source_preflight", ["primary", "fallback", "fallback_ambient_proxy"], indirect=True)
 def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
     source_preflight: Preflight, provider_runs: List[dict],
 ) -> None:
@@ -274,9 +344,9 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
 
     if preflight.scenario == "primary":
         assert terminal["status"] == "success", terminal.get("error")
-        # 非东财（腾讯）优先且字段齐全：东财替身零调用
+        # 非东财（腾讯）优先且字段齐全：已注册的真实东财 fetcher 零派发
         assert preflight.adapters["multi"].calls == ["tencent"]
-        assert preflight.adapters["efinance"].calls == []
+        assert preflight.em_sends == []
         assert quote["price"] == TENCENT_PRICE
         assert quote["field_meta"]["current_price"]["source"] == "tencent"
         assert quote["field_meta"]["current_price"]["observed_at"] == "2026-11-06T07:00:03+00:00"
@@ -290,13 +360,19 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         assert len(history) >= 20 and history[-1]["date"] == LATEST_SESSION.isoformat()
         assert preflight.adapters["legacy"].calls == []
     else:
-        # 有界兜底：腾讯失败派发 → 新浪采纳（adapter 假源）；iFinD 3 会话
-        # 短窗真实派发后被整窗资格拒绝 → 既有候选链兜底被采纳（非 iFinD
-        # 口径如实为空；逐域名 wire 结论由既有出站用例承接）
-        assert preflight.adapters["multi"].calls == ["tencent", "sina"]
-        assert preflight.adapters["efinance"].calls == []
-        assert quote["price"] == 1688.0  # 夹具行情价：唯一成功源（新浪）提供
-        assert quote["field_meta"]["current_price"]["source"] == "akshare_sina"
+        # 有界兜底：腾讯与新浪均不可用 → 真实生产 EfinanceFetcher 经真实
+        # efinance SDK→requests 链路出站并被采纳（source/价格读自采纳事实）；
+        # iFinD 3 会话短窗真实派发后被整窗资格拒绝 → 既有候选链兜底被采纳
+        # （非 iFinD 口径如实为空；连接级 wire 结论由既有出站用例承接）
+        # 第三项 "em" 是 manager 采纳东财后的既有有界字段补充探测：efinance
+        # SDK 固定字段集不含 PB/振幅，stub 内存应答 None，零额外供应商出站
+        assert preflight.adapters["multi"].calls == ["tencent", "sina", "em"]
+        assert quote["price"] == EASTMONEY_PRICE  # 唯一成功源（东财）提供
+        assert quote["field_meta"]["current_price"]["source"] == "efinance"
+        # efinance SDK 不透出供应商观测时点：observed_at 如实未知，
+        # fetched_at 是真实抓取时点，不伪称供应商时点被采纳
+        assert quote["field_meta"]["current_price"]["observed_at"] is None
+        assert quote["field_meta"]["current_price"]["fetched_at"]
         assert preflight.adapters["legacy"].calls, "兜底候选必须真实派发"
         assert data_dim["daily_history_source"] == "LegacyOneFetcher"
         assert data_dim["daily_history_as_of"] is not None
@@ -316,6 +392,25 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         assert "完整窗口缺少交易日" in failure.get("error_message", "")
         assert "整窗不采纳" in failure.get("error_message", "")
         assert failure.get("fallback_to") == "LegacyOneFetcher"
+
+    # 东财实时派发边界（真实 send 终端，净化记录）：恰两次成功出站，均为
+    # GET push2 clist 且 pn=1——SDK 分页探测 + 首页（既有分页行为，非重试）；
+    # 生效代理经 select_proxy 从请求 proxies 读出：直连变体无代理，
+    # ambient 变体为回环 fixture URL（环境代理），板块专项代理全程未绑定
+    from src.patches.eastmoney_patch import sector_eastmoney_proxy
+
+    assert sector_eastmoney_proxy.get() is None
+    if preflight.scenario == "primary":
+        assert preflight.em_sends == []  # 东财零派发
+    else:
+        expected_proxy = AMBIENT_PROXY_URL if preflight.scenario == "fallback_ambient_proxy" else None
+        assert len(preflight.em_sends) == 2, preflight.em_sends
+        assert all(call["method"] == "GET" for call in preflight.em_sends)
+        assert all(call["host"] == CLIST_HOST and call["path"] == CLIST_PATH
+                   for call in preflight.em_sends)
+        assert [call["pn"] for call in preflight.em_sends] == ["1", "1"]
+        assert [call["proxy"] for call in preflight.em_sends] == [expected_proxy, expected_proxy]
+        assert all(call["outcome"] == "ok" for call in preflight.em_sends)
 
     # 派发边界：一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口
     assert len(_token_curl_calls(preflight)) == 1
@@ -338,6 +433,7 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         return
     preflight.wait_gate_released()
     calls_before = list(preflight.curl_calls)
+    sends_before = list(preflight.em_sends)
     adapters_before = {name: list(adapter.calls) for name, adapter in preflight.adapters.items()}
     warm = preflight.generate()
     assert warm["type"] == "done" and warm["status"] == "success"
@@ -345,5 +441,6 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
     assert warm["report_id"] == report_id
     assert warm["dimensions"] == terminal["dimensions"]
     assert preflight.curl_calls == calls_before
+    assert preflight.em_sends == sends_before
     for name, adapter in preflight.adapters.items():
         assert adapter.calls == adapters_before[name]

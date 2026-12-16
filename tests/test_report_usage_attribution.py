@@ -465,6 +465,12 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
         return context
 
     monkeypatch.setattr(orchestrator, "build_shared_context", with_sufficient_materials)
+    from datetime import datetime
+
+    from src.services import deep_research_service as service
+
+    database = service.get_db()
+    audit_started_at = datetime.now()
     run_id = uuid4().hex
     with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
         done = next(e for e in _events(client.post(
@@ -472,6 +478,7 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
         report_id = done["report_id"]
         payload = json.loads((reports_dir / f"{report_id}_dims.json").read_text(encoding="utf-8"))
         detail = client.get(f"/reports/{report_id}").json()["data"]
+    audit_finished_at = datetime.now()
 
     # 服务端真实收到的每个请求：整份 HTTP 计数与两维计数分列；
     # 恰好技术/资金各一次，全部走流式传输，无其他用途请求。
@@ -490,6 +497,16 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
     assert all(a["usage_presence"] == "provided" and a["usage_record_id"] is not None for a in outbound)
     assert usage["completeness"] == "complete"
     assert usage["known"]["total_tokens"] == 4  # 2 tokens per served call, both provided
+
+    # SQLite 审计对账（既有临时报告库，真实 HTTP 工作的有界区间）：恰好两条
+    # 审计行，行 id 与两维出站的 usage_record_id 互异且一一对应，逐行用量
+    # 为供应商实际提供的 (1,1,2)。
+    rows = database.get_llm_usage_records(audit_started_at, audit_finished_at, limit=10)
+    assert len(rows) == 2, rows
+    assert sorted(row["id"] for row in rows) == sorted(a["usage_record_id"] for a in outbound)
+    assert len({row["id"] for row in rows}) == 2
+    for row in rows:
+        assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (1, 1, 2)
 
     # 保存产物：两维真实采纳（status ok、评分/正文来自测试服务的结构化响应）。
     by_dim = {dim: payload["dimensions"][dim] for dim in ("technical", "capital")}
@@ -548,6 +565,12 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
                             "stock_code": stock_code, "status": "error",
                             "error": "fixture: capital flow unavailable"})
 
+    from datetime import datetime
+
+    from src.services import deep_research_service as service
+
+    database = service.get_db()
+    audit_started_at = datetime.now()
     run_id = uuid4().hex
     with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
         done = next(e for e in _events(client.post(
@@ -555,6 +578,7 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
         report_id = done["report_id"]
         payload = json.loads((reports_dir / f"{report_id}_dims.json").read_text(encoding="utf-8"))
         detail = client.get(f"/reports/{report_id}").json()["data"]
+    audit_finished_at = datetime.now()
 
     # 服务端零请求、账本零出站、零审计行：备料门控早退，不启动任何模型。
     assert observed.get("requests") == []
@@ -563,6 +587,8 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
     assert usage["outbound"] == 0
     assert usage["completeness"] == "no_outbound"
     assert all(not a["outbound"] for a in usage["attempt_records"])
+    # 零审计行落在真实边界：既有临时报告库在上述有界区间内无任何 llm_usage 记录。
+    assert database.get_llm_usage_records(audit_started_at, audit_finished_at, limit=10) == []
 
     # 两维诚实降级并保存真实缺口原因；历史读取与落盘产物逐字段一致。
     by_dim = {dim: payload["dimensions"][dim] for dim in ("technical", "capital")}

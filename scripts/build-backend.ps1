@@ -1,5 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
+# Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
+# Read and validated up front so an unusable list fails before dependency
+# installation or removal of the previous packaged binary.
+$hiddenImportsFile = Join-Path $PSScriptRoot 'pyinstaller-hidden-imports.txt'
+if (!(Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf)) {
+  throw "PyInstaller hidden imports list not found: $hiddenImportsFile"
+}
+$hiddenImports = @(Get-Content -LiteralPath $hiddenImportsFile | Where-Object { $_ -and -not $_.StartsWith('#') })
+if ($hiddenImports.Count -eq 0) {
+  throw "PyInstaller hidden imports list is empty: $hiddenImportsFile"
+}
+$hiddenImportArgs = $hiddenImports | ForEach-Object { "--hidden-import=$_" }
+
 Write-Host 'Building React UI (static assets)...'
 Push-Location 'apps\dsa-web'
 if (!(Test-Path 'node_modules')) {
@@ -68,17 +81,6 @@ if (Test-Path 'dist\stock_analysis') {
 if (Test-Path 'build\stock_analysis') {
   Remove-Item -Recurse -Force 'build\stock_analysis'
 }
-
-# Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
-$hiddenImportsFile = Join-Path $PSScriptRoot 'pyinstaller-hidden-imports.txt'
-if (!(Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf)) {
-  throw "PyInstaller hidden imports list not found: $hiddenImportsFile"
-}
-$hiddenImports = @(Get-Content -LiteralPath $hiddenImportsFile | Where-Object { $_ -and -not $_.StartsWith('#') })
-if ($hiddenImports.Count -eq 0) {
-  throw "PyInstaller hidden imports list is empty: $hiddenImportsFile"
-}
-$hiddenImportArgs = $hiddenImports | ForEach-Object { "--hidden-import=$_" }
 
 $pyInstallerArgs = @(
   '-m', 'PyInstaller',

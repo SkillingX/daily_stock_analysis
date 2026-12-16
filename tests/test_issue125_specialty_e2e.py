@@ -710,7 +710,6 @@ class TestFinancialSaveFailureBoundary:
 
     def test_save_false_after_claim_releases_reservation(
         self, specialty_http: Tuple[str, Dict[str, Any]],
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         base, observed = specialty_http
         with httpx.Client(base_url=base, timeout=60, trust_env=False) as client:
@@ -718,16 +717,23 @@ class TestFinancialSaveFailureBoundary:
                              stock_name="样本", force_refresh="true")["report_id"]
             assert hist
             from src.services import financial_analysis_service
-            from src.storage import get_db
+            from src.storage import FinancialAnalysisReport, get_db
 
             reports_dir = financial_analysis_service.get_report_dir()
             foreign = reports_dir / "fa_20991231000000_42.md"  # 他人文件（无记录）
             foreign.write_text("他人存档", encoding="utf-8")
             files_before = sorted(p.name for p in reports_dir.glob("fa_*.md"))
 
+            # 真实 SQLite 写入失败（替代旧 save mock）：历史报告先落库，再装
+            # BEFORE INSERT RAISE(ABORT) 触发器——后续真实 INSERT 事务在此
+            # 处中止，沿生产 save→失败边界收敛，不经替身方法。
             database = get_db()
-            monkeypatch.setattr(database, "save_financial_analysis_report",
-                                lambda record: False)
+            with database._engine.begin() as conn:
+                conn.exec_driver_sql(
+                    f"CREATE TRIGGER fixture_block_financial_insert BEFORE INSERT "
+                    f"ON {FinancialAnalysisReport.__tablename__} "
+                    "BEGIN SELECT RAISE(ABORT, 'fixture: financial save failure'); END"
+                )
             resp = client.post("/api/v1/financial-analysis/generate",
                                params={"stock_code": "600519", "stock_name": "样本",
                                        "force_refresh": "true"})
