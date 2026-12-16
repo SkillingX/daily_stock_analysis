@@ -3752,6 +3752,42 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             return None
 
+    @staticmethod
+    def _prune_excess_reports_oldest_first(
+        session: Session,
+        model: type["PolicyMinesweeperReport"] | type["SupplyChainReport"],
+        max_reports: int,
+    ) -> List[Dict[str, Optional[str]]]:
+        """政策排雷 / 供应链报告共用的事务内超额清理（删最旧）。
+
+        返回被删记录的 {"md_path": ..., "pdf_path": ...} 列表（供调用方删文件）。
+        保留现有语义：计数 -> 按创建时间升序取超额 id -> 取回完整记录 -> 删除，
+        同 created_at 的排序次序不做额外 tie-break。
+        """
+        total = session.execute(select(func.count(model.id))).scalar() or 0
+        if total <= max_reports:
+            return []
+        excess = total - max_reports
+        old_ids = (
+            session.execute(
+                select(model.id).order_by(asc(model.created_at)).limit(excess)
+            )
+            .scalars()
+            .all()
+        )
+        old_recs = (
+            session.execute(select(model).where(model.id.in_(old_ids))).scalars().all()
+        )
+        result_paths = [
+            {
+                "md_path": r.md_path,
+                "pdf_path": r.pdf_path,
+            }
+            for r in old_recs
+        ]
+        session.execute(delete(model).where(model.id.in_(old_ids)))
+        return result_paths
+
     def prune_policy_minesweeper_reports(
         self, max_reports: int
     ) -> List[Dict[str, Optional[str]]]:
@@ -3760,44 +3796,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return []
 
         def _write(session: Session) -> List[Dict[str, Optional[str]]]:
-            total = (
-                session.execute(select(func.count(PolicyMinesweeperReport.id))).scalar()
-                or 0
+            return DatabaseManager._prune_excess_reports_oldest_first(
+                session, PolicyMinesweeperReport, max_reports
             )
-            if total <= max_reports:
-                return []
-            excess = total - max_reports
-            old_ids = (
-                session.execute(
-                    select(PolicyMinesweeperReport.id)
-                    .order_by(asc(PolicyMinesweeperReport.created_at))
-                    .limit(excess)
-                )
-                .scalars()
-                .all()
-            )
-            old_recs = (
-                session.execute(
-                    select(PolicyMinesweeperReport).where(
-                        PolicyMinesweeperReport.id.in_(old_ids)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            result_paths = [
-                {
-                    "md_path": r.md_path,
-                    "pdf_path": r.pdf_path,
-                }
-                for r in old_recs
-            ]
-            session.execute(
-                delete(PolicyMinesweeperReport).where(
-                    PolicyMinesweeperReport.id.in_(old_ids)
-                )
-            )
-            return result_paths
 
         try:
             return self._run_write_transaction(
@@ -3988,39 +3989,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return []
 
         def _write(session: Session) -> List[Dict[str, Optional[str]]]:
-            total = (
-                session.execute(select(func.count(SupplyChainReport.id))).scalar() or 0
+            return DatabaseManager._prune_excess_reports_oldest_first(
+                session, SupplyChainReport, max_reports
             )
-            if total <= max_reports:
-                return []
-            excess = total - max_reports
-            old_ids = (
-                session.execute(
-                    select(SupplyChainReport.id)
-                    .order_by(asc(SupplyChainReport.created_at))
-                    .limit(excess)
-                )
-                .scalars()
-                .all()
-            )
-            old_recs = (
-                session.execute(
-                    select(SupplyChainReport).where(SupplyChainReport.id.in_(old_ids))
-                )
-                .scalars()
-                .all()
-            )
-            result_paths: List[Dict[str, Optional[str]]] = [
-                {
-                    "md_path": r.md_path,
-                    "pdf_path": r.pdf_path,
-                }
-                for r in old_recs
-            ]
-            session.execute(
-                delete(SupplyChainReport).where(SupplyChainReport.id.in_(old_ids))
-            )
-            return result_paths
 
         try:
             return self._run_write_transaction("prune_supply_chain_reports", _write)
