@@ -248,7 +248,7 @@ iFinD 标准 HTTP 换取访问凭据时返回 `-1301`，财务与资金流的业
 
 ## 行情来源与东财出站离线预检（issue #160）
 
-深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），并注册**真实生产 `EfinanceFetcher`**（仅实时行情能力）：iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷），东财 push2 出站脚本化在真实 `requests.Session.send` 终端——生产请求构造链（efinance SDK → `Session.request`，含 `eastmoney_patch` 预算/取消上下文）保持真实，替身只按请求 query 合成 clist 响应，并对任何非该接口的出站直接失败。
+深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），并注册**真实生产 `EfinanceFetcher`**（仅实时行情能力）：iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷），东财 push2 出站脚本化在真实 `requests.Session.send` 终端——生产请求构造链（efinance SDK → `Session.request`）保持真实，`eastmoney_patch` 继续在位：SDK 首个分页探测请求携带深研 run/deadline 上下文，而 SDK 自带分页线程池不继承外层上下文，页请求不带外层 run/deadline；两类请求都不绑定板块专项代理。取消行为不由本场景证明，由本节已列出的既有取消生命周期测试（`tests/test_deep_research_lifecycle.py`）单独承接。替身只按请求 query 合成 clist 响应，并对任何非该接口的出站直接失败。
 
 复跑命令（干净 checkout 即可；`ENV_FILE=/dev/null` 不读本机 `.env`；使用隔离且为空的本地测试缓存——干净 checkout 的默认 `reports/` 目录为空即可，不要指向生产数据目录或既有报告缓存）。新端点场景、承接逐域名 wire/代理/排序契约的既有分层模块与真实取消生命周期分别运行，各自独立成立：
 
