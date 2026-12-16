@@ -60,49 +60,26 @@ if [[ -d "${ROOT_DIR}/build/stock_analysis" ]]; then
   rm -rf "${ROOT_DIR}/build/stock_analysis"
 fi
 
-hidden_imports=(
-  "multipart"
-  "multipart.multipart"
-  "json_repair"
-  "tiktoken"
-  "tiktoken_ext"
-  "tiktoken_ext.openai_public"
-  "api"
-  "api.app"
-  "api.deps"
-  "api.v1"
-  "api.v1.router"
-  "api.v1.endpoints"
-  "api.v1.endpoints.analysis"
-  "api.v1.endpoints.history"
-  "api.v1.endpoints.stocks"
-  "api.v1.endpoints.health"
-  "api.v1.endpoints.alphasift"
-  "api.v1.schemas"
-  "api.v1.schemas.analysis"
-  "api.v1.schemas.history"
-  "api.v1.schemas.stocks"
-  "api.v1.schemas.common"
-  "api.middlewares"
-  "api.middlewares.error_handler"
-  "src.services"
-  "src.services.task_queue"
-  "src.services.analysis_service"
-  "src.services.history_service"
-  "src.services.alphasift_service"
-  "alphasift"
-  "alphasift.dsa_adapter"
-  "uvicorn.logging"
-  "uvicorn.loops"
-  "uvicorn.loops.auto"
-  "uvicorn.protocols"
-  "uvicorn.protocols.http"
-  "uvicorn.protocols.http.auto"
-  "uvicorn.protocols.websockets"
-  "uvicorn.protocols.websockets.auto"
-  "uvicorn.lifespan"
-  "uvicorn.lifespan.on"
-)
+# Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
+hidden_imports_file="${SCRIPT_DIR}/pyinstaller-hidden-imports.txt"
+if [[ ! -f "${hidden_imports_file}" ]]; then
+  echo "ERROR: PyInstaller hidden imports list not found: ${hidden_imports_file}"
+  exit 1
+fi
+
+hidden_imports=()
+while IFS= read -r module || [[ -n "${module}" ]]; do
+  module="${module%$'\r'}"
+  if [[ -z "${module}" || "${module}" == \#* ]]; then
+    continue
+  fi
+  hidden_imports+=("${module}")
+done < "${hidden_imports_file}"
+
+if [[ ${#hidden_imports[@]} -eq 0 ]]; then
+  echo "ERROR: PyInstaller hidden imports list is empty: ${hidden_imports_file}"
+  exit 1
+fi
 
 hidden_import_args=()
 for module in "${hidden_imports[@]}"; do
