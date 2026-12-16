@@ -23,7 +23,7 @@ PILOT_STRUCTURED_ANSWERS: dict[str, str] = {
         "indicator_summary": "MACD 红柱放大，RSI 55 中性偏强，收盘价站上20日均线。",
         "wave_note": "处于第3浪延伸段。",
         "score": 62, "basis": "上涨结构上沿叠加均线多头，量能配合。",
-        "narrative": "收盘10.0站上20日均线，MACD红柱放大，RSI 55；压力11.0，支撑9.9，趋势偏多。",
+        "narrative": "收盘价站上20日均线，MACD红柱放大，RSI 55；压力11.0，支撑9.9，趋势偏多。",
     }, ensure_ascii=False),
     "capital": json.dumps({
         "flow_summary": "近10交易日主力净流入6.0亿元，其中单日1.2亿元，资金持续流入。",
