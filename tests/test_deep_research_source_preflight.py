@@ -33,6 +33,7 @@ import time
 from collections import Counter
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from threading import Event
 from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
@@ -290,8 +291,8 @@ def _make_manager(monkeypatch: pytest.MonkeyPatch, fetchers: list[Any]) -> DataF
 
 
 @pytest.fixture
-def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
-                     fresh_token_cache) -> Iterator[Preflight]:
+def source_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+                     fresh_token_cache: None) -> Iterator[Preflight]:
     from api.v1.endpoints import deep_research as endpoint
     from data_provider.akshare_fetcher import AkshareFetcher
     from data_provider.efinance_fetcher import EfinanceFetcher

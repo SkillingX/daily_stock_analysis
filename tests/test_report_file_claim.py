@@ -65,7 +65,7 @@ def _claim(claim_dir: Path, candidates: List[str], db: Any) -> Any:
 class TestClaimSharedPrimitive:
     def test_file_collision_retries_and_keeps_foreign_file(
         self, claim_dir: Path, tmp_db: Any
-    ):
+    ) -> None:
         """候选文件已存在（无 DB 记录）→ 换下一候选；他人已有文件不动。"""
         foreign = claim_dir / "fx_20261216090000_1.md"
         foreign.write_text("已有文件", encoding="utf-8")  # 无 DB 记录的文件冲突
@@ -78,7 +78,7 @@ class TestClaimSharedPrimitive:
 
     def test_exhausted_retries_return_none_without_orphans(
         self, claim_dir: Path, tmp_db: Any
-    ):
+    ) -> None:
         """连续 100 个候选全部文件冲突 → 返回 None，不留预占文件。"""
         candidates = [f"fx_20261216090000_{n}" for n in range(100)]
         for rid in candidates:
@@ -95,7 +95,7 @@ class TestServiceSeamClaim:
         self, module_name: str, dir_name: str, base: str, candidate_fmt: str,
         id_pattern: str,
         tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
-    ):
+    ) -> None:
         svc = importlib.import_module(module_name)
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / dir_name)
         first = candidate_fmt.format(base=base, n=1)  # 生产分配器真实形态的首候选
@@ -117,7 +117,7 @@ class TestServiceSeamClaim:
         self, module_name: str, dir_name: str, base: str, candidate_fmt: str,
         id_pattern: str,
         tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
-    ):
+    ) -> None:
         """并发抢同一候选（真实服务入口）：O_EXCL 仲裁恰一线程独占成功，
         另一线程换专属候选，两者各得独占文件，互不破坏。"""
         svc = importlib.import_module(module_name)
