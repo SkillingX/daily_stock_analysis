@@ -245,3 +245,22 @@ iFinD 标准 HTTP 换取访问凭据时返回 `-1301`，财务与资金流的业
 技术面与资金面两节为受保护研究：研究员单轮结构化研究完成后，终稿不再要求经理重写这两节——正文直接复用研究员叙述，标题用规则标题，评分表「技术面/资金面」小计取六维框架同维度规则摘要；经理返回的旧段落/旧标题/旧小计（如「缺少最新行情」「缺数据」）不覆盖已完成研究。波 A/波 B 注入已完成研究的有界摘要（含完整身份元组与盘面现价），标题、概括与主干解释引用同一事实；维度状态非 ok（真实缺失/degraded）时不改写成有效结论。该边界不承诺消灭模型任意事实错误——模型级真伪不做普遍断言。
 
 市场取数同一停止/I/O 契约见自选股指南：指数与市场统计取数链（先行源 + 全部候选，含候选内部多次 HTTP）共享任务级截止预算（模块常量 30 秒），经既有 `request_deadline`/请求补丁落实到真正的 HTTP 连接与读取；每个候选前读取所属调度停止 Event，预算耗尽或停止后按既有局部隔离跳过剩余候选并保留已取得结果。TickFlow 走 SDK 自带超时（非 requests 传输，不共享该 deadline）；无法中断的第三方调用如实披露，不宣称任意 SDK 固定秒数退出。
+
+## 行情来源与东财出站离线预检（issue #160）
+
+深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`/`_EastmoneyFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher`），iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷）。
+
+复跑（空 `ENV_FILE`，进程内仅回环）：
+
+```bash
+ENV_FILE=/dev/null \
+PYTHONPATH="<repo>/loopback-probe:$PWD" \
+python -m pytest tests/test_deep_research_source_preflight.py
+```
+
+参数化场景与证据契约：
+
+- **primary（优选来源）**：腾讯行情字段齐全即采纳，东财替身零调用；iFinD 标准 HTTP 完整窗口（一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口）经真实资格后整窗采纳，落库数据维度携带 `daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日；概念批次经同一传输边界取得。冷跑成功报告落库后，同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id，且任何替身派发记录零新增（暖层身份）。
+- **fallback（有界兜底）**：腾讯失败派发 → 新浪采纳（`field_meta` 来源如实）；iFinD 短窗真实派发后被完整窗口资格整窗拒绝（派发 ≠ 采纳，报告如实降级为部分报告，不伪造暖命中）→ 既有候选链兜底被采纳，非 iFinD 来源不发明复权口径。
+
+已知边界：替身只能观察 adapter 级派发，本场景**不**断言逐域名直连/代理等 wire 结论——东财域名出站、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由既有用例分别承接（`tests/test_sector_eastmoney_egress.py`、`tests/test_ifind_http_daily_routing.py`、`tests/test_realtime_eastmoney_last_order.py`，合计离线 33 项）。真实供应商冷暖采样与逐域名实出站计数需独立授权，按 #92 收尾回填，不在本预检范围。
