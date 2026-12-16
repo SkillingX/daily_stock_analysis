@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""在冷进程中确认先收集任一测试模块后仍能导入真实 LiteLLM 子模块。"""
+"""在冷进程中先导入指定测试模块，再验证真实 LiteLLM 子模块仍可导入。"""
 
 import os
 import subprocess
