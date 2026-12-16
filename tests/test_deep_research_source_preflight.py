@@ -144,9 +144,10 @@ def install_eastmoney_send_seam(
 
     生产请求构造链保持真实（efinance SDK → ``Session.request``，含
     ``eastmoney_patch`` 的预算/取消上下文）；替身只对东财 push2 clist
-    接口按请求 query 的 fields 合成单页响应，并记录净化后的
-    method/域名/路径、pn、``select_proxy`` 读出的生效代理与脚本化结果。
-    任何其他出站直接失败，保证进程内零真实外部流量。代理发现一律走本
+    接口按请求 query 的 fields 合成单页响应，并在观测点（worker 上下文）
+    记录净化后的 method/域名/路径、pn、``select_proxy`` 读出的生效代理、
+    板块专项代理绑定值与脚本化结果。任何其他出站先落同形净化记录再失败，
+    保证进程内零真实外部流量且「未观测到」不假绿。代理发现一律走本
     替身（``get_environ_proxies`` 无条件替换）：直连固定 ``{}``（不读环境
     变量，也不读 macOS 系统配置代理——``env -i`` 也挡不住它）；``ambient_proxy``
     非空时返回回环 fixture URL 的显式映射，不读操作系统代理发现。"""
@@ -158,8 +159,20 @@ def install_eastmoney_send_seam(
     )
 
     def scripted_send(session, request, **kwargs):
+        # PreparedRequest 在 worker 上下文被观测：板块专项代理的绑定值在
+        # 同一观测点如实记录（主线程读取对 worker 上下文不构成证明）。
+        from src.patches.eastmoney_patch import sector_eastmoney_proxy
+
         url = urlsplit(request.url)
+        record = {
+            "method": request.method, "host": url.hostname, "path": url.path,
+            "pn": "", "proxy": select_proxy(request.url, kwargs.get("proxies") or {}),
+            "sector_proxy": sector_eastmoney_proxy.get(), "outcome": "ok",
+        }
         if url.hostname != CLIST_HOST or url.path != CLIST_PATH:
+            # 意外出站先落一条净化记录再失败：运行时若吞掉 AssertionError，
+            # 「零非预期出站/板块代理未绑定」不得凭空缺记录而假绿。
+            sends.append(record)
             raise AssertionError(
                 f"unexpected outbound dispatch: {request.method} {url.hostname}{url.path}"
             )
@@ -170,12 +183,8 @@ def install_eastmoney_send_seam(
         response = requests.Response()
         response.status_code = 200
         response._content = json.dumps({"data": {"total": 1, "diff": [payload]}}).encode()
-        sends.append({
-            "method": request.method, "host": url.hostname, "path": url.path,
-            "pn": query["pn"][0],
-            "proxy": select_proxy(request.url, kwargs.get("proxies") or {}),
-            "outcome": "ok",
-        })
+        record["pn"] = query["pn"][0]
+        sends.append(record)
         return response
 
     monkeypatch.setattr(requests.Session, "send", scripted_send)
@@ -371,8 +380,9 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         assert preflight.adapters["multi"].calls == ["tencent", "sina", "em"]
         assert quote["price"] == EASTMONEY_PRICE  # 唯一成功源（东财）提供
         assert quote["field_meta"]["current_price"]["source"] == "efinance"
-        # efinance SDK 不透出供应商观测时点：observed_at 如实未知，
-        # fetched_at 是真实抓取时点，不伪称供应商时点被采纳
+        # SDK 响应携带 f124/f297 供应商时点，但 DSA Efinance 适配器不透传：
+        # observed_at 如实未知，fetched_at 是本地记录的抓取时间，
+        # 不伪称供应商时点被采纳
         assert quote["field_meta"]["current_price"]["observed_at"] is None
         assert quote["field_meta"]["current_price"]["fetched_at"]
         assert preflight.adapters["legacy"].calls, "兜底候选必须真实派发"
@@ -398,10 +408,8 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
     # 东财实时派发边界（真实 send 终端，净化记录）：恰两次成功出站，均为
     # GET push2 clist 且 pn=1——SDK 分页探测 + 首页（既有分页行为，非重试）；
     # 生效代理经 select_proxy 从请求 proxies 读出：直连变体无代理，
-    # ambient 变体为回环 fixture URL（环境代理），板块专项代理全程未绑定
-    from src.patches.eastmoney_patch import sector_eastmoney_proxy
-
-    assert sector_eastmoney_proxy.get() is None
+    # ambient 变体为回环 fixture URL（环境代理）；板块专项代理绑定值读自
+    # 每次真实派发的观测点（worker 上下文），非主线程事后读取
     if preflight.scenario == "primary":
         assert preflight.em_sends == []  # 东财零派发
     else:
@@ -412,6 +420,7 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
                    for call in preflight.em_sends)
         assert [call["pn"] for call in preflight.em_sends] == ["1", "1"]
         assert [call["proxy"] for call in preflight.em_sends] == [expected_proxy, expected_proxy]
+        assert all(call["sector_proxy"] is None for call in preflight.em_sends)
         assert all(call["outcome"] == "ok" for call in preflight.em_sends)
 
     # 派发边界：一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口

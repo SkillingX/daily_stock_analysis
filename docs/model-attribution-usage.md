@@ -141,7 +141,7 @@ A5 旧新交错对照（每轮按下方模板记一行）：
 2. 每类旧实现与新实现交错执行各 ≥3 次；单轮对照固定同种传输，流式对照固定相同研究逻辑；其他维度/研究员配置保持不变。
 3. 每次记录身份字段：代码 revision、模型与接口、推理强度、缓存模式、预算/超时、并发、股票、时间、单位口径、所选维度。
 4. 判据：两个试点请求数应比旧基线减少（原本已是一轮的样本保持一轮）且合计模型占用中位数不高于基线，质量门槛全部通过；证据不足或供应商波动如实标注不足，单有请求减少不得宣称整体提速。
-5. 计量四项：排队等待（`model_wait_seconds`）、首个非空可见正文块、模型执行（`model_exec_seconds`）、报告墙钟（API 接收至 `done`）。首块按出站时刻对照测量：受权执行者观察响应/页面首个非空可见块的墙钟，减去该次尝试账本的出站起点即得首块等待；通用账本无此埋点，无法测量时该格如实记未知而非零。既有首块协议证明见 `tests/test_model_attempt_ledger.py`：流式尝试在输出消费完成前保持 `in_flight`、显式提前 close 记 `truncated` 不记 ok（`test_explicit_early_close_is_truncated_not_ok`、`test_stream_success_releases_permit_and_records_usage_unknown`），首块不冒充终态。
+5. 计量四项：排队等待（`model_wait_seconds`）、首个非空可见正文块、模型执行（`model_exec_seconds`）、报告墙钟（API 接收至 `done`）。首块等待只在受权且可观测时，于**同一 SDK/适配器边界、同一时钟**分别记录「模型派发」与「首个非空可见内容增量」两点后相减得到；公开账本只暴露 queue/exec，内部 `started_at` 是单调时钟，报告页/SSE 不逐模型发增量——页面/SSE 墙钟只作报告级时延，不得与账本出站起点相减。两个观测点任一不可观测时该格如实记未知而非零。既有首块协议证明见 `tests/test_model_attempt_ledger.py`：流式尝试在输出消费完成前保持 `in_flight`、显式提前 close 记 `truncated` 不记 ok（`test_explicit_early_close_is_truncated_not_ok`、`test_stream_success_releases_permit_and_records_usage_unknown`），首块不冒充终态。
 6. usage 逐次与合计一致：known / unknown / partial / 确认零分别记录（既有分类回归同在 `tests/test_model_attempt_ledger.py`：`test_absent_usage_stays_unknown_vs_confirmed_zero`、`test_confirmed_zero_plus_absent_usage_is_partial`、`test_partial_usage_fields_are_partial_not_complete`、`test_confirmed_zero_usage_writes_audit_row`）；恢复与失败独立归属，不漏计、不双计。质量门槛按同一核对口径执行：采纳事实的来源、实际日期（观测时点/财期）与单位逐项可溯，真实缺口如实填入备注列，规则侧结论与模型正文一致才计通过。
 
 A6 完整报告（授权后一次）：
