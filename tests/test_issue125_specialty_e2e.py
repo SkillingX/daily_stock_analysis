@@ -700,3 +700,47 @@ class TestArchiveIdentityAndBodyContract:
             # 真实删除（无记录）→ 两模块 404 回模块默认视图
             assert client.get("/api/v1/financial-analysis/reports/fa_20990101000000").status_code == 404
             assert client.get("/api/v1/sector-analysis/reports/sa_20990101000000").status_code == 404
+
+
+class TestFinancialSaveFailureBoundary:
+    """issue #159 验收：财务真实预占后 SQLite 持久化失败——本请求预占被
+    释放，无假记录、历史/预存文件不受影响。板块既有
+    ``test_save_failure_visible_no_record_no_orphan_file`` 覆盖对应路径，
+    财务侧此处经同一 specialty_http 真实文件/SQLite 链路补齐。"""
+
+    def test_save_false_after_claim_releases_reservation(
+        self, specialty_http: Tuple[str, Dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        base, observed = specialty_http
+        with httpx.Client(base_url=base, timeout=60, trust_env=False) as client:
+            hist = _generate(client, "financial-analysis", stock_code="600519",
+                             stock_name="样本", force_refresh="true")["report_id"]
+            assert hist
+            from src.services import financial_analysis_service
+            from src.storage import get_db
+
+            reports_dir = financial_analysis_service.get_report_dir()
+            foreign = reports_dir / "fa_20991231000000_42.md"  # 他人文件（无记录）
+            foreign.write_text("他人存档", encoding="utf-8")
+            files_before = sorted(p.name for p in reports_dir.glob("fa_*.md"))
+
+            database = get_db()
+            monkeypatch.setattr(database, "save_financial_analysis_report",
+                                lambda record: False)
+            resp = client.post("/api/v1/financial-analysis/generate",
+                               params={"stock_code": "600519", "stock_name": "样本",
+                                       "force_refresh": "true"})
+            assert resp.status_code == 200, resp.text[:300]
+            out = resp.json()
+            assert out["status"] == "failed"
+            assert out["report_id"] is None  # 落库失败不给 ID
+            assert out["markdown"].strip()  # 正文仍如实返回产物
+
+            # 无假记录：列表仍是历史一条；失败请求的预占文件已清理（无孤儿）
+            assert client.get("/api/v1/financial-analysis/reports").json()["total"] == 1
+            assert sorted(p.name for p in reports_dir.glob("fa_*.md")) == files_before
+            assert foreign.read_text(encoding="utf-8") == "他人存档"
+            # 历史版本同一正文可读（预存档案未被触碰）
+            detail = client.get(f"/api/v1/financial-analysis/reports/{hist}")
+            assert detail.status_code == 200, detail.text[:200]

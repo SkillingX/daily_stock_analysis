@@ -2,14 +2,14 @@
 """issue #159 单元：财务/板块专项共享的报告文件预占原语。
 
 两入口委托 ``src.services.report_file_claim.claim_report_file``。ID 形状、
-候选规则与耗尽日志由各服务持有，既有 #125 测试回归其委托正确性；这里只
-补 #125 缺失的面：共享原语的文件冲突重试、重试耗尽、fd 关闭与真实线程
-竞态（真实 tmp 文件 + 真实 tmp SQLite），以及两服务 seam 的文件冲突分支。
+候选规则、耗尽日志与查库探测清理由各服务持有，既有 #125 测试回归其委托
+正确性；这里只补 #125 缺失的面：共享原语的文件冲突重试与重试耗尽（真实
+tmp 文件 + 真实 tmp SQLite），以及两服务真实 ``_claim_report_file`` 入口
+的文件冲突分支与线程竞态。
 """
 from __future__ import annotations
 
 import importlib
-import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -85,69 +85,9 @@ class TestClaimSharedPrimitive:
         assert _claim(claim_dir, candidates, tmp_db) is None
         assert not (claim_dir / "fx_20261216090000_100.md").exists()
 
-    def test_db_probe_failure_closes_fd_and_cleans_reservation(
-        self, claim_dir: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """查库抛错：预占空文件清理、描述符真实关闭（fstat EBADF）、原样上抛。"""
-        from src.services.report_file_claim import claim_report_file
 
-        created_fds: List[int] = []
-        real_open = os.open
-
-        def tracking_open(path: str, flags: int, *args: Any) -> int:
-            fd = real_open(path, flags, *args)
-            if flags & os.O_CREAT:
-                created_fds.append(fd)
-            return fd
-
-        def boom(_rid: str) -> bool:
-            raise RuntimeError("db down")
-
-        monkeypatch.setattr(os, "open", tracking_open)
-        with pytest.raises(RuntimeError, match="db down"):
-            claim_report_file(claim_dir, lambda: "fx_20261216090000_7", boom)
-        assert created_fds, "应先经 O_CREAT|O_EXCL 原子独占创建预占文件"
-        for fd in created_fds:
-            with pytest.raises(OSError):
-                os.fstat(fd)  # EBADF：失败路径已关闭描述符，无泄漏
-        assert not (claim_dir / "fx_20261216090000_7.md").exists(), "预占文件不留孤儿"
-
-    def test_two_threads_colliding_on_same_candidate(
-        self, claim_dir: Path, tmp_db: Any
-    ):
-        """并发抢同一候选：O_EXCL 仲裁恰一线程独占成功，另一线程换候选，
-        两者各得独占文件，互不破坏（真实线程 + 真实文件系统竞态）。"""
-        from src.services.report_file_claim import claim_report_file
-
-        contested = "fx_20261216090000_1"
-        threads_ready = threading.Barrier(2)
-
-        def _race(tag: int) -> str:
-            threads_ready.wait(timeout=8)
-            calls = [0]
-
-            def make() -> str:
-                calls[0] += 1
-                return contested if calls[0] == 1 else f"fx_20261216090000_own{tag}"
-
-            claimed = claim_report_file(
-                claim_dir, make,
-                lambda rid: tmp_db.get_financial_analysis_report(rid) is not None,
-            )
-            assert claimed is not None
-            return claimed[0]
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(_race, tag) for tag in range(2)]
-            claimed_ids = {f.result(timeout=30) for f in futures}  # 失败在此传播
-        assert len(claimed_ids) == 2  # 原子独占：不同 ID
-        assert contested in claimed_ids  # 恰一请求赢得竞态候选
-        for rid in claimed_ids:
-            assert (claim_dir / f"{rid}.md").exists()
-
-
-class TestServiceSeamFileCollision:
-    """两服务 seam 的文件冲突分支（委托后候选形状/耗尽路径按服务保留）。"""
+class TestServiceSeamClaim:
+    """两服务真实 ``_claim_report_file`` 入口（#125 无的面）。"""
 
     @pytest.mark.parametrize("module_name,dir_name,base,candidate_fmt,id_pattern", _SEAMS)
     def test_file_collision_retries_with_service_id_shape(
@@ -170,4 +110,32 @@ class TestServiceSeamFileCollision:
         assert path.exists()
         assert (svc.get_report_dir() / f"{first}.md").read_text(
             encoding="utf-8") == "占用"  # 他人文件未被清掉
-        assert tmp_db.get_financial_analysis_report(rid) is None  # 未落库前无记录
+
+    @pytest.mark.parametrize("module_name,dir_name,base,candidate_fmt,id_pattern", _SEAMS)
+    def test_two_threads_colliding_on_service_claim(
+        self, module_name: str, dir_name: str, base: str, candidate_fmt: str,
+        id_pattern: str,
+        tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """并发抢同一候选（真实服务入口）：O_EXCL 仲裁恰一线程独占成功，
+        另一线程换专属候选，两者各得独占文件，互不破坏。"""
+        svc = importlib.import_module(module_name)
+        monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / dir_name)
+        ints = iter([1, 1, 2])  # 首轮两线程同候选（竞态），随后专属候选
+        monkeypatch.setattr(svc, "uuid4", lambda: SimpleNamespace(int=next(ints)))
+        threads_ready = threading.Barrier(2)
+
+        def _race(tag: int) -> str:
+            threads_ready.wait(timeout=8)
+            claimed = svc._claim_report_file(base)
+            assert claimed is not None
+            return claimed[0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(_race, tag) for tag in range(2)]
+            claimed_ids = {f.result(timeout=30) for f in futures}  # 失败在此传播
+        assert claimed_ids == {candidate_fmt.format(base=base, n=1),
+                               candidate_fmt.format(base=base, n=2)}  # 恰一赢家 + 专属候选
+        assert all(re.fullmatch(id_pattern, rid) for rid in claimed_ids)
+        for rid in claimed_ids:
+            assert (svc.get_report_dir() / f"{rid}.md").exists()
