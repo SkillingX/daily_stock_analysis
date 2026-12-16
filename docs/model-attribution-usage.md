@@ -111,6 +111,27 @@ LiteLLM 会把供应商未返回的 usage 合成为全零 `Usage` 对象，归�
 
 `scripts/model_workflow_baseline.py`（阶段一由第二施工者收敛，见其交付说明）在本地回环供应商 + 冻结样本上重跑旧流程编排，输出版本、事实身份、规则输入、模型/推理强度、维度选择、缓存条件、逐次尝试、重复查询与模型占用；产物默认写 `.claude/reviews/stage1-baseline/`（非入库证据）。本地回环仅作计量 dry-run；真实质量与性能对照由维护者在同模型/推理强度/证据/缓存/并发条件下交错旧新各三次执行。
 
+## #161 离线单轮与共享流式预检（2026-12-16）
+
+issue #161 的可复跑离线验收记录，只验收该子票。所有场景经 `/generate/stream` 正常入口替换外部服务响应（本地回环模型服务 + 既有合成 Choice SDK 夹具），覆盖真实编排、准入、SDK 流式传输、解析、采纳、SQLite 审计、sidecar、保存与历史读；阶段 0 共享上下文为测试注入的冻结资料，不验证数据装配本身，也不发真实付费调用。
+
+可复跑命令（干净 checkout，无需真实网络与凭据）：
+
+```bash
+ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py tests/test_model_concurrency.py tests/test_agent_stream_lifecycle.py tests/test_deep_research_lifecycle.py tests/test_single_pass_pilots.py -q
+```
+
+- 充分资料场景（`test_report_usage_attribution.py::test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report`）：技术面深度分析/资金面深度分析各恰好一次流式出站；服务端逐请求任务标记记录（未识别请求不归入两维）与同 run 产品账本对账；两维采纳进 `{report_id}_dims.json`、`/reports/{id}` 与 Markdown。
+- 两维无合格资料场景（`test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps`）：技术行情/日线与资金交易日历窗口返回值整体不可达，零 HTTP、零出站、零审计行，两维保留真实缺口。
+- HTTP 429 拒绝反例、流式首块/正文/用量、失败/取消清理与后续请求继续、单轮门控与事实保留：沿用既有测试（`test_model_http_reject_keeps_prepared_facts_in_saved_report`、`test_agent_stream_lifecycle.py`、`test_deep_research_lifecycle.py`、`test_single_pass_pilots.py`），本次未改其断言。
+
+### 与真实授权执行的边界（A5/A6 保持原判）
+
+- 原始 A5（三类冻结样本旧新交错各至少三次）与原 A6（真实 19 项完整质量验证）须待维护者确认模型/接口/推理强度/资料/缓存/并发/额度后的真实付费对照执行；本节离线证据不替代，也不改变其阶段准入。
+- 当前产品默认报告为 18 维（issue #64 ownership 退役）；历史 19 项与当前 18 项分开记录，阶段门槛不因此调整。
+- 报告墙钟、排队、首个有效正文块与模型占用中位数等性能口径须在真实授权执行中按账本（`model_wait_seconds`/`model_exec_seconds`）与可观察来源记录；通用账本不写正常流首有效正文时间，缺失记未知而非零。
+- `scripts/model_workflow_baseline.py` 在当前 dev 的 exact-dev dry run 存在确定性阻塞（`frozen_fundamental` 旧签名拒绝现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），不能作为旧流程绿色对照；历史基线 `ae820e01` 树尚无 `src/llm/attempt.py`，同条件比较需独立验证测量方式与源码内容身份。
+
 ## 回滚
 
 回滚本链路实现改动即可恢复旧行为：runner 恢复自身的逐次持久化点、报告不再携带 `model_usage`、页面恢复纯数值显示。历史报告、`llm_usage` 审计行与 `_dims.json` 均为追加数据，回滚不删除任何用量记录。

@@ -13,10 +13,41 @@ from typing import Any, Iterator
 
 import pytest
 
+# issue #161：两个单轮试点任务文本的原始标记（src/agent/deep_research/explore_agents.py）。
+# 服务端按标记对每个实际 HTTP 请求分类并记录是否 stream；只有携带标记的请求
+# 得到对应维度的正确结构化响应，其余请求保持既有业务载荷，不默认归入两维。
+PILOT_STRUCTURED_ANSWERS: dict[str, str] = {
+    "technical": json.dumps({
+        "chanlun_summary": "日线自9.0一线延伸上涨，当前处于上涨中枢上沿，未见顶背驰。",
+        "support": 9.9, "resistance": 11.0,
+        "indicator_summary": "MACD 红柱放大，RSI 55 中性偏强，收盘价站上20日均线。",
+        "wave_note": "处于第3浪延伸段。",
+        "score": 62, "basis": "上涨结构上沿叠加均线多头，量能配合。",
+        "narrative": "收盘10.0站上20日均线，MACD红柱放大，RSI 55；压力11.0，支撑9.9，趋势偏多。",
+    }, ensure_ascii=False),
+    "capital": json.dumps({
+        "flow_summary": "近10交易日主力净流入6.0亿元，其中单日1.2亿元，资金持续流入。",
+        "flow_score": 58,
+        "narrative": "近10交易日主力净流入6.0亿元，单日1.2亿元；相对20500亿元总市值占比很小，资金面温和流入。",
+    }, ensure_ascii=False),
+}
+
+
+def _pilot_marker(request: dict[str, Any]) -> str:
+    for message in request.get("messages") or []:
+        content = message.get("content")
+        if not isinstance(content, str):
+            continue
+        if "技术面深度分析" in content:
+            return "technical"
+        if "资金面深度分析" in content:
+            return "capital"
+    return "other"
+
 
 @pytest.fixture
-def provider() -> Iterator[tuple[str, dict[str, int]]]:
-    state = {"active": 0, "peak": 0, "count": 0, "streams": 0}
+def provider() -> Iterator[tuple[str, dict[str, Any]]]:
+    state: dict[str, Any] = {"active": 0, "peak": 0, "count": 0, "streams": 0, "requests": []}
     lock = threading.Lock()
 
     class Provider(BaseHTTPRequestHandler):
@@ -27,8 +58,11 @@ def provider() -> Iterator[tuple[str, dict[str, int]]]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _business_payload(self) -> tuple[dict[str, Any], str, dict[str, int]]:
+        def _business_payload(self, marker: str = "other") -> tuple[dict[str, Any], str, dict[str, int]]:
             """The same business payload for stream and non-stream rendering."""
+            if marker in PILOT_STRUCTURED_ANSWERS:
+                return ({"role": "assistant", "content": PILOT_STRUCTURED_ANSWERS[marker]}, "stop",
+                        {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
             message: dict[str, Any] = {"role": "assistant", "content": '{"status":"ok"}'}
             if state.get("legacy_text"):
                 message["content"] = "# 样本研究\n\n本次资料不足，尚不能形成完整结论。"
@@ -40,10 +74,16 @@ def provider() -> Iterator[tuple[str, dict[str, int]]]:
 
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            # issue #161 证据开关：仅 #161 用例启用；关闭时分类/记录/试点载荷
+            # 全部关闭，既有消费者保持原 canned 响应与内存行为。
+            marker = _pilot_marker(request) if state.get("pilot_evidence") else "other"
             with lock:
                 state["active"] += 1
                 state["count"] += 1
                 state["peak"] = max(state["peak"], state["active"])
+                if state.get("pilot_evidence"):
+                    state["requests"].append(
+                        {"marker": marker, "stream": bool(request.get("stream"))})
             try:
                 time.sleep(0.2)
                 hold_deadline = time.monotonic() + state.get("hold_seconds", 8)
@@ -58,7 +98,7 @@ def provider() -> Iterator[tuple[str, dict[str, int]]]:
                     return
                 if state.get("research_mode") == 2:
                     time.sleep(0.6)
-                message, finish, usage = self._business_payload()
+                message, finish, usage = self._business_payload(marker)
                 if request.get("stream"):
                     # A legal stream carrying the same business payload.
                     with lock:
@@ -158,7 +198,7 @@ def wait_active():
 
 
 @pytest.mark.parametrize("limit", [1, 2])
-def test_business_modules_and_instances_share_actual_request_limit(tmp_path: Path, provider: tuple[str, dict[str, int]], limit: int) -> None:
+def test_business_modules_and_instances_share_actual_request_limit(tmp_path: Path, provider: tuple[str, dict[str, Any]], limit: int) -> None:
     base, observed = provider
     result = run_application(tmp_path, base, '''
 import concurrent.futures
@@ -180,7 +220,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     assert observed["peak"] == limit
 
 
-def test_stream_capability_closes_transport_before_next_request(tmp_path: Path, provider: tuple[str, dict[str, int]]) -> None:
+def test_stream_capability_closes_transport_before_next_request(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
     base, observed = provider
     result = run_application(tmp_path, base, '''
 result = SystemConfigService().test_llm_channel(name="fixture", protocol="openai", base_url=base, api_key="fixture-key", models=["fixture"], capability_checks=["stream"])
@@ -194,7 +234,7 @@ assert agent().provider != "error"
     assert observed["peak"] == 1
 
 
-def test_cancelled_async_wait_and_queue_timeout_do_not_send_requests(tmp_path: Path, provider: tuple[str, dict[str, int]]) -> None:
+def test_cancelled_async_wait_and_queue_timeout_do_not_send_requests(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
     base, observed = provider
     result = run_application(tmp_path, base, '''
 import asyncio, concurrent.futures
@@ -223,7 +263,7 @@ asyncio.run(main())
     assert observed["peak"] == 1
 
 
-def test_alphasift_bridge_and_router_do_not_bypass_or_double_acquire(tmp_path: Path, provider: tuple[str, dict[str, int]]) -> None:
+def test_alphasift_bridge_and_router_do_not_bypass_or_double_acquire(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
     base, observed = provider
     result = run_application(tmp_path, base, '''
 import concurrent.futures
@@ -261,7 +301,7 @@ def test_startup_validates_model_limit(tmp_path: Path, limit: str, expected: int
         assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_stream_response_timeout_caps_actual_transport_read(tmp_path: Path, provider: tuple[str, dict[str, int]]) -> None:
+def test_stream_response_timeout_caps_actual_transport_read(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
     """单次响应上限与调用者预算都作用于真实传输读取，排队等待只消耗剩余预算。
 
     单次上限被 config 钳制到最小 10 秒，因此 hold 13 秒：cap 生效时读取约 10 秒
