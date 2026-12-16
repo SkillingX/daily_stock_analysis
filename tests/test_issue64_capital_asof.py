@@ -207,6 +207,7 @@ def test_nonfinite_value_is_rejected_not_adopted(choice_capital) -> None:
     values["2026-10-20"] = float("inf")  # 非有限数：传输层响应校验直接拒绝
     set_series(values)
     flow = _flow()
+    assert calls.count("csd") == 1, "日历校验先行通过、CSD 恰好出站一次（issue #156）"
     assert flow["status"] == "partial"
     assert flow["inflow_10d"] is None
     assert any("invalid_response" in error for error in flow["errors"]), "非有限数按真实错误处理"

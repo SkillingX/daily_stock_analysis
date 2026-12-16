@@ -135,7 +135,10 @@ def test_flow_window_gap_keeps_real_degradation(flow_fixture, monkeypatch) -> No
     """资金窗口不合格时不启动模型，真实缺口保留（不补零、不伪装今日）。"""
     import data_provider.choice_adapter as ca_module
 
+    transport_calls: List[str] = []
+
     def t_missing(method: str, args: Any, options: Any, deadline: Any) -> Dict[str, Any]:
+        transport_calls.append(method)
         if method == "tradedates":
             return {"data": list(reversed(DATES))}
         # 只留 T-1 结束的 6 日 → 不满足回退条件
@@ -152,9 +155,14 @@ def test_flow_window_gap_keeps_real_degradation(flow_fixture, monkeypatch) -> No
 
     monkeypatch.setattr(explore_agents, "run_agent_loop", generate)
     result = explore_agents.run_capital_agent("300398", "飞凯材料", object())
+    assert transport_calls == ["tradedates", "csd"], (
+        "日历通过后 CSD 真实到达一次，缺口来自 CSD 响应而非日历拒绝（issue #156）"
+    )
     assert called == [], "资金不合格不得启动模型"
     assert result["ok"] is False
-    assert "窗口不完整" in result["error"] or "资金流" in result["error"]
+    assert "choice:window_1_incomplete" in result["error"], (
+        "实际 Choice 窗口错误码透传，早于 CSD 的日历拒绝不可能产生该错误"
+    )
     assert "机构" not in str(result.get("error")), "退役机构侧不再参与缺口说明"
 
 
@@ -166,7 +174,10 @@ def test_single_day_valid_with_window_hole_never_completes(flow_fixture, monkeyp
     values = {day: float(index + 1) for index, day in enumerate(ordered)}
     values["2026-10-20"] = None  # 10 日窗口中间洞；T 单日有效
 
+    transport_calls: List[str] = []
+
     def request(method: str, args: Any, options: Any, deadline: Any) -> Dict[str, Any]:
+        transport_calls.append(method)
         if method == "tradedates":
             return {"data": ordered}
         assert method == "csd" and args[1] == "NETINFLOW"
@@ -183,8 +194,14 @@ def test_single_day_valid_with_window_hole_never_completes(flow_fixture, monkeyp
 
     monkeypatch.setattr(explore_agents, "run_agent_loop", generate)
     result = explore_agents.run_capital_agent("300398", "飞凯材料", object())
+    assert transport_calls == ["tradedates", "csd"], (
+        "日历通过后 CSD 真实到达一次，洞来自 CSD 响应而非日历拒绝（issue #156）"
+    )
     assert called == [], "单日有效但窗口有洞时不得启动模型"
     assert result["ok"] is False
+    assert "choice:window_10_incomplete" in result["error"], (
+        "10 日窗口中间洞的真实窗口错误码透传，早于 CSD 的日历拒绝不可能产生该错误"
+    )
 
 
 def test_qualified_flow_score_becomes_dim_score_discarding_composite(flow_fixture, monkeypatch) -> None:
