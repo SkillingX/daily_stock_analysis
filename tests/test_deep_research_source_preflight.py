@@ -15,27 +15,33 @@ clist 响应并对其他出站直接失败；iFinD 标准 HTTP 在同一 curl �
 载荷覆盖不到）。
 
 采纳与派发分开断言：最终来源、口径、截止日与字段来源读自落库报告与 run
-上下文（生产事实）；东财 send 终端只记录净化后的 method/域名/路径、pn、
-生效代理模式与脚本化结果——连接级 wire 结论由既有分层用例承接（实时
-排序、日线路由、板块出站代理、真实取消生命周期），不在本场景冒称已
-观测。冷跑后同标的同维度同日以新 run id 复请求：暖命中必须同一 report
+上下文（生产事实）；东财 send 终端只记录净化后的 method/域名/路径、pn/pz、
+生效代理模式、run/deadline 绑定与脚本化结果——连接级 wire 结论由既有分层
+用例承接（实时排序、日线路由、板块出站代理），不在本场景冒称已观测；
+取消在发送边界可控挂起下观测（出站次数/上下文绑定/落盘一致性硬断言，
+晚到分页报价的已知违例以严格 xfail 见证，见本文件 LateEfinanceQuoteAdopted）。
+冷跑后同标的同维度同日以新 run id 复请求：暖命中必须同一 report
 id 且零新增派发；不可缓存的兜底场景不做暖命中断言。
 """
 
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
 from datetime import date
 from decimal import Decimal
-from typing import Any, Dict, Iterator, List, Optional
+from threading import Event
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+import httpx
 import pytest
 import requests
+import uvicorn
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from requests.utils import select_proxy
 
 from data_provider.base import DataFetcherManager
@@ -93,8 +99,10 @@ def install_window_dispatch(
         except ValueError:
             request = {}
         cps = str((request.get("functionpara") or {}).get("CPS") or "")
+        parsed = urlsplit(url)
         calls.append({
-            "label": label, "cps": cps,
+            "label": label, "host": parsed.hostname, "path": parsed.path,
+            "cps": cps,
             "identity": str(request.get("codes") or ""),
             "window": f"{request.get('startdate')}~{request.get('enddate')}"
                       if request.get("startdate") else "",
@@ -104,10 +112,15 @@ def install_window_dispatch(
             return 200, json_dumps(token_payload(f"auto-token-{counter['n']}", int(time.time()) + 86400)).encode()
         identity = str(request.get("codes") or "")
         if label == "concepts":
+            assert url == H._FINANCE_BASIC_ENDPOINT, url  # 硬性核对概念批次实际 endpoint
             payload = {"errorcode": 0, "errmsg": "success", "tables": [
                 {"thscode": identity, "table": {"ths_the_concept_stock": [",".join(CONCEPTS)]}},
             ]}
             return 200, json_dumps(payload).encode()
+        if label != "history":
+            # 清单之外未分类派发显式失败：不假绿
+            raise AssertionError(f"uncategorized curl dispatch: {label} {url}")
+        assert url == H._HTTP_ENDPOINT, url  # 硬性核对日线批次实际 endpoint
         if short:
             return 200, json_dumps(synthetic_payload(identity=identity, prices="adjusted" if cps == "6" else "raw")).encode()
         sessions = trading_sessions_between(
@@ -139,55 +152,90 @@ def _window_payload(identity: str, sessions: List[date], *, cps: str) -> dict:
 
 def install_eastmoney_send_seam(
     monkeypatch: pytest.MonkeyPatch, sends: List[dict], *, ambient_proxy: Optional[str],
-) -> None:
+    mode: Optional[str] = None,
+) -> Optional[Tuple[Event, Event, Event]]:
     """真实 ``requests.Session.send`` 终端替身缝（issue #160）。
 
     生产请求构造链保持真实（efinance SDK → ``Session.request``，含
     ``eastmoney_patch`` 的预算/取消上下文）；替身只对东财 push2 clist
     接口按请求 query 的 fields 合成单页响应，并在观测点（worker 上下文）
-    记录净化后的 method/域名/路径、pn、``select_proxy`` 读出的生效代理、
-    板块专项代理绑定值与脚本化结果。任何其他出站先落同形净化记录再失败，
-    保证进程内零真实外部流量且「未观测到」不假绿。代理发现一律走本
-    替身（``get_environ_proxies`` 无条件替换）：直连固定 ``{}``（不读环境
-    变量，也不读 macOS 系统配置代理——``env -i`` 也挡不住它）；``ambient_proxy``
-    非空时返回回环 fixture URL 的显式映射，不读操作系统代理发现。"""
+    记录净化后的 method/域名/路径、pn/pz、``select_proxy`` 读出的生效代理、
+    板块专项代理绑定值、run/deadline 绑定与取消标记、脚本化结果（成功
+    ``result`` 为状态码、传输故障为异常类名；``outcome`` 区分 ``ok`` 与
+    ``unexpected``）。任何其他出站先落同形净化记录再失败，保证进程内零
+    真实外部流量且「未观测到」不假绿。代理发现一律走本替身
+    （``get_environ_proxies`` 无条件替换）：直连固定 ``{}``（不读环境
+    变量，也不读 macOS 系统配置代理——``env -i`` 也挡不住它）；
+    ``ambient_proxy`` 非空时返回回环 fixture URL 的显式映射，不读操作系统
+    代理发现。
+
+    ``mode`` 为失败/取消共用注入（返回 ``(entered, release, cancelled)``
+    三个 gate，默认 ``None`` 返回 ``None``）：``"failure"`` 令每个 pz=200
+    请求在真实终端抛 ``ConnectionError``（重试会留下逐条记录）；``"hold"``
+    令每个 pz=200 请求挂起直到 ``release``（防死锁上限 10 秒后按
+    ``Timeout`` 释放），用于在发送边界持住首个真实派发后注入取消。"""
     monkeypatch.setattr(
         requests.sessions, "get_environ_proxies",
         lambda url, no_proxy=None: (
             {"http": ambient_proxy, "https": ambient_proxy} if ambient_proxy is not None else {}
         ),
     )
+    entered, release, cancelled = Event(), Event(), Event()
 
     def scripted_send(session, request, **kwargs):
         # PreparedRequest 在 worker 上下文被观测：板块专项代理的绑定值在
         # 同一观测点如实记录（主线程读取对 worker 上下文不构成证明）。
-        from src.patches.eastmoney_patch import sector_eastmoney_proxy
+        from src.core.research_run import current_research
+
+        from src.patches.eastmoney_patch import request_deadline, sector_eastmoney_proxy
 
         url = urlsplit(request.url)
+        query = parse_qs(url.query)
         record = {
             "method": request.method, "host": url.hostname, "path": url.path,
-            "pn": "", "proxy": select_proxy(request.url, kwargs.get("proxies") or {}),
-            "sector_proxy": sector_eastmoney_proxy.get(), "outcome": "ok",
+            "pn": query["pn"][0] if "pn" in query else "",
+            "pz": query["pz"][0] if "pz" in query else "",
+            "proxy": select_proxy(request.url, kwargs.get("proxies") or {}),
+            "sector_proxy": sector_eastmoney_proxy.get(),
+            "after_cancel": cancelled.is_set(),
+            "run_bound": current_research.get() is not None,
+            "deadline_bound": request_deadline.get() is not None,
+            "outcome": "ok", "result": None,
         }
         if url.hostname != CLIST_HOST or url.path != CLIST_PATH:
-            # 意外出站先落一条净化记录再失败：运行时若吞掉 AssertionError，
-            # 「零非预期出站/板块代理未绑定」不得凭空缺记录而假绿。
+            # 意外出站先落一条净化记录（outcome 如实为 unexpected）再失败：
+            # 运行时若吞掉 AssertionError，记录仍证明非预期派发发生过。
+            record["outcome"] = "unexpected"
             sends.append(record)
             raise AssertionError(
                 f"unexpected outbound dispatch: {request.method} {url.hostname}{url.path}"
             )
-        query = parse_qs(url.query)
+        if mode == "failure" and record["pz"] == "200":
+            record["outcome"] = "failed"
+            record["result"] = "ConnectionError"
+            sends.append(record)
+            raise requests.ConnectionError("fixture transport failure")
+        if mode == "hold" and record["pz"] == "200":
+            entered.set()
+            if not release.wait(10):
+                record["outcome"] = "failed"
+                record["result"] = "Timeout"
+                sends.append(record)
+                raise requests.Timeout("fixture deadline")
         payload = dict.fromkeys(query["fields"][0].split(","), 1.0)
         payload.update(f12="600519", f14="贵州茅台", f2=EASTMONEY_PRICE,
                        f124=1793948403, f297=20261106)
         response = requests.Response()
         response.status_code = 200
         response._content = json.dumps({"data": {"total": 1, "diff": [payload]}}).encode()
-        record["pn"] = query["pn"][0]
+        record["result"] = response.status_code
         sends.append(record)
         return response
 
     monkeypatch.setattr(requests.Session, "send", scripted_send)
+    if mode is None:
+        return None
+    return entered, release, cancelled
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +244,7 @@ def install_eastmoney_send_seam(
 
 
 class Preflight:
-    def __init__(self, client: TestClient, adapters: Dict[str, Any], curl_calls: List[dict],
+    def __init__(self, client: httpx.Client, adapters: Dict[str, Any], curl_calls: List[dict],
                  em_sends: List[dict], scenario: str):
         self.client = client
         self.adapters = adapters
@@ -316,8 +364,29 @@ def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: py
 
     app = FastAPI()
     app.include_router(endpoint.router)
-    with TestClient(app) as client:
-        yield Preflight(client, {"multi": multi, "legacy": legacy}, curl_calls, em_sends, scenario)
+    # 真 uvicorn + 独立 httpx 连接（既有 lifecycle fixture 模式）：取消场景需要
+    # 在 SSE 生成进行中从另一连接发起 cancel——TestClient 的共享 portal 事件
+    # 循环不支持该并发，同步 httpx 客户端天然隔离。
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not server.started:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=120,
+                          trust_env=False) as client:
+            yield Preflight(client, {"multi": multi, "legacy": legacy}, curl_calls,
+                            em_sends, scenario)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        listener.close()
+        database._engine.dispose()
 
 
 def _data_curl_calls(preflight: Preflight) -> List[dict]:
@@ -355,12 +424,21 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
 
     if preflight.scenario == "primary":
         assert terminal["status"] == "success", terminal.get("error")
-        # 非东财（腾讯）优先且字段齐全：已注册的真实东财 fetcher 零派发
+        # 非东财（腾讯）优先且字段齐全（东财零派发在下方派发边界统一断言）
         assert preflight.adapters["multi"].calls == ["tencent"]
-        assert preflight.em_sends == []
         assert quote["price"] == TENCENT_PRICE
         assert quote["field_meta"]["current_price"]["source"] == "tencent"
         assert quote["field_meta"]["current_price"]["observed_at"] == "2026-11-06T07:00:03+00:00"
+        # 时效/单位/资格（固定样本时点相对真实时钟必然远超 TTL → 确定性
+        # stale，无需冻结时钟）：显示价被采纳，但规则资格如实拒绝——
+        # is_stale=True、拒作规则证据（input_reasons=["stale"]）、单位已知、
+        # 币种未知如实未知（样本未声明 currency）
+        price_record = quote["field_meta"]["current_price"]
+        assert price_record["is_stale"] is True
+        assert price_record["rule_eligible"] is False
+        assert price_record["input_reasons"] == ["stale"]
+        assert price_record["unit"] == "currency_base"
+        assert price_record["currency"] is None
         # 概念批次经同一 iFinD 传输边界取得并进入数据维度
         assert ctx.concept_membership["concepts"][0]["name"] == CONCEPTS[0]
         assert (data_dim.get("concept_membership") or {}).get("concepts")
@@ -385,6 +463,15 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         # 不伪称供应商时点被采纳
         assert quote["field_meta"]["current_price"]["observed_at"] is None
         assert quote["field_meta"]["current_price"]["fetched_at"]
+        # 未知时效/资格与已知单位币种（实测代码事实）：observed_at 未知 →
+        # is_stale 如实未知；适配器声明币种 CNY；资格投影在时效未知时
+        # 不做时效拒绝（input_reasons 空 → rule_eligible=True——时效未知
+        # 不构成拒作规则证据，与腾讯 stale 样本的明确拒绝相对照）
+        assert quote["field_meta"]["current_price"]["is_stale"] is None
+        assert quote["field_meta"]["current_price"]["unit"] == "currency_base"
+        assert quote["field_meta"]["current_price"]["currency"] == "CNY"
+        assert quote["field_meta"]["current_price"]["input_reasons"] == []
+        assert quote["field_meta"]["current_price"]["rule_eligible"] is True
         assert preflight.adapters["legacy"].calls, "兜底候选必须真实派发"
         assert data_dim["daily_history_source"] == "LegacyOneFetcher"
         assert data_dim["daily_history_as_of"] is not None
@@ -405,23 +492,29 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
         assert "整窗不采纳" in failure.get("error_message", "")
         assert failure.get("fallback_to") == "LegacyOneFetcher"
 
-    # 东财实时派发边界（真实 send 终端，净化记录）：恰两次成功出站，均为
-    # GET push2 clist 且 pn=1——SDK 分页探测 + 首页（既有分页行为，非重试）；
-    # 生效代理经 select_proxy 从请求 proxies 读出：直连变体无代理，
+    # 东财实时派发边界（真实 send 终端，净化记录）：fallback 恰两次成功出站，
+    # 均为 GET push2 clist 且 pn=1——首页 pz=200（主流程，绑定 run/deadline）
+    # + 分页线程 pz=1（SDK 自带分页线程池不继承外层上下文，既有分页行为非
+    # 重试）；生效代理经 select_proxy 从请求 proxies 读出：直连变体无代理，
     # ambient 变体为回环 fixture URL（环境代理）；板块专项代理绑定值读自
     # 每次真实派发的观测点（worker 上下文），非主线程事后读取
+    expected_proxy = AMBIENT_PROXY_URL if preflight.scenario == "fallback_ambient_proxy" else None
     if preflight.scenario == "primary":
-        assert preflight.em_sends == []  # 东财零派发
+        assert preflight.em_sends == []  # 东财零派发：唯一成功源已就绪，无兜底出站
     else:
-        expected_proxy = AMBIENT_PROXY_URL if preflight.scenario == "fallback_ambient_proxy" else None
         assert len(preflight.em_sends) == 2, preflight.em_sends
         assert all(call["method"] == "GET" for call in preflight.em_sends)
         assert all(call["host"] == CLIST_HOST and call["path"] == CLIST_PATH
                    for call in preflight.em_sends)
         assert [call["pn"] for call in preflight.em_sends] == ["1", "1"]
+        assert [call["pz"] for call in preflight.em_sends] == ["200", "1"]
         assert [call["proxy"] for call in preflight.em_sends] == [expected_proxy, expected_proxy]
         assert all(call["sector_proxy"] is None for call in preflight.em_sends)
-        assert all(call["outcome"] == "ok" for call in preflight.em_sends)
+        assert all(call["outcome"] == "ok" and call["result"] == 200
+                   for call in preflight.em_sends)
+        assert all(call["after_cancel"] is False for call in preflight.em_sends)
+        assert [call["run_bound"] for call in preflight.em_sends] == [True, False]
+        assert [call["deadline_bound"] for call in preflight.em_sends] == [True, False]
 
     # 派发边界：一次换取 + CPS=6 取数 + CPS=1 单位对照，同身份同窗口
     assert len(_token_curl_calls(preflight)) == 1
@@ -455,3 +548,148 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
     assert preflight.em_sends == sends_before
     for name, adapter in preflight.adapters.items():
         assert adapter.calls == adapters_before[name]
+
+
+# ---------------------------------------------------------------------------
+# 发送边界失败与取消（同一 seam 注入，共用 fallback fixture；issue #160）
+# ---------------------------------------------------------------------------
+
+
+class LateEfinanceQuoteAdopted(AssertionError):
+    """已知基线缺口（留给 #92 独立处理）：取消后 SDK 分页线程（不继承外层
+    run/deadline 上下文）的晚到报价被采纳进已取消报告的 retained_facts。"""
+
+
+@pytest.mark.parametrize("source_preflight", ["fallback"], indirect=True)
+def test_send_failure_at_transport_boundary_records_single_dispatch(
+    source_preflight: Preflight, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首个 push2 出站在真实 send 终端传输失败：恰一次派发、零重试（重试会
+    留下第二条记录）；实时行情如实缺失并降级部分报告，Legacy 日线兜底继续。"""
+    gate = install_eastmoney_send_seam(
+        monkeypatch, source_preflight.em_sends, ambient_proxy=None, mode="failure")
+    assert gate is not None
+    terminal = source_preflight.generate()
+    from api.v1.endpoints import deep_research as endpoint
+
+    failed = source_preflight.em_sends  # 每笔派发都如实留痕（含失败）
+    assert len(failed) == 1, failed
+    assert failed[0]["host"] == CLIST_HOST and failed[0]["pz"] == "200"
+    assert failed[0]["result"] == "ConnectionError" and failed[0]["outcome"] == "failed"
+    assert failed[0]["after_cancel"] is False
+    assert failed[0]["run_bound"] and failed[0]["deadline_bound"]
+    assert terminal["type"] == "done" and terminal["status"] == "partial"
+    assert terminal["report_id"]
+    ctx = endpoint._RUNS[terminal["run_id"]].control.context
+    assert ctx.quote == {}
+    assert "实时行情缺失" in ctx.limitations
+    data_dim = (terminal.get("dimensions") or {}).get("data") or {}
+    assert data_dim["daily_history_source"] == "LegacyOneFetcher"
+    persisted = source_preflight.client.get(f"/reports/{terminal['report_id']}/dims")
+    assert persisted.status_code == 200
+    assert ((persisted.json()["data"].get("dimensions") or {}).get("data") or {})[
+        "daily_history_source"] == "LegacyOneFetcher"
+
+
+@pytest.mark.parametrize("source_preflight", ["fallback"], indirect=True)
+@pytest.mark.xfail(strict=True, raises=LateEfinanceQuoteAdopted,
+                   reason="baseline integrates late paginated quote after phase-zero "
+                          "cancellation (#92); rerun with --runxfail to treat as a live check")
+def test_cancel_during_held_transport_keeps_report_honest(
+    source_preflight: Preflight, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取消反例（发送边界可控挂起 + 阶段 0 兄弟顺序重建）：取消响应与互斥、
+    终态身份、落盘一致性、出站次数与上下文绑定全部硬断言；仅「晚到报价被
+    采纳进已取消报告」这一已知违例经严格 xfail 见证（异常类型严格限定，
+    意外失败不被 xfail 吞；生产修复后本用例严格 XPASS）。
+
+    持住首个 push2 真实派发的同时，延迟基本面（quote 的兄弟）返回时机直至
+    真实阶段 0 quote Future 完成——确定性重建「取消到达时装配器正忙于兄弟」
+    的可达调度顺序（SDK 自带分页线程池不继承外层上下文，晚到页请求不绑定
+    run/deadline，与 docs 实测说明一致）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.deep_research_dims import context as context_mod
+
+    quote_finished = Event()
+    original_submit = ThreadPoolExecutor.submit
+    original_fundamental = context_mod._safe_fundamental
+
+    def tracked_submit(pool, fn, *args, **kwargs):
+        future = original_submit(pool, fn, *args, **kwargs)
+        if args and args[0] is context_mod._safe_quote:
+            future.add_done_callback(lambda _: quote_finished.set())
+        return future
+
+    def slower_fundamental(*args, **kwargs):
+        result = original_fundamental(*args, **kwargs)
+        if not quote_finished.wait(8):
+            raise RuntimeError("probe failed to reach completion gate")
+        return result
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", tracked_submit)
+    monkeypatch.setattr(context_mod, "_safe_fundamental", slower_fundamental)
+    gate = install_eastmoney_send_seam(
+        monkeypatch, source_preflight.em_sends, ambient_proxy=None, mode="hold")
+    assert gate is not None
+    entered, release, cancelled = gate
+    client = source_preflight.client
+    run_id = uuid4().hex
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        generating = pool.submit(client.post, "/generate/stream", json={
+            "stock_code": STOCK_CODE, "stock_name": STOCK_NAME,
+            "dims": ["data"], "run_id": run_id,
+        })
+        try:
+            assert entered.wait(8), "fixture 未能到达首个 push2 派发"
+            assert client.post(f"/runs/{run_id}/cancel").json()["status"] == "cancelling"
+            cancelled.set()
+            # 取消中的 run 保持同标的生成互斥（既有生命周期契约）
+            assert client.post("/generate/stream", json={
+                "stock_code": STOCK_CODE, "stock_name": STOCK_NAME,
+                "dims": ["data"], "run_id": uuid4().hex,
+            }).status_code == 409
+        finally:
+            release.set()
+        response = generating.result(timeout=12)
+    terminals = [
+        json.loads(line[6:]) for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    terminals = [event for event in terminals if event["type"] in ("done", "error")]
+    assert len(terminals) == 1
+    terminal = terminals[0]
+    assert terminal["type"] == "done" and terminal["status"] == "partial"
+    assert terminal["end_reason"] == "cancelled"
+    rid = terminal["report_id"]
+    assert rid
+    # 报告落盘与 SSE 终态同一版本：/reports/{rid}/dims 读回与终态逐字段一致
+    history = client.get(f"/reports/{rid}/dims")
+    assert history.status_code == 200
+    stored = history.json()["data"]["dimensions"]["data"]
+    assert stored == terminal["dimensions"]["data"]
+    # run 生命周期收尾（既有 lifecycle 收尾方式）：gate 释放后 run 终态 finished
+    source_preflight.wait_gate_released()
+    assert client.get(f"/runs/{run_id}").json()["status"] == "finished"
+    # 出站边界：取消前主流程恰一次 pz=200（run/deadline 绑定、取消标记未置位）
+    assert source_preflight.em_sends, "取消前必须已有一次真实派发"
+    first = source_preflight.em_sends[0]
+    assert first["host"] == CLIST_HOST and first["pz"] == "200"
+    assert first["result"] == 200 and first["outcome"] == "ok"
+    assert first["after_cancel"] is False
+    assert first["run_bound"] and first["deadline_bound"]
+    # 后续派发只可能来自取消后不继承外层上下文的分页线程（pz=1）：
+    # run/deadline 均未绑定、取消标记已置位（若主流程违规续发 pz=200 同样在此暴露）
+    for call in source_preflight.em_sends[1:]:
+        assert call["pz"] == "1" and call["after_cancel"] is True
+        assert call["run_bound"] is False and call["deadline_bound"] is False
+    # 定向已知失败见证（其余链路已全部硬断言）：晚到分页报价被采纳进已取消
+    # 报告 → 记录基线缺口并触发严格 xfail；不采纳（修复后）则本用例直接通过
+    late_fact = [fact for fact in stored["retained_facts"]
+                 if fact["tool"] == "get_realtime_quote" and fact["label"] == "价格"]
+    if late_fact:
+        assert len(source_preflight.em_sends) == 2, source_preflight.em_sends
+        assert len(late_fact) == 1
+        assert late_fact[0]["source"] == "efinance"
+        assert float(late_fact[0]["value"]) == EASTMONEY_PRICE
+        raise LateEfinanceQuoteAdopted("late registered price persisted in cancelled report")

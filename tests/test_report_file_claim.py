@@ -161,17 +161,16 @@ class TestServiceSeamClaim:
         save = getattr(tmp_db, f"save_{kind}_analysis_report")
         read = getattr(tmp_db, f"get_{kind}_analysis_report")
         old_rid = candidate_fmt.format(base=base, n=7)  # 固定候选 = 实际存在的旧 ID
-        md_path = svc.get_report_dir() / f"{old_rid}.md"
-        md_path.write_text("旧正文", encoding="utf-8")
+        md_path = svc.get_report_dir() / f"{old_rid}.md"  # 仅剩记录：直接登记缺失路径
         assert save({  # 两表 save 均逐字段 record.get，超集字段无害
             "id": old_rid, "stock_code": "600519", "stock_name": "样本",
             "md_path": str(md_path), "health_score": 70.0,
             "sector_score": None, "analysis_json": "{}",
         })
-        md_path.unlink()  # 仅剩记录（正文已缺）
         bystander = svc.get_report_dir() / "bystander.md"
         bystander.write_text("他人存档", encoding="utf-8")
-        ints = iter([7, 8])
+        # 首次故障调用消耗首个 7；恢复调用重试同一旧 ID 证明占用 guard 跳过
+        ints = iter([7, 7, 8])
         monkeypatch.setattr(svc, "uuid4", lambda: SimpleNamespace(int=next(ints)))
 
         def select_fails_once(conn, cursor, statement, parameters, context, executemany):

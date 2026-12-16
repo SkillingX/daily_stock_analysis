@@ -248,7 +248,7 @@ iFinD 标准 HTTP 换取访问凭据时返回 `-1301`，财务与资金流的业
 
 ## 行情来源与东财出站离线预检（issue #160）
 
-深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），并注册**真实生产 `EfinanceFetcher`**（仅实时行情能力）：iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷），东财 push2 出站脚本化在真实 `requests.Session.send` 终端——生产请求构造链（efinance SDK → `Session.request`）保持真实，`eastmoney_patch` 继续在位：SDK 首个分页探测请求携带深研 run/deadline 上下文，而 SDK 自带分页线程池不继承外层上下文，页请求不带外层 run/deadline；两类请求都不绑定板块专项代理。取消行为不由本场景证明，由本节已列出的既有取消生命周期测试（`tests/test_deep_research_lifecycle.py`）单独承接。替身只按请求 query 合成 clist 响应，并对任何非该接口的出站直接失败。
+深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），并注册**真实生产 `EfinanceFetcher`**（仅实时行情能力）：iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷），东财 push2 出站脚本化在真实 `requests.Session.send` 终端——生产请求构造链（efinance SDK → `Session.request`）保持真实，`eastmoney_patch` 继续在位：SDK 首个分页探测请求携带深研 run/deadline 上下文，而 **SDK 自带分页线程池不继承外层上下文**（实测：正常兜底场景的两笔派发 pz=[200, 1]、run/deadline 绑定=[True, False]，取消后释放的晚到页请求同样不绑定），页请求不带外层 run/deadline；两类请求都不绑定板块专项代理。取消在发送边界可控挂起下观测（见下），真实取消生命周期（模型层语义）仍由 `tests/test_deep_research_lifecycle.py` 承接。替身只按请求 query 合成 clist 响应，并对任何非该接口的出站直接失败；curl 观测点记录净化后的 label/域名/路径/取数口径/身份/窗口，并硬性核对每类批次的实际实验 endpoint（token=`quantapi.51ifind.com/api/v1/get_access_token`、概念=`basic_data_service`、日线=`cmd_history_quotation`），清单之外未分类派发显式失败不假绿。
 
 复跑命令（干净 checkout 即可；`ENV_FILE=/dev/null` 不读本机 `.env`；使用隔离且为空的本地测试缓存——干净 checkout 的默认 `reports/` 目录为空即可，不要指向生产数据目录或既有报告缓存）。新端点场景、承接逐域名 wire/代理/排序契约的既有分层模块与真实取消生命周期分别运行，各自独立成立：
 
@@ -264,11 +264,25 @@ ENV_FILE=/dev/null python -m pytest tests/test_deep_research_lifecycle.py
 
 参数化场景与证据契约：
 
-- **primary（优选来源）**：腾讯行情字段齐全即采纳，已注册的真实 `EfinanceFetcher` 零派发（send 终端零记录）；iFinD 标准 HTTP 完整窗口（恰好一次 token 换取 + CPS=6 取数 + CPS=1 单位对照，同身份同一实际请求窗口）经真实资格后整窗采纳，落库数据维度携带 `daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日；概念批次经同一传输边界取得。冷跑成功报告落库后，同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id，且任何替身派发记录零新增（暖层身份）。
-- **fallback（有界兜底，直连）与 fallback_ambient_proxy（同场景 + 环境代理）**：腾讯与新浪均不可用后抵达**真实东财**：生产 `EfinanceFetcher` 经真实 efinance SDK→requests 链路出站（push2 clist 接口），send 终端记录净化后的 method/host/path 与 pn——恰两次成功派发均为 `pn=1`（SDK 分页探测 + 首页，非重试），代理模式以 `select_proxy` 从生效 proxies 读出（直连变体为无代理；`fallback_ambient_proxy` 变体以回环 fixture URL 模拟环境代理）；采纳行情 `source=efinance`、价格来自接口响应，`observed_at` 如实未知——SDK 响应携带 f124/f297 供应商时点，但 DSA Efinance 适配器不透传到 provider_timestamp——`fetched_at` 是本地记录的抓取时间，不是供应商时点；板块专项代理 ContextVar（`sector_eastmoney_proxy`）的绑定值在每次真实派发的观测点（worker 上下文）记录并断言全程未绑定，环境代理不冒充板块代理。iFinD 短窗真实派发后因缺少交易日被整窗拒绝——`record_provider_run` 结构化诊断记录一条 `daily_data`/`IfindHttpDailyFetcher` 失败（`完整窗口缺少交易日`+`整窗不采纳`，`fallback_to=LegacyOneFetcher`）——既有候选链兜底被采纳，非 iFinD 来源不发明复权口径，报告如实降级为部分报告、不伪造暖命中。
-- 各场景都核对真实 `/reports/{id}/dims` 端点的持久化维度载荷：`daily_history_source`/`daily_price_mode`/`daily_history_as_of` 与 SSE 终态逐一一致。
+- **primary（优选来源）**：腾讯行情字段齐全即采纳，已注册的真实 `EfinanceFetcher` 零派发；冷跑成功落库后同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id 且替身派发记录零新增（暖层身份）。时效/单位/资格（固定样本时点相对真实时钟必然远超 TTL，确定性成立无需冻结时钟）：显示价被采纳但规则资格如实拒绝——`is_stale=True`、`rule_eligible=False`（`input_reasons=["stale"]`）、`unit=currency_base`、币种未知如实未知。
+- **fallback（有界兜底，直连）与 fallback_ambient_proxy（同场景 + 环境代理）**：腾讯与新浪均不可用后抵达真实东财：生产 `EfinanceFetcher` 经真实 efinance SDK→requests 链路出站并被采纳（`source=efinance`、价格来自接口响应）。供应商时点语义（以实际代码事实为准）：SDK 响应携带 f124/f297 供应商时点但 DSA 适配器不透传到 provider_timestamp——`observed_at`/`is_stale` 如实未知、`fetched_at` 是本地记录的抓取时间；适配器声明币种 `CNY`，资格投影在时效未知时不做时效拒绝（`input_reasons` 空 → `rule_eligible=True`，时效未知不构成拒作规则证据，与腾讯 stale 样本的明确拒绝相对照）。板块专项代理 ContextVar 的绑定值在每次真实派发的观测点（worker 上下文）记录并断言全程未绑定，环境代理不冒充板块代理；报告如实降级为部分报告、不伪造暖命中。
+- **共享 iFinD 契约（两个报告场景同）**：恰好一次 token 换取 + CPS=6 取数 + CPS=1 单位对照（同身份同一实际请求窗口；每类批次实际 endpoint 经替身硬性核对，清单之外未分类派发显式失败）。primary 完整窗口经真实资格整窗采纳（`daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日进落库维度）；fallback 的 3 会话短窗真实派发后因缺少交易日被整窗资格拒绝——`record_provider_run` 结构化诊断一条 `daily_data`/`IfindHttpDailyFetcher` 失败（`完整窗口缺少交易日`+`整窗不采纳`，`fallback_to=LegacyOneFetcher`），既有候选链兜底采纳、非 iFinD 来源不发明复权口径。各场景核对 `/reports/{id}/dims` 持久化维度与 SSE 终态逐一一致。
 
-边界（adapter、send 终端与完整 wire 分开）：真报告场景在真实 `requests.Session.send` 终端只记录净化后的 method/域名/路径、pn 与代理模式及脚本化结果，**不**断言重定向/连接级 wire 行为——东财域名出站细节、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由上面第二、三条命令的既有模块分别承接。真实供应商冷暖采样、真实模型调用与逐域名实出站计数需独立授权（模型调用属单独授权项），按 #92 收尾回填，不在本预检范围。
+发送边界失败与取消（同一 seam 注入、共用 fallback fixture）：
+
+- **send 失败**（`test_send_failure_at_transport_boundary_records_single_dispatch`）：首个 push2 出站在真实 send 终端抛 `ConnectionError`——HTTPAdapter/urllib3 之上未观测到额外 send（替身边界的零重试见证；传输层内部行为由既有分层用例承接）；实时行情如实缺失（`ctx.quote == {}`、限制注记含「实时行情缺失」）并降级为部分报告落盘，Legacy 日线兜底继续。
+- **取消挂起与已知违例见证**（`test_cancel_during_held_transport_keeps_report_honest`）：复现方式——发送边界持住首个 pz=200 真实派发，同时延迟基本面（quote 的兄弟）返回时机直至真实阶段 0 quote Future 完成，确定性重建「取消到达时装配器正忙于兄弟」的调度顺序；随后 `POST /runs/{run_id}/cancel`。除「晚到分页报价被采纳进已取消报告的 retained_facts」外其余链路全部硬断言：cancel 返回 `cancelling`、同标的生成 409 互斥、SSE 恰一终态 `done/partial` 且 `end_reason=cancelled`、报告落盘与 SSE 终态逐字段一致、gate 释放后 run 终态 `finished`、取消前恰一次绑定派发、后续派发只来自 SDK 不继承外层上下文的分页线程（取消后、pz=1、不绑定）。该违例是当前代码的确定性回归（已在精确 dev `db8573dd` 生产树确认），以 `@pytest.mark.xfail(strict=True, raises=LateEfinanceQuoteAdopted)` 定向见证——异常类型严格限定，意外失败不被 xfail 吞，生产修复后本用例严格 XPASS。活体检查运行：`ENV_FILE=/dev/null python -m pytest "tests/test_deep_research_source_preflight.py::test_cancel_during_held_transport_keeps_report_honest[fallback]" --runxfail`（当前预期失败，失败原因恰为该违例）。触发条件与独立修复留给 #92，本工单不修改生产路径。
+
+边界（adapter、send 终端与完整 wire 分开）：真报告场景在真实 `requests.Session.send` 终端只记录净化后的 method/域名/路径、pn/pz、run/deadline 绑定与脚本化结果，**不**断言重定向/连接级 wire 行为——东财域名出站细节、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由上面第二、三条命令的既有模块分别承接。真实供应商冷暖采样、真实模型调用与逐域名实出站计数需独立授权（模型调用属单独授权项），按 #92 收尾回填，不在本预检范围。
+
+当前离线场景观测表（模拟派发与真实供应商次数分开记录；本表全部为替身边界观测，不是真实供应商结果；2026-12-16 于 PR #162 树记录）：
+
+| 场景 | 实际出站 host | 派发次数（失败/重试/取消） | 报告采用 | 未覆盖事实 |
+| --- | --- | --- | --- | --- |
+| primary | `push2.eastmoney.com` 零派发；`quantapi.51ifind.com` 4 笔（token×1、日线 CPS=6/CPS=1 各×1、概念×1） | 0 失败、HTTPAdapter/urllib3 之上未观测到额外 send、0 取消 | 腾讯显示价采纳（stale、规则资格拒绝）；iFinD 整窗采纳 | 供应商端到端 wire、真实冷暖缓存 |
+| fallback / fallback_ambient_proxy | `push2.eastmoney.com/api/qt/clist/get` ×2（GET，pn=1，pz=[200,1]，run/deadline 绑定 [True,False]）；iFinD 4 笔 | 0 失败、无额外 send、0 取消 | 东财显示价采纳（时点未知、币种 CNY）；iFinD 短窗派发后被资格拒绝（provider_runs 一条），Legacy 日线兜底 | 连接级 wire、分页线程取消预算语义 |
+| fallback·send 失败 | `push2.eastmoney.com/api/qt/clist/get` ×1 | 恰 1 次失败（`ConnectionError`）、无额外 send、0 取消 | 实时行情缺失、部分报告落盘、Legacy 日线继续 | 供应商真实 5xx/超时形态、传输层内部重试 |
+| fallback·取消挂起 | **实测 2 笔**：取消前 pz=200 ×1（绑定）+ 取消后 pz=1 ×1（分页线程、不绑定）；观测 0 次传输中断 | 恰 1 次取消（`cancelling`→`finished`）；取消后晚到分页派发允许 0..1 笔（允许行为），本基线实测 1 笔 | 部分报告 `end_reason=cancelled` 落盘与 SSE 一致；已知违例：晚到报价被采纳进 retained_facts（严格 xfail 见证，留 #92） | 取消后真实出站的供应商侧效应（替身边界不可观测） |
 
 ### #92 真实执行步骤与结果表模板（授权后回填原工单）
 

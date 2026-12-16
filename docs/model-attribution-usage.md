@@ -131,6 +131,41 @@ ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py tests
 | 补充证据（既有） | `tests/test_single_pass_pilots.py` | 研究员单元级 | 单轮门控、部分资料、事实保留 |
 | 补充证据（既有） | `tests/test_issue66_manager_evidence.py` | 报告呈现（模型适配器为替身，无实际传输） | 最终 Markdown/PDF 保留技术资金正确内容；传输证据以上各行单列 |
 
+### 本机离线观测记录（2026-12-16，PR #162 树）
+
+两个顶层 pilot 用例经 JUnit `record_property` 输出轻量验收证据，可复跑并自动采集（`-o junit_family=xunit2` 落 JUnit XML，逐属性读回）：
+
+```bash
+ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py \
+  -k "pilot_single_pass_success or pilot_missing_qualified_material" \
+  -o junit_family=xunit1 --junitxml=evidence.xml -q
+```
+
+版本身份（精确 rev-parse，分别记录不混用）：
+
+| 版本 | rev-parse | 说明 |
+| --- | --- | --- |
+| 精确 dev 基线（回归确认树） | `db8573ddb24429ccbfee2f13226cde4e082fef90` | 独立审查者在其 git archive 生产树上确认 #160 晚到报价违例（生产字节相同） |
+| 本节观测运行的生产源码 revision | `9ec56878ec47b3e1c7944071017037be97b765fb`（base `d50ea1825a0a164339addb69b440fe58aa880342` + #159 返修） | 生产源码即此 revision；`_record_pilot_evidence` 采集代码在本次交付的 PR 工作树夹具中（严格 9ec 提交内不含），复跑须使用本 PR 交付的测试树 |
+| 旧对照 | `ae820e012951a20e1bdc803f98434b89d9ae04cf` | 该树尚无 `src/llm/attempt.py`，同条件比较需独立验证测量方式与源码内容身份（与 db8573dd 为不同历史点，不混用） |
+
+单轮观测值（`record_property` 逐项；排队/占用为产品账本合计口径，报告墙钟为 HTTP 入口至响应完成的同一单调时钟，`first_visible_delta_seconds` 如实 unknown——首块时延只能在同一 SDK/适配器边界同钟两点观测，报告页时间不替代）：
+
+| 场景 | outbound | 排队(s) | 模型占用(s) | 报告墙钟(s) | usage 完整性 | 首块 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 充分资料（技术/资金各一次） | 2 | 0.0 | 1.715 | 0.9988 | complete | unknown |
+| 缺资料（零外发） | 0 | 0 | 0 | 0.1114 | no_outbound | unknown |
+| 充分资料·pre-fix d50 对照（`pilot-probe-initial.log`，一次观测） | 2 | 0.0 | 2.125 | 1.3197 | complete | unknown |
+| 缺资料·pre-fix d50 对照（同上） | 0 | 0 | 0 | 0.1141 | no_outbound | unknown |
+
+两轮观测都是单次样本（非分组样本/中位），且并行调用的合计模型占用与报告墙钟本属不同指标——只如实记录，不据此宣称性能损失或收益。
+
+历史基线缺失披露（不宣称旧基线可用、不宣称真实 A5/A6 已完成）：`scripts/model_workflow_baseline.py` 的 `--label old/new` 只影响报告标签，**不会自行切换源码树**——协调者在 d50 精确清洁树上分别运行 `--label old` 与 `--label new --samples sufficient --runs 1 --provider fixture`，两者都复现同一确定性失败（`frozen_fundamental` 旧签名不接受现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），因此把该旧标签命令称为「可用旧基线」不成立。可复跑的 dry-run 失败见证（fixture 供应商，零真实出站；在 exact-dev 树上预期以该确定性失败收场）：
+
+```bash
+ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --label old --runs 1
+```
+
 ### A5/A6 授权执行清单（真实付费对照，保持原判）
 
 权威来源：[#53](https://github.com/SkillingX/daily_stock_analysis/issues/53)、[#56](https://github.com/SkillingX/daily_stock_analysis/issues/56)、[#57](https://github.com/SkillingX/daily_stock_analysis/issues/57)、[#161](https://github.com/SkillingX/daily_stock_analysis/issues/161)。阶段边界与完整规格以原 issue 为准，本节只给可执行步骤；须待维护者确认模型/接口/推理强度/样本/额度后执行，本节离线证据不替代、不改变其准入。
@@ -155,13 +190,7 @@ A6 完整报告（授权后一次）：
 | 样本类 | 旧/新 | revision | 模型/接口 | 推理 | 缓存 | 预算 | 并发 | 股票 | 时间 | 单位口径 | 维度 | 请求数 | 模型占用(s)/中位 | 排队(s) | 首有效块 | 报告墙钟(s) | usage 完整性 | 质量门槛 | 缺口/备注 |
 ```
 
-历史基线时序缺陷（已记录，不在此重复展开）：`scripts/model_workflow_baseline.py` 在当前 dev 的 exact-dev dry run 存在确定性阻塞（`frozen_fundamental` 旧签名拒绝现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），不能作为旧流程绿色对照。可复跑的 dry-run 命令（fixture 供应商，零真实出站；在 exact-dev 树上预期以该确定性失败收场，失败即当前已知状态，不代表旧流程可用）：
-
-```bash
-ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --label old --runs 1
-```
-
-历史基线 `ae820e01` 树尚无 `src/llm/attempt.py`，同条件比较需独立验证测量方式与源码内容身份。
+历史基线缺失与 `--label` 语义见上「本机离线观测记录」的披露段：baseline 脚本标签不切换源码树，exact-dev dry run 的确定性失败与三版本 rev-parse 都在该段记录，此处不重复展开。
 
 ## 回滚
 

@@ -95,6 +95,39 @@ def _events(response_text: str) -> list[dict[str, Any]]:
     return [json.loads(line[6:]) for line in response_text.splitlines() if line.startswith("data: ")]
 
 
+def _run_generate_and_read(base: str, reports_dir: Path, run_id: str,
+                           dims: list[str]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float]:
+    """两 pilot 用例共用的入口块：真实 SSE 消费 + 落盘 dims 读取 + 历史详情读取。
+
+    返回 ``(done, payload, detail, wall_seconds)``——``wall_seconds`` 是从
+    HTTP 入口到响应完成的同一单调时钟时长（报告级时延；与账本出站起点
+    不同口径，不得与模型占用相减混比）。"""
+    with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
+        started = time.monotonic()
+        response = client.post("/generate/stream", json=request_body(run_id, dims=dims))
+        wall_seconds = time.monotonic() - started
+        assert response.status_code == 200, response.text[:300]
+        done = next(e for e in _events(response.text) if e["type"] == "done")
+        assert done.get("run_id") == run_id, done.get("run_id")  # 终态身份与请求一致
+        payload = json.loads((reports_dir / f"{done['report_id']}_dims.json").read_text(encoding="utf-8"))
+        detail = client.get(f"/reports/{done['report_id']}").json()["data"]
+    return done, payload, detail, wall_seconds
+
+
+def _record_pilot_evidence(record_property: Any, usage: dict[str, Any], wall_seconds: float) -> None:
+    """issue #161 轻量验收证据（JUnit record_property，pytest -q 即可复跑）。
+
+    ``first_visible_delta_seconds`` 如实 unknown：首个有效块只能在同一
+    SDK/适配器边界、同一时钟的两点直接相减观测（见 docs A5 计量第 5 条），
+    公开报告入口/SSE 不逐模型发增量，报告页时间不替代首块时延。"""
+    record_property("outbound", usage["outbound"])
+    record_property("model_wait_seconds", usage["model_wait_seconds"])
+    record_property("model_exec_seconds", usage["model_exec_seconds"])
+    record_property("local_report_post_seconds", round(wall_seconds, 4))
+    record_property("usage_completeness", usage["completeness"])
+    record_property("first_visible_delta_seconds", "unknown")
+
+
 def test_generation_saves_usage_metadata_and_history_reads_it(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """done 事件与落盘产物携带同一份生成用量，历史读取引用原归属。"""
     base, observed, reports_dir = report_http
@@ -408,7 +441,10 @@ def _qualified_market_cap_field(field: str, value: float, observed_at: str = "20
             "rule_eligible": True, "field": field}
 
 
-def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report(report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report(
+    report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Any,
+) -> None:
     """issue #161 正常入口·充分资料：两维各恰好一次真实流式分析出站并采纳进报告。
 
     沿用拒绝反例的装配边界——阶段 0 资料（行情/日线/合格市值锚点/合格资金
@@ -418,7 +454,6 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
     服务端逐请求记录标记与 stream；整份 HTTP 计数与两维计数分列，未识别
     请求不默认归入两维，与产品账本同 run 对账。
     """
-    import json
 
     from src.agent.deep_research import orchestrator
 
@@ -472,12 +507,8 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
     database = service.get_db()
     audit_started_at = datetime.now()
     run_id = uuid4().hex
-    with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
-        done = next(e for e in _events(client.post(
-            "/generate/stream", json=request_body(run_id, dims=["technical", "capital"])).text) if e["type"] == "done")
-        report_id = done["report_id"]
-        payload = json.loads((reports_dir / f"{report_id}_dims.json").read_text(encoding="utf-8"))
-        detail = client.get(f"/reports/{report_id}").json()["data"]
+    done, payload, detail, wall_seconds = _run_generate_and_read(
+        base, reports_dir, run_id, dims=["technical", "capital"])
     audit_finished_at = datetime.now()
 
     # 服务端真实收到的每个请求：整份 HTTP 计数与两维计数分列；
@@ -491,6 +522,7 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
     # 供应商 usage 全部提供且落审计行，服务端计数与账本出站一致。
     usage = done["model_usage"]
     assert usage["outbound"] == 2
+    _record_pilot_evidence(record_property, usage, wall_seconds)
     outbound = [a for a in usage["attempt_records"] if a["outbound"]]
     assert sorted(a["dim"] for a in outbound) == ["capital", "technical"]
     assert all(a["entry"] == "agent" and a["purpose"] == "step1" and a["status"] == "ok" for a in outbound)
@@ -531,7 +563,10 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
     assert "12,000.00 万元" in detail["markdown"]  # 合格单位换算的固定资金事实
 
 
-def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps(report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps(
+    report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Any,
+) -> None:
     """issue #161 正常入口·两维都无合格资料：零模型派发，报告如实降级。
 
     冻结共享上下文去掉行情/日线/市值/资金块；真实有界补取的返回值整体去除
@@ -539,7 +574,6 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
     同上：/generate/stream → 编排/研究员备料门控/保存/历史读。零 HTTP、零
     出站、零审计行；两维保留真实缺口原因。
     """
-    import json
 
     from src.agent.deep_research import orchestrator
     from src.agent.tools import data_tools
@@ -572,12 +606,8 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
     database = service.get_db()
     audit_started_at = datetime.now()
     run_id = uuid4().hex
-    with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
-        done = next(e for e in _events(client.post(
-            "/generate/stream", json=request_body(run_id, dims=["technical", "capital"])).text) if e["type"] == "done")
-        report_id = done["report_id"]
-        payload = json.loads((reports_dir / f"{report_id}_dims.json").read_text(encoding="utf-8"))
-        detail = client.get(f"/reports/{report_id}").json()["data"]
+    done, payload, detail, wall_seconds = _run_generate_and_read(
+        base, reports_dir, run_id, dims=["technical", "capital"])
     audit_finished_at = datetime.now()
 
     # 服务端零请求、账本零出站、零审计行：备料门控早退，不启动任何模型。
@@ -585,6 +615,7 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
     assert observed["count"] == 0
     usage = done["model_usage"]
     assert usage["outbound"] == 0
+    _record_pilot_evidence(record_property, usage, wall_seconds)
     assert usage["completeness"] == "no_outbound"
     assert all(not a["outbound"] for a in usage["attempt_records"])
     # 零审计行落在真实边界：既有临时报告库在上述有界区间内无任何 llm_usage 记录。
