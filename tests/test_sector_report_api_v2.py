@@ -690,12 +690,19 @@ class TestGenerateClosedLoop(SectorReportApiV2TestCase):
         self.assertFalse(self.report_dir.exists() and any(self.report_dir.iterdir()))
 
     def test_save_failure_visible_no_record_no_orphan_file(self):
+        """板块保存失败沿真实 SQLite 边界（BEFORE INSERT RAISE(ABORT) 触发器，
+        不经替身方法）：HTTP 500 保存失败契约不变、无假记录、无孤儿文件。"""
         self._mock_vendors(industry="白酒Ⅱ", boards=[("白酒Ⅱ", "BK1277")], cons=["600519"])
-        with patch.object(DatabaseManager.get_instance(), "save_sector_analysis_report",
-                          lambda record, deadline=None: False):
-            resp = self.client.post(
-                "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
+        with self.db._engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TRIGGER fixture_block_sector_insert BEFORE INSERT "
+                "ON sector_analysis_reports "
+                "BEGIN SELECT RAISE(ABORT, 'fixture: sector save failure'); END"
             )
+        # POST 用独立连接：触发器须先提交才对请求可见
+        resp = self.client.post(
+            "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
+        )
         self.assertEqual(resp.status_code, 500, resp.text)
         self.assertIn("保存失败", resp.json()["message"])
         lst = self.client.get("/api/v1/sector-analysis/reports").json()

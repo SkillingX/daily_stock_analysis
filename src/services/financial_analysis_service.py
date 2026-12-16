@@ -226,6 +226,7 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     ——删除（DB 行与文件同删）后随即生成拿到全新 ID，收到旧链接/PDF 的人
     不会打开不同正文。原子独占创建、查库跳过「仅剩记录的旧 ID」与本请求
     预占清理的共享语义见 ``report_file_claim.claim_report_file``；
+    占用探测用 strict 读取（契约见 ``storage.get_financial_analysis_report``）；
     耗尽日志保留本服务。
     """
     from src.storage import get_db
@@ -233,7 +234,7 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     claimed = claim_report_file(
         get_report_dir(),
         lambda: f"{base}_{uuid4().int % 10**14}",
-        lambda rid: get_db().get_financial_analysis_report(rid) is not None,
+        lambda rid: get_db().get_financial_analysis_report(rid, strict=True) is not None,
     )
     if claimed is None:
         logger.warning("[FinAnalysis] 秒级 ID 随机后缀耗尽，存档放弃: %s", base)

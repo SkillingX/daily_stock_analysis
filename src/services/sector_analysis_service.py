@@ -1272,14 +1272,15 @@ def _claim_report_file(base: str) -> Optional[Tuple[str, Path]]:
     既有白名单（12 位时间后接纯数字/字母后缀）直接接受，回滚后旧接口
     仍可读/删新档；总长在 ``max_length=32`` 内）。原子独占创建、查库跳过
     「仅剩记录的旧 ID」与本请求预占清理的共享语义见
-    ``report_file_claim.claim_report_file``；耗尽日志保留本服务。
+    ``report_file_claim.claim_report_file``；占用探测用 strict 读取（契约见
+    ``storage.get_sector_analysis_report``）；耗尽日志保留本服务。
     """
     from src.storage import get_db
 
     claimed = claim_report_file(
         get_report_dir(),
         lambda: f"{base}{uuid4().int % 10**17}",
-        lambda rid: get_db().get_sector_analysis_report(rid) is not None,
+        lambda rid: get_db().get_sector_analysis_report(rid, strict=True) is not None,
     )
     if claimed is None:
         logger.warning("[SectorAnalysis] 分钟级 ID 随机后缀耗尽，存档放弃: %s", base)

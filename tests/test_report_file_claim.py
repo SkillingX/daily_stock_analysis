@@ -30,6 +30,9 @@ _SEAMS: List[Any] = [
                  "{base}{n}", r"sa_\d{12}\d+", id="sector"),
 ]
 
+# 查库故障参数化：同 seam 去掉 ID 形状字段（该测试不涉及 ID 白名单）
+_PROBE_SEAMS: List[Any] = [pytest.param(*p.values[:4], id=p.id) for p in _SEAMS]
+
 
 @pytest.fixture
 def tmp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
@@ -140,3 +143,57 @@ class TestServiceSeamClaim:
         assert all(re.fullmatch(id_pattern, rid) for rid in claimed_ids)
         for rid in claimed_ids:
             assert (svc.get_report_dir() / f"{rid}.md").exists()
+
+    @pytest.mark.parametrize("module_name,dir_name,base,candidate_fmt", _PROBE_SEAMS)
+    def test_db_probe_failure_cleans_reservation_and_keeps_old_id(
+        self, module_name: str, dir_name: str, base: str, candidate_fmt: str,
+        tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """查库故障（真实隔离 SQLite 定向 SELECT 失败）：strict 预占探测清理
+        本请求预占并抛窄安全异常，仅剩记录的旧 ID 不被当空闲抢占；故障解除后
+        历史原样、claim 恢复且旧 ID 仍被占用 guard 跳过（issue #159 边界缺口
+        返修——吞错契约会让旧 ID 被抢占，旧链接在 INSERT 拒绝前短暂看到新正文）。"""
+        from sqlalchemy import event
+
+        svc = importlib.import_module(module_name)
+        monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path / dir_name)
+        kind = "financial" if "financial" in module_name else "sector"
+        save = getattr(tmp_db, f"save_{kind}_analysis_report")
+        read = getattr(tmp_db, f"get_{kind}_analysis_report")
+        old_rid = candidate_fmt.format(base=base, n=7)  # 固定候选 = 实际存在的旧 ID
+        md_path = svc.get_report_dir() / f"{old_rid}.md"
+        md_path.write_text("旧正文", encoding="utf-8")
+        assert save({  # 两表 save 均逐字段 record.get，超集字段无害
+            "id": old_rid, "stock_code": "600519", "stock_name": "样本",
+            "md_path": str(md_path), "health_score": 70.0,
+            "sector_score": None, "analysis_json": "{}",
+        })
+        md_path.unlink()  # 仅剩记录（正文已缺）
+        bystander = svc.get_report_dir() / "bystander.md"
+        bystander.write_text("他人存档", encoding="utf-8")
+        ints = iter([7, 8])
+        monkeypatch.setattr(svc, "uuid4", lambda: SimpleNamespace(int=next(ints)))
+
+        def select_fails_once(conn, cursor, statement, parameters, context, executemany):
+            assert statement.startswith("SELECT"), statement
+            cursor.execute("SELECT * FROM probe_missing_table")
+
+        event.listen(tmp_db._engine, "before_cursor_execute",
+                     select_fails_once, once=True)
+        with pytest.raises(RuntimeError) as excinfo:
+            svc._claim_report_file(base)
+        # 窄且安全的异常消息（财务生成 API 反射异常文本，不得带 SQL/路径）；
+        # 底层真实 SQLite SELECT 失败保留为 cause
+        assert "无法安全分配存档 ID" in str(excinfo.value)
+        assert "probe_missing_table" not in str(excinfo.value)
+        assert "no such table" in str(excinfo.value.__cause__)
+        # 仅清理本次预占：旧 ID 预占文件已清、他人文件不动
+        assert not (svc.get_report_dir() / f"{old_rid}.md").exists()
+        assert bystander.read_text(encoding="utf-8") == "他人存档"
+        # 故障解除后历史仍旧：仅剩记录的旧记录原样可读、登记路径未被顶替
+        row = read(old_rid)
+        assert row is not None and row["md_path"] == str(md_path)
+        # 其它调用终态保持：claim 恢复，旧 ID 仍被占用 guard 跳过
+        claimed = svc._claim_report_file(base)
+        assert claimed is not None and claimed[0] == candidate_fmt.format(base=base, n=8)
+        claimed[1].unlink(missing_ok=True)

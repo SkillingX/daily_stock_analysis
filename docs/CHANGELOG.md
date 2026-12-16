@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 财务与板块专项文件预占的占用探测改用 strict 读取（issue #159 边界缺口返修）：历史读取保持吞错返回 None 的既有契约不变，仅两处 `_claim_report_file` guard 经 keyword-only `strict=True` 区分「无记录」与「查库失败/会话不可用」——后者清理本请求预占后中止（窄安全异常消息不含 SQL/路径、底层异常保留为 cause），不再把仅剩记录的旧 ID 当空闲抢占（旧链接在 INSERT 唯一键拒绝前的写入窗口会短暂看到新正文）；#159 测试以真实隔离 SQLite 定向 SELECT 失败的参数化用例替换 fake 探测替身，板块保存失败经真实 INSERT RAISE(ABORT) 触发器验证，财务/板块两 HTTP 入口既有失败契约与 #125 联动历史测试不变。
 - [改进] Windows 与 macOS 桌面后端打包共用同一份 PyInstaller 隐藏导入清单：新增 `scripts/pyinstaller-hidden-imports.txt`（41 项，每行一个模块名，`#` 为注释），`scripts/build-backend.ps1` 与 `scripts/build-backend-macos.sh` 按脚本自身位置读取并各自生成 `--hidden-import=` 参数，清单缺失或为空时明确失败；PyInstaller 其余参数、资产收集、打包探针、签名与发布流程不变（#158）。
 - [测试] 新增 `tests/test_deep_research_source_preflight.py`（#160）：真实深研 SSE 入口下复用既有分层替身夹具验证行情来源顺序与 iFinD 日线候选/兜底的采纳与派发分离、报告落库来源/口径/截止日（含 `/reports/{id}/dims` 持久化维度与终态一致性）与冷暖日缓存身份（暖命中零新增派发），iFinD 传输按请求窗口合成完整同源会话并断言一次换取与 CPS=6/1 同窗口；兜底场景经 `provider_runs` 结构化诊断锁定 iFinD 缺交易日整窗拒绝及 `fallback_to`；逐域名 wire/代理结论仍由既有离线分层用例承接。
 - [文档] 深研文档新增「行情来源与东财出站离线预检（issue #160）」一节：干净 checkout 复跑命令（端点场景与既有分层模块分开列出）、可选回环测试隔离说明、两个参数化场景的证据契约与 #92 真实执行步骤及结果表模板（真实供应商冷暖采样按授权后回填）。
