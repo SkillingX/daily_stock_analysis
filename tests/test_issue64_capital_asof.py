@@ -54,6 +54,13 @@ def choice_capital(monkeypatch: pytest.MonkeyPatch):
     config = Config(data_source_profile="choice", deep_research_cross_validate=False)
     monkeypatch.setattr(Config, "_instance", config)
 
+    # 固定日历与完成日一致（issue #156）：已收盘查询日固定为夹具 T，60 天
+    # 窗口完整覆盖固定交易日历，真实窗口校验与 T/T-1 选择照常执行。
+    monkeypatch.setattr(
+        ChoiceAdapter, "completed_day",
+        staticmethod(lambda: date.fromisoformat(TRADING_DAYS[0])),
+    )
+
     def no_socket(*args: Any, **kwargs: Any) -> Any:
         raise SocketBlocked("real outbound socket is forbidden in this test")
 
@@ -200,6 +207,7 @@ def test_nonfinite_value_is_rejected_not_adopted(choice_capital) -> None:
     values["2026-10-20"] = float("inf")  # 非有限数：传输层响应校验直接拒绝
     set_series(values)
     flow = _flow()
+    assert calls.count("csd") == 1, "日历校验先行通过、CSD 恰好出站一次（issue #156）"
     assert flow["status"] == "partial"
     assert flow["inflow_10d"] is None
     assert any("invalid_response" in error for error in flow["errors"]), "非有限数按真实错误处理"
