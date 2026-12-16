@@ -146,14 +146,16 @@ def install_eastmoney_send_seam(
     ``eastmoney_patch`` 的预算/取消上下文）；替身只对东财 push2 clist
     接口按请求 query 的 fields 合成单页响应，并记录净化后的
     method/域名/路径、pn、``select_proxy`` 读出的生效代理与脚本化结果。
-    任何其他出站直接失败，保证进程内零真实外部流量。``ambient_proxy``
-    非空时以回环 fixture URL 模拟环境代理（``get_environ_proxies``），
-    不读操作系统代理发现。"""
-    if ambient_proxy is not None:
-        monkeypatch.setattr(
-            requests.sessions, "get_environ_proxies",
-            lambda url, no_proxy=None: {"http": ambient_proxy, "https": ambient_proxy},
-        )
+    任何其他出站直接失败，保证进程内零真实外部流量。代理发现一律走本
+    替身（``get_environ_proxies`` 无条件替换）：直连固定 ``{}``（不读环境
+    变量，也不读 macOS 系统配置代理——``env -i`` 也挡不住它）；``ambient_proxy``
+    非空时返回回环 fixture URL 的显式映射，不读操作系统代理发现。"""
+    monkeypatch.setattr(
+        requests.sessions, "get_environ_proxies",
+        lambda url, no_proxy=None: (
+            {"http": ambient_proxy, "https": ambient_proxy} if ambient_proxy is not None else {}
+        ),
+    )
 
     def scripted_send(session, request, **kwargs):
         url = urlsplit(request.url)
