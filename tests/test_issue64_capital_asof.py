@@ -54,6 +54,13 @@ def choice_capital(monkeypatch: pytest.MonkeyPatch):
     config = Config(data_source_profile="choice", deep_research_cross_validate=False)
     monkeypatch.setattr(Config, "_instance", config)
 
+    # 固定日历与完成日一致（issue #156）：已收盘查询日固定为夹具 T，60 天
+    # 窗口完整覆盖固定交易日历，真实窗口校验与 T/T-1 选择照常执行。
+    monkeypatch.setattr(
+        ChoiceAdapter, "completed_day",
+        staticmethod(lambda: date.fromisoformat(TRADING_DAYS[0])),
+    )
+
     def no_socket(*args: Any, **kwargs: Any) -> Any:
         raise SocketBlocked("real outbound socket is forbidden in this test")
 
