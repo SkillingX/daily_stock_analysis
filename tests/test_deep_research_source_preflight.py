@@ -30,10 +30,11 @@ import json
 import socket
 import threading
 import time
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 from threading import Event
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -81,7 +82,7 @@ CLIST_PATH = "/api/qt/clist/get"
 
 
 def install_window_dispatch(
-    monkeypatch: pytest.MonkeyPatch, calls: List[dict], *, short: bool = False,
+    monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], *, short: bool = False,
 ) -> None:
     """既有 curl 传输边界的薄分发：token/概念批次与短窗载荷复用既有协议
     工厂；完整窗口批次按 body 的 startdate/enddate 经受控严格日历合成完整
@@ -93,7 +94,7 @@ def install_window_dispatch(
 
     counter = {"n": 0}
 
-    def fake_curl_post(url, headers, body, *, label):
+    def fake_curl_post(url: str, headers: Any, body: Any, *, label: str) -> Tuple[int, bytes]:
         try:
             request = json.loads(body or b"{}")
         except ValueError:
@@ -131,10 +132,10 @@ def install_window_dispatch(
     monkeypatch.setattr(H, "_http_api_curl_post", fake_curl_post)
 
 
-def _window_payload(identity: str, sessions: List[date], *, cps: str) -> dict:
+def _window_payload(identity: str, sessions: list[date], *, cps: str) -> dict[str, Any]:
     adjusted = cps == "6"
-    times: List[str] = []
-    columns: Dict[str, List[Decimal]] = {f: [] for f in ("open", "high", "low", "close", "volume", "amount")}
+    times: list[str] = []
+    columns: dict[str, list[Decimal]] = {f: [] for f in ("open", "high", "low", "close", "volume", "amount")}
     for i, session in enumerate(sessions):
         base = Decimal(1700 + i * 2)
         raw = {"open": base, "high": base + 22, "low": base - 6, "close": base + 18}
@@ -151,7 +152,7 @@ def _window_payload(identity: str, sessions: List[date], *, cps: str) -> dict:
 
 
 def install_eastmoney_send_seam(
-    monkeypatch: pytest.MonkeyPatch, sends: List[dict], *, ambient_proxy: Optional[str],
+    monkeypatch: pytest.MonkeyPatch, sends: list[dict[str, Any]], *, ambient_proxy: Optional[str],
     mode: Optional[str] = None,
 ) -> Optional[Tuple[Event, Event, Event]]:
     """真实 ``requests.Session.send`` 终端替身缝（issue #160）。
@@ -182,7 +183,7 @@ def install_eastmoney_send_seam(
     )
     entered, release, cancelled = Event(), Event(), Event()
 
-    def scripted_send(session, request, **kwargs):
+    def scripted_send(session: requests.Session, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
         # PreparedRequest 在 worker 上下文被观测：板块专项代理的绑定值在
         # 同一观测点如实记录（主线程读取对 worker 上下文不构成证明）。
         from src.core.research_run import current_research
@@ -244,8 +245,9 @@ def install_eastmoney_send_seam(
 
 
 class Preflight:
-    def __init__(self, client: httpx.Client, adapters: Dict[str, Any], curl_calls: List[dict],
-                 em_sends: List[dict], scenario: str):
+    def __init__(self, client: httpx.Client, adapters: Dict[str, Any],
+                 curl_calls: list[dict[str, Any]], em_sends: list[dict[str, Any]],
+                 scenario: str):
         self.client = client
         self.adapters = adapters
         self.curl_calls = curl_calls
@@ -275,7 +277,7 @@ class Preflight:
             time.sleep(0.01)
 
 
-def _make_manager(monkeypatch: pytest.MonkeyPatch, fetchers: List[Any]) -> DataFetcherManager:
+def _make_manager(monkeypatch: pytest.MonkeyPatch, fetchers: list[Any]) -> DataFetcherManager:
     """真实 DataFetcherManager（注入既有分层替身 fetcher），两条生产入口
     （``data_tools``/``history_loader`` 单例）接到同一实例。"""
     import src.agent.tools.data_tools as data_tools
@@ -321,8 +323,8 @@ def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: py
     for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
 
-    curl_calls: List[dict] = []
-    em_sends: List[dict] = []
+    curl_calls: list[dict[str, Any]] = []
+    em_sends: list[dict[str, Any]] = []
     multi = _MultiSourceFetcher(
         {"tencent": _make_quote(RealtimeSource.TENCENT, provider_timestamp="2026-11-06T07:00:03+00:00")}
         if scenario == "primary"
@@ -389,12 +391,12 @@ def source_preflight(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, request: py
         database._engine.dispose()
 
 
-def _data_curl_calls(preflight: Preflight) -> List[dict]:
+def _data_curl_calls(preflight: Preflight) -> list[dict[str, Any]]:
     """历史批次派发记录（label=history；token 换取与概念批次的 label 不同）。"""
     return [call for call in preflight.curl_calls if call.get("label") == "history"]
 
 
-def _token_curl_calls(preflight: Preflight) -> List[dict]:
+def _token_curl_calls(preflight: Preflight) -> list[dict[str, Any]]:
     return [call for call in preflight.curl_calls if call.get("label") == "token refresh"]
 
 
@@ -405,7 +407,7 @@ def _token_curl_calls(preflight: Preflight) -> List[dict]:
 
 @pytest.mark.parametrize("source_preflight", ["primary", "fallback", "fallback_ambient_proxy"], indirect=True)
 def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
-    source_preflight: Preflight, provider_runs: List[dict],
+    source_preflight: Preflight, provider_runs: list[dict[str, Any]],
 ) -> None:
     preflight = source_preflight
     terminal = preflight.generate()
@@ -524,6 +526,24 @@ def test_deep_research_report_records_adopted_source_and_dispatch_evidence(
     windows = {call["window"] for call in data_calls}
     assert len(windows) == 1 and "" not in windows, windows  # 同一实际请求窗口
 
+    # iFinD 传输边界完整清单（无序计数，读自当前 adapter endpoint）：token×1、
+    # concepts×1、history×2——过滤视图会漏掉 optional stages 捕获的意外 curl，
+    # 完整清单让任何其它派发都使本测试失败，三类批次外的出站不得静默归类
+    def _endpoint(url: str) -> Tuple[str, str]:
+        parsed = urlsplit(url)
+        return parsed.hostname or "", parsed.path
+
+    from data_provider import ifind_http_daily_adapter as _ifind_http
+
+    dispatch = Counter(
+        (call["label"], call["host"], call["path"]) for call in preflight.curl_calls
+    )
+    assert dispatch == Counter({
+        ("token refresh", *_endpoint(_ifind_http._TOKEN_ENDPOINT)): 1,
+        ("concepts", *_endpoint(_ifind_http._FINANCE_BASIC_ENDPOINT)): 1,
+        ("history", *_endpoint(_ifind_http._HTTP_ENDPOINT)): 2,
+    }), preflight.curl_calls
+
     # 报告落库可读，且 /reports/{id}/dims 持久化维度与终态一致
     assert preflight.client.get(f"/reports/{report_id}").status_code == 200
     persisted = preflight.client.get(f"/reports/{report_id}/dims")
@@ -615,13 +635,13 @@ def test_cancel_during_held_transport_keeps_report_honest(
     original_submit = ThreadPoolExecutor.submit
     original_fundamental = context_mod._safe_fundamental
 
-    def tracked_submit(pool, fn, *args, **kwargs):
+    def tracked_submit(pool: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Any:
         future = original_submit(pool, fn, *args, **kwargs)
         if args and args[0] is context_mod._safe_quote:
             future.add_done_callback(lambda _: quote_finished.set())
         return future
 
-    def slower_fundamental(*args, **kwargs):
+    def slower_fundamental(*args: Any, **kwargs: Any) -> Any:
         result = original_fundamental(*args, **kwargs)
         if not quote_finished.wait(8):
             raise RuntimeError("probe failed to reach completion gate")
@@ -671,18 +691,22 @@ def test_cancel_during_held_transport_keeps_report_honest(
     # run 生命周期收尾（既有 lifecycle 收尾方式）：gate 释放后 run 终态 finished
     source_preflight.wait_gate_released()
     assert client.get(f"/runs/{run_id}").json()["status"] == "finished"
-    # 出站边界：取消前主流程恰一次 pz=200（run/deadline 绑定、取消标记未置位）
+    # 出站边界（先无条件核对，再允许定向已知违例成为严格 xfail）：总数最多
+    # 两笔——取消前主流程恰一次 pz=200（run/deadline 绑定、取消标记未置位），
+    # 其后只可能来自 SDK 不继承外层上下文的分页线程（pz=1、取消后、不绑定）
     assert source_preflight.em_sends, "取消前必须已有一次真实派发"
+    assert len(source_preflight.em_sends) <= 2, source_preflight.em_sends
     first = source_preflight.em_sends[0]
     assert first["host"] == CLIST_HOST and first["pz"] == "200"
     assert first["result"] == 200 and first["outcome"] == "ok"
     assert first["after_cancel"] is False
     assert first["run_bound"] and first["deadline_bound"]
-    # 后续派发只可能来自取消后不继承外层上下文的分页线程（pz=1）：
-    # run/deadline 均未绑定、取消标记已置位（若主流程违规续发 pz=200 同样在此暴露）
+    # 晚到每笔逐项核对 host/path/状态与绑定（主流程违规续发 pz=200 同样在此暴露）
     for call in source_preflight.em_sends[1:]:
+        assert call["host"] == CLIST_HOST and call["path"] == CLIST_PATH
         assert call["pz"] == "1" and call["after_cancel"] is True
         assert call["run_bound"] is False and call["deadline_bound"] is False
+        assert call["outcome"] == "ok" and call["result"] == 200
     # 定向已知失败见证（其余链路已全部硬断言）：晚到分页报价被采纳进已取消
     # 报告 → 记录基线缺口并触发严格 xfail；不采纳（修复后）则本用例直接通过
     late_fact = [fact for fact in stored["retained_facts"]

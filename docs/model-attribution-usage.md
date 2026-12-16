@@ -133,7 +133,7 @@ ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py tests
 
 ### 本机离线观测记录（2026-12-16，PR #162 树）
 
-两个顶层 pilot 用例经 JUnit `record_property` 输出轻量验收证据，可复跑并自动采集（`-o junit_family=xunit2` 落 JUnit XML，逐属性读回）：
+两个顶层 pilot 用例经 JUnit `record_property` 输出轻量验收证据，可复跑并自动采集（`-o junit_family=xunit1` 落 JUnit XML，逐属性读回）：
 
 ```bash
 ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py \
@@ -160,10 +160,10 @@ ENV_FILE=/dev/null python -m pytest tests/test_report_usage_attribution.py \
 
 两轮观测都是单次样本（非分组样本/中位），且并行调用的合计模型占用与报告墙钟本属不同指标——只如实记录，不据此宣称性能损失或收益。
 
-历史基线缺失披露（不宣称旧基线可用、不宣称真实 A5/A6 已完成）：`scripts/model_workflow_baseline.py` 的 `--label old/new` 只影响报告标签，**不会自行切换源码树**——协调者在 d50 精确清洁树上分别运行 `--label old` 与 `--label new --samples sufficient --runs 1 --provider fixture`，两者都复现同一确定性失败（`frozen_fundamental` 旧签名不接受现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），因此把该旧标签命令称为「可用旧基线」不成立。可复跑的 dry-run 失败见证（fixture 供应商，零真实出站；在 exact-dev 树上预期以该确定性失败收场）：
+历史基线缺失披露（不宣称旧基线可用、不宣称真实 A5/A6 已完成；上表 pre-fix 对照是 d50 单次观察的真实遥测值，不是同条件历史 A5 基线）：`scripts/model_workflow_baseline.py` 的 `--label old/new` 只影响报告标签，**不会自行切换源码树**——协调者在完整 `d50ea1825a0a164339addb69b440fe58aa880342` 树上分别运行 `--label old` 与 `--label new --samples sufficient --runs 1 --provider fixture`，两者都复现同一确定性失败（`frozen_fundamental` 旧签名不接受现行 `include_sector_flows`，事实采纳 guard 随之拒绝基本面缺项），因此把该旧标签命令称为「可用旧基线」不成立。可复跑的 dry-run 失败见证（固定 `d50ea1825a0a164339addb69b440fe58aa880342` 树 + 显式 `--provider fixture`，零真实出站；预期以该确定性失败收场；精确 dev `db8573dd` 是 #160 取消 baseline 的独立重放证据，与本脚本测试无关）：
 
 ```bash
-ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --label old --runs 1
+ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --label old --runs 1 --provider fixture
 ```
 
 ### A5/A6 授权执行清单（真实付费对照，保持原判）
@@ -190,7 +190,7 @@ A6 完整报告（授权后一次）：
 | 样本类 | 旧/新 | revision | 模型/接口 | 推理 | 缓存 | 预算 | 并发 | 股票 | 时间 | 单位口径 | 维度 | 请求数 | 模型占用(s)/中位 | 排队(s) | 首有效块 | 报告墙钟(s) | usage 完整性 | 质量门槛 | 缺口/备注 |
 ```
 
-历史基线缺失与 `--label` 语义见上「本机离线观测记录」的披露段：baseline 脚本标签不切换源码树，exact-dev dry run 的确定性失败与三版本 rev-parse 都在该段记录，此处不重复展开。
+历史基线缺失与 `--label` 语义见上「本机离线观测记录」的披露段：baseline 脚本标签不切换源码树，`d50ea1825a0a164339addb69b440fe58aa880342` 全树 dry run 的确定性失败与三版本 rev-parse 都在该段记录，此处不重复展开。
 
 ## 回滚
 

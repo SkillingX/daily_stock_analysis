@@ -11,7 +11,7 @@ import concurrent.futures
 import json
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 import httpx
@@ -114,7 +114,9 @@ def _run_generate_and_read(base: str, reports_dir: Path, run_id: str,
     return done, payload, detail, wall_seconds
 
 
-def _record_pilot_evidence(record_property: Any, usage: dict[str, Any], wall_seconds: float) -> None:
+def _record_pilot_evidence(
+    record_property: Callable[[str, Any], None], usage: dict[str, Any], wall_seconds: float,
+) -> None:
     """issue #161 轻量验收证据（JUnit record_property，pytest -q 即可复跑）。
 
     ``first_visible_delta_seconds`` 如实 unknown：首个有效块只能在同一
@@ -443,7 +445,7 @@ def _qualified_market_cap_field(field: str, value: float, observed_at: str = "20
 
 def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report(
     report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
-    record_property: Any,
+    record_property: Callable[[str, Any], None],
 ) -> None:
     """issue #161 正常入口·充分资料：两维各恰好一次真实流式分析出站并采纳进报告。
 
@@ -565,7 +567,7 @@ def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_
 
 def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps(
     report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
-    record_property: Any,
+    record_property: Callable[[str, Any], None],
 ) -> None:
     """issue #161 正常入口·两维都无合格资料：零模型派发，报告如实降级。
 

@@ -267,6 +267,7 @@ ENV_FILE=/dev/null python -m pytest tests/test_deep_research_lifecycle.py
 - **primary（优选来源）**：腾讯行情字段齐全即采纳，已注册的真实 `EfinanceFetcher` 零派发；冷跑成功落库后同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id 且替身派发记录零新增（暖层身份）。时效/单位/资格（固定样本时点相对真实时钟必然远超 TTL，确定性成立无需冻结时钟）：显示价被采纳但规则资格如实拒绝——`is_stale=True`、`rule_eligible=False`（`input_reasons=["stale"]`）、`unit=currency_base`、币种未知如实未知。
 - **fallback（有界兜底，直连）与 fallback_ambient_proxy（同场景 + 环境代理）**：腾讯与新浪均不可用后抵达真实东财：生产 `EfinanceFetcher` 经真实 efinance SDK→requests 链路出站并被采纳（`source=efinance`、价格来自接口响应）。供应商时点语义（以实际代码事实为准）：SDK 响应携带 f124/f297 供应商时点但 DSA 适配器不透传到 provider_timestamp——`observed_at`/`is_stale` 如实未知、`fetched_at` 是本地记录的抓取时间；适配器声明币种 `CNY`，资格投影在时效未知时不做时效拒绝（`input_reasons` 空 → `rule_eligible=True`，时效未知不构成拒作规则证据，与腾讯 stale 样本的明确拒绝相对照）。板块专项代理 ContextVar 的绑定值在每次真实派发的观测点（worker 上下文）记录并断言全程未绑定，环境代理不冒充板块代理；报告如实降级为部分报告、不伪造暖命中。
 - **共享 iFinD 契约（两个报告场景同）**：恰好一次 token 换取 + CPS=6 取数 + CPS=1 单位对照（同身份同一实际请求窗口；每类批次实际 endpoint 经替身硬性核对，清单之外未分类派发显式失败）。primary 完整窗口经真实资格整窗采纳（`daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日进落库维度）；fallback 的 3 会话短窗真实派发后因缺少交易日被整窗资格拒绝——`record_provider_run` 结构化诊断一条 `daily_data`/`IfindHttpDailyFetcher` 失败（`完整窗口缺少交易日`+`整窗不采纳`，`fallback_to=LegacyOneFetcher`），既有候选链兜底采纳、非 iFinD 来源不发明复权口径。各场景核对 `/reports/{id}/dims` 持久化维度与 SSE 终态逐一一致。
+- **窗口资格与单位边界引用既有用例（未改断言）**：扩窗来源约束 `tests/test_ifind_http_daily_routing.py:426/437/450`（已采用窗口来源是 MCP/HTTP 时另一侧不出站、约束失败不预留幽灵 fallback）；窗口认领与冲突披露 `tests/test_ifind_daily_provenance_export.py:478/503`（重叠冲突保留拒绝注记、同源更长帧满足后清除）；量额与原始 VWAP 单位资格边界 `tests/test_ifind_http_daily_adapter.py:288/302/311/331/362`（双 CPS 一致、窗口不匹配、量额漂移、单侧非法、未复权 VWAP 越界）。这些替身合成载荷与生产取数口径一致**只是离线证据**：真实供应商响应的绝对单位/量纲一致性属 #92 真实采样回填，本预检不冒称已验证。
 
 发送边界失败与取消（同一 seam 注入、共用 fallback fixture）：
 
@@ -282,7 +283,7 @@ ENV_FILE=/dev/null python -m pytest tests/test_deep_research_lifecycle.py
 | primary | `push2.eastmoney.com` 零派发；`quantapi.51ifind.com` 4 笔（token×1、日线 CPS=6/CPS=1 各×1、概念×1） | 0 失败、HTTPAdapter/urllib3 之上未观测到额外 send、0 取消 | 腾讯显示价采纳（stale、规则资格拒绝）；iFinD 整窗采纳 | 供应商端到端 wire、真实冷暖缓存 |
 | fallback / fallback_ambient_proxy | `push2.eastmoney.com/api/qt/clist/get` ×2（GET，pn=1，pz=[200,1]，run/deadline 绑定 [True,False]）；iFinD 4 笔 | 0 失败、无额外 send、0 取消 | 东财显示价采纳（时点未知、币种 CNY）；iFinD 短窗派发后被资格拒绝（provider_runs 一条），Legacy 日线兜底 | 连接级 wire、分页线程取消预算语义 |
 | fallback·send 失败 | `push2.eastmoney.com/api/qt/clist/get` ×1 | 恰 1 次失败（`ConnectionError`）、无额外 send、0 取消 | 实时行情缺失、部分报告落盘、Legacy 日线继续 | 供应商真实 5xx/超时形态、传输层内部重试 |
-| fallback·取消挂起 | **实测 2 笔**：取消前 pz=200 ×1（绑定）+ 取消后 pz=1 ×1（分页线程、不绑定）；观测 0 次传输中断 | 恰 1 次取消（`cancelling`→`finished`）；取消后晚到分页派发允许 0..1 笔（允许行为），本基线实测 1 笔 | 部分报告 `end_reason=cancelled` 落盘与 SSE 一致；已知违例：晚到报价被采纳进 retained_facts（严格 xfail 见证，留 #92） | 取消后真实出站的供应商侧效应（替身边界不可观测） |
+| fallback·取消挂起 | **实测 2 笔**：取消前 pz=200 ×1（绑定）+ 取消后 pz=1 ×1（分页线程、不绑定）；观测 0 次传输中断（HTTPAdapter 以下是否有重试未知） | 恰 1 次取消（`cancelling`→`finished`）；本基线实测取消后页派发 1 笔（用例无条件断言总数 ≤2） | 部分报告 `end_reason=cancelled` 落盘与 SSE 一致；已知违例：晚到报价被采纳进 retained_facts（严格 xfail 见证，留 #92） | 取消后真实出站的供应商侧效应（替身边界不可观测） |
 
 ### #92 真实执行步骤与结果表模板（授权后回填原工单）
 

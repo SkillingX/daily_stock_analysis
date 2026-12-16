@@ -30,9 +30,6 @@ _SEAMS: List[Any] = [
                  "{base}{n}", r"sa_\d{12}\d+", id="sector"),
 ]
 
-# 查库故障参数化：同 seam 去掉 ID 形状字段（该测试不涉及 ID 白名单）
-_PROBE_SEAMS: List[Any] = [pytest.param(*p.values[:4], id=p.id) for p in _SEAMS]
-
 
 @pytest.fixture
 def tmp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
@@ -144,11 +141,11 @@ class TestServiceSeamClaim:
         for rid in claimed_ids:
             assert (svc.get_report_dir() / f"{rid}.md").exists()
 
-    @pytest.mark.parametrize("module_name,dir_name,base,candidate_fmt", _PROBE_SEAMS)
+    @pytest.mark.parametrize("module_name,dir_name,base,candidate_fmt,id_pattern", _SEAMS)
     def test_db_probe_failure_cleans_reservation_and_keeps_old_id(
         self, module_name: str, dir_name: str, base: str, candidate_fmt: str,
-        tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
-    ):
+        id_pattern: str, tmp_path: Path, tmp_db: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """查库故障（真实隔离 SQLite 定向 SELECT 失败）：strict 预占探测清理
         本请求预占并抛窄安全异常，仅剩记录的旧 ID 不被当空闲抢占；故障解除后
         历史原样、claim 恢复且旧 ID 仍被占用 guard 跳过（issue #159 边界缺口
@@ -161,6 +158,7 @@ class TestServiceSeamClaim:
         save = getattr(tmp_db, f"save_{kind}_analysis_report")
         read = getattr(tmp_db, f"get_{kind}_analysis_report")
         old_rid = candidate_fmt.format(base=base, n=7)  # 固定候选 = 实际存在的旧 ID
+        assert re.fullmatch(id_pattern, old_rid)  # 候选与生产 ID 形状一致
         md_path = svc.get_report_dir() / f"{old_rid}.md"  # 仅剩记录：直接登记缺失路径
         assert save({  # 两表 save 均逐字段 record.get，超集字段无害
             "id": old_rid, "stock_code": "600519", "stock_name": "样本",
@@ -173,7 +171,10 @@ class TestServiceSeamClaim:
         ints = iter([7, 7, 8])
         monkeypatch.setattr(svc, "uuid4", lambda: SimpleNamespace(int=next(ints)))
 
-        def select_fails_once(conn, cursor, statement, parameters, context, executemany):
+        def select_fails_once(
+            conn: Any, cursor: Any, statement: str, parameters: Any,
+            context: Any, executemany: Any,
+        ) -> None:
             assert statement.startswith("SELECT"), statement
             cursor.execute("SELECT * FROM probe_missing_table")
 
