@@ -10,7 +10,7 @@ import { systemConfigApi } from '../api/systemConfig';
 import { ApiErrorAlert, Button, Drawer, EmptyState, InlineAlert } from '../components/common';
 import { DashboardStateBlock, WatchlistPanel } from '../components/dashboard';
 import { StockAutocomplete } from '../components/StockAutocomplete';
-import { StockHistoryTrendDrawer, StockBar } from '../components/history';
+import { HistoryList, StockHistoryTrendDrawer, StockBar } from '../components/history';
 import { ReportMarkdownDrawer } from '../components/report/ReportMarkdownDrawer';
 import { LongtrackSummaryCard } from '../components/report/LongtrackSummaryCard';
 import { MarketReviewReportView } from '../components/report/MarketReviewReportView';
@@ -18,6 +18,7 @@ import { ReportSummary } from '../components/report/ReportSummary';
 import { RunFlowPanel } from '../components/run-flow';
 import { TaskPanel } from '../components/tasks';
 import { useDashboardLifecycle, useHomeDashboardState } from '../hooks';
+import { useStockPoolStore } from '../stores';
 import { useWatchlist } from '../hooks/useWatchlist';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import type { SetupStatusResponse } from '../types/systemConfig';
@@ -97,6 +98,14 @@ const HomePage: React.FC = () => {
     isLoadingReport,
     isHistoryTrendOpen,
     marketReviewHistoryItems,
+    historyItems,
+    isLoadingHistory,
+    isLoadingMore,
+    hasMore,
+    selectedIds,
+    isDeletingHistory,
+    historyReportDay,
+    historySnapshotExpired,
     stockHistoryItems,
     stockHistoryTotal,
     stockHistoryHasMore,
@@ -110,9 +119,14 @@ const HomePage: React.FC = () => {
     clearError,
     loadInitialHistory,
     refreshHistory,
+    loadMoreHistory,
+    setHistoryReportDay,
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
     selectHistoryItem,
+    toggleHistorySelection,
+    toggleSelectAllVisible,
+    deleteSelectedHistory,
     submitAnalysis,
     notify,
     setNotify,
@@ -136,6 +150,115 @@ const HomePage: React.FC = () => {
   useEffect(() => {
     document.title = t('home.pageTitle');
   }, [t]);
+
+  // issue #176：首页 URL 只承载稳定报告标识（?report=<数字ID>）与日期筛选
+  // （?date=YYYY-MM-DD）。挂载时解析一次：日期筛在初始列表加载前落 store，
+  // 深链报告抑制初始列表自动选首项，避免遮盖深链报告的加载/错误状态。
+  const deepLinkReportIdRef = useRef<number | null>(null);
+  // R2 最终补审：异步删除决议的 report-only URL 补丁只在仍挂载的首页
+  // 实例上执行——用户经侧栏离开首页后，迟到的 ACK 不得再把路由拽回首页
+  // （懒路由逃逸；沿用路由/选择单一权威，不加平行状态）。
+  const homeRouteActiveRef = useRef(true);
+  useEffect(() => {
+    // StrictMode 开发入口对同一组件实例先跑 setup→cleanup→setup（ref 不
+    // 重建）：每次 setup 重新置活跃，卸载清理置假——缺 setup 重置会让
+    // 开发模式下删除 ACK 的地址收尾永远失效（R3 StrictMode 实测）。
+    homeRouteActiveRef.current = true;
+    return () => {
+      homeRouteActiveRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const reportParam = params.get('report');
+    if (reportParam && /^\d+$/.test(reportParam)) {
+      deepLinkReportIdRef.current = Number(reportParam);
+      // R2：带直连目标的入口清掉不匹配的全局残留选择——否则 URL 跟随
+      // 效应会在详情未决期间用陈旧选择覆写刚进入的直连地址。同一报告
+      // 的有效残留保留（避免闪烁）；后续真实的用户选择照常推进地址。
+      const carried = useStockPoolStore.getState().selectedReport;
+      if (
+        carried?.meta.id !== undefined &&
+        carried.meta.id !== deepLinkReportIdRef.current
+      ) {
+        useStockPoolStore.setState({ selectedReport: null });
+      }
+    }
+    // URL 是首页日筛的唯一入口：每次挂载以合法 ?date= 为准，无参数即清除
+    // （全局 store 里上次会话残留的筛选不得带进无参数的首页 URL）。
+    // 直接落 store，不触发 setHistoryReportDay 的独立请求——随后的初始
+    // 加载会按该筛选执行。
+    const dateParam = params.get('date');
+    useStockPoolStore.setState({
+      historyReportDay:
+        dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : null,
+    });
+    // 仅挂载时执行一次（location.search 的后续变化来自本组件自身的同步）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const syncHomeUrl = useCallback(
+    (patch: { report?: number | null; date?: string | null }) => {
+      // R2 最终补审：异步决议（如按股票删除在途期间用户又改了日筛）发出
+      // 的 report-only 补丁必须并入最新活跃路由——从 window.location 实时
+      // 读取，不用闭包捕获的路由位置（那会把用户新改的参数打回旧值）。
+      const params = new URLSearchParams(window.location.search);
+      if (patch.report === null) {
+        params.delete('report');
+      } else if (patch.report !== undefined) {
+        params.set('report', String(patch.report));
+      }
+      if (patch.date === null) {
+        params.delete('date');
+      } else if (patch.date !== undefined) {
+        params.set('date', patch.date);
+      }
+      const search = params.toString();
+      navigate(
+        { pathname: location.pathname, search: search ? `?${search}` : '' },
+        { replace: true, state: location.state },
+      );
+    },
+    [location.pathname, location.state, navigate],
+  );
+
+  // issue #176 R1：地址始终描述当前可见的普通报告——删除后自动顺延到
+  // 下一条（或趋势抽屉选择）时同步 URL；直链 404（无可见报告）不改写，
+  // 保持可复制的明确不可用地址。以可见报告为准单一来源，多个选择入口
+  // （历史列表/个股栏/批量删除顺延/趋势抽屉）复用同一同步。
+  // R2：挂载时首次观察到的可见报告是全局 store 的会话间携带值（或直连
+  // 目标尚未决议的初始态），不是本路由会话内的真实选择动作——不推进
+  // 地址；此后 selectedReport 的每次真实变化（用户点击/删除顺延/抽屉
+  // 选择）照常同步。
+  const carryOverBaselineRef = useRef<number | null | undefined>(undefined);
+  const visibleReportId = selectedReport?.meta.id;
+  useEffect(() => {
+    if (carryOverBaselineRef.current === undefined) {
+      carryOverBaselineRef.current = visibleReportId ?? null;
+      return;
+    }
+    if (visibleReportId === undefined || visibleReportId === null) {
+      return;
+    }
+    const params = new URLSearchParams(location.search);
+    if (params.get('report') === String(visibleReportId)) {
+      return;
+    }
+    syncHomeUrl({ report: visibleReportId });
+  }, [visibleReportId, location.search, syncHomeUrl]);
+
+  const handleInitialHistoryLoad = useCallback(async () => {
+    const deepLinkId = deepLinkReportIdRef.current;
+    deepLinkReportIdRef.current = null;
+    if (deepLinkId !== null) {
+      // R1 补充：深链详情独立于初始列表立即发起——晚到的用户点击凭既有
+      // reportRequestSeq 世代守卫取代深链选择，不会被列表时序抢走。
+      void selectHistoryItem(deepLinkId);
+      await loadInitialHistory({ autoSelectFirst: false });
+      return;
+    }
+    await loadInitialHistory();
+  }, [loadInitialHistory, selectHistoryItem]);
 
   useEffect(() => {
     let active = true;
@@ -325,7 +448,7 @@ const HomePage: React.FC = () => {
   }, [setupStatus, uiLanguage]);
 
   useDashboardLifecycle({
-    loadInitialHistory,
+    loadInitialHistory: handleInitialHistoryLoad,
     refreshHistory,
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
@@ -382,9 +505,18 @@ const HomePage: React.FC = () => {
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
     clearMarketReviewState();
+    syncHomeUrl({ report: recordId });
     void selectHistoryItem(recordId);
     setSidebarOpen(false);
-  }, [clearMarketReviewState, selectHistoryItem]);
+  }, [clearMarketReviewState, selectHistoryItem, syncHomeUrl]);
+
+  const handleReportDayChange = useCallback(
+    (day: string | null) => {
+      void setHistoryReportDay(day);
+      syncHomeUrl({ date: day });
+    },
+    [setHistoryReportDay, syncHomeUrl],
+  );
 
   const [isDeletingStock, setIsDeletingStock] = useState(false);
   const handleDeleteStock = useCallback(async (stockCode: string) => {
@@ -393,16 +525,43 @@ const HomePage: React.FC = () => {
     try {
       await historyApi.deleteByCode(stockCode);
       await refreshStockBar();
-      await refreshHistory(true);
+      // R1：用户主动删除走显式对账刷新（翻页链中也重开第一页）；
+      // 静默更新只保留给定时器。
+      await refreshHistory(true, { reconcile: true });
       if (stockCode === 'MARKET') {
         await refreshMarketReviewHistory(false);
+      } else if (
+        // R2 补审：决议时刻读当前可见报告（不用创建回调时的闭包捕获），
+        // 在途删除期间用户选中的新报告不被误清。守卫只保护「不同的当前
+        // 选择」；同一被删股票的缓存正文必须照常对账清除。
+        useStockPoolStore.getState().selectedReport?.meta.stockCode === stockCode
+      ) {
+        // 被删股票正是当前可见报告：清除实际已删除的缓存正文——记录对账
+        // 不受路由条件限制（R5：即使原首页已失去导航权威，重开首页也不
+        // 再见已删除正文）。
+        useStockPoolStore.setState({ selectedReport: null, isHistoryTrendOpen: false });
+        // R2/R4：URL 补丁仅受挂载与路径守卫限制——仍挂载的首页实例且
+        // 浏览器 pathname 未迁走时才收尾地址（懒路由边界不拽回用户）。
+        if (
+          homeRouteActiveRef.current &&
+          window.location.pathname === location.pathname
+        ) {
+          syncHomeUrl({ report: null });
+        }
       }
     } catch {
       // error silently ignored
     } finally {
       setIsDeletingStock(false);
     }
-  }, [isDeletingStock, refreshMarketReviewHistory, refreshStockBar, refreshHistory]);
+  }, [
+    isDeletingStock,
+    refreshMarketReviewHistory,
+    refreshStockBar,
+    refreshHistory,
+    syncHomeUrl,
+    location.pathname,
+  ]);
 
   const handleSubmitAnalysis = useCallback(
     (
@@ -696,6 +855,51 @@ const HomePage: React.FC = () => {
           isDeleting={isDeletingStock}
           className="min-h-0 flex-1 overflow-hidden"
         />
+        <HistoryList
+          items={historyItems}
+          isLoading={isLoadingHistory}
+          isLoadingMore={isLoadingMore}
+          hasMore={hasMore}
+          selectedId={selectedReport?.meta.id}
+          selectedIds={selectedIds}
+          isDeleting={isDeletingHistory}
+          onItemClick={handleHistoryItemClick}
+          onLoadMore={() => void loadMoreHistory()}
+          onToggleItemSelection={toggleHistorySelection}
+          onToggleSelectAll={toggleSelectAllVisible}
+          onDeleteSelected={() => void deleteSelectedHistory()}
+          title={t('home.reviewTitle')}
+          headerExtra={(
+            <div className="space-y-2">
+              {historySnapshotExpired ? (
+                <InlineAlert
+                  variant="info"
+                  message={t('home.reviewSnapshotExpired')}
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] shadow-none"
+                />
+              ) : null}
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  aria-label={t('home.reportDayFilterAria')}
+                  value={historyReportDay ?? ''}
+                  onChange={(event) => handleReportDayChange(event.target.value || null)}
+                  className="h-7 flex-1 rounded-lg border border-subtle-hover bg-transparent px-2 text-[11px] text-foreground focus:border-primary/50 focus:outline-none focus:ring-1 focus:ring-primary/30"
+                />
+                {historyReportDay ? (
+                  <Button
+                    variant="ghost"
+                    size="xsm"
+                    onClick={() => handleReportDayChange(null)}
+                  >
+                    {t('home.clearReportDay')}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          )}
+          className="min-h-0 flex-1 overflow-hidden"
+        />
       </div>
     ),
      [
@@ -704,7 +908,20 @@ const HomePage: React.FC = () => {
        isLoadingStockBar,
        handleHistoryItemClick,
        handleDeleteStock,
+       handleReportDayChange,
        isDeletingStock,
+       historyItems,
+       historyReportDay,
+       historySnapshotExpired,
+       isDeletingHistory,
+       isLoadingHistory,
+       isLoadingMore,
+       hasMore,
+       loadMoreHistory,
+       deleteSelectedHistory,
+       toggleHistorySelection,
+       toggleSelectAllVisible,
+       selectedIds,
        openTaskRunFlow,
        selectedReport?.meta.stockCode,
        selectedReport?.meta.id,

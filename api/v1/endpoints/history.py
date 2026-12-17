@@ -10,6 +10,7 @@
 """
 
 import logging
+from datetime import date as date_type, datetime
 from typing import Any, Dict, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
@@ -44,7 +45,11 @@ from src.report_language import (
     localize_trend_prediction,
     normalize_report_language,
 )
-from src.services.history_service import HistoryService, MarkdownReportGenerationError
+from src.services.history_service import (
+    HistoryService,
+    HistoryCursorError,
+    MarkdownReportGenerationError,
+)
 from src.daily_market_context_guardrail import project_guardrail_readback
 from src.schemas.decision_action import build_action_fields
 from src.utils.data_processing import (
@@ -110,6 +115,19 @@ def get_history_list(
     end_date: Optional[str] = Query(None, description="结束日期 (YYYY-MM-DD)"),
     page: int = Query(1, ge=1, description="页码（从 1 开始）"),
     limit: int = Query(20, ge=1, le=100, description="每页数量"),
+    normal_only: bool = Query(
+        False,
+        description="issue #176 仅返回普通个股报告（simple/full/brief/legacy detailed）",
+    ),
+    report_day: Optional[str] = Query(
+        None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="issue #176 Asia/Shanghai 归档日 (YYYY-MM-DD 严格形状+日历校验，非法 422)；旧记录按原 naive 日期回退",
+    ),
+    cursor: Optional[str] = Query(
+        None,
+        description="issue #176 快照续页游标（自包含水位）；给定时忽略 page 走 keyset",
+    ),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> HistoryListResponse:
     """
@@ -129,6 +147,22 @@ def get_history_list(
     Returns:
         HistoryListResponse: 历史记录列表
     """
+    # issue #176 R1：形状（Query pattern）通过后再校验真实日历日期，数字串
+    # 等形状不符由 FastAPI 统一 422；日历非法（2026-13-01）同样 422。
+    # 解析放在业务 try 之外，HTTPException(422) 不被列表兜底转换成 500。
+    report_day_dt: Optional[date_type] = None
+    if report_day:
+        try:
+            report_day_dt = datetime.strptime(report_day, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "invalid_request",
+                    "message": f"无效的 report_day: {report_day}",
+                },
+            ) from exc
+
     try:
         service = HistoryService(db_manager)
 
@@ -140,6 +174,9 @@ def get_history_list(
             end_date=end_date,
             page=page,
             limit=limit,
+            normal_only=normal_only,
+            report_day=report_day_dt,
+            cursor=cursor,
         )
 
         # 转换为响应模型
@@ -162,22 +199,37 @@ def get_history_list(
                 turnover_rate=item.get("turnover_rate"),
                 model_used=item.get("model_used"),
                 created_at=item.get("created_at"),
+                created_at_utc=item.get("created_at_utc"),
+                report_day=item.get("report_day"),
                 market_phase_summary=item.get("market_phase_summary"),
             )
             for item in result.get("items", [])
         ]
 
         return HistoryListResponse(
-            total=result.get("total", 0), page=page, limit=limit, items=items
+            total=result.get("total", 0),
+            page=page,
+            limit=limit,
+            items=items,
+            watermark=result.get("watermark"),
+            next_cursor=result.get("next_cursor"),
+            snapshot_expired=result.get("snapshot_expired", False),
         )
 
+    except HistoryCursorError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": f"无效的分页游标: {e}"},
+        )
     except Exception as e:
+        # R2：诊断细节（SQLite 异常串/SQL/绑定参数）只进服务端日志；
+        # 公共 500 体为固定中性文案，不外发内部信息。
         logger.error(f"查询历史列表失败: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
                 "error": "internal_error",
-                "message": f"查询历史列表失败: {str(e)}",
+                "message": "查询历史列表失败",
             },
         )
 

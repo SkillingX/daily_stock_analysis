@@ -44,6 +44,7 @@
 | [实时告警中心](alerts.md) | EventMonitor 基线、Web 规则管理、通知结果、冷却状态和 Phase 边界 |
 | [分析上下文包契约、运行态消费与可见性](analysis-context-pack.md) | AnalysisContextPack 首版范围、字段质量状态、P1/P2 内部契约、P3 Prompt 摘要消费、P4 历史/API/Web 低敏可见性、P5 数据质量评分、P6 迁移回滚与源码锚点；完整指南补充 #1386 阶段感知分析、迁移与回滚入口 |
 | [报告输入状态契约](report-input-status.md) | 按次运行/每只证券固化的新闻检索结果状态与已采用行情字段溯源（issue #173）：run_metadata version 1、状态判定矩阵、历史 API 与通知读回、SAVE_CONTEXT_SNAPSHOT 独立性；含 #175 文章级归属与版本冻结（adopted_news、历史资讯读取证据归类、请求世代守卫） |
+| [首页历史回看](home-history-review.md) | 稳定报告身份、上海归档日与快照分页（issue #176）：高水位主键分配与启动种子、created_at_utc/report_day 双列口径与旧记录 null 回退、列表 API 新参数与自包含快照游标契约、首页 URL 深链与旧调用方兼容 |
 | [图片识别 Prompt](image-extract-prompt.md) | 图片识别股票信息的 Prompt 与使用边界 |
 | [OpenClaw Skill 集成](openclaw-skill-integration.md) | OpenClaw / Skill 外部集成说明 |
 

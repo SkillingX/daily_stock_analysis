@@ -49,6 +49,14 @@ class HistoryItem(BaseModel):
         description="本次分析市场阶段低敏摘要",
     )
     created_at: Optional[str] = Field(None, description="创建时间")
+    created_at_utc: Optional[str] = Field(
+        None,
+        description="issue #176 同一时刻的 UTC 锚点（naive UTC ISO）；旧记录为 null（时区未知）",
+    )
+    report_day: Optional[str] = Field(
+        None,
+        description="issue #176 Asia/Shanghai 归档日（YYYY-MM-DD）；旧记录为 null（时区未知，按原 naive 日期展示）",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -73,6 +81,18 @@ class HistoryListResponse(BaseModel):
     page: int = Field(..., description="当前页码")
     limit: int = Field(..., description="每页数量")
     items: List[HistoryItem] = Field(default_factory=list, description="记录列表")
+    watermark: Optional[int] = Field(
+        None,
+        description="issue #176 快照主键上界；缺省（旧调用方）为 null",
+    )
+    next_cursor: Optional[str] = Field(
+        None,
+        description="issue #176 快照续页游标；最后一页或旧调用方为 null",
+    )
+    snapshot_expired: bool = Field(
+        False,
+        description="issue #176 快照已过期或筛选漂移；客户端应重开第一页",
+    )
 
     model_config = ConfigDict(
         json_schema_extra={

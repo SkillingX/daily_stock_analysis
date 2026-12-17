@@ -539,10 +539,13 @@ describe('stockPoolStore', () => {
   });
 
   it('merges newly discovered history items during silent refresh', async () => {
+    // issue #176：静默刷新在第一页状态（无翻页链）改为整页替换快照，
+    // 不再按旧快照拼接（旧快照拼接待翻页删除/写入会产生重复与串位）。
     useStockPoolStore.setState({
       historyItems: [historyItem],
       currentPage: 1,
       hasMore: true,
+      historyNextCursor: null,
     });
 
     vi.mocked(historyApi.getList).mockResolvedValue({
@@ -553,6 +556,8 @@ describe('stockPoolStore', () => {
         { ...historyItem, id: 2, queryId: 'q-2', stockCode: 'AAPL', stockName: 'Apple' },
         historyItem,
       ],
+      watermark: 2,
+      nextCursor: null,
     });
 
     await useStockPoolStore.getState().refreshHistory(true);
@@ -560,6 +565,447 @@ describe('stockPoolStore', () => {
     const state = useStockPoolStore.getState();
     expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
     expect(state.currentPage).toBe(1);
+  });
+
+  it('skips routine silent refresh only after the paging chain actually started', async () => {
+    // issue #176：只有用户真正翻页（pagesLoaded>1）才锁定快照；
+    // 第一页状态（即使整页带出游标）静默刷新照常替换，新报告可见。
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 9, queryId: 'q-9' }],
+      watermark: 9,
+      nextCursor: null,
+    });
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      currentPage: 2,
+      historyNextCursor: 'cursor-page-3',
+      hasMore: true,
+    });
+
+    await useStockPoolStore.getState().refreshHistory(true);
+
+    expect(historyApi.getList).not.toHaveBeenCalled();
+    expect(useStockPoolStore.getState().historyItems.map((item) => item.id)).toEqual([1]);
+
+    // 显式对账（删除等）：即使链进行中也重开第一页。
+    vi.mocked(historyApi.deleteRecords).mockResolvedValue({ deleted: 1 });
+    useStockPoolStore.setState({ selectedHistoryIds: [1] });
+    await useStockPoolStore.getState().deleteSelectedHistory();
+
+    expect(historyApi.getList).toHaveBeenCalledTimes(1);
+    expect(useStockPoolStore.getState().currentPage).toBe(1);
+    expect(useStockPoolStore.getState().historyItems.map((item) => item.id)).toEqual([9]);
+  });
+
+  it('replaces page one via routine silent refresh while the user has not paged yet', async () => {
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      currentPage: 1,
+      historyNextCursor: 'cursor-page-2',
+      hasMore: true,
+    });
+
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 3,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 5, queryId: 'q-5' },
+        historyItem,
+      ],
+      watermark: 5,
+      nextCursor: 'cursor-page-2-new',
+    });
+
+    await useStockPoolStore.getState().refreshHistory(true);
+
+    const state = useStockPoolStore.getState();
+    expect(state.historyItems.map((item) => item.id)).toEqual([5, 1]);
+    expect(state.currentPage).toBe(1);
+    expect(state.historyNextCursor).toBe('cursor-page-2-new');
+    expect(state.hasMore).toBe(true);
+  });
+
+  it('clears the stale visible report when its latest detail truly 404s', async () => {
+    // R1：SPA 热回退到已删除深链——详情真实 404 时，同一条记录的旧正文
+    // 不得残留（保持与地址一致的明确不可用状态）。
+    useStockPoolStore.setState({
+      selectedReport: {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 3, queryId: 'q-3' },
+      },
+    });
+    vi.mocked(historyApi.getDetail).mockRejectedValue({
+      response: { status: 404, data: { detail: { message: '历史记录不存在' } } },
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(3);
+
+    const state = useStockPoolStore.getState();
+    expect(state.selectedReport).toBeNull();
+    expect(state.error).not.toBeNull();
+  });
+
+  it('does not launch the delete fallback over an admitted pending user selection', async () => {
+    // R2 最终补审：用户已准入但详情在途的 #1 选择，不得被批量删除顺延
+    // 的 #2 覆盖（请求世代会让后发起者胜出）——顺延让位给在途选择。
+    const itemA = { ...historyItem, id: 3, queryId: 'q-3' };
+    useStockPoolStore.setState({
+      historyItems: [itemA],
+      selectedHistoryIds: [3],
+      selectedReport: {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 3, queryId: 'q-3' },
+      },
+    });
+
+    let releaseDelete: (value: { deleted: number }) => void = () => {};
+    const deletePromise = new Promise<{ deleted: number }>((resolve) => {
+      releaseDelete = resolve;
+    });
+    vi.mocked(historyApi.deleteRecords).mockReturnValueOnce(deletePromise);
+
+    let releaseUserDetail: (value: unknown) => void = () => {};
+    const userDetailPromise = new Promise((resolve) => {
+      releaseUserDetail = resolve;
+    });
+    // 按调用序路由（不用 once 队列：vi.clearAllMocks 不清 once 实现，
+    // 未消费项会泄漏进后续测试）。
+    const detailCalls: number[] = [];
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      detailCalls.push(recordId);
+      if (recordId === 1) {
+        return userDetailPromise as never;
+      }
+      return Promise.reject(new Error('删除顺延不得发起第二次详情请求'));
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 2, queryId: 'q-2' }],
+      watermark: 2,
+      nextCursor: null,
+    });
+
+    const deletion = useStockPoolStore.getState().deleteSelectedHistory();
+    const userSelection = useStockPoolStore.getState().selectHistoryItem(1);
+    releaseDelete({ deleted: 1 });
+    await deletion;
+
+    releaseUserDetail({
+      ...historyReport,
+      meta: { ...historyReport.meta, id: 1, queryId: 'q-1' },
+      summary: { ...historyReport.summary, analysisSummary: '用户准入的#1' },
+    });
+    await userSelection;
+
+    const state = useStockPoolStore.getState();
+    expect(detailCalls).toEqual([1]);
+    expect(state.selectedReport?.meta.id).toBe(1);
+    expect(state.selectedReport?.summary.analysisSummary).toBe('用户准入的#1');
+  });
+
+  it('does not wipe a mid-flight newer selection when batch delete resolves', async () => {
+    // R2 补审：删除在途时用户切换到的新报告，不得被入口捕获的旧选择误清。
+    const itemA = { ...historyItem, id: 3, queryId: 'q-3' };
+    useStockPoolStore.setState({
+      historyItems: [itemA],
+      selectedHistoryIds: [3],
+      selectedReport: {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 3, queryId: 'q-3' },
+      },
+    });
+
+    let releaseDelete: (value: { deleted: number }) => void = () => {};
+    const deletePromise = new Promise<{ deleted: number }>((resolve) => {
+      releaseDelete = resolve;
+    });
+    vi.mocked(historyApi.deleteRecords).mockReturnValueOnce(deletePromise);
+    vi.mocked(historyApi.getDetail).mockResolvedValue({
+      ...historyReport,
+      meta: { ...historyReport.meta, id: 1, queryId: 'q-1' },
+      summary: { ...historyReport.summary, analysisSummary: '新选的报告' },
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+      watermark: 0,
+      nextCursor: null,
+    });
+
+    const deletion = useStockPoolStore.getState().deleteSelectedHistory();
+    await useStockPoolStore.getState().selectHistoryItem(1);
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(1);
+
+    releaseDelete({ deleted: 1 });
+    await deletion;
+
+    const state = useStockPoolStore.getState();
+    expect(state.selectedReport?.meta.id).toBe(1);
+    expect(vi.mocked(historyApi.getDetail)).toHaveBeenLastCalledWith(1);
+  });
+
+  it('does not wipe a newer chosen report when an older selection 404s late', async () => {
+    // R1：旧选择请求的迟到失败不得抹掉更新一次的成功选择。
+    const deferredOld = createDeferred<unknown>();
+    vi.mocked(historyApi.getDetail)
+      .mockImplementationOnce(() => deferredOld.promise as never)
+      .mockResolvedValueOnce({
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 5, queryId: 'q-5' },
+      } as never);
+
+    const oldRequest = useStockPoolStore.getState().selectHistoryItem(3);
+    const newerRequest = useStockPoolStore.getState().selectHistoryItem(5);
+    await newerRequest;
+    deferredOld.reject({
+      response: { status: 404, data: { detail: { message: '历史记录不存在' } } },
+    });
+    await oldRequest;
+
+    const state = useStockPoolStore.getState();
+    expect(state.selectedReport?.meta.id).toBe(5);
+  });
+
+  it('does not drop an in-flight first continuation during routine silent refresh', async () => {
+    // issue #176 R1：load-more 在途时，例行静默刷新不得用请求序号把
+    // 在途下一页作废。
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      currentPage: 1,
+      historyNextCursor: 'cursor-page-2',
+      hasMore: true,
+      isLoadingMore: true,
+    });
+
+    await useStockPoolStore.getState().refreshHistory(true);
+
+    expect(historyApi.getList).not.toHaveBeenCalled();
+    expect(useStockPoolStore.getState().isLoadingMore).toBe(true);
+    expect(useStockPoolStore.getState().historyNextCursor).toBe('cursor-page-2');
+  });
+
+  it('pins snapshot chain so new reports do not leak into loaded pages', async () => {
+    // issue #176：loadMore 以游标续页；翻页期间新写入不进入旧页链。
+    const pageOneItem = { ...historyItem };
+    const pageTwoItem = { ...historyItem, id: 2, queryId: 'q-2' };
+
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [pageOneItem],
+        watermark: 9,
+        nextCursor: 'cursor-page-2',
+      })
+      .mockResolvedValueOnce({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [pageTwoItem],
+        watermark: 9,
+        nextCursor: null,
+      });
+
+    await useStockPoolStore.getState().loadInitialHistory();
+    // 首页第一页走快照：normal_only、无日期窗口、无游标。
+    expect(historyApi.getList).toHaveBeenLastCalledWith({
+      normalOnly: true,
+      limit: 20,
+    });
+    expect(useStockPoolStore.getState().historyNextCursor).toBe('cursor-page-2');
+    expect(useStockPoolStore.getState().hasMore).toBe(true);
+
+    await useStockPoolStore.getState().loadMoreHistory();
+
+    expect(historyApi.getList).toHaveBeenLastCalledWith({
+      normalOnly: true,
+      limit: 20,
+      cursor: 'cursor-page-2',
+    });
+    const state = useStockPoolStore.getState();
+    expect(state.historyItems.map((item) => item.id)).toEqual([1, 2]);
+    expect(state.historyNextCursor).toBeNull();
+    expect(state.hasMore).toBe(false);
+  });
+
+  it('does not call the API when the snapshot chain is exhausted', async () => {
+    useStockPoolStore.setState({ historyNextCursor: null, hasMore: false });
+
+    await useStockPoolStore.getState().loadMoreHistory();
+
+    expect(historyApi.getList).not.toHaveBeenCalled();
+  });
+
+  it('restarts page one without cursor when the snapshot expires mid-chain', async () => {
+    const refreshedItems = [{ ...historyItem, id: 7, queryId: 'q-7' }];
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      currentPage: 2,
+      historyNextCursor: 'stale-cursor',
+      hasMore: true,
+      historyReportDay: null,
+    });
+
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        snapshotExpired: true,
+      })
+      .mockResolvedValueOnce({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: refreshedItems,
+        watermark: 7,
+        nextCursor: null,
+      });
+
+    await useStockPoolStore.getState().loadMoreHistory();
+
+    expect(historyApi.getList).toHaveBeenNthCalledWith(1, {
+      normalOnly: true,
+      limit: 20,
+      cursor: 'stale-cursor',
+    });
+    expect(historyApi.getList).toHaveBeenNthCalledWith(2, {
+      normalOnly: true,
+      limit: 20,
+    });
+
+    const state = useStockPoolStore.getState();
+    expect(state.historyItems.map((item) => item.id)).toEqual([7]);
+    // 过期反馈保持可见（不在同一次自动重开中被复位）。
+    expect(state.historySnapshotExpired).toBe(true);
+    expect(state.historyNextCursor).toBeNull();
+    expect(state.currentPage).toBe(1);
+    expect(state.error).toBeNull();
+
+    // 显式筛选变更复位反馈。
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+      watermark: 0,
+      nextCursor: null,
+    });
+    await useStockPoolStore.getState().setHistoryReportDay(null);
+    expect(useStockPoolStore.getState().historySnapshotExpired).toBe(false);
+  });
+
+  it('does not claim success when the expiry reopen fails', async () => {
+    // issue #176 R1：过期后的第一页重开收到 503 时，不得显示
+    // “已自动刷新到最新”；走既有 error 态并允许定时刷新重试。
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      currentPage: 2,
+      historyNextCursor: 'stale-cursor',
+      hasMore: true,
+    });
+
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        snapshotExpired: true,
+      })
+      .mockRejectedValueOnce({
+        response: { status: 503, data: { detail: { message: '服务暂不可用' } } },
+      });
+
+    await useStockPoolStore.getState().loadMoreHistory();
+
+    const state = useStockPoolStore.getState();
+    expect(state.historySnapshotExpired).toBe(false);
+    expect(state.error).not.toBeNull();
+    // 页链已断开回到第一页状态：定时静默刷新可以重试。
+    expect(state.currentPage).toBe(1);
+    expect(state.historyNextCursor).toBeNull();
+
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 8, queryId: 'q-8' }],
+      watermark: 8,
+      nextCursor: null,
+    });
+    await useStockPoolStore.getState().refreshHistory(true);
+    const retried = useStockPoolStore.getState();
+    expect(retried.historyItems.map((item) => item.id)).toEqual([8]);
+    // 错误的清除沿用既有 clearError 契约；此处只断言不虚报过期成功。
+    expect(retried.historySnapshotExpired).toBe(false);
+  });
+
+  it('refetches page one with the selected report day filter and clears it', async () => {
+    const dayItem = { ...historyItem, id: 3, queryId: 'q-3' };
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [dayItem],
+        watermark: 3,
+        nextCursor: null,
+      })
+      .mockResolvedValueOnce({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [historyItem, dayItem],
+        watermark: 3,
+        nextCursor: null,
+      });
+
+    await useStockPoolStore.getState().setHistoryReportDay('2026-12-15');
+
+    expect(historyApi.getList).toHaveBeenLastCalledWith({
+      normalOnly: true,
+      reportDay: '2026-12-15',
+      limit: 20,
+    });
+    expect(useStockPoolStore.getState().historyReportDay).toBe('2026-12-15');
+
+    await useStockPoolStore.getState().setHistoryReportDay(null);
+
+    expect(historyApi.getList).toHaveBeenLastCalledWith({
+      normalOnly: true,
+      limit: 20,
+    });
+    expect(useStockPoolStore.getState().historyReportDay).toBeNull();
+  });
+
+  it('suppresses auto-select-first when the initial load opts out', async () => {
+    // issue #176：深链打开 ?report=<id> 时，初始列表不得自动选首项遮盖深链错误。
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [historyItem],
+      watermark: 1,
+      nextCursor: null,
+    });
+
+    await useStockPoolStore.getState().loadInitialHistory({ autoSelectFirst: false });
+
+    expect(historyApi.getDetail).not.toHaveBeenCalled();
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
   });
 
   it('ignores late history responses after dashboard reset', async () => {

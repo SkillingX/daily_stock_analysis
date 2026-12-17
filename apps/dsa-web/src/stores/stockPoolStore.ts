@@ -18,6 +18,10 @@ type FetchHistoryOptions = {
   autoSelectFirst?: boolean;
   reset?: boolean;
   silent?: boolean;
+  /** 显式对账（删除/手动刷新）：即使翻页链进行中也重开第一页 */
+  reconcile?: boolean;
+  /** 快照过期后的自动重开：成功后保留 historySnapshotExpired 供 UI 展示 */
+  reopenAfterExpiry?: boolean;
 };
 
 type SubmitAnalysisOptions = {
@@ -33,6 +37,9 @@ type SubmitAnalysisOptions = {
 };
 
 let reportRequestSeq = 0;
+// R2：最近一次详情选择请求的世代号（在途即非 null）。删除顺延用它判断
+// 是否存在已准入但未完成的用户选择，避免后发起的顺延覆盖用户选择。
+let pendingSelectionSeq: number | null = null;
 let analyzeRequestSeq = 0;
 let historyRequestSeq = 0;
 let marketReviewHistoryRequestSeq = 0;
@@ -57,6 +64,15 @@ export interface StockPoolState {
   isLoadingMore: boolean;
   hasMore: boolean;
   currentPage: number;
+  /** issue #176：首页按日筛选（YYYY-MM-DD 或 null=全部） */
+  historyReportDay: string | null;
+  /** issue #176：首页快照续页游标；null 表示无进行中的页链 */
+  historyNextCursor: string | null;
+  /**
+   * issue #176 R1：快照过期重开成功后的可见反馈；仅在重开成功时置位，
+   * 重开失败走既有 error 态（不虚报成功），下一次显式筛选变更/对账复位。
+   */
+  historySnapshotExpired: boolean;
   marketReviewHistoryItems: HistoryItem[];
   selectedMarketReviewHistoryIds: number[];
   isLoadingMarketReviewHistory: boolean;
@@ -88,9 +104,14 @@ export interface StockPoolState {
   closeHistoryTrend: () => void;
   setStockHistoryRange: (range: StockHistoryRange) => Promise<void>;
   loadMoreStockHistory: () => Promise<void>;
-  loadInitialHistory: () => Promise<void>;
-  refreshHistory: (silent?: boolean) => Promise<void>;
+  loadInitialHistory: (options?: { autoSelectFirst?: boolean }) => Promise<void>;
+  refreshHistory: (
+    silent?: boolean,
+    options?: { reconcile?: boolean },
+  ) => Promise<void>;
   loadMoreHistory: () => Promise<void>;
+  /** issue #176：设置首页按日筛选并重开第一页（day=null 清除筛选） */
+  setHistoryReportDay: (day: string | null) => Promise<void>;
   loadMarketReviewHistory: () => Promise<void>;
   refreshMarketReviewHistory: (silent?: boolean) => Promise<void>;
   loadMoreMarketReviewHistory: () => Promise<void>;
@@ -128,6 +149,9 @@ const initialState = {
   isLoadingMore: false,
   hasMore: true,
   currentPage: 1,
+  historyReportDay: null as string | null,
+  historyNextCursor: null as string | null,
+  historySnapshotExpired: false,
   marketReviewHistoryItems: [] as HistoryItem[],
   selectedMarketReviewHistoryIds: [] as number[],
   isLoadingMarketReviewHistory: false,
@@ -155,15 +179,6 @@ const initialState = {
   stockBarItems: [] as StockBarItem[],
   isLoadingStockBar: false,
 };
-
-function buildHistoryParams(page: number) {
-  return {
-    startDate: getRecentStartDate(30),
-    endDate: getTodayInShanghai(),
-    page,
-    limit: PAGE_SIZE,
-  };
-}
 
 function buildMarketReviewHistoryParams(page: number) {
   return {
@@ -355,8 +370,29 @@ async function fetchHistory(
   set: (partial: Partial<StockPoolState>) => void,
   options: FetchHistoryOptions = {},
 ): Promise<HistoryListResponse | null> {
-  const { autoSelectFirst = false, reset = true, silent = false } = options;
+  const {
+    autoSelectFirst = false,
+    reset = true,
+    silent = false,
+    reconcile = false,
+    reopenAfterExpiry = false,
+  } = options;
   const currentState = get();
+
+  // issue #176：翻页链已实际开启（用户消费过 load-more，currentPage>1）
+  // 时，定时/任务完成的静默刷新不得把新快照混入未完成的旧页链——跳过
+  // 列表更新。首个续页在途（isLoadingMore）同样跳过，避免例行刷新的请求
+  // 序号把在途下一页作废。仅停在第一页且无在途续页时快照替换照常进行
+  // （新报告可见、已删行消失）；显式对账（删除/手动刷新）不受此限。
+  if (
+    silent &&
+    reset &&
+    !reconcile &&
+    (get().currentPage > 1 || get().isLoadingMore)
+  ) {
+    return null;
+  }
+
   const page = reset ? 1 : currentState.currentPage + 1;
   const requestId = ++historyRequestSeq;
 
@@ -369,32 +405,50 @@ async function fetchHistory(
   }
 
   try {
-    const response = await historyApi.getList(buildHistoryParams(page));
+    const response = reset
+      ? await historyApi.getList({
+          normalOnly: true,
+          reportDay: currentState.historyReportDay ?? undefined,
+          limit: PAGE_SIZE,
+        })
+      : await historyApi.getList({
+          normalOnly: true,
+          reportDay: currentState.historyReportDay ?? undefined,
+          limit: PAGE_SIZE,
+          cursor: currentState.historyNextCursor ?? undefined,
+        });
     if (requestId !== historyRequestSeq) {
       return null;
     }
 
-    if (silent && reset) {
-      const existingIds = new Set(get().historyItems.map((item) => item.id));
-      const newItems = response.items.filter((item) => !existingIds.has(item.id));
-      if (newItems.length > 0) {
-        set({ historyItems: [...newItems, ...get().historyItems] });
-      }
-    } else if (reset) {
+    // issue #176 R1：快照过期/筛选漂移是显式信号——丢弃旧游标、断开页链
+    // （回到第一页状态，定时刷新可重试），重开第一页。成功反馈只在重开
+    // 成功后置位；重开失败走既有 error 态，不虚报“已自动刷新”。
+    if (response.snapshotExpired) {
+      set({ historyNextCursor: null, currentPage: 1, isLoadingMore: false });
+      return await fetchHistory(get, set, {
+        reset: true,
+        reopenAfterExpiry: true,
+      });
+    }
+
+    const nextCursor = response.nextCursor ?? null;
+    if (reset) {
       set({
         historyItems: response.items,
         currentPage: 1,
+        historyNextCursor: nextCursor,
+        hasMore: nextCursor !== null,
+        historySnapshotExpired: reopenAfterExpiry,
       });
     } else {
       set({
         historyItems: [...get().historyItems, ...response.items],
         currentPage: page,
+        historyNextCursor: nextCursor,
+        hasMore: nextCursor !== null,
+        historySnapshotExpired: false,
       });
-    }
-
-    if (!silent) {
-      const totalLoaded = reset ? response.items.length : get().historyItems.length;
-      set({ hasMore: totalLoaded < response.total });
     }
 
     const visibleIds = new Set(get().historyItems.map((item) => item.id));
@@ -615,20 +669,34 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     await fetchStockHistory(get, set, { reset: false });
   },
 
-  loadInitialHistory: async () => {
-    await fetchHistory(get, set, { autoSelectFirst: true, reset: true });
+  loadInitialHistory: async (options?: { autoSelectFirst?: boolean }) => {
+    // issue #176：深链 ?report=<id> 打开时由调用方关掉自动选首项，
+    // 避免初始列表遮盖深链报告的加载/错误状态。
+    await fetchHistory(get, set, {
+      autoSelectFirst: options?.autoSelectFirst ?? true,
+      reset: true,
+    });
   },
 
-  refreshHistory: async (silent = false) => {
-    await fetchHistory(get, set, { reset: true, silent });
+  refreshHistory: async (silent = false, options?: { reconcile?: boolean }) => {
+    await fetchHistory(get, set, { reset: true, silent, reconcile: options?.reconcile });
   },
 
   loadMoreHistory: async () => {
     const state = get();
-    if (state.isLoadingMore || !state.hasMore) {
+    if (state.isLoadingMore || !state.hasMore || state.historyNextCursor === null) {
       return;
     }
     await fetchHistory(get, set, { reset: false });
+  },
+
+  setHistoryReportDay: async (day) => {
+    // 显式筛选交互：无论值是否变化都复位快照失效反馈；值变化时重开第一页。
+    const changed = get().historyReportDay !== day;
+    set({ historyReportDay: day, historySnapshotExpired: false });
+    if (changed) {
+      await fetchHistory(get, set, { reset: true });
+    }
   },
 
   loadMarketReviewHistory: async () => {
@@ -649,6 +717,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
 
   selectHistoryItem: async (recordId) => {
     const requestId = ++reportRequestSeq;
+    pendingSelectionSeq = requestId;
     const shouldShowInitialLoading = !get().selectedReport;
 
     if (shouldShowInitialLoading) {
@@ -686,6 +755,21 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         error: getParsedApiError(error),
         isLoadingReport: false,
       });
+
+      // issue #176 R1：最新一次选择请求真实 404（已删除/不存在）时，若
+      // 全局仍挂着同一条记录的旧正文（SPA 热回退、删除后重进等），清除
+      // 该过期选择——不得让旧缓存正文盖过真实 404。可见报告已是更新的
+      // 选择（id 不同）时不清除；旧请求失败同样被上面的世代守卫拦下，
+      // 不会抹掉更新的选择。
+      if (get().selectedReport?.meta.id === recordId) {
+        stockHistoryRequestSeq += 1;
+        resetStockHistoryState(set);
+        set({ selectedReport: null, isHistoryTrendOpen: false });
+      }
+    } finally {
+      if (pendingSelectionSeq === requestId) {
+        pendingSelectionSeq = null;
+      }
     }
   },
 
@@ -725,18 +809,29 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
       await historyApi.deleteRecords(recordIds);
 
       const deletedIds = new Set(recordIds);
-      const selectedWasDeleted = state.selectedReport?.meta.id !== undefined
-        && deletedIds.has(state.selectedReport.meta.id);
 
       set({ selectedHistoryIds: [] });
 
-      const freshPage = await fetchHistory(get, set, { reset: true });
+      // issue #176：删除是显式对账——即使翻页链进行中也重开第一页。
+      const freshPage = await fetchHistory(get, set, { reset: true, reconcile: true });
+
+      // R2 补审：决议时刻读当前可见报告（不用函数入口捕获的旧 state），
+      // 在途删除期间用户切换到的新报告不被误清/误顺延。
+      const currentSelected = get().selectedReport;
+      const selectedWasDeleted = currentSelected?.meta.id !== undefined
+        && deletedIds.has(currentSelected.meta.id);
 
       if (selectedWasDeleted) {
-        const nextItem = freshPage?.items?.[0];
+        // R2 最终补审：存在已准入但详情在途的用户选择时，顺延让位——
+        // 此时再发起顺延选择会凭请求世代覆盖用户选择。无在途选择时保留
+        // 原有顺延/清空语义。
+        const userSelectionPending = pendingSelectionSeq !== null;
+        const nextItem = userSelectionPending
+          ? undefined
+          : freshPage?.items?.[0];
         if (nextItem) {
           await get().selectHistoryItem(nextItem.id);
-        } else {
+        } else if (!userSelectionPending) {
           stockHistoryRequestSeq += 1;
           resetStockHistoryState(set);
           set({
@@ -992,6 +1087,9 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     marketReviewHistoryRequestSeq += 1;
     stockHistoryRequestSeq += 1;
     reportRequestSeq = 0;
+    // R2：世代计数复位时，在途选择所有权标记同拍失效（模块级变量
+    // 不随 store 状态重置）。
+    pendingSelectionSeq = null;
     analyzeRequestSeq = 0;
     activeTaskRequestSeq += 1;
     activeTaskLocalRevision += 1;

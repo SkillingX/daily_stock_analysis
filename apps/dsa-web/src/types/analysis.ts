@@ -685,6 +685,10 @@ export interface HistoryItem {
   modelUsed?: string;  // Display-only model snapshot from persisted history; runtime provider/model/base URL still come from analyzer configuration
   marketPhaseSummary?: MarketPhaseSummary | null;
   createdAt: string;
+  /** issue #176：同一时刻的 UTC 锚点（naive UTC ISO）；旧记录为 null（时区未知） */
+  createdAtUtc?: string | null;
+  /** issue #176：Asia/Shanghai 归档日；旧记录为 null（时区未知） */
+  reportDay?: string | null;
 }
 
 export type StockHistoryRange = 'all' | '30d' | '90d';
@@ -701,6 +705,12 @@ export interface HistoryListResponse {
   page: number;
   limit: number;
   items: HistoryItem[];
+  /** issue #176：快照主键上界；仅首页快照分页使用 */
+  watermark?: number | null;
+  /** issue #176：自包含快照续页游标；整页才发，链耗尽为 null */
+  nextCursor?: string | null;
+  /** issue #176：快照过期或筛选漂移；客户端应重开第一页 */
+  snapshotExpired?: boolean;
 }
 
 /** News item */

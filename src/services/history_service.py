@@ -11,9 +11,13 @@ Responsibilities:
 """
 
 from __future__ import annotations
+import base64
+import hashlib
 import json
 import logging
+import re
 import math
+import time as time_module
 from datetime import date, datetime, time, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
@@ -74,6 +78,137 @@ class MarkdownReportGenerationError(Exception):
         self.message = message
         self.record_id = record_id
         super().__init__(self.message)
+
+
+class HistoryCursorError(ValueError):
+    """issue #176：首页快照分页游标无法解码（协议损坏）。
+
+    过期与筛选不匹配不算错误——那是正常生命周期，返回 snapshot_expired；
+    只有服务端从未发出过的畸形 token 才按 400 拒绝。新参数 report_day
+    由 API 层 Pydantic 严格校验（422），不走本异常。
+    """
+
+
+# issue #176：首页“普通报告”集合。ReportType 枚举为 simple/full/brief
+# （detailed 为旧版完整报告的存量值，ReportType.from_str 已映射 full），
+# 大盘复盘 market_review 与其他类型均不属于普通个股报告。
+NORMAL_REPORT_TYPES: Tuple[str, ...] = ("simple", "full", "brief", "detailed")
+
+# 快照游标版本与有效期。TTL 从首页第一页快照创建时刻起算，翻页链传递
+# 原始签发时刻；过期后由服务端显式标记 snapshot_expired，客户端重开第一页。
+# v2：排序键改为 (tier, 固定秒精度 sort_ts)，与存储 ORDER BY 同一口径
+# （R1：跨宿主同刻并列与旧秒精度文本不再产生幽灵游标）。
+_HISTORY_CURSOR_VERSION = "v2"
+SNAPSHOT_CURSOR_TTL_SECONDS = 30 * 60
+
+
+_HISTORY_TIME_EPOCH = datetime(1970, 1, 1)
+
+
+def history_cursor_boundary(record: Any) -> int:
+    """从记录投影快照排序键（整型微秒）。
+
+    与 ``DatabaseManager._analysis_history_snapshot_key`` 完全同一公式
+    （UTC 语义解释 naive 存储值 + 定点微秒）：已知时刻记录取真实瞬时
+    （跨宿主一致），旧记录按原值参与、时区来源未知。同键由 id 决胜。
+    """
+    anchor = record.created_at_utc or record.created_at
+    if anchor is None:
+        return 0
+    delta = anchor - _HISTORY_TIME_EPOCH
+    return int(
+        (delta.days * 86400 + delta.seconds) * 1_000_000 + anchor.microsecond
+    )
+
+
+def _history_filter_fingerprint(
+    *,
+    stock_code: Optional[Union[str, List[str]]],
+    report_type: Optional[str],
+    normal_only: bool,
+    report_day: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+) -> str:
+    """把快照绑定的筛选条件压缩成指纹，翻页链参数漂移时显式失效。"""
+    codes = (
+        ",".join(sorted(stock_code))
+        if isinstance(stock_code, list)
+        else (stock_code or "")
+    )
+    material = "|".join(
+        [
+            codes,
+            report_type or "",
+            "normal" if normal_only else "",
+            report_day or "",
+            start_date or "",
+            end_date or "",
+        ]
+    )
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()
+
+
+def encode_history_cursor(
+    *,
+    sort_us: int,
+    record_id: int,
+    watermark: int,
+    fingerprint: str,
+    issued_at: float,
+) -> str:
+    """编码首页快照续页游标（不透明 token）。
+
+    排序键为整型微秒（与存储 ORDER BY 同式），水位自包含下发：续页一律
+    以游标内嵌水位为准，客户端参数不可覆写，避免水位漂移放行回填行
+    （issue #176 快照语义）。
+    """
+    payload = "|".join(
+        [
+            _HISTORY_CURSOR_VERSION,
+            str(int(sort_us)),
+            str(int(record_id)),
+            str(int(watermark)),
+            fingerprint,
+            str(int(issued_at)),
+        ]
+    )
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def decode_history_cursor(cursor: str) -> Dict[str, Any]:
+    """解码快照游标；畸形 token 抛 ``HistoryCursorError``。
+
+    时间键必须是固定秒精度格式且真实可解析（不信任未定界的损坏片段）；
+    这是客户端分页协议校验，不做签名/鉴权类基础设施。
+    """
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+    except Exception as exc:
+        raise HistoryCursorError("cursor 无法解码") from exc
+    parts = raw.split("|")
+    if len(parts) != 6 or parts[0] != _HISTORY_CURSOR_VERSION:
+        raise HistoryCursorError("cursor 版本或结构不识别")
+    try:
+        sort_us = int(parts[1])
+        record_id = int(parts[2])
+        watermark = int(parts[3])
+        issued_at = float(parts[5])
+    except ValueError as exc:
+        raise HistoryCursorError("cursor 字段损坏") from exc
+    if record_id < 0 or watermark < 0 or issued_at < 0:
+        raise HistoryCursorError("cursor 字段取值非法")
+    if abs(sort_us) > 99_999_999_999_999_999:
+        raise HistoryCursorError("cursor 时间键取值非法")
+    if not re.fullmatch(r"[0-9a-f]{40}", parts[4]):
+        raise HistoryCursorError("cursor 筛选指纹非法")
+    return {
+        "sort_us": sort_us,
+        "record_id": record_id,
+        "watermark": watermark,
+        "fingerprint": parts[4],
+        "issued_at": issued_at,
+    }
 
 
 class HistoryService:
@@ -167,6 +302,10 @@ class HistoryService:
         end_date: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        *,
+        normal_only: bool = False,
+        report_day: Optional[date] = None,
+        cursor: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Get history analysis list.
@@ -178,9 +317,16 @@ class HistoryService:
             end_date: End date (YYYY-MM-DD)
             page: Page number
             limit: Items per page
+            normal_only: issue #176 首页普通报告过滤（simple/full/brief/legacy
+                detailed）；快照分页机制（水位/游标/失效）仅作用于该路径，
+                旧偏移调用方契约不变（响应附加字段为 null）
+            report_day: Asia/Shanghai 归档日筛选；API 层按 Pydantic date
+                严格校验（非法 422），旧 start/end 保持宽松解析
+            cursor: 快照续页游标（自包含水位）；给定时忽略 page 走 keyset
 
         Returns:
-            Dictionary containing total count and items
+            Dictionary containing total count, items, and snapshot fields
+            (watermark / next_cursor / snapshot_expired, issue #176)
         """
         try:
             if stock_code:
@@ -211,32 +357,125 @@ class HistoryService:
                 except ValueError:
                     logger.warning(f"无效的 end_date 格式: {end_date}")
 
-            # Calculate offset
-            offset = (page - 1) * limit
+            report_types = NORMAL_REPORT_TYPES if normal_only else None
+            report_day_text = report_day.isoformat() if report_day else None
 
-            # Use new paginated query method
+            # 快照机制只服务首页（normal_only）路径：旧偏移调用方不做水位
+            # 查询、不产游标，响应附加字段保持 null（R1 收敛）。
+            keyset = None
+            issued_at = time_module.time()
+            effective_watermark = None
+            fingerprint = ""
+            snapshot_mode = bool(normal_only)
+            if snapshot_mode:
+                fingerprint = _history_filter_fingerprint(
+                    stock_code=stock_code,
+                    report_type=report_type,
+                    normal_only=normal_only,
+                    report_day=report_day_text,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                if cursor:
+                    # 解码自包含游标（内嵌权威水位），绑定筛选指纹与有效期；
+                    # 过期或筛选漂移显式失效（snapshot_expired），畸形 token
+                    # 按 HistoryCursorError 上抛由端点返回 400。
+                    decoded = decode_history_cursor(cursor)
+                    if decoded["fingerprint"] != fingerprint:
+                        return self._expired_history_snapshot()
+                    if (
+                        time_module.time() - decoded["issued_at"]
+                        > SNAPSHOT_CURSOR_TTL_SECONDS
+                    ):
+                        return self._expired_history_snapshot()
+                    keyset = (decoded["sort_us"], decoded["record_id"])
+                    # 水位以游标内嵌值为准，客户端参数不可覆写（防漂移）。
+                    effective_watermark = decoded["watermark"]
+                    issued_at = decoded["issued_at"]
+                else:
+                    # 首页第一页固定快照水位：翻页期间的新写入 id 大于水位，
+                    # 不混入未完成的页链。
+                    effective_watermark = self.db.get_analysis_history_max_id(
+                        code=stock_code,
+                        report_type=report_type,
+                        report_types=report_types,
+                        start_date=start_dt,
+                        end_date=end_dt,
+                        report_day=report_day,
+                    )
+
+            # Calculate offset（keyset 续页时忽略 page 偏移）
+            offset = 0 if keyset is not None else (page - 1) * limit
+
+            # 快照路径多取一条做精确 has_more 探测：恰好取尽的结果不再发
+            # 游标，避免客户端一次幻影 load-more。
+            fetch_limit = limit + 1 if snapshot_mode else limit
             records, total = self.db.get_analysis_history_paginated(
                 code=stock_code,
                 report_type=report_type,
                 start_date=start_dt,
                 end_date=end_dt,
                 offset=offset,
-                limit=limit,
+                limit=fetch_limit,
+                report_types=report_types,
+                report_day=report_day,
+                max_id=effective_watermark,
+                keyset=keyset,
+                snapshot_order=snapshot_mode,
             )
+            has_more = snapshot_mode and len(records) > limit
+            if has_more:
+                records = records[:limit]
 
             # Convert to response format
             items = []
             for record in records:
                 items.append(self._record_to_list_item_dict(record))
 
+            # 续页游标（仅快照路径）：确有后续行才发；键投影与存储排序/
+            # 比较完全同一口径（tier + 秒精度键 + id 决胜），自包含权威水位。
+            next_cursor = None
+            if has_more:
+                next_cursor = encode_history_cursor(
+                    sort_us=history_cursor_boundary(records[-1]),
+                    record_id=int(records[-1].id or 0),
+                    watermark=int(effective_watermark or 0),
+                    fingerprint=fingerprint,
+                    issued_at=issued_at,
+                )
+
             return {
                 "total": total,
                 "items": items,
+                "watermark": effective_watermark,
+                "next_cursor": next_cursor,
+                "snapshot_expired": False,
             }
 
+        except HistoryCursorError:
+            raise
         except Exception as e:
+            if normal_only:
+                # 首页路径的读失败必须与真实空列表可区分（R1）：上抛由
+                # 端点按既有脱敏 500 契约返回。
+                raise
             logger.error(f"查询历史列表失败: {e}", exc_info=True)
             return {"total": 0, "items": []}
+
+    @staticmethod
+    def _expired_history_snapshot() -> Dict[str, Any]:
+        """issue #176：快照过期/筛选漂移的显式失效响应。
+
+        与“成功空列表”不同：items 恒为空且不携带任何续页游标，客户端
+        应丢弃旧快照重新拉取第一页。
+        """
+        return {
+            "total": 0,
+            "items": [],
+            "watermark": None,
+            "next_cursor": None,
+            "snapshot_expired": True,
+        }
 
     @staticmethod
     def _safe_float(value: Any) -> Optional[float]:
@@ -346,6 +585,15 @@ class HistoryService:
             "action_label": action_fields["action_label"],
             "model_used": normalize_model_used(model_used),
             "created_at": record.created_at.isoformat() if record.created_at else None,
+            # issue #176：时区可证 UTC 锚点；旧记录为 None。前端对新记录
+            # 按 Asia/Shanghai 渲染卡片时间，旧记录保持原 naive 日期。
+            "created_at_utc": (
+                record.created_at_utc.isoformat() if record.created_at_utc else None
+            ),
+            # Asia/Shanghai 归档日；旧记录为 None（时区未知）。
+            "report_day": (
+                record.report_day.isoformat() if record.report_day else None
+            ),
             "market_phase_summary": market_phase_summary,
             **market_fields,
         }

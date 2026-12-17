@@ -22,6 +22,7 @@ import time
 
 from src.utils.data_processing import finite_price_change_ratio, finite_volume_change_ratio
 from datetime import date as date_type, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import (
     Optional,
     List,
@@ -30,6 +31,7 @@ from typing import (
     TYPE_CHECKING,
     Tuple,
     Callable,
+    Sequence,
     TypeVar,
     Union,
     cast,
@@ -37,6 +39,7 @@ from typing import (
 
 import pandas as pd
 from sqlalchemy import (
+    cast as sa_cast,
     create_engine,
     Column,
     String,
@@ -98,6 +101,19 @@ def to_utc_naive_datetime(value: datetime) -> datetime:
     if value.tzinfo is not None and value.utcoffset() is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
+
+
+SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_report_day(now: datetime) -> date_type:
+    """issue #176：取同一真实瞬时的 Asia/Shanghai 日历日。
+
+    ``now`` 与 ``created_at`` 同源（宿主本地 naive 时刻）；``astimezone``
+    先按宿主时区还原真实瞬时再换算上海日，因此跨宿主时区（如上海宿主与
+    洛杉矶宿主）对同一 UTC 瞬时得到同一报告日。
+    """
+    return now.astimezone(SHANGHAI_TIMEZONE).date()
 
 
 # === 数据模型定义 ===
@@ -344,6 +360,18 @@ class AnalysisHistory(Base):
         DateTime, default=datetime.now, index=True
     )
 
+    # issue #176：同一真实瞬时的时区可证锚点与上海归档日。
+    # created_at 保持既有 naive 宿主本地口径（旧契约不变）；新记录写入时
+    # 取同一 now 派生 created_at_utc（UTC naive，时刻本身可证时区）与
+    # report_day（Asia/Shanghai 日历日，SQL 可筛）。旧 naive 记录两列均为
+    # NULL（原时区未知），查询按原 naive 日期回退兼容，不做迁移主机回填。
+    created_at_utc: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    report_day: Mapped[Optional[date_type]] = mapped_column(
+        Date, nullable=True, index=True
+    )
+
     __table_args__ = (Index("ix_analysis_code_time", "code", "created_at"),)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -373,6 +401,23 @@ class AnalysisHistory(Base):
             "investment_conclusion": self.investment_conclusion,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class AnalysisHistoryIdSeq(Base):
+    """分析报告主键高水位（issue #176）。
+
+    SQLite INTEGER PRIMARY KEY 默认按 ``max(rowid)+1`` 分配，删除最高 ID
+    的报告后新写入会复用旧号，旧深链会被静默劫持到无关报告。本表在
+    ``save_analysis_history`` 的同一写入事务（``BEGIN IMMEDIATE`` 写锁内）
+    维护仅供 analysis_history 主键使用的持久高水位，使编号单调不回收。
+    全新库经 ``create_all`` 建表；升级库的缺失表同样由 ``create_all``
+    补建，存量行不受影响。
+    """
+
+    __tablename__ = "analysis_history_id_seq"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    high_watermark: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class FundamentalsReport(Base):
@@ -1587,6 +1632,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_supply_chain_trace_id_column()  # 方案 C：Serenity 报告关联分析 query_id
             self._ensure_news_intel_source_columns()  # P3
             self._ensure_analysis_history_run_metadata_column()  # issue #173
+            self._ensure_analysis_history_time_identity_columns()  # issue #176
             self._ensure_conversation_message_steps_column()  # issue #174
             self._ensure_fundamental_snapshot_columns()  # issue #71：旧库缺 as_of_date 时读取必然失败
             self._ensure_schema_migration_record()
@@ -1594,6 +1640,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             self._initialized = True
             logger.info(f"数据库初始化完成: {db_url}")
+
+            # issue #176：高水位种子依赖 get_session（_initialized 门禁），
+            # 放在初始化标志置位后执行，保证升级库在承接任何删除之前先把
+            # 存量最大主键固化为高水位。
+            self._seed_analysis_history_id_seq()
 
             # 注册退出钩子，确保程序退出时关闭数据库连接
             atexit.register(DatabaseManager._cleanup_engine, self._engine)
@@ -1911,6 +1962,91 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "[AnalysisHistory] best-effort ADD COLUMN run_metadata failed: %s",
                 exc,
             )
+
+    def _ensure_analysis_history_time_identity_columns(self) -> None:
+        """issue #176：兼容缺 ``created_at_utc`` / ``report_day`` 列的旧表。
+
+        沿用既有 startup ensure-column 惯例：两列均 nullable，旧记录保持
+        NULL（原时区未知），不做任何按迁移主机时区的日期回填；同时给
+        ``report_day`` 建 best-effort 索引，保持升级库与新装库查询路径一致。
+        新装用户走 ``create_all`` 自动建列与索引。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns("analysis_history")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] failed to inspect columns; "
+                "skipping best-effort time identity column backfill: %s",
+                exc,
+            )
+            return
+        for column_name, column_ddl in (
+            ("created_at_utc", "DATETIME"),
+            ("report_day", "DATE"),
+        ):
+            if column_name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE analysis_history ADD COLUMN {column_name} {column_ddl}"
+                    )
+                logger.info(
+                    "[AnalysisHistory] best-effort ADD COLUMN %s %s OK",
+                    column_name,
+                    column_ddl,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[AnalysisHistory] best-effort ADD COLUMN %s failed: %s",
+                    column_name,
+                    exc,
+                )
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_analysis_history_report_day "
+                    "ON analysis_history (report_day)"
+                )
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] best-effort CREATE INDEX report_day failed: %s",
+                exc,
+            )
+
+    def _seed_analysis_history_id_seq(self) -> None:
+        """issue #176：启动时把存量最大报告主键固化为高水位种子。
+
+        升级库可能在补建空 seq 表后、写入第一份新报告之前先执行删除（例如
+        清理最高 ID 报告）；若高水位不在删除前落库，下一次分配会按
+        ``max(rowid)+1`` 复用刚删除的编号。这里在 ``BEGIN IMMEDIATE`` 事务
+        内取 ``MAX(analysis_history.id)`` 并写种子行，使任何删除都发生在
+        水位已固化的前提之下。新装库空表种子为 0，与首写分配语义一致。
+        """
+        if self._SessionLocal is None:
+            raise RuntimeError("DatabaseManager 未正确初始化")
+
+        def _seed(session: Session) -> None:
+            max_existing = session.execute(
+                select(func.max(AnalysisHistory.id))
+            ).scalar()
+            seq_row = session.get(AnalysisHistoryIdSeq, 1)
+            if seq_row is None:
+                session.add(
+                    AnalysisHistoryIdSeq(
+                        id=1, high_watermark=int(max_existing or 0)
+                    )
+                )
+            elif int(seq_row.high_watermark) < int(max_existing or 0):
+                # 外部写入（如旧脚本显式主键插入）抬高过存量行时对齐水位。
+                seq_row.high_watermark = int(max_existing)
+
+        self._run_write_transaction("seed_analysis_history_id_seq", _seed)
 
     def _ensure_conversation_message_steps_column(self) -> None:
         """issue #174：兼容缺 ``steps_summary`` 列的旧 ``conversation_messages`` 表。
@@ -2708,7 +2844,22 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
 
             def _write(session: Session) -> int:
+                # issue #176：显式分配永不复用的报告主键。SQLite 写锁
+                # （BEGIN IMMEDIATE）内先取高水位与现存最大号的较大者再 +1，
+                # 报告行与高水位同事务落库；删除最高 ID 不会回退水位。
+                # created_at 保持既有 naive 宿主本地口径，report_day 与
+                # created_at_utc 取同一真实瞬时派生（旧记录两列保持 NULL）。
+                now = datetime.now()
+                seq_row = session.get(AnalysisHistoryIdSeq, 1)
+                current_high = (
+                    int(seq_row.high_watermark) if seq_row is not None else 0
+                )
+                max_existing = session.execute(
+                    select(func.max(AnalysisHistory.id))
+                ).scalar()
+                next_id = max(current_high, int(max_existing or 0)) + 1
                 history = AnalysisHistory(
+                    id=next_id,
                     query_id=query_id,
                     code=result.code,
                     name=result.name,
@@ -2730,11 +2881,21 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     supply_chain=supply_chain_text,
                     value_scenarios=value_scenarios_text,
                     investment_conclusion=investment_conclusion_text,
-                    created_at=datetime.now(),
+                    created_at=now,
+                    created_at_utc=now.astimezone(timezone.utc).replace(
+                        tzinfo=None
+                    ),
+                    report_day=shanghai_report_day(now),
                 )
                 session.add(history)
+                if seq_row is None:
+                    session.add(
+                        AnalysisHistoryIdSeq(id=1, high_watermark=next_id)
+                    )
+                else:
+                    seq_row.high_watermark = next_id
                 session.flush()
-                return int(history.id or 0)
+                return next_id
 
             return self._run_write_transaction(
                 f"save_analysis_history[{result.code}]",
@@ -2959,6 +3120,132 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(1)
             ).scalar_one_or_none()
 
+    def _analysis_history_filter_conditions(
+        self,
+        *,
+        code: Optional[Union[str, List[str]]] = None,
+        report_type: Optional[str] = None,
+        report_types: Optional[Sequence[str]] = None,
+        start_date: Optional[date_type] = None,
+        end_date: Optional[date_type] = None,
+        report_day: Optional[date_type] = None,
+    ) -> List[Any]:
+        """issue #176：列表/水位共用的分析历史筛选条件。
+
+        ``report_day`` 按 Asia/Shanghai 归档日匹配；旧记录该列为 NULL，
+        回退按其原 naive ``date(created_at)``（写入宿主的原始日历日）匹配，
+        不按迁移主机时区改天。
+        """
+        from sqlalchemy import func
+
+        conditions: List[Any] = []
+
+        if code:
+            if isinstance(code, list):
+                codes = [c for c in code if c]
+                if codes:
+                    conditions.append(AnalysisHistory.code.in_(codes))
+            else:
+                conditions.append(AnalysisHistory.code == code)
+        if report_type:
+            conditions.append(AnalysisHistory.report_type == report_type)
+        if report_types:
+            conditions.append(AnalysisHistory.report_type.in_(list(report_types)))
+        if start_date:
+            # created_at >= start_date 00:00:00
+            conditions.append(
+                AnalysisHistory.created_at
+                >= datetime.combine(start_date, datetime.min.time())
+            )
+        if end_date:
+            # created_at < end_date+1 00:00:00 (即 <= end_date 23:59:59)
+            conditions.append(
+                AnalysisHistory.created_at
+                < datetime.combine(
+                    end_date + timedelta(days=1), datetime.min.time()
+                )
+            )
+        if report_day is not None:
+            conditions.append(
+                or_(
+                    AnalysisHistory.report_day == report_day,
+                    and_(
+                        AnalysisHistory.report_day.is_(None),
+                        func.date(AnalysisHistory.created_at)
+                        == report_day.isoformat(),
+                    ),
+                )
+            )
+        return conditions
+
+    def get_analysis_history_max_id(
+        self,
+        *,
+        code: Optional[Union[str, List[str]]] = None,
+        report_type: Optional[str] = None,
+        report_types: Optional[Sequence[str]] = None,
+        start_date: Optional[date_type] = None,
+        end_date: Optional[date_type] = None,
+        report_day: Optional[date_type] = None,
+    ) -> int:
+        """返回筛选命中的最大报告主键（issue #176 快照水位）。
+
+        无命中返回 0；读取失败由调用方按既有错误契约处理。
+        """
+        from sqlalchemy import func
+
+        conditions = self._analysis_history_filter_conditions(
+            code=code,
+            report_type=report_type,
+            report_types=report_types,
+            start_date=start_date,
+            end_date=end_date,
+            report_day=report_day,
+        )
+        with self.get_session() as session:
+            return int(
+                session.execute(
+                    select(func.max(AnalysisHistory.id)).where(
+                        and_(*conditions) if conditions else True
+                    )
+                ).scalar()
+                or 0
+            )
+
+    @staticmethod
+    def _analysis_history_snapshot_key() -> Any:
+        """issue #176 R1：首页快照的单一精确时间键（整型微秒，固定表示）。
+
+        取 ``COALESCE(created_at_utc, created_at)`` 的存储文本：秒部分经
+        ``strftime('%s', SUBSTR(...,1,19))``（按 UTC 语义解释该墙钟值），
+        小数部分定点补零到 6 位后整数化，合成固定微秒整型。旧记录原值
+        参与排序、时区来源未知（不引入分层、不做任何改写）；新写入已知
+        UTC 记录按真实瞬时排序，与写入宿主墙钟无关。文本精度差异
+        （缺省秒精度 / 全微秒 / 同秒异微秒逆插入）在整型域中消失：Python
+        datetime 绑定补出的小数位不再产生幽灵游标。同键并列由单调 id
+        决胜（id 即写入时序）。
+
+        仅首页快照路径使用（ORDER BY / keyset 比较 / 游标投影共用本键）；
+        旧偏移、个股栏等内部调用方保持原生 ``created_at`` 排序。
+        """
+        key_src = func.coalesce(
+            AnalysisHistory.created_at_utc, AnalysisHistory.created_at
+        )
+        seconds = func.coalesce(
+            sa_cast(
+                func.strftime("%s", func.substr(key_src, 1, 19)),
+                Integer,
+            ),
+            0,
+        )
+        fraction_us = sa_cast(
+            # 点后起始（第 21 字符）定点补零：'.1' → '100000'、'.01' →
+            # '010000'、缺省 → '000000'，部分旧分数不被整型截断错值。
+            func.substr(func.substr(key_src, 21).op("||")("000000"), 1, 6),
+            Integer,
+        )
+        return seconds * 1_000_000 + fraction_us
+
     def get_analysis_history_paginated(
         self,
         code: Optional[Union[str, List[str]]] = None,
@@ -2967,6 +3254,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         end_date: Optional[date_type] = None,
         offset: int = 0,
         limit: int = 20,
+        *,
+        report_types: Optional[Sequence[str]] = None,
+        report_day: Optional[date_type] = None,
+        max_id: Optional[int] = None,
+        keyset: Optional[Tuple[int, int]] = None,
+        snapshot_order: bool = False,
     ) -> Tuple[List[AnalysisHistory], int]:
         """
         分页查询分析历史记录（带总数）
@@ -2978,6 +3271,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             end_date: 结束日期（含）
             offset: 偏移量（跳过前 N 条）
             limit: 每页数量
+            report_types: 报告类型集合筛选（issue #176 首页普通报告）
+            report_day: Asia/Shanghai 归档日筛选（旧记录回退原 naive 日期）
+            max_id: 主键上界（快照水位；issue #176 首页快照分页）
+            keyset: (snapshot_us, id) 边界，与
+                ``_analysis_history_snapshot_key`` 完全同一口径；给定时忽略
+                offset 走 keyset 续页，已消费边界行被删除也能凭边界值续页
+            snapshot_order: 使用快照微秒键排序（仅首页路径）；缺省 False
+                保持原生 ``created_at DESC, id DESC``，旧偏移与内部调用方
+                顺序契约不变
 
         Returns:
             Tuple[List[AnalysisHistory], int]: (记录列表, 总数)
@@ -2985,31 +3287,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from sqlalchemy import func
 
         with self.get_session() as session:
-            conditions: List[Any] = []
-
-            if code:
-                if isinstance(code, list):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
-                    conditions.append(AnalysisHistory.code == code)
-            if report_type:
-                conditions.append(AnalysisHistory.report_type == report_type)
-            if start_date:
-                # created_at >= start_date 00:00:00
-                conditions.append(
-                    AnalysisHistory.created_at
-                    >= datetime.combine(start_date, datetime.min.time())
-                )
-            if end_date:
-                # created_at < end_date+1 00:00:00 (即 <= end_date 23:59:59)
-                conditions.append(
-                    AnalysisHistory.created_at
-                    < datetime.combine(
-                        end_date + timedelta(days=1), datetime.min.time()
-                    )
-                )
+            conditions: List[Any] = self._analysis_history_filter_conditions(
+                code=code,
+                report_type=report_type,
+                report_types=report_types,
+                start_date=start_date,
+                end_date=end_date,
+                report_day=report_day,
+            )
+            if max_id is not None:
+                conditions.append(AnalysisHistory.id <= max_id)
 
             # 构建 where 子句
             where_clause: Any = and_(*conditions) if conditions else True
@@ -3018,14 +3305,38 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             total_query = select(func.count(AnalysisHistory.id)).where(where_clause)
             total = session.execute(total_query).scalar() or 0
 
-            # 查询分页数据
-            data_query = (
-                select(AnalysisHistory)
-                .where(where_clause)
-                .order_by(desc(AnalysisHistory.created_at))
-                .offset(offset)
-                .limit(limit)
-            )
+            data_query = select(AnalysisHistory).where(where_clause)
+            if keyset is not None or snapshot_order:
+                # 首页快照键：排序与游标比较共用同一精确键 + id 决胜。
+                snapshot_key = self._analysis_history_snapshot_key()
+                if keyset is not None:
+                    boundary_us, boundary_id = keyset
+                    data_query = data_query.where(
+                        or_(
+                            snapshot_key < boundary_us,
+                            and_(
+                                snapshot_key == boundary_us,
+                                AnalysisHistory.id < boundary_id,
+                            ),
+                        )
+                    )
+                data_query = data_query.order_by(
+                    desc(snapshot_key), desc(AnalysisHistory.id)
+                )
+                # R2：无游标的快照首页/翻页请求按 page 偏移取页（HTTP 契约：
+                # page 仅在给定 cursor 时被忽略）；keyset 续页 offset 恒 0。
+                if keyset is None:
+                    data_query = data_query.offset(offset)
+                data_query = data_query.limit(limit)
+            else:
+                # 既有原生排序契约（issue #176 之前的调用方语义）。
+                data_query = (
+                    data_query.order_by(
+                        desc(AnalysisHistory.created_at), desc(AnalysisHistory.id)
+                    )
+                    .offset(offset)
+                    .limit(limit)
+                )
             results = session.execute(data_query).scalars().all()
 
             return list(results), total
