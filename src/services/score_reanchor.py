@@ -21,6 +21,7 @@ explanation string in ``_reanchor_log.factors``.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -448,3 +449,79 @@ def project_reanchored_summary(
         if projected != analysis_summary:
             break
     return projected.lstrip() if projected != analysis_summary else projected
+
+
+_LEGACY_SUMMARY_HEAD_RE = re.compile(r"^[Ss]core\s*=\s*50\b")
+
+
+def legacy_score_summary_candidate(text: Any) -> bool:
+    """文本是否以旧 prompt 算式 head 开头（窄候选谓词，不做完整解析）。
+
+    供派生副本（决策信号 reason 等）在读取面圈定需要审计查证的候选；
+    现代正常文本不匹配 → 调用方零额外查询。
+    """
+    return isinstance(text, str) and bool(_LEGACY_SUMMARY_HEAD_RE.match(text))
+
+
+def summary_excerpt(summary: Any) -> str:
+    """``分析摘要`` 衍生摘录的共享截断格式（与 ``_generate_rationale`` 同源）。"""
+    if not isinstance(summary, str) or not summary:
+        return ""
+    return f"{summary[:100]}..."
+
+
+def project_investment_conclusion_readback(conclusion: Any, raw_result: Any) -> Any:
+    """存档老行投资结论读回投影：rationale 内精确复制的摘要摘录按审计替换。
+
+    ``investment_conclusion.rationale`` 由 ``_generate_rationale`` 以
+    ``分析摘要: {analysis_summary[:100]}...`` 衍生；老摘录在钳制段之前被
+    100 字截断，算式正则无法安全识别该衍生字段。因此用审计日志 + audit
+    blob 的完整旧摘要构造精确原文摘录，仅在完全相等时替换为投影后摘要的
+    同一衍生格式；rationale 其余文字与 Bayesian/认知差等其他键一律不动。
+    摘录仅由旧算式组成（投影后为空）时，删除该精确片段与其后分隔符。
+    非 dict、无审计、audit blob 缺旧摘要或不含该摘录时原样返回；返回
+    投影后的浅拷贝，不修改传入 dict。字符串输入（任务恢复透传的存储列
+    形状）保持字符串契约：无实际变更时逐字返回原文，仅在实际变更时
+    重新序列化。
+    """
+    if isinstance(conclusion, str):
+        try:
+            parsed = json.loads(conclusion)
+        except (json.JSONDecodeError, ValueError):
+            return conclusion
+        if not isinstance(parsed, dict):
+            return conclusion
+        projected = project_investment_conclusion_readback(parsed, raw_result)
+        if projected is parsed:
+            return conclusion
+        return json.dumps(projected, ensure_ascii=False)
+    if not isinstance(conclusion, dict):
+        return conclusion
+    log = reanchor_log_from_raw_result(raw_result)
+    if not _reanchor_audit_valid(log):
+        return conclusion
+    rationale = conclusion.get("rationale")
+    if not isinstance(rationale, str) or not rationale:
+        return conclusion
+    legacy_summary = (
+        raw_result.get("analysis_summary") if isinstance(raw_result, dict) else None
+    )
+    if not isinstance(legacy_summary, str) or not legacy_summary:
+        return conclusion
+    legacy_excerpt = f"分析摘要: {summary_excerpt(legacy_summary)}"
+    # producer 把摘录写为 rationale 的第一个 `；` 段；仅接受整条摘录或
+    # “摘录+分隔符”打头两种形态并原样拼接其后缀——不做 `in`/replace，
+    # 避免改动后嵌在正文里的手工引用副本。
+    if rationale == legacy_excerpt:
+        suffix = ""
+    elif rationale.startswith(legacy_excerpt + "；"):
+        suffix = rationale[len(legacy_excerpt) + len("；") :]
+    else:
+        return conclusion
+    projected = project_reanchored_summary(legacy_summary, log)
+    if projected:
+        projected_excerpt = f"分析摘要: {summary_excerpt(projected)}"
+        new_rationale = projected_excerpt + (f"；{suffix}" if suffix else "")
+        return {**conclusion, "rationale": new_rationale}
+    # 摘录仅由旧算式组成（投影后为空）：删除摘录段（含分隔符），保留后缀。
+    return {**conclusion, "rationale": suffix}

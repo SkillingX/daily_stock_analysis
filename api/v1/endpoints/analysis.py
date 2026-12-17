@@ -76,6 +76,7 @@ from src.market_phase_summary import (
 from src.report_language import get_localized_stock_name, normalize_report_language
 from src.daily_market_context_guardrail import project_guardrail_readback
 from src.services.score_reanchor import (
+    project_investment_conclusion_readback,
     project_reanchored_summary,
     reanchor_log_from_raw_result,
 )
@@ -1219,7 +1220,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 bayesian_framework=getattr(record, "bayesian_framework", None),
                 supply_chain=getattr(record, "supply_chain", None),
                 value_scenarios=getattr(record, "value_scenarios", None),
-                investment_conclusion=getattr(record, "investment_conclusion", None),
+                # PR #189: 完成任务恢复的投资结论按同一审计投影 rationale 摘录；
+                # 字符串存储形状保持不变（无变更逐字返回，有变更才重序列化）。
+                investment_conclusion=project_investment_conclusion_readback(
+                    getattr(record, "investment_conclusion", None),
+                    raw_dict,
+                ),
             ).model_dump()
             return TaskStatus(
                 task_id=task_id,

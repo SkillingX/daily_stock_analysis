@@ -36,6 +36,7 @@ from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.market_phase_summary import extract_market_phase_summary
 from src.daily_market_context_guardrail import project_guardrail_readback
 from src.services.score_reanchor import (
+    project_investment_conclusion_readback,
     project_reanchored_summary,
     reanchor_log_from_raw_result,
 )
@@ -628,6 +629,11 @@ class HistoryService:
                 investment_conclusion = json.loads(record.investment_conclusion)
             except json.JSONDecodeError:
                 investment_conclusion = record.investment_conclusion
+        # PR #189: 存档老行投资结论 rationale 里的分析摘要摘录按再锚定审计
+        # 投影（精确摘录相等才替换）；仅内存投影，raw_result/存档行不动。
+        investment_conclusion = project_investment_conclusion_readback(
+            investment_conclusion, raw_result
+        )
 
         action_fields = self._decision_action_fields_for_record(record, raw_result)
         return {
