@@ -2294,45 +2294,89 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ).scalar_one_or_none()
 
                 if existing:
-                    existing.name = name or existing.name
-                    existing.dimension = dimension or existing.dimension
-                    existing.query = query or existing.query
-                    existing.provider = response.provider or existing.provider
-                    existing.snippet = snippet or existing.snippet
-                    existing.source = source or existing.source
-                    existing.published_date = published_date or existing.published_date
+                    # issue #175 复审：code 随本次写入者更新（name 同语义）。
+                    # 全局 URL 唯一约束下行内容被本次证券改写，归属若停在
+                    # 首写证券，会出现 A 报告读到 B 的修正、B 反而看不到的
+                    # 误归属；恢复"内容与归属同行"的最小持久化同证券溯源。
+                    # 部署前已存在的旧行不做回填（不重新归属既有内容）。
+                    same_security = existing.code == code
+                    existing.code = code
                     existing.fetched_at = datetime.now()
-
-                    if query_context:
-                        if not existing.query_id and current_query_id:
+                    if same_security:
+                        # 同证券重写：内容字段随本次观测（本次为空保留上次
+                        # 观测值），查询归属跟随本次写入的查询，脱开已变化
+                        # 内容的旧关联；无本次查询上下文时保留既有关联。
+                        existing.name = name or existing.name
+                        existing.title = title or existing.title
+                        existing.dimension = dimension or existing.dimension
+                        existing.query = query or existing.query
+                        existing.provider = response.provider or existing.provider
+                        existing.snippet = snippet or existing.snippet
+                        existing.source = source or existing.source
+                        existing.published_date = (
+                            published_date or existing.published_date
+                        )
+                        if current_query_id:
                             existing.query_id = current_query_id
-                        existing.query_source = (
-                            query_context.get("query_source") or existing.query_source
+                        if query_context:
+                            existing.query_source = (
+                                query_context.get("query_source")
+                                or existing.query_source
+                            )
+                            existing.requester_platform = (
+                                query_context.get("requester_platform")
+                                or existing.requester_platform
+                            )
+                            existing.requester_user_id = (
+                                query_context.get("requester_user_id")
+                                or existing.requester_user_id
+                            )
+                            existing.requester_user_name = (
+                                query_context.get("requester_user_name")
+                                or existing.requester_user_name
+                            )
+                            existing.requester_chat_id = (
+                                query_context.get("requester_chat_id")
+                                or existing.requester_chat_id
+                            )
+                            existing.requester_message_id = (
+                                query_context.get("requester_message_id")
+                                or existing.requester_message_id
+                            )
+                            existing.requester_query = (
+                                query_context.get("requester_query")
+                                or existing.requester_query
+                            )
+                    else:
+                        # 跨证券改写（#175 复审 v4）：上一证券的字段与查询/
+                        # 请求者上下文都不可用于补空——行整体重置为本次观测
+                        # 的连贯投影；本次没有的字段如实为空（无日期就未知，
+                        # 不继承 A 的摘要/来源/日期来通过 B 的窗口过滤），
+                        # 本次无查询则不保留上一查询关联。
+                        existing.name = name or None
+                        existing.title = title or ""
+                        existing.dimension = dimension
+                        existing.source_type = source_type
+                        existing.reliability_hint = reliability_hint
+                        existing.query = query
+                        existing.provider = response.provider
+                        existing.snippet = snippet or None
+                        existing.source = source or None
+                        existing.published_date = published_date
+                        existing.query_id = current_query_id or None
+                        existing.query_source = query_ctx.get("query_source")
+                        existing.requester_platform = query_ctx.get(
+                            "requester_platform"
                         )
-                        existing.requester_platform = (
-                            query_context.get("requester_platform")
-                            or existing.requester_platform
+                        existing.requester_user_id = query_ctx.get("requester_user_id")
+                        existing.requester_user_name = query_ctx.get(
+                            "requester_user_name"
                         )
-                        existing.requester_user_id = (
-                            query_context.get("requester_user_id")
-                            or existing.requester_user_id
+                        existing.requester_chat_id = query_ctx.get("requester_chat_id")
+                        existing.requester_message_id = query_ctx.get(
+                            "requester_message_id"
                         )
-                        existing.requester_user_name = (
-                            query_context.get("requester_user_name")
-                            or existing.requester_user_name
-                        )
-                        existing.requester_chat_id = (
-                            query_context.get("requester_chat_id")
-                            or existing.requester_chat_id
-                        )
-                        existing.requester_message_id = (
-                            query_context.get("requester_message_id")
-                            or existing.requester_message_id
-                        )
-                        existing.requester_query = (
-                            query_context.get("requester_query")
-                            or existing.requester_query
-                        )
+                        existing.requester_query = query_ctx.get("requester_query")
                     continue
 
                 try:
@@ -2496,8 +2540,59 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             return list(results)
 
+    def get_news_intel_in_window(
+        self,
+        code: str,
+        *,
+        fetched_start: datetime,
+        fetched_end: datetime,
+        published_start: Optional[datetime] = None,
+        published_end: Optional[datetime] = None,
+        limit: int = 20,
+    ) -> List[NewsIntel]:
+        """
+        按证券 + 抓取时间窗口（可选发布日期窗口）有界查询（issue #175 复审）。
+
+        抓取与发布日期窗口条件都在 SQL 选择前生效：窗外行不得挤占 limit
+        名额（此前"先取 N 条最新再 Python 过滤"会把窗口内有效条目挤出）。
+        发布窗口提供时未知发布日期的行一并排除（窗口化集合语义，与
+        #697 一致）；``published_end`` 为排他上界。
+        """
+        with self.get_session() as session:
+            conditions = [
+                NewsIntel.code == code,
+                NewsIntel.fetched_at >= fetched_start,
+                NewsIntel.fetched_at <= fetched_end,
+            ]
+            if published_start is not None and published_end is not None:
+                conditions.extend(
+                    [
+                        NewsIntel.published_date.is_not(None),
+                        NewsIntel.published_date >= published_start,
+                        NewsIntel.published_date < published_end,
+                    ]
+                )
+            results = (
+                session.execute(
+                    select(NewsIntel)
+                    .where(and_(*conditions))
+                    .order_by(desc(NewsIntel.fetched_at))
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+
+            return list(results)
+
     def get_news_intel_by_query_id(
-        self, query_id: str, limit: int = 20
+        self,
+        query_id: str,
+        limit: int = 20,
+        code: Optional[str] = None,
+        *,
+        published_start: Optional[datetime] = None,
+        published_end: Optional[datetime] = None,
     ) -> List[NewsIntel]:
         """
         根据 query_id 获取新闻情报列表
@@ -2505,17 +2600,36 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         Args:
             query_id: 分析记录唯一标识
             limit: 返回数量限制
+            code: 证券代码限定（issue #175）。批次共享 query_id 时在查询内
+                先按证券过滤再截 limit，避免本证券行被其他证券挤出窗口。
+            published_start/published_end: 发布日期窗口边界（issue #175
+                最终复审 3，在 SQL limit 之前生效——过期行不挤占限额）。
+                legacy 直读语义：未知发布日期保留（``IS NULL OR in bounds``），
+                ``published_end`` 为排他上界。
 
         Returns:
             NewsIntel 列表（按发布时间或抓取时间倒序）
         """
-        from sqlalchemy import func
+        from sqlalchemy import func, or_
 
         with self.get_session() as session:
+            conditions = [NewsIntel.query_id == query_id]
+            if code:
+                conditions.append(NewsIntel.code == code)
+            if published_start is not None and published_end is not None:
+                conditions.append(
+                    or_(
+                        NewsIntel.published_date.is_(None),
+                        and_(
+                            NewsIntel.published_date >= published_start,
+                            NewsIntel.published_date < published_end,
+                        ),
+                    )
+                )
             results = (
                 session.execute(
                     select(NewsIntel)
-                    .where(NewsIntel.query_id == query_id)
+                    .where(*conditions)
                     .order_by(
                         desc(
                             func.coalesce(

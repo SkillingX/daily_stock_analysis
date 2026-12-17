@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
 from src.config import get_config, resolve_news_window_days
@@ -34,8 +34,15 @@ from src.report_language import (
 from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.services.report_input_status import (
+    NEWS_EVIDENCE_CLASS_ADOPTED,
+    NEWS_EVIDENCE_CLASS_SUPPLEMENT,
+    NEWS_EVIDENCE_CLASS_UNKNOWN,
+    NEWS_EVIDENCE_STATUS_FROZEN,
+    NEWS_EVIDENCE_STATUS_UNKNOWN,
+    news_content_fingerprint,
     news_status_line_for_result,
     parse_report_run_metadata,
+    public_news_url,
     render_adopted_quote_provenance_text,
 )
 from src.market_phase_summary import extract_market_phase_summary
@@ -353,23 +360,30 @@ class HistoryService:
         """
         Resolve a record_id parameter to an AnalysisHistory object.
 
-        Tries integer primary key first; falls back to query_id string lookup
-        when the value is not a valid integer.
+        Numeric values resolve strictly against the integer primary key and
+        never fall back to a query_id string lookup — a deleted record must
+        stay 404 even when another report's legacy query_id collides with
+        the number (issue #175). Non-numeric values keep the legacy
+        query_id entry point. Only the int() conversion is guarded; ORM
+        load failures (e.g. corrupt rows) propagate so callers surface a
+        sanitized 500 instead of a fake 404.
 
         Args:
             record_id: integer PK (as string) or query_id string
 
         Returns:
             AnalysisHistory object or None
+
+        Raises:
+            Exception: storage failures propagate.
         """
         try:
             int_id = int(record_id)
-            record = self.db.get_analysis_history_by_id(int_id)
-            if record:
-                return record
         except (ValueError, TypeError):
-            pass
-        # Fall back to query_id lookup. Keep the old no-kwargs call for
+            int_id = None
+        if int_id is not None:
+            return self.db.get_analysis_history_by_id(int_id)
+        # Non-numeric legacy query_id lookup. Keep the old no-kwargs call for
         # unfiltered paths so existing test doubles and integrations remain compatible.
         if code is None and report_type is None:
             return self.db.get_latest_analysis_by_query_id(record_id)
@@ -402,30 +416,209 @@ class HistoryService:
 
     def resolve_and_get_news(
         self, record_id: str, limit: int = 20
-    ) -> List[Dict[str, str]]:
+    ) -> Optional[Dict[str, Any]]:
         """
-        Resolve record_id (int PK or query_id string) and return associated news.
+        Resolve record_id and return news with per-record evidence scoping
+        (issue #175).
+
+        Failure modes are distinct on purpose:
+
+        - Record deleted / not found → ``None`` (endpoint maps to 404).
+        - Storage read failure → the exception propagates (endpoint maps to
+          a sanitized 500); a failed read must not masquerade as empty.
+        - Success with zero items → a result dict with an empty item list.
+
+        Evidence scoping:
+
+        - Reports saved with frozen ``adopted_news`` evidence (issue #175)
+          read back those exact saved versions (``adopted``), plus bounded
+          same-stock supplemental pool rows (``supplement``) inside the
+          run's fetch window. Later summary updates on shared URLs show up
+          as separate supplement entries and never overwrite saved versions.
+        - Legacy records without frozen evidence read the pool scoped to the
+          record's own stock (``unknown``); same-batch records of other
+          securities sharing the query_id never leak in.
 
         Args:
             record_id: integer PK (as string) or query_id string
-            limit: max items to return
+            limit: hard cap on the flat ``items`` list (legacy contract);
+                grouped ``adopted_items`` / ``supplement_items`` carry the
+                complete classified view within their own bounds.
 
         Returns:
-            List of news intel dicts
+            ``{"evidence_status": "frozen"|"unknown", "items": [...]}``
+            (frozen records additionally carry ``adopted_items`` /
+            ``supplement_items``), or ``None`` when the record does not
+            exist.
         """
-        try:
-            record = self._resolve_record(record_id)
-            if not record:
-                logger.warning(
-                    f"resolve_and_get_news: record not found for {record_id}"
-                )
-                return []
-            return self.get_news_intel(query_id=record.query_id or "", limit=limit)  # type: ignore[reportArgumentType]
-        except Exception as e:
-            logger.error(
-                f"resolve_and_get_news failed for {record_id}: {e}", exc_info=True
+        record = self._resolve_record(record_id)
+        if not record:
+            logger.warning(
+                f"resolve_and_get_news: record not found for {record_id}"
             )
+            return None
+
+        run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
+        adopted = (
+            run_metadata.get("adopted_news") if isinstance(run_metadata, dict) else None
+        )
+        if adopted is None:
+            # 旧记录：归属无法证明，池读取与兜底都锚定已解析记录本身
+            items = self.get_news_intel(
+                query_id=record.query_id or "",
+                limit=limit,
+                code=record.code,
+                record=record,
+            )
+            return {"evidence_status": NEWS_EVIDENCE_STATUS_UNKNOWN, "items": items}
+
+        # 排除集合覆盖全部 adopted 版本（在 limit 截断之前构建）：
+        # 指纹在完整（未展示截断）内容上计算，末尾不同的真更正与日期变化
+        # 都是新版本；旧投影无指纹时回退前缀键。
+        adopted_fingerprints: set[str] = set()
+        adopted_version_keys: set[tuple[str, str, str, str]] = set()
+        for item in adopted:
+            fingerprint = item.get("fingerprint")
+            if fingerprint:
+                adopted_fingerprints.add(fingerprint)
+            else:
+                adopted_version_keys.add(
+                    (
+                        public_news_url(item.get("url")),
+                        (item.get("title") or "").strip(),
+                        (item.get("snippet") or "").strip()[:200],
+                        (item.get("source") or "").strip(),
+                    )
+                )
+        adopted_items = [
+            {**item, "evidence_class": NEWS_EVIDENCE_CLASS_ADOPTED}
+            for item in adopted[:limit]
+        ]
+
+        supplement_items = self._supplement_news_for_record(
+            record,
+            limit=limit,
+            adopted_fingerprints=adopted_fingerprints,
+            adopted_version_keys=adopted_version_keys,
+        )
+        return {
+            "evidence_status": NEWS_EVIDENCE_STATUS_FROZEN,
+            "items": (adopted_items + supplement_items)[:limit],
+            "adopted_items": adopted_items,
+            "supplement_items": supplement_items,
+        }
+
+    def _supplement_news_for_record(
+        self,
+        record: Any,
+        *,
+        limit: int,
+        adopted_fingerprints: set[str],
+        adopted_version_keys: set[tuple[str, str, str, str]],
+    ) -> List[Dict[str, Any]]:
+        """冻结记录的补充资讯（issue #175）。
+
+        只从已解析记录的证券有界获取；抓取窗口（报告 ±6h）与发布日期
+        窗口都在 SQL 选择前生效，窗外行不挤占 limit（复审反例）。与冻结
+        证据完全同版本的行不重复展示，同 URL 的后续改写以独立 supplement
+        条目呈现，不覆盖冻结版本。
+        """
+        if not record.code or not record.created_at:
             return []
+        fetched_start, fetched_end, published_start, published_end = (
+            self._report_news_window_bounds(record.created_at)
+        )
+        # overfetch 精确有界（#175 复审收尾）：URL 全局唯一 ⇒ 每条 adopted
+        # 至多排除一个池行，候选取 limit + 排除集合大小即可保证去重后仍有
+        # limit 条真补充；排除发生在截断之前，同版本行不挤掉真补充。
+        exclusion_bound = len(adopted_fingerprints) + len(adopted_version_keys)
+        candidates = self.db.get_news_intel_in_window(
+            record.code,
+            fetched_start=fetched_start,
+            fetched_end=fetched_end,
+            published_start=published_start,
+            published_end=published_end,
+            limit=limit + exclusion_bound,
+        )
+        items: List[Dict[str, Any]] = []
+        for item in candidates:
+            snippet = (item.snippet or "").strip()
+            # 与全部 adopted 版本比对（指纹优先，兼容回退前缀键），再应用 limit
+            if self._matches_adopted_version(
+                item, adopted_fingerprints, adopted_version_keys
+            ):
+                continue
+            if len(snippet) > 200:
+                snippet = f"{snippet[:197]}..."
+            items.append(
+                {
+                    "title": item.title,
+                    "snippet": snippet,
+                    "url": public_news_url(item.url),
+                    "source": (item.source or "").strip() or None,
+                    "published_date": (
+                        item.published_date.isoformat() if item.published_date else None
+                    ),
+                    "evidence_class": NEWS_EVIDENCE_CLASS_SUPPLEMENT,
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
+    def _report_news_window_bounds(
+        self, created_at: datetime
+    ) -> tuple[datetime, datetime, datetime, datetime]:
+        """报告锚点的抓取（±6h）与发布日期窗口（#697 规则的 SQL 边界）。
+
+        发布窗口以报告日为锚（anchor−(window_days−1) 至 anchor+1，含），
+        不按 now 截断——23h 前的报告、报告前 2h 抓取的条目仍然可见。
+        ``published_end`` 为排他上界。
+        """
+        cfg = get_config()
+        window_days = resolve_news_window_days(
+            news_max_age_days=getattr(cfg, "news_max_age_days", 3),
+            news_strategy_profile=getattr(cfg, "news_strategy_profile", "short"),
+        )
+        anchor_date = created_at.date()
+        fetched_start = created_at - timedelta(hours=6)
+        fetched_end = created_at + timedelta(hours=6)
+        published_start = datetime.combine(
+            anchor_date - timedelta(days=max(0, window_days - 1)), time.min
+        )
+        published_end = datetime.combine(anchor_date + timedelta(days=2), time.min)
+        return fetched_start, fetched_end, published_start, published_end
+
+    def _matches_adopted_version(
+        self,
+        item: Any,
+        adopted_fingerprints: set[str],
+        adopted_version_keys: set[tuple[str, str, str, str]],
+    ) -> bool:
+        """supplement 排除：指纹优先；旧投影（无指纹）回退前缀键。
+
+        指纹的 URL 段经 ``public_news_url`` 公开规范化（无链接合成键与空
+        公开 URL 同一公开身份），时间精度由指纹规范化承载。
+        """
+        fingerprint = news_content_fingerprint(
+            url=item.url,
+            title=item.title,
+            snippet=item.snippet or "",
+            source=item.source,
+            published_date=item.published_date,
+        )
+        if fingerprint and fingerprint in adopted_fingerprints:
+            return True
+        snippet = (item.snippet or "").strip()
+        legacy_key = (
+            public_news_url(item.url),
+            (item.title or "").strip(),
+            snippet[:200],
+            (item.source or "").strip(),
+        )
+        return legacy_key in adopted_version_keys
 
     def resolve_and_get_diagnostics(self, record_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -729,75 +922,87 @@ class HistoryService:
         """
         return self.db.delete_analysis_history_records(record_ids)
 
-    def get_news_intel(self, query_id: str, limit: int = 20) -> List[Dict[str, str]]:
+    def get_news_intel(
+        self,
+        query_id: str,
+        limit: int = 20,
+        code: Optional[str] = None,
+        record: Any = None,
+    ) -> List[Dict[str, str]]:
         """
         Get news intelligence associated with a specified query_id.
 
         Args:
             query_id: Unique analysis identifier
             limit: Result limit
+            code: Optional stock code scope (issue #175). Records sharing a
+                batch query_id across securities never leak across stocks:
+                only rows saved for this exact code are returned (filtered
+                inside the query before limit).
+            record: Optional already-resolved AnalysisHistory record. When
+                given, the empty-result fallback anchors to this record's
+                own stock/time window instead of reselecting the latest
+                report under a shared query_id (issue #175).
 
         Returns:
             List of news intelligence (containing title, snippet, and url)
-        """
-        try:
-            records = self.db.get_news_intel_by_query_id(query_id=query_id, limit=limit)
 
-            if not records:
+        Raises:
+            Exception: storage failures propagate so callers can surface
+                backend errors instead of a silent empty list.
+        """
+        # 最终复审 3：发布窗口边界绑进 SQL 直查（limit 之前），过期行不挤占
+        # 限额；legacy 直读语义保留未知日期（IS NULL OR in bounds）。
+        published_start: Optional[datetime] = None
+        published_end: Optional[datetime] = None
+        if record is not None and getattr(record, "created_at", None):
+            _, _, published_start, published_end = self._report_news_window_bounds(
+                record.created_at
+            )
+        records = self.db.get_news_intel_by_query_id(
+            query_id=query_id,
+            limit=limit,
+            code=code,
+            published_start=published_start,
+            published_end=published_end,
+        )
+
+        if not records:
+            if record is not None:
+                records = self._fallback_news_by_analysis_context(
+                    query_id=query_id,
+                    limit=limit,
+                    code=record.code,
+                    created_at=record.created_at,
+                )
+            else:
                 records = self._fallback_news_by_analysis_context(
                     query_id=query_id, limit=limit
                 )
 
-            items: List[Dict[str, str]] = []
-            for record in records:
-                snippet = (record.snippet or "").strip()
-                if len(snippet) > 200:
-                    snippet = f"{snippet[:197]}..."
-                items.append(
-                    {
-                        "title": record.title,
-                        "snippet": snippet,
-                        "url": record.url,
-                    }
-                )
+        items: List[Dict[str, str]] = []
+        for news_row in records:
+            snippet = (news_row.snippet or "").strip()
+            if len(snippet) > 200:
+                snippet = f"{snippet[:197]}..."
+            items.append(
+                {
+                    "title": news_row.title,
+                    "snippet": snippet,
+                    "url": public_news_url(news_row.url),
+                    "evidence_class": NEWS_EVIDENCE_CLASS_UNKNOWN,
+                }
+            )
 
-            return items
-
-        except Exception as e:
-            logger.error(f"查询新闻情报失败: {e}", exc_info=True)
-            return []
-
-    def get_news_intel_by_record_id(
-        self, record_id: int, limit: int = 20
-    ) -> List[Dict[str, str]]:
-        """
-        Get associated news intelligence based on analysis history record ID.
-
-        Parses record_id to query_id, then calls get_news_intel.
-
-        Args:
-            record_id: Analysis history primary key ID
-            limit: Result limit
-
-        Returns:
-            List of news intelligence (containing title, snippet, and url)
-        """
-        try:
-            # Look up the corresponding AnalysisHistory record by record_id
-            record = self.db.get_analysis_history_by_id(record_id)
-            if not record:
-                logger.warning(f"No analysis record found for record_id={record_id}")
-                return []
-
-            # Get query_id from record, then call original method
-            return self.get_news_intel(query_id=record.query_id or "", limit=limit)  # type: ignore[reportArgumentType]
-
-        except Exception as e:
-            logger.error(f"根据 record_id 查询新闻情报失败: {e}", exc_info=True)
-            return []
+        return items
 
     def _fallback_news_by_analysis_context(
-        self, query_id: str, limit: int
+        self,
+        query_id: str,
+        limit: int,
+        *,
+        code: Optional[str] = None,
+        created_at: Optional[datetime] = None,
     ) -> List[Any]:
         """
         Fallback by analysis context when direct query_id lookup returns no news.
@@ -805,54 +1010,37 @@ class HistoryService:
         Typical scenarios:
         - URL-level dedup keeps one canonical news row across repeated analyses.
         - Legacy records may have different historical query_id strategies.
+
+        When ``code``/``created_at`` come from an already-resolved record
+        (issue #175), the fallback anchors to that record instead of
+        reselecting "the latest report under a shared query_id" — which
+        could belong to a different security in the same batch.
         """
-        records = self.db.get_analysis_history(query_id=query_id, limit=1)
-        if not records:
+        if code is None or created_at is None:
+            records = self.db.get_analysis_history(query_id=query_id, limit=1)
+            if not records:
+                return []
+
+            analysis = records[0]
+            code = analysis.code
+            created_at = analysis.created_at
+        if not code or not created_at:
             return []
 
-        analysis = records[0]
-        if not analysis.code or not analysis.created_at:
-            return []
-
-        # Narrow down to same-stock recent news, then filter by analysis time window.
-        days = max(1, (datetime.now() - analysis.created_at).days + 1)
-        candidates = self.db.get_recent_news(
-            code=analysis.code, days=days, limit=max(limit * 5, 50)
+        # 窗口条件在 SQL 选择前生效（issue #175 复审）：抓取窗口与发布日期
+        # 窗口都以报告为锚，不按 now 截断；窗外行不得挤占 limit。
+        fetched_start, fetched_end, published_start, published_end = (
+            self._report_news_window_bounds(created_at)
         )
-
-        start_time = analysis.created_at - timedelta(hours=6)
-        end_time = analysis.created_at + timedelta(hours=6)
-        matched = [
-            item
-            for item in candidates
-            if item.fetched_at and start_time <= item.fetched_at <= end_time
-        ]
-
-        # 历史兜底链路也做发布时间硬过滤，避免旧库脏数据重新冒出。
-        cfg = get_config()
-        window_days = resolve_news_window_days(
-            news_max_age_days=getattr(cfg, "news_max_age_days", 3),
-            news_strategy_profile=getattr(cfg, "news_strategy_profile", "short"),
+        candidates = self.db.get_news_intel_in_window(
+            code,
+            fetched_start=fetched_start,
+            fetched_end=fetched_end,
+            published_start=published_start,
+            published_end=published_end,
+            limit=max(limit * 5, 50),
         )
-        # Anchor to analysis date instead of "today" to preserve historical context.
-        anchor_date = analysis.created_at.date()
-        latest_allowed = anchor_date + timedelta(days=1)
-        earliest_allowed = anchor_date - timedelta(days=max(0, window_days - 1))
-
-        filtered = []
-        for item in matched:
-            if not item.published_date:
-                continue
-            if isinstance(item.published_date, datetime):
-                published = item.published_date.date()
-            elif isinstance(item.published_date, date):
-                published = item.published_date
-            else:
-                continue
-            if earliest_allowed <= published <= latest_allowed:
-                filtered.append(item)
-
-        return filtered[:limit]
+        return candidates[:limit]
 
     def _get_sentiment_label(self, score: int) -> str:
         """

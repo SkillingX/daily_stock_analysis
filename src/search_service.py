@@ -3200,15 +3200,15 @@ class SearchService:
         """
         lines = [f"【{stock_name} 情报搜索结果】"]
 
-        # 维度展示顺序
-        display_order = [
-            "latest_news",
-            "announcements",
-            "market_analysis",
-            "risk_check",
-            "earnings",
-            "industry",
-        ]
+        # 维度展示顺序与每维度条数上限（issue #175 复审：与
+        # report_input_status 的冻结证据投影共享同一选择——只有真实
+        # 供给模型的候选才允许声称 adopted）
+        from src.services.report_input_status import (
+            INTEL_DISPLAY_ORDER,
+            INTEL_MAX_RESULTS_PER_DIMENSION,
+        )
+
+        display_order = list(INTEL_DISPLAY_ORDER)
 
         dim_labels = {
             "latest_news": "📰 最新消息",
@@ -3231,7 +3231,7 @@ class SearchService:
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             if resp.success and resp.results:
                 # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                for i, r in enumerate(resp.results[:INTEL_MAX_RESULTS_PER_DIMENSION], 1):
                     date_str = f" [{r.published_date}]" if r.published_date else ""
                     lines.append(f"  {i}. {r.title}{date_str}")
                     # 如果摘要太短，可能信息量不足

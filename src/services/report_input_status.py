@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional
@@ -40,6 +41,45 @@ NEWS_STATUS_VALUES = (
 )
 
 RUN_METADATA_VERSION = 1
+
+# issue #175：报告保存时冻结的本次采用资讯证据（run_metadata.adopted_news）。
+# 冻结的是标准化证据值本身，不是可被 UPSERT 修改的新闻池行 ID；
+# 空列表表示本次已知零采用，缺键（旧记录）表示归属未知。
+# 选择与 SearchService.format_intel_report 的提示词投影同源（见下方
+# INTEL_* 常量）：只有真实供给模型的候选才允许声称 adopted。
+ADOPTED_NEWS_MAX_ITEMS = 50
+ADOPTED_NEWS_SNIPPET_LIMIT = 150
+
+# 情报提示词的真实投影规则（#175 复审：与 format_intel_report 共享）：
+# 六个展示维度按此顺序、每维度只取前 INTEL_MAX_RESULTS_PER_DIMENSION 条、
+# 摘要超过 20 字截到 INTEL_SNIPPET_LIMIT。formatter 与冻结构建器共用。
+INTEL_DISPLAY_ORDER = (
+    "latest_news",
+    "announcements",
+    "market_analysis",
+    "risk_check",
+    "earnings",
+    "industry",
+)
+INTEL_MAX_RESULTS_PER_DIMENSION = 4
+INTEL_SNIPPET_LIMIT = 150
+
+
+def prompt_intel_snippet(snippet: Any) -> str:
+    """与 format_intel_report 同规则的有界摘要（>20 字截到 150）。"""
+    text = str(snippet or "")
+    return text[:INTEL_SNIPPET_LIMIT] if len(text) > 20 else text
+
+
+# 证据归类：adopted=本次运行保存时冻结的采用证据；
+# supplement=同证券窗口内的后补/后续版本；unknown=归属无法证明的旧记录。
+NEWS_EVIDENCE_CLASS_ADOPTED = "adopted"
+NEWS_EVIDENCE_CLASS_SUPPLEMENT = "supplement"
+NEWS_EVIDENCE_CLASS_UNKNOWN = "unknown"
+
+# 记录级证据状态：frozen=报告带 adopted_news 冻结证据；unknown=旧记录无归属信息。
+NEWS_EVIDENCE_STATUS_FROZEN = "frozen"
+NEWS_EVIDENCE_STATUS_UNKNOWN = "unknown"
 
 # Agent 链路中承载新闻证据的工具名（与 src/agent/tools/search_tools.py 一致）。
 AGENT_NEWS_TOOLS = ("search_stock_news", "search_comprehensive_intel")
@@ -441,6 +481,333 @@ def build_news_outcome_from_agent_log(
     )
 
 
+def public_news_url(url: Any) -> str:
+    """新闻行的公开 URL 规范化（issue #175 最终复审 4）。
+
+    无链接文章的内部去重键（``no-url:...`` 合成键）不是公开链接：指纹
+    比较与读取映射统一把它规范化为空公开 URL；内部存储去重键保持不变。
+    """
+    text = str(url or "").strip()
+    if not text or text.startswith("no-url:"):
+        return ""
+    return text
+
+
+def _normalized_date_text(published_date: Any) -> str:
+    """指纹用的发布时间规范化（issue #175 最终复审：时间精度）。
+
+    date-only 与显式午夜归到同一 ``YYYY-MM-DD``；解析成功且带非午夜
+    时间时保留完整时刻（不同发布时间不折叠为同一版本）；解析不了用
+    原串，未知为空。
+    """
+    if not published_date:
+        return ""
+    if isinstance(published_date, str):
+        text = published_date.strip()
+        try:
+            parsed = datetime.fromisoformat(text)
+        except (TypeError, ValueError):
+            return text
+        if (parsed.hour, parsed.minute, parsed.second, parsed.microsecond) == (
+            0,
+            0,
+            0,
+            0,
+        ):
+            return parsed.date().isoformat()
+        return parsed.isoformat()
+    iso = getattr(published_date, "isoformat", None)
+    if callable(iso):
+        try:
+            text = str(iso())
+        except (TypeError, ValueError):
+            return ""
+        if hasattr(published_date, "hour"):
+            # datetime：午夜归日粒度，非午夜保留时刻
+            if (
+                published_date.hour,
+                published_date.minute,
+                published_date.second,
+                getattr(published_date, "microsecond", 0),
+            ) == (0, 0, 0, 0):
+                return text[:10]
+            return text
+        return text[:10]
+    return ""
+
+
+def news_content_fingerprint(
+    *,
+    url: Any,
+    title: Any,
+    snippet: Any,
+    source: Any,
+    published_date: Any,
+) -> str:
+    """同一 URL 内容版本的窄稳定标识（issue #175 复审 6）。
+
+    在**完整（未展示截断）**内容上计算：真实模型收到长于 150 字的摘要，
+    仅按截断前缀比较会把末尾不同的真更正当成同一版本；真实日期变化同样
+    是版本变化。URL 段用公开规范化（``public_news_url``）：无链接文章的
+    内部合成键与空公开 URL 是同一公开身份。
+    """
+    payload = "\x1f".join(
+        (
+            public_news_url(url),
+            str(title or "").strip(),
+            str(snippet or "").strip(),
+            str(source or "").strip(),
+            _normalized_date_text(published_date),
+        )
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _frozen_news_item(
+    *,
+    title: Any,
+    snippet: Any,
+    url: Any,
+    source: Any,
+    published_date: Any,
+    dimension: Any,
+    provider: Any,
+) -> Dict[str, Any]:
+    """标准化一条冻结证据（issue #175）：有界、只含证据值，不含池行 ID。
+
+    ``published_date`` 接受 datetime/date/字符串，统一为 ISO 字符串；
+    解析不了的值如实置 None，不猜测。``fingerprint`` 在展示截断前的
+    完整内容上计算，供读取侧做版本判定。
+    """
+    cleaned_title = str(title or "").strip()
+    cleaned_url = str(url or "").strip()
+    full_snippet = str(snippet or "").strip()
+    cleaned_source = (str(source).strip() or None) if source else None
+    published: Optional[str] = None
+    if isinstance(published_date, str):
+        text = published_date.strip()
+        published = text or None
+    elif hasattr(published_date, "isoformat"):
+        published = published_date.isoformat()
+    return {
+        "title": cleaned_title,
+        "snippet": full_snippet[:ADOPTED_NEWS_SNIPPET_LIMIT],
+        "url": cleaned_url,
+        "source": cleaned_source,
+        "published_date": published,
+        "dimension": (str(dimension).strip() or None) if dimension else None,
+        "provider": (str(provider).strip() or None) if provider else None,
+        "fingerprint": news_content_fingerprint(
+            url=cleaned_url,
+            title=cleaned_title,
+            snippet=full_snippet,
+            source=cleaned_source,
+            published_date=published_date,
+        ),
+    }
+
+
+def build_adopted_news_from_intel(
+    intel_results: Optional[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """普通路径：``search_comprehensive_intel`` 的成功维度结果 → 冻结证据。
+
+    选择与 ``format_intel_report`` 的提示词投影同源（#175 复审）：只冻结
+    INTEL_DISPLAY_ORDER 维度、每维度前 INTEL_MAX_RESULTS_PER_DIMENSION 条
+    ——只有真实供给模型的候选才允许声称 adopted；第 5 条及非展示维度
+    不进提示词，也不进冻结证据。摘要按 formatter 同规则截断。
+    """
+    items: List[Dict[str, Any]] = []
+    intel = intel_results or {}
+    for dim_name in INTEL_DISPLAY_ORDER:
+        response = intel.get(dim_name)
+        if response is None or not bool(_response_attr(response, "success", False)):
+            continue
+        provider = _response_attr(response, "provider", None)
+        results = _response_attr(response, "results") or []
+        for result in results[:INTEL_MAX_RESULTS_PER_DIMENSION]:
+            if not isinstance(result, dict) and getattr(result, "title", None) is None:
+                continue
+            items.append(
+                _frozen_news_item(
+                    title=_result_value(result, "title"),
+                    snippet=_result_value(result, "snippet"),
+                    url=_result_value(result, "url"),
+                    source=_result_value(result, "source"),
+                    published_date=_result_value(result, "published_date"),
+                    dimension=str(dim_name),
+                    provider=provider,
+                )
+            )
+            if len(items) >= ADOPTED_NEWS_MAX_ITEMS:
+                return items
+    return items
+
+
+def _result_value(result: Any, name: str) -> Any:
+    """SearchResult 属性或同形状 dict 键的统一取值。"""
+    if isinstance(result, dict):
+        return result.get(name)
+    return getattr(result, name, None)
+
+
+def _agent_tool_result_payload(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """解析 tool_calls_log 条目的 result JSON（失败/坏载荷返回空 dict）。"""
+    raw_result = entry.get("result")
+    payload: Any = {}
+    if isinstance(raw_result, str):
+        try:
+            payload = json.loads(raw_result)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return {}
+    elif isinstance(raw_result, dict):
+        payload = raw_result
+    return payload if isinstance(payload, dict) else {}
+
+
+def _canonical_agent_stock_code(value: Any) -> str:
+    """工具入参/管线证券的统一归一（复用既有 canonical 链路）。"""
+    from data_provider.base import canonical_stock_code, normalize_stock_code
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return canonical_stock_code(normalize_stock_code(text))
+    except (ValueError, TypeError):
+        return text
+
+
+def scope_agent_news_tool_log(
+    tool_calls_log: Optional[List[Dict[str, Any]]],
+    *,
+    stock_code: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Agent 新闻工具日志的当前证券选样（issue #175 最终复审 1）。
+
+    runner 记录携带 ``arguments``；并发比较研究时按入参股票归一后只保留
+    当前证券的新闻工具条目——另一证券的搜索结果既不进本报告的状态聚合
+    （``build_news_outcome_from_agent_log``）也不进冻结证据
+    （``build_adopted_news_from_agent_log``）：同一份过滤日志贯穿整份
+    run_metadata。股票代码变体（sh600519 等）经既有归一链路匹配；
+    入参缺失或无法归一的条目不声称。
+    """
+    if stock_code is None:
+        return [entry for entry in tool_calls_log or [] if isinstance(entry, dict)]
+    expected_code = _canonical_agent_stock_code(stock_code)
+    scoped: List[Dict[str, Any]] = []
+    for entry in tool_calls_log or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("tool") or "") not in AGENT_NEWS_TOOLS:
+            continue
+        arguments = entry.get("arguments")
+        entry_code = _canonical_agent_stock_code(
+            arguments.get("stock_code") if isinstance(arguments, dict) else None
+        )
+        if entry_code == expected_code:
+            scoped.append(entry)
+    return scoped
+
+
+def build_adopted_news_from_agent_log(
+    tool_calls_log: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Agent 路径：从（已按当前证券选样的）``tool_calls_log`` 冻结模型
+    可见的资讯证据。
+
+    调用方先经 ``scope_agent_news_tool_log`` 过滤——状态聚合与冻结证据
+    消费同一份日志。同次回合记录是模型输入的权威证据（issue #174 契约）。
+    工具结果里的 ``results`` 即模型可见条目；
+    ``search_comprehensive_intel`` 的维度结果按维度名归属。工具执行失败
+    或无新闻工具 → 空列表（已知零采用）。
+    """
+    items: List[Dict[str, Any]] = []
+    for entry in tool_calls_log or []:
+        if not isinstance(entry, dict):
+            continue
+        tool = str(entry.get("tool") or "")
+        if tool not in AGENT_NEWS_TOOLS:
+            continue
+        payload = _agent_tool_result_payload(entry)
+        if not payload:
+            continue
+        provider = payload.get("provider")
+        if tool == "search_comprehensive_intel" and isinstance(
+            payload.get("dimensions"), dict
+        ):
+            for dim_name, dim_payload in payload["dimensions"].items():
+                dim = dim_payload if isinstance(dim_payload, dict) else {}
+                for result in dim.get("results") or []:
+                    if not isinstance(result, dict):
+                        continue
+                    items.append(
+                        _frozen_news_item(
+                            title=result.get("title"),
+                            snippet=result.get("snippet"),
+                            url=result.get("url"),
+                            source=result.get("source"),
+                            published_date=result.get("published_date"),
+                            dimension=str(dim_name),
+                            provider=dim.get("provider") or provider,
+                        )
+                    )
+                    if len(items) >= ADOPTED_NEWS_MAX_ITEMS:
+                        return items
+            continue
+        for result in payload.get("results") or []:
+            if not isinstance(result, dict):
+                continue
+            items.append(
+                _frozen_news_item(
+                    title=result.get("title"),
+                    snippet=result.get("snippet"),
+                    url=result.get("url"),
+                    source=result.get("source"),
+                    published_date=result.get("published_date"),
+                    dimension="latest_news",
+                    provider=provider,
+                )
+            )
+            if len(items) >= ADOPTED_NEWS_MAX_ITEMS:
+                return items
+    return items
+
+
+def normalize_adopted_news(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    """读回 ``adopted_news``：缺键/非列表返回 None（旧记录，归属未知）。
+
+    列表内的条目就地归一为安全形状（非法条目丢弃，字段截断与
+    ``_frozen_news_item`` 一致），保证详情与资讯读取消费同一份形状。
+    ``fingerprint`` 是写入时在完整内容上计算的版本标识——读回**透传**
+    原值（重算会基于已截断的 snippet 得到不同指纹）；旧投影缺该键保持
+    缺键的兼容语义。
+    """
+    if raw is None or not isinstance(raw, list):
+        return None
+    items: List[Dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        normalized = _frozen_news_item(
+            title=entry.get("title"),
+            snippet=entry.get("snippet"),
+            url=entry.get("url"),
+            source=entry.get("source"),
+            published_date=entry.get("published_date"),
+            dimension=entry.get("dimension"),
+            provider=entry.get("provider"),
+        )
+        fingerprint = entry.get("fingerprint")
+        normalized["fingerprint"] = (
+            str(fingerprint).strip() if isinstance(fingerprint, str) and fingerprint.strip() else None
+        )
+        items.append(normalized)
+        if len(items) >= ADOPTED_NEWS_MAX_ITEMS:
+            break
+    return items
+
+
 def _quote_field(value: Any, name: str) -> Any:
     if isinstance(value, Mapping):
         return value.get(name)
@@ -576,14 +943,20 @@ def compose_report_run_metadata(
     quote_provenance: Optional[Dict[str, Any]],
     query_id: Optional[str],
     stock_code: Optional[str],
+    adopted_news: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """组合 version=1 的 run_metadata 信封（本模块契约的持久化形状）。"""
+    """组合 version=1 的 run_metadata 信封（本模块契约的持久化形状）。
+
+    ``adopted_news``（issue #175）是报告保存时冻结的本次采用资讯证据：
+    新报告始终携带该键（零采用为 ``[]``），旧记录缺键读回为归属未知。
+    """
     return {
         "version": RUN_METADATA_VERSION,
         "query_id": query_id,
         "stock_code": stock_code,
         "news": dict(news_outcome),
         "adopted_quote_fields": quote_provenance,
+        "adopted_news": list(adopted_news or []),
         "generated_at": _utc_now_iso(),
     }
 
@@ -656,6 +1029,11 @@ def parse_report_run_metadata(raw: Any) -> Optional[Dict[str, Any]]:
     provenance = normalized_payload.get("adopted_quote_fields")
     if provenance is not None and not isinstance(provenance, dict):
         normalized_payload["adopted_quote_fields"] = None
+    # issue #175：缺键（旧记录）保持缺键语义 → 归属未知；有键则归一安全形状。
+    if "adopted_news" in normalized_payload:
+        normalized_payload["adopted_news"] = normalize_adopted_news(
+            normalized_payload.get("adopted_news")
+        )
     return normalized_payload
 
 
@@ -856,10 +1234,24 @@ __all__ = [
     "NEWS_STATUS_UNAVAILABLE",
     "NEWS_STATUS_VALUES",
     "RUN_METADATA_VERSION",
+    "ADOPTED_NEWS_MAX_ITEMS",
+    "ADOPTED_NEWS_SNIPPET_LIMIT",
+    "INTEL_DISPLAY_ORDER",
+    "INTEL_MAX_RESULTS_PER_DIMENSION",
+    "INTEL_SNIPPET_LIMIT",
+    "prompt_intel_snippet",
+    "NEWS_EVIDENCE_CLASS_ADOPTED",
+    "NEWS_EVIDENCE_CLASS_SUPPLEMENT",
+    "NEWS_EVIDENCE_CLASS_UNKNOWN",
+    "NEWS_EVIDENCE_STATUS_FROZEN",
+    "NEWS_EVIDENCE_STATUS_UNKNOWN",
     "AGENT_NEWS_TOOLS",
     "normalize_error_category",
     "build_news_outcome_from_intel",
     "build_news_outcome_from_agent_log",
+    "build_adopted_news_from_intel",
+    "build_adopted_news_from_agent_log",
+    "normalize_adopted_news",
     "build_adopted_quote_provenance",
     "compose_report_run_metadata",
     "parse_report_run_metadata",

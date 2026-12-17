@@ -48,9 +48,12 @@ from src.notification import NotificationService, NotificationChannel
 from src.services.report_input_status import (
     build_news_outcome_from_agent_log,
     build_news_outcome_from_intel,
+    build_adopted_news_from_agent_log,
+    build_adopted_news_from_intel,
     build_adopted_quote_provenance,
     compose_report_run_metadata,
     render_news_status_text,
+    scope_agent_news_tool_log,
 )
 from src.report_language import (
     infer_decision_type_from_advice,
@@ -585,6 +588,9 @@ class StockAnalysisPipeline:
                 news_outcome = build_news_outcome_from_intel(
                     intel_results or {}, service_available=True
                 )
+                # issue #175：冻结本次真正采用的标准化证据值（与
+                # format_intel_report 的输入同一批对象），随报告原子落库。
+                adopted_news = build_adopted_news_from_intel(intel_results)
 
                 # 格式化情报报告
                 if intel_results:
@@ -618,6 +624,7 @@ class StockAnalysisPipeline:
                 news_outcome = build_news_outcome_from_intel(
                     None, service_available=False
                 )
+                adopted_news: List[Dict[str, Any]] = []
             news_status_text = render_news_status_text(
                 news_outcome, report_language=report_language
             )
@@ -837,6 +844,8 @@ class StockAnalysisPipeline:
                     # issue #173：报告输入状态独立于 SAVE_CONTEXT_SNAPSHOT 落库。
                     # 溯源从实际采纳进报告上下文的行情 payload 构建（issue
                     # #173 复审）：被 #169 拒绝/投影剥离的字段不得声称。
+                    # issue #175：同时冻结本次采用的资讯证据（adopted_news），
+                    # 原子地随报告一次写入；零采用为空列表（已知），非缺键。
                     report_run_metadata = compose_report_run_metadata(
                         news_outcome=news_outcome,
                         quote_provenance=build_adopted_quote_provenance(
@@ -845,6 +854,7 @@ class StockAnalysisPipeline:
                         ),
                         query_id=query_id,
                         stock_code=code,
+                        adopted_news=adopted_news,
                     )
                     result.report_run_metadata = report_run_metadata
                     saved_history_id = self.db.save_analysis_history(
@@ -1762,9 +1772,18 @@ class StockAnalysisPipeline:
                     # issue #173：Agent 路径同一套新闻输入状态契约——从本次
                     # 运行的新闻工具调用归纳，独立于快照落库。溯源取采纳进
                     # 上下文的投影 payload（agent_quote_dict），不读原始报价。
+                    # issue #175：冻结模型可见的工具证据（同次回合记录）；
+                    # 模型返回后的报告页补充检索不是模型输入，不进 adopted_news。
+                    # 复审 6/最终复审 1：按入参股票选样一次，状态聚合与冻结
+                    # 证据消费同一份过滤日志——并发比较研究里另一证券的
+                    # 成功/失败都不得进入本报告的新闻状态或 adopted。
+                    agent_tool_calls_log = scope_agent_news_tool_log(
+                        getattr(agent_result, "tool_calls_log", None),
+                        stock_code=code,
+                    )
                     agent_run_metadata = compose_report_run_metadata(
                         news_outcome=build_news_outcome_from_agent_log(
-                            getattr(agent_result, "tool_calls_log", None)
+                            agent_tool_calls_log
                         ),
                         quote_provenance=build_adopted_quote_provenance(
                             initial_context.get("realtime_quote"),
@@ -1772,6 +1791,9 @@ class StockAnalysisPipeline:
                         ),
                         query_id=query_id,
                         stock_code=code,
+                        adopted_news=build_adopted_news_from_agent_log(
+                            agent_tool_calls_log
+                        ),
                     )
                     result.report_run_metadata = agent_run_metadata
                     saved_history_id = self.db.save_analysis_history(

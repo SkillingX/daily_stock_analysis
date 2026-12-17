@@ -228,6 +228,15 @@ def _handle_search_comprehensive_intel(
     # issue #173 复审：成功与失败维度都输出结构化证据
     # （success/provider/results_count/error_category），失败维度不再静默
     # 丢弃；错误只用稳定类别码，不携带供应商原始字符串。
+    # issue #175 复审：非 business profile 的结构化条数与 report 文本投影
+    # 同源（INTEL_MAX_RESULTS_PER_DIMENSION=4）——文本含前 4 条时 payload
+    # 也带前 4 条，冻结证据不会遗漏模型实际看到的第 4 条；
+    # business profile 维持每维 3 条的紧凑 wire。
+    from src.services.report_input_status import INTEL_MAX_RESULTS_PER_DIMENSION
+
+    per_dim_limit = (
+        3 if profile == "business" else INTEL_MAX_RESULTS_PER_DIMENSION
+    )
     dimensions = {}
     for dim_name, response in intel_results.items():
         response = response if response else None
@@ -264,9 +273,7 @@ def _handle_search_comprehensive_intel(
                         "url": r.url,
                         "published_date": r.published_date,
                     }
-                    for r in response.results[
-                        :3
-                    ]  # limit to 3 per dimension to save tokens
+                    for r in response.results[:per_dim_limit]
                 ],
             }
         else:

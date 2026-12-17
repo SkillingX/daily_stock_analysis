@@ -10,7 +10,7 @@
 """
 
 import logging
-from typing import Any, Optional, cast
+from typing import Any, Dict, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
 
@@ -644,10 +644,16 @@ def get_history_run_flow(
     response_model=NewsIntelResponse,
     responses={
         200: {"description": "新闻情报列表"},
+        404: {"description": "报告不存在", "model": ErrorResponse},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
     summary="获取历史报告关联新闻",
-    description="根据分析历史记录 ID 获取关联的新闻情报列表（为空也返回 200）",
+    description=(
+        "根据分析历史记录 ID 获取关联的新闻情报列表（issue #175 证据归类："
+        "adopted=报告保存时冻结的采用版本；supplement=同证券后补/后续版本；"
+        "unknown=旧记录归属未知）。记录不存在返回 404，读取失败返回 500，"
+        "成功但为空返回 200 空列表。"
+    ),
 )
 def get_history_news(
     record_id: str,
@@ -658,40 +664,70 @@ def get_history_news(
     获取历史报告关联新闻
 
     根据分析历史记录 ID 或 query_id 获取关联的新闻情报列表。
-    在内部完成 record_id → query_id 的解析。
+    在内部完成 record_id → 记录解析；返回按记录与证券隔离的证据版本。
 
     Args:
         record_id: 分析历史记录主键 ID（整数）或 query_id（字符串）
-        limit: 返回数量限制
+        limit: 采用证据（adopted）返回数量限制；补充资讯单独有界
         db_manager: 数据库管理器依赖
 
     Returns:
-        NewsIntelResponse: 新闻情报列表
+        NewsIntelResponse: 新闻情报列表（含证据归类）
     """
     try:
         service = HistoryService(db_manager)
-        items = service.resolve_and_get_news(record_id=record_id, limit=limit)
-
-        response_items = [
-            NewsIntelItem(
-                title=item.get("title", ""),
-                snippet=(item.get("snippet") or ""),
-                url=item.get("url", ""),
-            )
-            for item in items
-        ]
-
-        return NewsIntelResponse(total=len(response_items), items=response_items)
-
-    except Exception as e:
-        logger.error(f"查询新闻情报失败: {e}", exc_info=True)
+        result = service.resolve_and_get_news(record_id=record_id, limit=limit)
+    except Exception:
+        # 不把异常细节回显给客户端；服务端日志保留完整信息
+        logger.error("查询新闻情报失败", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
                 "error": "internal_error",
-                "message": f"查询新闻情报失败: {str(e)}",
+                "message": "查询新闻情报失败，请稍后重试",
             },
         )
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "not_found",
+                "message": f"未找到 id/query_id={record_id} 的分析记录",
+            },
+        )
+
+    def _to_item(item: Dict[str, Any]) -> NewsIntelItem:
+        return NewsIntelItem(
+            title=item.get("title", ""),
+            snippet=(item.get("snippet") or ""),
+            url=item.get("url", ""),
+            source=item.get("source"),
+            published_date=item.get("published_date"),
+            evidence_class=item.get("evidence_class", "unknown"),
+        )
+
+    # 旧契约：items 平铺视图总数受 limit 约束；分组字段（仅 frozen 记录）
+    # 保持完整分类内容，供新客户端与 Web 端按组渲染。
+    response_items = [_to_item(item) for item in result.get("items", [])]
+    adopted_items = result.get("adopted_items")
+    supplement_items = result.get("supplement_items")
+
+    return NewsIntelResponse(
+        total=len(response_items),
+        items=response_items,
+        evidence_status=result.get("evidence_status", "unknown"),
+        adopted_items=(
+            [_to_item(item) for item in adopted_items]
+            if adopted_items is not None
+            else None
+        ),
+        supplement_items=(
+            [_to_item(item) for item in supplement_items]
+            if supplement_items is not None
+            else None
+        ),
+    )
 
 
 @router.get(

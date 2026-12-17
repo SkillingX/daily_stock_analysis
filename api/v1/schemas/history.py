@@ -98,28 +98,53 @@ class DeleteHistoryResponse(BaseModel):
 class NewsIntelItem(BaseModel):
     """新闻情报条目"""
 
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
     title: str = Field(..., description="新闻标题")
     snippet: str = Field("", description="新闻摘要（最多200字）")
     url: str = Field(..., description="新闻链接")
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "title": "公司发布业绩快报，营收同比增长 20%",
-                "snippet": "公司公告显示，季度营收同比增长 20%...",
-                "url": "https://example.com/news/123",
-            }
-        }
+    source: Optional[str] = Field(None, description="新闻来源")
+    published_date: Optional[str] = Field(None, description="发布时间（ISO 字符串）")
+    evidence_class: Literal["adopted", "supplement", "unknown"] = Field(
+        "unknown",
+        description=(
+            "证据归类（issue #175）：adopted=报告保存时冻结的采用版本；"
+            "supplement=同证券窗口内的后补/后续版本；unknown=归属无法证明"
+        ),
     )
 
 
 class NewsIntelResponse(BaseModel):
     """新闻情报响应"""
 
-    total: int = Field(..., description="新闻条数")
-    items: List[NewsIntelItem] = Field(default_factory=list, description="新闻列表")
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
 
-    model_config = ConfigDict(json_schema_extra={"example": {"total": 2, "items": []}})
+    total: int = Field(..., description="新闻条数（items 平铺视图条数，受 limit 约束）")
+    items: List[NewsIntelItem] = Field(
+        default_factory=list,
+        description="新闻列表（兼容平铺视图；总数不超过 limit）",
+    )
+    evidence_status: Literal["frozen", "unknown"] = Field(
+        "unknown",
+        description=(
+            "记录级证据状态（issue #175）：frozen=报告带保存时冻结证据；"
+            "unknown=旧记录归属无法证明"
+        ),
+    )
+    adopted_items: Optional[List[NewsIntelItem]] = Field(
+        None,
+        description=(
+            "分组视图（issue #175 复审 4，仅 frozen 记录提供）：报告保存时"
+            "冻结的采用版本；items 受 limit 截断时此字段保持完整分类内容"
+        ),
+    )
+    supplement_items: Optional[List[NewsIntelItem]] = Field(
+        None,
+        description=(
+            "分组视图（issue #175 复审 4，仅 frozen 记录提供）：同证券窗口内"
+            "的后补/后续版本；items 受 limit 截断时此字段保持完整分类内容"
+        ),
+    )
 
 
 class ReportMeta(BaseModel):
@@ -332,6 +357,24 @@ class AdoptedQuoteProvenanceOverview(BaseModel):
     )
 
 
+class AdoptedNewsItem(BaseModel):
+    """报告保存时冻结的本次采用资讯证据（issue #175）"""
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    title: str = Field(..., description="新闻标题（保存时版本）")
+    snippet: str = Field("", description="新闻摘要（保存时展示截断版本）")
+    url: str = Field(..., description="新闻链接")
+    source: Optional[str] = Field(None, description="新闻来源")
+    published_date: Optional[str] = Field(None, description="发布时间（ISO 字符串；未知为 null）")
+    dimension: Optional[str] = Field(None, description="检索维度")
+    provider: Optional[str] = Field(None, description="搜索供应商")
+    fingerprint: Optional[str] = Field(
+        None,
+        description="完整内容的窄稳定版本标识（截断前计算）；旧投影缺该键为 null",
+    )
+
+
 class ReportRunMetadata(BaseModel):
     """按次运行/每只证券固化的报告输入状态（issue #173，version 1）"""
 
@@ -341,6 +384,13 @@ class ReportRunMetadata(BaseModel):
     news: NewsOutcomeOverview = Field(..., description="新闻检索结果状态")
     adopted_quote_fields: Optional[AdoptedQuoteProvenanceOverview] = Field(
         None, description="已采用行情字段溯源；无行情时为 null"
+    )
+    adopted_news: Optional[List[AdoptedNewsItem]] = Field(
+        None,
+        description=(
+            "报告保存时冻结的本次采用资讯证据（issue #175）；"
+            "空列表表示本次已知零采用，null 表示旧记录无归属信息"
+        ),
     )
     generated_at: Optional[str] = Field(None, description="元数据生成时间")
 

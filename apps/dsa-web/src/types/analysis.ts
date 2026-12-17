@@ -704,16 +704,28 @@ export interface HistoryListResponse {
 }
 
 /** News item */
+export type NewsEvidenceClass = 'adopted' | 'supplement' | 'unknown';
+
 export interface NewsIntelItem {
   title: string;
   snippet: string;
   url: string;
+  source?: string | null;
+  publishedDate?: string | null;
+  /** 证据归类：adopted=报告保存时冻结的采用版本；supplement=后补版本；unknown=归属未知 */
+  evidenceClass?: NewsEvidenceClass;
 }
 
 /** News response */
 export interface NewsIntelResponse {
   total: number;
+  /** 兼容平铺视图（总数受 limit 约束） */
   items: NewsIntelItem[];
+  /** 记录级证据状态：frozen=报告带保存时冻结证据；unknown=旧记录归属未知 */
+  evidenceStatus?: 'frozen' | 'unknown';
+  /** 分组视图（仅 frozen 记录提供）：items 受 limit 截断时保持完整分类内容 */
+  adoptedItems?: NewsIntelItem[] | null;
+  supplementItems?: NewsIntelItem[] | null;
 }
 
 /** History filter parameters */

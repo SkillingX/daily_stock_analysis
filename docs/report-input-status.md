@@ -44,9 +44,16 @@
                        "is_stale": false}
     }
   },
+  "adopted_news": [
+    {"title": "公告标题", "snippet": "与提示词同规则的截断摘要", "url": "https://...",
+     "source": "媒体名", "published_date": "2026-12-17",
+     "dimension": "latest_news", "provider": "bocha"}
+  ],
   "generated_at": "2026-12-17T..."
 }
 ```
+
+`adopted_news`（issue #175）是报告保存时冻结的本次采用资讯证据：与模型提示词投影（`format_intel_report`：display_order 六个维度、每维度前 4 条、摘要 >20 字截 150）**同一选择同源**，只有真实供给模型的候选才声称 adopted；Agent 路径冻结同次回合记录（`tool_calls_log`）里 delivered tool payload 的结构化条目，并按工具入参股票归一限定当前证券（并发比较研究里另一证券的结果不进本报告 adopted）；非 business profile 的 comprehensive 工具 payload 每维度条数与 report 文本一致。总量有界（≤50 条/维度 4 条），冻结的是标准化证据值，不是可被 UPSERT 修改的新闻池行 ID。`fingerprint` 是完整（展示截断前）内容的窄稳定版本标识，读取侧用它区分"同版本"与"真更正/日期变化"。**空列表表示本次已知零采用**；键缺失（旧记录）表示归属未知。
 
 ### 新闻状态判定矩阵
 
@@ -90,7 +97,7 @@
 - **读回统一契约**：历史详情、运行诊断、在用通知与重建 Markdown（`/history/{id}/markdown`，进程重启后）经同一容错归一入口消费 `run_metadata`，无效存储值一致 fallback，不再出现详情降级而诊断抛 `ValueError` 的分歧。
 - **诊断快照与 run-flow 事件**：搜索侧 `_record_news_search_run` 在进入 `run_diagnostics` 前把错误统一为稳定类别或本地安全短语（BaseException 经 `source_failure_reason`，非允许集合自由文本折叠为类别码），供应商原始字符串（appid/token）不进诊断快照、run-flow 事件或任何持久化面。
 - **行情采纳紧凑披露**：重建 Markdown（`行情采纳` 行）与 Web 报告页（`ReportQuoteProvenance`）从同一 `adopted_quote_fields` 渲染逐字段实际来源与观测时间——同源同时点字段折叠为一组、补充采纳单独标注、未知观测时间如实标注、主源失败接管在前缀披露；payload 中不存在的字段（被拒量比）不显示。只列有用字段，不堆砌装饰。
-- **Web 报告页**：资讯区上方按 `details.runMetadata.news` 渲染输入状态行（`ReportNewsInputStatus`）——全源失败（danger）/ 零命中、部分失败（warning）/ 不可用（灰）视觉可区分；成功有结果与旧记录不渲染。补充资讯区（`/news` 端点）保持独立，请求顺序与文章归属归 #175。
+- **Web 报告页**：资讯区上方按 `details.runMetadata.news` 渲染输入状态行（`ReportNewsInputStatus`）——全源失败（danger）/ 零命中、部分失败（warning）/ 不可用（灰）视觉可区分；成功有结果与旧记录不渲染。补充资讯区（`/news` 端点）保持独立并按 `adopted`/`supplement` 分组，请求世代守卫与文章归属见 issue #175 节。
 - **运行诊断**：`GET /api/v1/history/{record_id}/diagnostics` 的 news 组件优先按 `run_metadata.news` 区分失败/零命中/不可用（`evidence_scope=run_metadata`）；旧记录无元数据时保持原有判断逻辑。
 - **通知**：`result.report_run_metadata.news` 渲染状态行——`success_with_results` 不追加（新闻内容本身可见），其余状态在仪表盘、企业微信、单股与简报渲染（jinja 模板与 legacy 回退两条路径）如实披露，中英文随报告语言。
 - **LLM 提示词**：`analyze(..., news_status_text=...)` 的聚合状态在提示词中**始终呈现**——正文（`format_intel_report`）非空时附加在舆情段末尾（正文只描述各维度选中响应，聚合状态承载真实失败的供应商披露，二者不冲突、不重复），无正文时按状态替换笼统的「未搜索到」并约束模型不得把缺失新闻推断为「无风险/无利好」；无状态（legacy 调用）保持原 fallback 文案。情报文案 `format_intel_report` 对失败维度显示「检索失败（provider）：类别短语」、成功零命中显示「检索成功但未命中相关结果」。
@@ -100,13 +107,33 @@
 `analysis_history.run_metadata`（记录级锚点：query_id + code，version 1 信封）是 **#173 与 #175 的共享契约**：
 
 - **#173 拥有**：`news`（本次检索结果状态）与 `adopted_quote_fields`（已采用行情字段溯源）的形状、判定语义与读回；后补资讯的查询状态与报告输入**分开展示**，不在本契约内。
-- **#175 将复用**：同一记录锚点扩展**文章级归属与版本**（同一 URL 被多只证券或同一证券多次报告采用时的当次证据读回）。#175 扩展信封时应递增/追加字段，不改写 #173 已有字段的语义；旧记录中无法证明归属的文章按 #175 的语义标明未知或后补。
+- **#175 已交付**：同一记录锚点上的**文章级归属与版本**（`adopted_news` 冻结证据 + 历史资讯读取的证据归类），见下节。
+
+## 历史资讯的证据归属与请求隔离（issue #175）
+
+修复前，同一 URL 被不同证券或同一证券多次报告采用时，全局新闻池的 URL 去重 + UPSERT（更新摘要/来源/抓取时间、保留首写证券）使历史报告的资讯读取把「池中当前版本」冒充「本报告采用的版本」：A 报告读到 B 的标题或晚到改写的摘要，批次共享 query_id 时还会串到其他证券的行。
+
+### 冻结与读回
+
+- **写入**：普通/Agent 管线保存报告时把本次真正采用的标准化证据（title/snippet/url/source/published_date/dimension/provider）冻结进 `run_metadata.adopted_news`，与报告**同一条 INSERT 原子落库**，不受 `SAVE_CONTEXT_SNAPSHOT` 影响；不持久化原始工具/供应商载荷。
+- **读取**：`GET /api/v1/history/{record_id}/news` 返回 `evidence_status` 与逐条 `evidence_class`：
+  - `adopted`：报告保存时冻结的版本——晚到改写、同 URL 重用都不覆盖它；
+  - `supplement`：同证券、报告锚点窗口（抓取 ±6h、发布日历窗）内的池行新条目与后续版本；与冻结证据完全同版本的行不重复展示（版本判定用完整内容指纹 `fingerprint`，展示截断不影响版本区分）；
+  - `unknown`：旧记录（无 `adopted_news` 键）按池行读取，限定**本证券**（共享批次查询 ID 不串股），兜底锚定已解析记录本身（不再按 query 重选最新报告）；直查行已知过期发布日期按同一窗口约定过滤，未知日期保持旧行为保留。
+  - 记录不存在/已删除 → `404`（数字 ID 严格按主键解析、不重投字符串查询）；存储读失败 → `500`（固定脱敏文案，不回显异常细节）；成功零结果 → `200` 空列表。三态不再互相伪装。
+- **池归属**：`save_news_intel` 的 URL UPSERT 分支区分同证券与跨证券改写：同证券重写内容字段随本次观测、查询归属跟随本次查询（脱开旧关联）；跨证券改写行整体重置为本次写入的连贯投影——上一证券的标题/摘要/来源/日期/查询/请求者上下文都不可用于补空，本次没有的字段如实为空，本次无查询则不保留上一查询关联。部署前的存量行不回填（归属不可证 → `unknown`）。
+- **窗口与 limit**：抓取/发布日期窗口条件在存储查询的 SQL 选择前生效（窗外行不挤占限额）；`limit` 约束平铺 `items`（旧契约），分组视图 `adopted_items`/`supplement_items`（仅 frozen 记录提供、可选）各自保持完整分类内容——旧客户端只读 `items`/`total` 不受影响，Web 端按分组渲染。
+
+### 前端请求隔离
+
+`ReportNews` 外层按 `recordId` keyed 渲染内面板：切换报告即重挂，载荷/世代/身份一体重置（无渲染期状态突变），卸载面板的在途回调不再写状态；同记录重复刷新由请求世代（generation）守卫——旧请求的成功/失败/结束回调不得覆盖最新响应。资讯条目按 `adopted`/`supplement` 分组展示；旧记录显示「归属未知」标记（unknown 无分组标签，平铺外观与历史一致）。
 
 ## 兼容性
 
-- 旧记录：`run_metadata` 列为 NULL，详情 API 返回 `null`，通知与诊断保持原有行为，不回填、不改写存量行。
-- 存量入口：`save_analysis_history` 新增带默认值的可选参数；`GeminiAnalyzer.analyze` 新增 `news_status_text` 可选参数；`ReportDetails` 新增可选字段——均为追加式变更。
+- 旧记录：`run_metadata` 列为 NULL，详情 API 返回 `null`，通知与诊断保持原有行为，不回填、不改写存量行；无 `adopted_news` 键的旧记录按 `unknown` 证据读回。
+- 存量入口：`save_analysis_history` 新增带默认值的可选参数；`GeminiAnalyzer.analyze` 新增 `news_status_text` 可选参数；`ReportDetails`、`NewsIntelItem`、`NewsIntelResponse` 新增可选字段；`get_news_intel_by_query_id`/`get_news_intel` 新增可选 `code` 限定——均为追加式变更，旧客户端（只读 title/snippet/url）不受影响。
 - `news_content` 列语义不变（仍是情报文本或 NULL）；失败维度的文本披露变化只影响新报告，旧记录原样保留。
+- `/news` 端点新增 404：此前删除/不存在的记录返回 200 空列表；报告详情入口本就返回 404，资讯端点现与详情入口语义一致。
 
 ## 错误类别 allowlist（复审修订）
 

@@ -69,6 +69,15 @@ export const historyApi = {
     return {
       total: data.total,
       items: (data.items || []).map(item => toCamelCase<NewsIntelItem>(item)),
+      evidenceStatus: data.evidenceStatus,
+      adoptedItems:
+        data.adoptedItems === null || data.adoptedItems === undefined
+          ? null
+          : data.adoptedItems.map(item => toCamelCase<NewsIntelItem>(item)),
+      supplementItems:
+        data.supplementItems === null || data.supplementItems === undefined
+          ? null
+          : data.supplementItems.map(item => toCamelCase<NewsIntelItem>(item)),
     };
   },
 

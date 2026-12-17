@@ -603,7 +603,9 @@ class AgentNewsInputStatusTestCase(unittest.TestCase):
             {
                 "step": 1,
                 "tool": "search_stock_news",
+                "arguments": {"stock_code": "600519", "stock_name": "贵州茅台"},
                 "success": True,
+                "status": "success",
                 "result": json.dumps({"success": False, "error": "供应商超时"}),
             }
         ]
@@ -618,7 +620,9 @@ class AgentNewsInputStatusTestCase(unittest.TestCase):
             {
                 "step": 1,
                 "tool": "search_stock_news",
+                "arguments": {"stock_code": "600519", "stock_name": "贵州茅台"},
                 "success": True,
+                "status": "success",
                 "result": json.dumps(
                     {"success": True, "provider": "bocha", "results_count": 3}
                 ),
