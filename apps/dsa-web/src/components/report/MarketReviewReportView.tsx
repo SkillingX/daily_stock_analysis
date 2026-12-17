@@ -216,6 +216,9 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   last: string;
   change: string;
   highLow: string;
+  observedDate: string;
+  observedTime: string;
+  unknown: string;
 }> = {
   zh: {
     reviewSummary: '复盘摘要',
@@ -235,6 +238,9 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     last: '最新',
     change: '涨跌幅',
     highLow: '高/低',
+    observedDate: '统计观测日',
+    observedTime: '观测时点',
+    unknown: '未知',
   },
   en: {
     reviewSummary: 'Review Summary',
@@ -254,6 +260,9 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     last: 'Last',
     change: 'Change',
     highLow: 'High/Low',
+    observedDate: 'Observed date',
+    observedTime: 'Observed time',
+    unknown: 'unknown',
   },
 };
 
@@ -478,6 +487,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                   <h4 className="text-sm font-semibold text-foreground">{marketData.title}</h4>
                 ) : null}
                 {marketData.breadth ? (
+                  <>
                   <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
                     <div className="rounded-lg border border-subtle p-3">
                       <p className="label-uppercase">{marketReviewText.advancers}</p>
@@ -496,10 +506,20 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                     <div className="rounded-lg border border-subtle p-3">
                       <p className="label-uppercase">{marketReviewText.turnover}</p>
                       <p className="mt-1 font-semibold text-foreground">
-                        {marketData.breadth.totalAmount ?? '-'} {marketData.breadth.turnoverUnit || ''}
+                        {marketData.breadth.totalAmount != null
+                          ? `${marketData.breadth.totalAmount} ${marketData.breadth.turnoverUnit || ''}`.trim()
+                          : '-'}
                       </p>
                     </div>
                   </div>
+                  {'observedTradeDate' in marketData.breadth || 'observedAt' in marketData.breadth ? (
+                    <p className="text-xs text-secondary-text">
+                      {marketReviewText.observedDate}: {marketData.breadth.observedTradeDate ?? marketReviewText.unknown}
+                      {' · '}
+                      {marketReviewText.observedTime}: {marketData.breadth.observedAt ?? marketReviewText.unknown}
+                    </p>
+                  ) : null}
+                  </>
                 ) : (
                   <p className="text-sm text-secondary-text">{marketReviewText.noBreadthData}</p>
                 )}

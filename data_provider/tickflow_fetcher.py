@@ -31,6 +31,13 @@ from .base import (
     normalize_stock_code,
 )
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+
+# TickFlow Quote.timestamp 是 instrument 市场时区的 epoch 毫秒数（SDK 0.1.25）。
+_CN_QUOTE_TZ = ZoneInfo("Asia/Shanghai")
+
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +51,24 @@ _CN_MAIN_INDEX_QUOTES = (
 )
 _MAX_SYMBOLS_PER_QUOTE_REQUEST = 5
 _UNIVERSE_PERMISSION_NEGATIVE_CACHE_TTL_SECONDS = 900
+
+
+def _quote_observation(quote: dict) -> tuple[Optional[str], Optional[str]]:
+    """从 quote 的 epoch 毫秒时间戳派生 (ISO 本地时点, 本地日期)；畸形不算已知。"""
+    raw = quote.get("timestamp")
+    if isinstance(raw, bool):
+        return None, None
+    try:
+        milliseconds = float(raw)
+    except (TypeError, ValueError):
+        return None, None
+    if not math.isfinite(milliseconds) or milliseconds <= 0:
+        return None, None
+    try:
+        moment = datetime.fromtimestamp(milliseconds / 1000, tz=_CN_QUOTE_TZ)
+    except (OverflowError, OSError, ValueError):
+        return None, None
+    return moment.isoformat(), moment.date().isoformat()
 
 
 class TickFlowFetcher(BaseFetcher):
@@ -279,6 +304,26 @@ class TickFlowFetcher(BaseFetcher):
             "total_amount": 0.0,
         }
         valid_rows = 0
+        observed_trade_date: Optional[str] = None
+        observed_at: Optional[str] = None
+        observation_conflict = False
+
+        def _observe_contribution(quote: dict) -> None:
+            # 观察只取自贡献成交额或进入统计的行情行；畸形值保持未知，
+            # 贡献行之间日期冲突时不发布任何一侧（不冒充已核实精度）。
+            nonlocal observed_at, observed_trade_date, observation_conflict
+            if observation_conflict:
+                return
+            new_at, new_date = _quote_observation(quote)
+            if new_at is None and new_date is None:
+                return
+            if observed_at is None and observed_trade_date is None:
+                observed_at, observed_trade_date = new_at, new_date
+                return
+            if new_date is not None and observed_trade_date is not None and new_date != observed_trade_date:
+                observed_at = None
+                observed_trade_date = None
+                observation_conflict = True
 
         for quote in quotes:
             if not quote:
@@ -289,20 +334,32 @@ class TickFlowFetcher(BaseFetcher):
                 continue
 
             amount = self._safe_float(quote.get("amount"))
-            if amount is not None and amount > 0:
+            if amount is not None and math.isfinite(amount) and amount > 0:
                 stats["total_amount"] += amount / 1e8
+                # 金额贡献行的时钟是该金额的源证据。
+                _observe_contribution(quote)
 
             pure_code = normalize_stock_code(symbol)
             last_price = self._safe_float(quote.get("last_price"))
             prev_close = self._safe_float(quote.get("prev_close"))
 
+            # 价格资格独立：非正/非有限价格不得产生虚假涨跌方向。
             if (
                 last_price is None
+                or not math.isfinite(last_price)
+                or last_price <= 0
                 or prev_close is None
-                or amount is None
-                or amount <= 0
+                or not math.isfinite(prev_close)
+                or prev_close <= 0
             ):
                 continue
+
+            # 真实零成交（停牌）行不计入涨跌家数（既有护栏）；金额未知或
+            # 非法（负/非有限）不否定价格行，仍计数并记录观测。
+            if amount is not None and amount == 0:
+                continue
+
+            _observe_contribution(quote)
 
             name = self._extract_name(quote)
             if not name:
@@ -328,8 +385,18 @@ class TickFlowFetcher(BaseFetcher):
             else:
                 stats["flat_count"] += 1
 
-        if valid_rows == 0:
+        if valid_rows == 0 and stats["total_amount"] <= 0:
             logger.warning("[TickFlowFetcher] 市场统计未命中有效 A 股行情")
             return None
 
-        return stats
+        priced = valid_rows > 0
+        return {
+            "up_count": stats["up_count"] if priced else None,
+            "down_count": stats["down_count"] if priced else None,
+            "flat_count": stats["flat_count"] if priced else None,
+            "limit_up_count": stats["limit_up_count"] if priced else None,
+            "limit_down_count": stats["limit_down_count"] if priced else None,
+            "total_amount": stats["total_amount"] if stats["total_amount"] > 0 else None,
+            "observed_trade_date": observed_trade_date,
+            "observed_at": observed_at,
+        }

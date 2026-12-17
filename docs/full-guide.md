@@ -385,6 +385,7 @@ daily_stock_analysis/
 > - 官方 quickstart 已文档化 `quotes.get(universes=["CN_Equity_A"])`，但线上 smoke test 进一步确认：`TICKFLOW_API_KEY` 不等于一定具备该权限，且 `quotes.get(symbols=[...])` 单次存在标的数量限制。
 > - TickFlow 实际返回的 `change_pct` / `amplitude` 为比例值；系统已在接入层统一转换为百分比值，确保与现有数据源字段语义一致。
 > - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。
+> - 市场涨跌统计逐字段披露缺失（issue #171）：涨跌家数、涨跌停家数与两市成交额独立判断可用性，未取得的字段在 Prompt、Markdown 表、结构化 payload 与亮灯维度中如实披露（Markdown 显示「暂无」，payload 字段为 null 并附 `missing` 列表），不把缺失折算为零；涨跌停 0/0 这类真实零原样保留。供应商返回整包无效（如价格全为 0/`-`）时继续现有有界兜底链，返回部分有效（如仅成交额可核实）时保持部分统计、不跨源拼接。数据源实际提供观测日/时点时（TickFlow epoch 毫秒报价时间戳等），payload 以 `observed_trade_date`/`observed_at` 透出，未知保持未知、不回填宿主报告时间；观测日与报告日不同时报告在「数据边界」注明。供应商已知的上一交易日测量日（如 Tushare 最近完成日）保留展示并在报告/Prompt 中注明口径，但不作为今日 breadth/limit 评分；只有观测日已知且与报告日不同才算过期，观测日未知不视为过期。市场亮灯 `dimensions` 逐字段披露真实可用性（成对字段齐备才算可用，真实 0/0 合格），而聚合 `data_quality` 保留现有指数门槛：仅指数缺失仍为 `unavailable` 并沿用告警 skip 与跨日比较策略，指数可用而其余维度部分缺失时为 `partial`。
 > - 字段契约：
 >   - `fundamental_context.belong_boards` = 个股关联板块列表；A 股从 AkShare 板块名单写入，美股/港股从 yfinance `info.sector` / `info.industry` 写入，无数据时为 `[]`；
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
