@@ -52,6 +52,7 @@ from src.report_language import (
     normalize_report_language,
     strip_retired_chip_structure,
 )
+from src.schemas.decision_action import localize_action_label
 from src.search_service import SearchService
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
@@ -59,7 +60,11 @@ from src.market_phase_summary import (
     MARKET_PHASE_SUMMARY_KEY,
     render_market_phase_summary,
 )
-from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+from src.daily_market_context_guardrail import (
+    align_guarded_sell_position_fields,
+    apply_daily_market_context_guardrail,
+    dashboard_softening_evidenced,
+)
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
 from src.services.daily_market_context import (
     DailyMarketContext,
@@ -2822,6 +2827,16 @@ class StockAnalysisPipeline:
                 result.decision_type = mapped.decision_type
                 result.action = mapped.action
                 result.operation_advice = mapped.operation_advice
+                result.action_label = localize_action_label(
+                    mapped.action, getattr(result, "report_language", "zh")
+                )
+                self._sync_compass_action_to_dashboard(
+                    result,
+                    decision_type=mapped.decision_type,
+                    action=mapped.action,
+                    action_label=result.action_label,
+                    advice=mapped.operation_advice,
+                )
                 conclusion = getattr(result, "investment_conclusion", None)
                 if isinstance(conclusion, dict):
                     conclusion["action"] = mapped.investment_action
@@ -2850,6 +2865,46 @@ class StockAnalysisPipeline:
         except Exception as exc:
             logger.warning(
                 "[midtrend_compass] skipped for %s: %s", code, exc, exc_info=True
+            )
+
+    @staticmethod
+    def _sync_compass_action_to_dashboard(
+        result: AnalysisResult,
+        *,
+        decision_type: str,
+        action: Any,
+        action_label: Any,
+        advice: str,
+    ) -> None:
+        """Mirror a final Compass action rewrite into the persisted dashboard.
+
+        Issue #172: the dashboard advice/state and the actionable core
+        conclusion must agree with the final public action, or notifications
+        and read-back show a Sell badge beside a stale Watch core. Original
+        model evidence stays in ``midtrend_compass``; the guarded softening
+        limitation is untouched.
+        """
+        dashboard = getattr(result, "dashboard", None)
+        if not isinstance(dashboard, dict):
+            dashboard = {}
+            result.dashboard = dashboard
+        dashboard["operation_advice"] = advice
+        dashboard["decision_type"] = decision_type
+        if "action" in dashboard:
+            dashboard["action"] = action
+        if "action_label" in dashboard:
+            dashboard["action_label"] = action_label
+        core = dashboard.get("core_conclusion")
+        if isinstance(core, dict):
+            core["one_sentence"] = advice
+        # Issue #172 review scope: the instruction-only sell alignment is for
+        # the guarded shape; a Compass-only sell without market guardrail
+        # evidence keeps held-position/position prose untouched.
+        if dashboard_softening_evidenced(dashboard):
+            align_guarded_sell_position_fields(
+                dashboard,
+                action=action,
+                language=getattr(result, "report_language", "zh"),
             )
 
     def _build_context_snapshot(

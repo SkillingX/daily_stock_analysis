@@ -10,7 +10,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +18,8 @@ import pytest
 from src.config import Config
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
 from src.services.backtest_service import BacktestService
+from typing import Any, Dict, Optional
+
 from src.storage import AnalysisHistory, BacktestResult, BacktestSummary, DatabaseManager, StockDaily
 
 
@@ -900,3 +902,252 @@ class BacktestServiceTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BacktestServiceStructuredActionTestCase(BacktestServiceTestCase):
+    """Issue #172 review: the shared normalized decision action drives new
+    evaluations through the real service; legacy text semantics and already
+    evaluated rows stay untouched."""
+
+    def _seed_raw_analysis(
+        self,
+        *,
+        query_id: str,
+        analysis_date: date,
+        operation_advice: str,
+        action: Optional[str],
+        sentiment_score: int = 60,
+        forward_closes: Optional[list[float]] = None,
+        guardrail_evidence: bool = False,
+    ) -> None:
+        raw_result: dict = {"code": "600519", "operation_advice": operation_advice}
+        if action is not None:
+            raw_result["action"] = action
+            raw_result["action_label"] = {"sell": "卖出", "watch": "观望", "hold": "持有", "buy": "买入"}.get(action)
+        if guardrail_evidence:
+            raw_result["dashboard"] = {
+                "phase_decision": {
+                    "data_limitations": [
+                        "大盘环境偏谨慎/高风险，已软化激进买入建议。"
+                    ],
+                },
+            }
+        closes = forward_closes or [102.0, 104.0, 106.0]
+        forward_bars = [
+            StockDaily(
+                code="600519",
+                date=analysis_date + timedelta(days=i + 1),
+                open=c,
+                high=c,
+                low=c,
+                close=c,
+            )
+            for i, c in enumerate(closes)
+        ]
+        self._seed_analysis(
+            query_id=query_id,
+            analysis_date=analysis_date,
+            created_at=datetime(2024, 1, 1),
+            operation_advice=operation_advice,
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=forward_bars,
+        )
+        with self.db.get_session() as session:
+            row = (
+                session.query(AnalysisHistory)
+                .filter(AnalysisHistory.query_id == query_id)
+                .one()
+            )
+            row.sentiment_score = sentiment_score
+            row.raw_result = json.dumps(raw_result, ensure_ascii=False)
+            session.commit()
+
+    def _evaluation_for(self, query_id: str) -> Dict[str, Any]:
+        with self.db.get_session() as session:
+            history_id = (
+                session.query(AnalysisHistory.id)
+                .filter(AnalysisHistory.query_id == query_id)
+                .scalar()
+            )
+        items = BacktestService(self.db).get_recent_evaluations(code="600519", limit=50)["items"]
+        matched = [
+            item for item in items if item.get("analysis_history_id") == history_id
+        ]
+        assert len(matched) == 1, (query_id, items)
+        return matched[0]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._advice_by_query_id: Dict[str, str] = {}
+
+    def test_negated_buy_prose_executes_nonbuy_via_structured_watch(self) -> None:
+        advice = "Not a strong buy. Keep exposure low."
+        self._advice_by_query_id["q-negated"] = advice
+        self._seed_raw_analysis(
+            query_id="q-negated",
+            analysis_date=date(2024, 2, 12),
+            operation_advice=advice,
+            action="watch",
+        )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 1)
+
+        item = self._evaluation_for("q-negated")
+        self.assertEqual(item["position_recommendation"], "cash")
+        self.assertEqual(item["direction_expected"], "flat")
+        self.assertEqual(item["action"], "watch")
+
+    def test_guarded_sell_action_drives_new_evaluation(self) -> None:
+        """Recorded guardrail evidence plus the final stored action is the
+        authority for the execution override."""
+        advice = "建议买入"
+        self._advice_by_query_id["q-guarded-sell"] = advice
+        self._seed_raw_analysis(
+            query_id="q-guarded-sell",
+            analysis_date=date(2024, 1, 29),
+            operation_advice=advice,
+            action="sell",
+            guardrail_evidence=True,
+        )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 1)
+
+        item = self._evaluation_for("q-guarded-sell")
+        self.assertEqual(item["position_recommendation"], "cash")
+        self.assertEqual(item["direction_expected"], "down")
+        self.assertEqual(item["action"], "sell")
+        # original report text is preserved on the evaluated row
+        self.assertEqual(item["operation_advice"], "建议买入")
+
+    def test_unguarded_contradiction_keeps_text_semantics(self) -> None:
+        """A positive advice with a stored sell but no guardrail evidence is
+        not authority to override the legacy text inference."""
+        advice = "建议买入"
+        self._advice_by_query_id["q-unguarded-sell"] = advice
+        self._seed_raw_analysis(
+            query_id="q-unguarded-sell",
+            analysis_date=date(2024, 1, 22),
+            operation_advice=advice,
+            action="sell",
+        )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 1)
+
+        item = self._evaluation_for("q-unguarded-sell")
+        self.assertEqual(item["position_recommendation"], "long")
+        self.assertEqual(item["direction_expected"], "up")
+
+    def test_hold_phrase_keeps_legacy_long_semantics(self) -> None:
+        advice = "Do not sell today and continue to hold your shares."
+        self._advice_by_query_id["q-hold"] = advice
+        self._seed_raw_analysis(
+            query_id="q-hold",
+            analysis_date=date(2024, 1, 8),
+            operation_advice=advice,
+            action="hold",
+        )
+        self._advice_by_query_id["q-weak-buy"] = (
+            "The market is not particularly weak and therefore we should buy some shares."
+        )
+        self._seed_raw_analysis(
+            query_id="q-weak-buy",
+            analysis_date=date(2024, 1, 15),
+            operation_advice=self._advice_by_query_id["q-weak-buy"],
+            action="buy",
+        )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 2)
+
+        hold_item = self._evaluation_for("q-hold")
+        self.assertEqual(hold_item["position_recommendation"], "long")
+        self.assertEqual(hold_item["direction_expected"], "not_down")
+
+        weak_item = self._evaluation_for("q-weak-buy")
+        self.assertEqual(weak_item["position_recommendation"], "long")
+        self.assertEqual(weak_item["direction_expected"], "up")
+
+    def test_legacy_row_without_raw_action_keeps_text_semantics(self) -> None:
+        advice = "买入"
+        self._advice_by_query_id["q-legacy"] = advice
+        self._seed_raw_analysis(
+            query_id="q-legacy",
+            analysis_date=date(2024, 1, 22),
+            operation_advice=advice,
+            action=None,
+        )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 1)
+
+        item = self._evaluation_for("q-legacy")
+        self.assertEqual(item["position_recommendation"], "long")
+        self.assertEqual(item["direction_expected"], "up")
+
+    def test_already_evaluated_rows_are_not_remapped(self) -> None:
+        advice = "Not a strong buy. Keep exposure low."
+        self._advice_by_query_id["q-evaluated"] = advice
+        self._seed_raw_analysis(
+            query_id="q-evaluated",
+            analysis_date=date(2024, 2, 5),
+            operation_advice=advice,
+            action="watch",
+        )
+
+        service = BacktestService(self.db)
+        service.run_backtest(code="600519", force=True)
+        item = self._evaluation_for("q-evaluated")
+        self.assertEqual(item["position_recommendation"], "cash")
+
+        # Simulate an old evaluated row written before the structured override
+        with self.db.get_session() as session:
+            history_id = (
+                session.query(AnalysisHistory.id)
+                .filter(AnalysisHistory.query_id == "q-evaluated")
+                .scalar()
+            )
+            row = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.analysis_history_id == history_id)
+                .one()
+            )
+            row.position_recommendation = "long"
+            row.direction_expected = "up"
+            session.commit()
+
+        summary = service.run_backtest(code="600519", force=False)
+        self.assertEqual(summary.get("processed") or 0, 0)
+        item = self._evaluation_for("q-evaluated")
+        self.assertEqual(item["position_recommendation"], "long")
+        self.assertEqual(item["direction_expected"], "up")
+
+    def test_legacy_prose_without_action_keeps_text_semantics(self) -> None:
+        """Issue #172 second review: legacy raw_result advice without a stored
+        action never manufactures an execution override, including the pinned
+        hold phrasing and plain negated-sell prose."""
+        contrasts = [
+            ("q-range-bound", "Range-bound watch", date(2024, 3, 1), "long", "not_down"),
+            ("q-shakeout", "Shakeout watch", date(2024, 3, 11), "long", "not_down"),
+            ("q-do-not-sell", "Do not sell now.", date(2024, 3, 21), "cash", "flat"),
+        ]
+        for query_id, advice, analysis_date, expected_position, expected_direction in contrasts:
+            self._advice_by_query_id[query_id] = advice
+            self._seed_raw_analysis(
+                query_id=query_id,
+                analysis_date=analysis_date,
+                operation_advice=advice,
+                action=None,
+            )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 3)
+
+        for query_id, advice, _, expected_position, expected_direction in contrasts:
+            item = self._evaluation_for(query_id)
+            message = f"{advice}: {item}"
+            self.assertEqual(item["position_recommendation"], expected_position, message)
+            self.assertEqual(item["direction_expected"], expected_direction, message)

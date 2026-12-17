@@ -74,6 +74,7 @@ from src.market_phase_summary import (
     render_market_phase_summary,
 )
 from src.report_language import get_localized_stock_name, normalize_report_language
+from src.daily_market_context_guardrail import project_guardrail_readback
 from src.schemas.decision_action import build_action_fields
 from src.services.name_to_code_resolver import resolve_name_to_code
 from src.services.stock_code_utils import is_code_like
@@ -1043,6 +1044,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
         if records:
             record = records[0]
             raw_result = parse_json_field(record.raw_result)
+            # Issue #172: legacy guarded rows read back the canonical score.
+            projected_score = (
+                project_guardrail_readback(raw_result)
+                if isinstance(raw_result, dict)
+                else None
+            )
             if getattr(record, "report_type", None) == "market_review":
                 market_review_report = None
                 context_snapshot = parse_json_field(
@@ -1172,7 +1179,11 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     market_phase_summary=cast(Any, market_phase_summary),
                 ),
                 summary=ReportSummary(
-                    sentiment_score=record.sentiment_score,
+                    sentiment_score=(
+                        projected_score
+                        if projected_score is not None
+                        else record.sentiment_score
+                    ),
                     sentiment_label=None,
                     operation_advice=record.operation_advice,
                     action=action_fields["action"],

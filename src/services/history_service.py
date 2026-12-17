@@ -34,6 +34,7 @@ from src.report_language import (
 from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.market_phase_summary import extract_market_phase_summary
+from src.daily_market_context_guardrail import project_guardrail_readback
 from src.schemas.decision_action import build_action_fields
 from src.utils.sniper_points import find_sniper_points
 from src.utils.data_processing import (
@@ -280,8 +281,20 @@ class HistoryService:
             "turnover_rate": self._safe_float(turnover_rate),
         }
 
+    def _project_guarded_raw_result(self, raw_result: Any) -> Optional[int]:
+        """Project a legacy guarded raw_result in-memory (issue #172).
+
+        Returns the canonical score when the guarded projection applied so the
+        visible rows can use it instead of the stale ORM column; the stored
+        SQLite row is never rewritten.
+        """
+        if isinstance(raw_result, dict):
+            return project_guardrail_readback(raw_result)
+        return None
+
     def _record_to_list_item_dict(self, record) -> Dict[str, Any]:
         raw_result = parse_json_field(getattr(record, "raw_result", None))
+        projected_score = self._project_guarded_raw_result(raw_result)
         model_used = (
             raw_result.get("model_used") if isinstance(raw_result, dict) else None
         )
@@ -301,7 +314,11 @@ class HistoryService:
             "report_type": record.report_type,
             "trend_prediction": record.trend_prediction,
             "analysis_summary": record.analysis_summary,
-            "sentiment_score": record.sentiment_score,
+            "sentiment_score": (
+                projected_score
+                if projected_score is not None
+                else record.sentiment_score
+            ),
             "operation_advice": record.operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
@@ -545,6 +562,7 @@ class HistoryService:
         Convert an AnalysisHistory ORM record to a detail response dict.
         """
         raw_result = parse_json_field(record.raw_result)
+        projected_score = self._project_guarded_raw_result(raw_result)
 
         model_used = (
             (raw_result or {}).get("model_used")
@@ -616,8 +634,20 @@ class HistoryService:
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
             "trend_prediction": record.trend_prediction,
-            "sentiment_score": record.sentiment_score,
-            "sentiment_label": self._get_sentiment_label(record.sentiment_score or 50),
+            "sentiment_score": (
+                projected_score
+                if projected_score is not None
+                else record.sentiment_score
+            ),
+            "sentiment_label": self._get_sentiment_label(
+                projected_score
+                if projected_score is not None
+                else (
+                    record.sentiment_score
+                    if record.sentiment_score is not None
+                    else 50
+                )
+            ),
             "ideal_buy": sniper_points.get("ideal_buy"),
             "secondary_buy": sniper_points.get("secondary_buy"),
             "stop_loss": sniper_points.get("stop_loss"),
@@ -912,6 +942,9 @@ class HistoryService:
         try:
             from src.analyzer import AnalysisResult
 
+            # Issue #172: legacy guarded rows read back the canonical score.
+            project_guardrail_readback(raw_result)
+
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
 
@@ -920,7 +953,8 @@ class HistoryService:
                 code=raw_result.get("code", record.code),
                 name=raw_result.get("name", record.name),
                 sentiment_score=raw_result.get(
-                    "sentiment_score", record.sentiment_score or 50
+                    "sentiment_score",
+                    record.sentiment_score if record.sentiment_score is not None else 50,
                 ),
                 trend_prediction=raw_result.get(
                     "trend_prediction", record.trend_prediction or ""
@@ -1335,6 +1369,7 @@ class HistoryService:
             result.operation_advice,
             result.sentiment_score,
             getattr(result, "report_language", "zh"),
+            action=getattr(result, "action", None),
         )
 
     @staticmethod

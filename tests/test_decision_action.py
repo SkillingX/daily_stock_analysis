@@ -7,6 +7,7 @@ from src.schemas.decision_action import (
     build_action_fields,
     localize_action_label,
     normalize_decision_action,
+    resolve_public_decision_action,
 )
 
 
@@ -110,6 +111,9 @@ def test_normalize_decision_action_unknown_or_ambiguous_returns_none(value: str 
         ("can't buy", "avoid"),
         ("not a buy yet", "avoid"),
         ("not to buy", "avoid"),
+        ("not a strong buy", "avoid"),
+        ("not an aggressive buy", "avoid"),
+        ("not recommended to buy", "avoid"),
         ("avoid buying", "avoid"),
         ("avoid buying into weakness", "avoid"),
         ("不建议加仓", "hold"),
@@ -319,3 +323,168 @@ def test_build_action_fields_keeps_empty_action_without_advice_or_explicit_actio
     )
 
     assert fields == {"action": None, "action_label": None}
+
+
+def test_normalize_keeps_buy_when_second_sentence_limits_margin() -> None:
+    """Issue #172: a margin/leverage caveat in a later clause is a financial
+    compound, not a negation of the whole advice."""
+    for advice in (
+        "Buy on pullbacks. Never buy on margin.",
+        "Buy on pullbacks. Not recommended to buy on margin.",
+        "Buy on pullbacks. Do not buy with leverage.",
+    ):
+        assert normalize_decision_action(advice) == "buy"
+
+    assert normalize_decision_action("Not recommended to buy on margin.") is None
+    assert normalize_decision_action("Not only a strong buy") == "buy"
+
+
+def test_normalize_ambiguous_multiclause_advice_returns_none() -> None:
+    """Issue #172: "Wait. Buy now." mixes a watch clause with a genuine buy
+    clause; the guardrail handles it as aggressive, while the display taxonomy
+    keeps ambiguous multi-clause advice unresolved."""
+    assert normalize_decision_action("Wait. Buy now.") is None
+
+
+def test_resolve_public_action_conservative_precedence() -> None:
+    """Issue #172 review: one shared resolution for report badge and emitted
+    action fields — resolved negation beats stale positive action, final
+    conservative action beats stale positive prose, agreement passes through."""
+    from src.schemas.decision_action import resolve_public_decision_action
+
+    # unambiguous negated advice must not preserve stale buy
+    assert (
+        resolve_public_decision_action(
+            operation_advice="Not a strong buy. Keep exposure low.",
+            explicit_action="buy",
+        )
+        == "avoid"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="Never buy now.",
+            explicit_action="buy",
+        )
+        == "avoid"
+    )
+    # final conservative action stays authoritative over stale positive prose
+    assert (
+        resolve_public_decision_action(
+            operation_advice="建议买入",
+            explicit_action="sell",
+        )
+        == "sell"
+    )
+    # genuine agreement and ambiguity keep existing behavior
+    assert (
+        resolve_public_decision_action(
+            operation_advice="买入",
+            explicit_action="buy",
+        )
+        == "buy"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="买入或卖出",
+            explicit_action="watch",
+        )
+        == "watch"
+    )
+    # aggressive multi-action prose stays ambiguous for the eight-state
+    # taxonomy (existing documented contract); the guardrail's own marker
+    # logic owns the softening decision for those
+    assert (
+        resolve_public_decision_action(
+            operation_advice="立即买入并积极加仓",
+            explicit_action=None,
+        )
+        is None
+    )
+
+
+def test_build_action_fields_resolves_negated_advice_over_stale_buy() -> None:
+    """Emitted action fields must not keep a stale buy when the advice is a
+    clearly negated non-buy instruction."""
+    assert build_action_fields(
+        operation_advice="Not a strong buy. Keep exposure low.",
+        explicit_action="buy",
+        report_language="en",
+    ) == {"action": "avoid", "action_label": "Avoid"}
+
+    assert build_action_fields(
+        operation_advice="Never buy now.",
+        explicit_action="buy",
+        report_language="zh",
+    ) == {"action": "avoid", "action_label": "回避"}
+
+    # final Compass sell over old positive advice stays sell
+    assert build_action_fields(
+        operation_advice="建议买入",
+        explicit_action="sell",
+        report_language="zh",
+    ) == {"action": "sell", "action_label": "卖出"}
+
+    # genuine agreement is unchanged
+    assert build_action_fields(
+        operation_advice="买入",
+        explicit_action="buy",
+        report_language="zh",
+    ) == {"action": "buy", "action_label": "买入"}
+
+
+def test_normalize_never_prefix_is_recognized_negation() -> None:
+    assert normalize_decision_action("Never buy now.") == "avoid"
+    assert normalize_decision_action("never buy") == "avoid"
+    assert normalize_decision_action("Never sell into strength.") == "hold"
+
+
+def test_resolve_keeps_explicit_strength_when_both_sides_bullish() -> None:
+    """Issue #172 second review: an already-valid explicit action keeps its
+    own strength when the advice is also bullish; only real contradictions
+    take the conservative precedence."""
+    assert (
+        resolve_public_decision_action(
+            operation_advice="买入", explicit_action="add"
+        )
+        == "add"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="强烈买入", explicit_action="add"
+        )
+        == "add"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="加仓", explicit_action="buy"
+        )
+        == "buy"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="accumulate on pullbacks", explicit_action="buy"
+        )
+        == "buy"
+    )
+    # real bull/non-bull contradiction keeps the conservative precedence
+    assert (
+        resolve_public_decision_action(
+            operation_advice="Not a strong buy. Keep exposure low.",
+            explicit_action="add",
+        )
+        == "avoid"
+    )
+    assert (
+        resolve_public_decision_action(
+            operation_advice="建议买入", explicit_action="sell"
+        )
+        == "sell"
+    )
+
+
+def test_normalize_accepts_curly_apostrophe_negation() -> None:
+    """Issue #172 second review: the shared action parsing boundary accepts
+    the English curly apostrophe form the guardrail already handles."""
+    assert normalize_decision_action("Don’t buy now.") == "avoid"
+    assert normalize_decision_action("don’t add on strength") == "hold"
+    assert normalize_decision_action("Don’t sell into strength.") == "hold"

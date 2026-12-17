@@ -1103,6 +1103,7 @@ class NotificationService(
             result.operation_advice,
             result.sentiment_score,
             self._get_report_language(result),
+            action=getattr(result, "action", None),
         )
 
     def generate_dashboard_report(
@@ -2788,7 +2789,8 @@ class NotificationBuilder:
 
         for r in sorted(results, key=lambda x: x.sentiment_score, reverse=True):
             _, emoji, _ = get_signal_level(
-                r.operation_advice, r.sentiment_score, report_language
+                r.operation_advice, r.sentiment_score, report_language,
+                action=getattr(r, "action", None),
             )
             name = get_localized_stock_name(r.name, r.code, report_language)
             lines.append(

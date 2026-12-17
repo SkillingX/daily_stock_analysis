@@ -1394,7 +1394,6 @@ class AnalysisHistoryTestCase(unittest.TestCase):
 
         self.assertEqual(markdown, "# 🎯 大盘复盘\n\n## 今日大盘\n\n复盘正文")
 
-
     def test_history_detail_returns_persisted_market_review_report(self) -> None:
         """Market review detail should surface the saved recap content for Web history clicks."""
         if get_history_detail is None:
@@ -1840,3 +1839,396 @@ class HistoryItemSchemaNegativeSentimentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyGuardedHistoryReadBackTestCase(unittest.TestCase):
+    """Issue #172: legacy guarded rows read back the canonical score without a DB rewrite."""
+
+    def setUp(self) -> None:
+        auth._auth_enabled = False
+        self._temp_dir = tempfile.TemporaryDirectory()
+        self._db_path = os.path.join(self._temp_dir.name, "test_legacy_guarded.db")
+        os.environ["DATABASE_PATH"] = self._db_path
+        Config._instance = None
+        DatabaseManager.reset_instance()
+        self.db = DatabaseManager.get_instance()
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        self._temp_dir.cleanup()
+
+    def _legacy_raw(self) -> dict:
+        return {
+            "code": "600276",
+            "name": "恒瑞医药",
+            "sentiment_score": 0,
+            "trend_prediction": "看多",
+            "operation_advice": "观望",
+            "decision_type": "hold",
+            "confidence_level": "中",
+            "report_language": "zh",
+            "action": "watch",
+            "action_label": "观望",
+            "sentiment_label": "极度悲观",
+            "dashboard": {
+                "sentiment_score": 52,
+                "operation_advice": "观望",
+                "decision_type": "hold",
+                "core_conclusion": {
+                    "one_sentence": "观望",
+                    "position_advice": {
+                        "no_position": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+                        "has_position": "仅保留小仓观察，暂不扩大仓位；若跌破风控位优先降低仓位。",
+                    },
+                },
+                "battle_plan": {
+                    "position_strategy": {
+                        "suggested_position": "小仓/低仓位",
+                        "entry_plan": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+                        "risk_control": "大盘风险未缓解前不扩大仓位，严格控制回撤。",
+                    }
+                },
+                "phase_decision": {
+                    "data_limitations": [
+                        "大盘环境偏谨慎/高风险，已软化激进买入建议。"
+                    ],
+                    "confidence_reason": "大盘环境要求降低进攻性并控制仓位。",
+                },
+            },
+            "analysis_summary": "行业龙头，前一交易日走势强势。",
+            "success": True,
+        }
+
+    def _insert_legacy_row(self, *, query_id: str, raw: dict) -> int:
+        row = AnalysisHistory(
+            query_id=query_id,
+            code="600276",
+            name="恒瑞医药",
+            report_type="simple",
+            sentiment_score=raw["sentiment_score"],
+            operation_advice=raw["operation_advice"],
+            trend_prediction=raw["trend_prediction"],
+            analysis_summary=raw["analysis_summary"],
+            raw_result=json.dumps(raw, ensure_ascii=False),
+            context_snapshot=None,
+        )
+        with self.db.get_session() as session:
+            session.add(row)
+            session.flush()
+            session.commit()
+            return row.id
+
+    def test_detail_projects_canonical_zero_while_row_keeps_dashboard_value(self) -> None:
+        raw = self._legacy_raw()
+        row_id = self._insert_legacy_row(
+            query_id="visual-legacy-guarded-zero", raw=raw
+        )
+
+        service = HistoryService(self.db)
+        detail = service.resolve_and_get_detail(str(row_id))
+        self.assertIsNotNone(detail)
+
+        self.assertEqual(detail["sentiment_score"], 0)
+        self.assertEqual(detail["sentiment_label"], "极度悲观")
+        raw_view = detail["raw_result"]
+        self.assertEqual(raw_view["sentiment_score"], 0)
+        self.assertEqual(raw_view["dashboard"]["sentiment_score"], 0)
+        self.assertEqual(detail["action"], "watch")
+        self.assertEqual(detail["action_label"], "观望")
+
+        with self.db.get_session() as session:
+            persisted = session.get(AnalysisHistory, row_id)
+            stored_raw = json.loads(persisted.raw_result)
+        self.assertEqual(stored_raw["sentiment_score"], 0)
+        self.assertEqual(stored_raw["dashboard"]["sentiment_score"], 52)
+
+    def test_unguarded_legacy_rows_keep_their_dashboard_score(self) -> None:
+        raw = self._legacy_raw()
+        del raw["dashboard"]["phase_decision"]["data_limitations"]
+        row_id = self._insert_legacy_row(query_id="legacy-unguarded", raw=raw)
+
+        service = HistoryService(self.db)
+        detail = service.resolve_and_get_detail(str(row_id))
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["sentiment_score"], 0)
+        self.assertEqual(detail["raw_result"]["dashboard"]["sentiment_score"], 52)
+
+    def test_rebuilt_analysis_result_carries_canonical_score(self) -> None:
+        raw = self._legacy_raw()
+        row_id = self._insert_legacy_row(
+            query_id="visual-legacy-guarded-rebuild", raw=raw
+        )
+        with self.db.get_session() as session:
+            record = session.get(AnalysisHistory, row_id)
+
+        service = HistoryService(self.db)
+        rebuilt = service._rebuild_analysis_result(json.loads(record.raw_result), record)
+        self.assertIsNotNone(rebuilt)
+        self.assertEqual(rebuilt.sentiment_score, 0)
+        self.assertEqual(rebuilt.dashboard["sentiment_score"], 0)
+        self.assertEqual(rebuilt.action, "watch")
+
+    def test_list_sentiment_label_preserves_explicit_zero(self) -> None:
+        raw = self._legacy_raw()
+        self._insert_legacy_row(query_id="legacy-zero-label", raw=raw)
+
+        service = HistoryService(self.db)
+        payload = service.get_history_list(stock_code="600276", page=1, limit=10)
+        self.assertEqual(payload["total"], 1)
+        item = payload["items"][0]
+        self.assertEqual(item["sentiment_score"], 0)
+        self.assertEqual(item["action"], "watch")
+
+        detail = service.resolve_and_get_detail(str(item["id"]))
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["sentiment_label"], "极度悲观")
+
+
+class LegacyGuardedSellReadBackTestCase(unittest.TestCase):
+    """Issue #172 review: the inverse legacy orientation (ORM/top 52,
+    dashboard 0, final explicit sell, stale dashboard watch core) reads back
+    the canonical score and actionable core through the real API endpoints
+    while the SQLite row keeps its stored values."""
+
+    def setUp(self) -> None:
+        auth._auth_enabled = False
+        self._temp_dir = tempfile.TemporaryDirectory()
+        self._db_path = os.path.join(self._temp_dir.name, "test_legacy_sell.db")
+        os.environ["DATABASE_PATH"] = self._db_path
+        Config._instance = None
+        DatabaseManager.reset_instance()
+        self.db = DatabaseManager.get_instance()
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        self._temp_dir.cleanup()
+
+    def _inverse_raw(self) -> dict:
+        return {
+            "code": "600031",
+            "name": "三一重工",
+            "sentiment_score": 52,
+            "trend_prediction": "看多",
+            "operation_advice": "卖出",
+            "decision_type": "sell",
+            "confidence_level": "中",
+            "report_language": "zh",
+            "action": "sell",
+            "action_label": "卖出",
+            "dashboard": {
+                "sentiment_score": 0,
+                "operation_advice": "观望",
+                "decision_type": "hold",
+                "core_conclusion": {
+                    "one_sentence": "观望",
+                    "position_advice": {
+                        "no_position": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+                        "has_position": "仅保留小仓观察，暂不扩大仓位；若跌破风控位优先降低仓位。",
+                    },
+                },
+                "battle_plan": {
+                    "position_strategy": {
+                        "suggested_position": "小仓/低仓位",
+                        "entry_plan": "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+                        "risk_control": "大盘风险未缓解前不扩大仓位，严格控制回撤。",
+                    }
+                },
+                "phase_decision": {
+                    "data_limitations": [
+                        "大盘环境偏谨慎/高风险，已软化激进买入建议。"
+                    ],
+                    "confidence_reason": "大盘环境要求降低进攻性并控制仓位。",
+                },
+            },
+            "analysis_summary": "行业龙头，前一交易日走势强势。",
+            "success": True,
+        }
+
+    def _insert_row(self, *, query_id: str, raw: dict) -> int:
+        row = AnalysisHistory(
+            query_id=query_id,
+            code=raw["code"],
+            name=raw["name"],
+            report_type="simple",
+            sentiment_score=raw["sentiment_score"],
+            operation_advice=raw["operation_advice"],
+            trend_prediction=raw["trend_prediction"],
+            analysis_summary=raw["analysis_summary"],
+            raw_result=json.dumps(raw, ensure_ascii=False),
+            context_snapshot=None,
+        )
+        with self.db.get_session() as session:
+            session.add(row)
+            session.flush()
+            session.commit()
+            return row.id
+
+    def _client(self):
+        if TestClient is None or create_app is None:
+            self.skipTest("fastapi is not installed in this test environment")
+        static_dir = Path(self._temp_dir.name) / "empty-static"
+        static_dir.mkdir(exist_ok=True)
+        return TestClient(create_app(static_dir=static_dir))
+
+    @patch("src.auth.is_auth_enabled", return_value=False)
+    def test_inverse_orientation_reads_back_canonical_score_and_core(
+        self, mock_auth
+    ) -> None:
+        raw = self._inverse_raw()
+        row_id = self._insert_row(query_id="visual-legacy-guarded-sell", raw=raw)
+        client = self._client()
+
+        # history detail API
+        detail = client.get(f"/api/v1/history/{row_id}")
+        self.assertEqual(detail.status_code, 200)
+        payload = detail.json()
+        self.assertEqual(payload["summary"]["sentiment_score"], 0)
+        self.assertEqual(payload["summary"]["action"], "sell")
+        raw_view = payload["details"]["raw_result"]
+        self.assertEqual(raw_view["sentiment_score"], 0)
+        self.assertEqual(raw_view["dashboard"]["sentiment_score"], 0)
+        self.assertEqual(
+            raw_view["dashboard"]["operation_advice"], "卖出"
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["core_conclusion"]["one_sentence"], "卖出"
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["core_conclusion"]["position_advice"][
+                "has_position"
+            ],
+            "按卖出信号卖出离场。",
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["battle_plan"]["position_strategy"][
+                "suggested_position"
+            ],
+            "卖出离场/空仓",
+        )
+        # no-new-entry guidance and risk evidence stay untouched
+        self.assertEqual(
+            raw_view["dashboard"]["core_conclusion"]["position_advice"][
+                "no_position"
+            ],
+            "大盘环境偏谨慎，暂不开新仓，等待风险缓解或确认信号。",
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["phase_decision"]["data_limitations"],
+            ["大盘环境偏谨慎/高风险，已软化激进买入建议。"],
+        )
+
+        # history markdown API: sell badge, no stale watch core, and the
+        # actionable held-position/position fields agree with the sell
+        markdown = client.get(f"/api/v1/history/{row_id}/markdown")
+        self.assertEqual(markdown.status_code, 200)
+        content = markdown.json()["content"]
+        self.assertNotIn("**一句话决策**: 观望", content)
+        self.assertIn("**🔴 卖出**", content)
+        # the contradictory watch lines are gone from the visible report
+        self.assertNotIn("仅保留小仓观察", content)
+        self.assertNotIn("**💰 仓位建议**: 小仓/低仓位", content)
+        self.assertIn("卖出离场", content)
+        self.assertIn("**💰 仓位建议**: 卖出离场/空仓", content)
+
+        # SQLite row keeps its stored values
+        with self.db.get_session() as session:
+            stored = session.get(AnalysisHistory, row_id)
+            self.assertEqual(stored.sentiment_score, 52)
+            self.assertEqual(
+                json.loads(stored.raw_result)["dashboard"]["sentiment_score"], 0
+            )
+            stored_raw = json.loads(stored.raw_result)
+        self.assertEqual(
+            stored_raw["dashboard"]["core_conclusion"]["one_sentence"], "观望"
+        )
+        self.assertEqual(
+            stored_raw["dashboard"]["core_conclusion"]["position_advice"][
+                "has_position"
+            ],
+            "仅保留小仓观察，暂不扩大仓位；若跌破风控位优先降低仓位。",
+        )
+        self.assertEqual(
+            stored_raw["dashboard"]["battle_plan"]["position_strategy"][
+                "suggested_position"
+            ],
+            "小仓/低仓位",
+        )
+
+    @patch("src.auth.is_auth_enabled", return_value=False)
+    def test_inverse_orientation_list_and_stock_bar_read_canonical(
+        self, mock_auth
+    ) -> None:
+        raw = self._inverse_raw()
+        self._insert_row(query_id="visual-legacy-guarded-sell", raw=raw)
+        client = self._client()
+
+        listed = client.get("/api/v1/history?stock_code=600031&page=1&page_size=10")
+        self.assertEqual(listed.status_code, 200)
+        items = listed.json().get("items", [])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["sentiment_score"], 0)
+        self.assertEqual(items[0]["action"], "sell")
+
+        bars = client.get("/api/v1/history/stocks")
+        self.assertEqual(bars.status_code, 200)
+        bar_items = [
+            item
+            for item in bars.json().get("items", [])
+            if item.get("stock_code") == "600031"
+        ]
+        self.assertEqual(len(bar_items), 1)
+        self.assertEqual(bar_items[0]["sentiment_score"], 0)
+        self.assertEqual(bar_items[0]["action"], "sell")
+
+    @patch("src.auth.is_auth_enabled", return_value=False)
+    def test_restored_task_reads_canonical_score_and_action(self, mock_auth) -> None:
+        raw = self._inverse_raw()
+        self._insert_row(query_id="visual-legacy-guarded-sell", raw=raw)
+        client = self._client()
+
+        status = client.get("/api/v1/analysis/status/visual-legacy-guarded-sell")
+        self.assertEqual(status.status_code, 200)
+        payload = status.json()
+        result = payload.get("result") or {}
+        summary = (result.get("report") or {}).get("summary") or {}
+        self.assertEqual(summary.get("sentiment_score"), 0)
+        self.assertEqual(summary.get("action"), "sell")
+
+    def test_comparison_service_reads_canonical_score(self) -> None:
+        raw = self._inverse_raw()
+        self._insert_row(query_id="visual-legacy-guarded-sell", raw=raw)
+
+        from src.services.history_comparison_service import get_signal_changes
+
+        signals = get_signal_changes(code="600031", limit=5)
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0]["sentiment_score"], 0)
+        self.assertEqual(signals[0]["operation_advice"], "卖出")
+
+    def test_unguarded_dashboard_drift_keeps_stored_semantics(self) -> None:
+        """A dashboard/score drift without guardrail evidence is not touched."""
+        raw = self._inverse_raw()
+        del raw["dashboard"]["phase_decision"]["data_limitations"]
+        row_id = self._insert_row(query_id="legacy-unguarded-sell", raw=raw)
+
+        service = HistoryService(self.db)
+        detail = service.resolve_and_get_detail(str(row_id))
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["sentiment_score"], 52)
+        raw_view = detail["raw_result"]
+        self.assertEqual(raw_view["dashboard"]["sentiment_score"], 0)
+        self.assertEqual(
+            raw_view["dashboard"]["core_conclusion"]["one_sentence"], "观望"
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["core_conclusion"]["position_advice"][
+                "has_position"
+            ],
+            "仅保留小仓观察，暂不扩大仓位；若跌破风控位优先降低仓位。",
+        )
+        self.assertEqual(
+            raw_view["dashboard"]["battle_plan"]["position_strategy"][
+                "suggested_position"
+            ],
+            "小仓/低仓位",
+        )

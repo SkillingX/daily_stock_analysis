@@ -2043,6 +2043,7 @@ class AnalysisResult:
             self.operation_advice,
             self.sentiment_score,
             self.report_language,
+            action=getattr(self, "action", None),
         )
         return emoji
 

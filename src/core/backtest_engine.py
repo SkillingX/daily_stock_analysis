@@ -117,6 +117,21 @@ class BacktestEngine:
         "无需",
     )
 
+    # Issue #172: structured decision actions drive execution through the
+    # shared normalized contract (mapped onto the same intent keyword tables
+    # below); the raw text inference stays untouched for unqualified or
+    # legacy-ambiguous advice.
+    _STRUCTURED_ACTION_INTENT_ADVICE = {
+        "buy": "买入",
+        "add": "买入",
+        "hold": "持有",
+        "watch": "观望",
+        "reduce": "减仓",
+        "sell": "卖出",
+        "avoid": "回避",
+        "alert": "预警",
+    }
+
     @classmethod
     def infer_direction_expected(cls, operation_advice: Optional[str]) -> str:
         """Infer expected direction: up/down/not_down/flat."""
@@ -176,23 +191,32 @@ class BacktestEngine:
         stop_loss: Optional[float],
         take_profit: Optional[float],
         config: EvaluationConfig,
+        structured_action: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate one historical analysis against forward daily bars.
+
+        ``structured_action`` is a definite eight-state action already
+        resolved through the shared decision contract (issue #172); when
+        present it drives the position/direction inference while the stored
+        ``operation_advice`` text is reported unchanged.
 
         Notes:
         - Daily bars cannot determine intraday ordering. If stop-loss and
           take-profit are both touched in the same bar, we record
           first_hit="ambiguous" and assume stop-loss first for simulated exit.
         """
+        intent_advice = cls._effective_intent_advice(
+            operation_advice, structured_action
+        )
 
         if start_price is None or start_price <= 0:
             return {
                 "analysis_date": analysis_date,
                 "operation_advice": operation_advice,
                 "position_recommendation": cls.infer_position_recommendation(
-                    operation_advice
+                    intent_advice
                 ),
-                "direction_expected": cls.infer_direction_expected(operation_advice),
+                "direction_expected": cls.infer_direction_expected(intent_advice),
                 "eval_status": "error",
             }
 
@@ -205,9 +229,9 @@ class BacktestEngine:
                 "analysis_date": analysis_date,
                 "operation_advice": operation_advice,
                 "position_recommendation": cls.infer_position_recommendation(
-                    operation_advice
+                    intent_advice
                 ),
-                "direction_expected": cls.infer_direction_expected(operation_advice),
+                "direction_expected": cls.infer_direction_expected(intent_advice),
                 "eval_status": "insufficient_data",
                 "eval_window_days": eval_days,
             }
@@ -225,8 +249,8 @@ class BacktestEngine:
         else:
             stock_return_pct = (end_close - start_price) / start_price * 100
 
-        direction_expected = cls.infer_direction_expected(operation_advice)
-        position = cls.infer_position_recommendation(operation_advice)
+        direction_expected = cls.infer_direction_expected(intent_advice)
+        position = cls.infer_position_recommendation(intent_advice)
 
         outcome, direction_correct = cls._classify_outcome(
             stock_return_pct=stock_return_pct,
@@ -541,6 +565,24 @@ class BacktestEngine:
                 return True
 
         return False
+
+    @classmethod
+    def _effective_intent_advice(
+        cls,
+        operation_advice: Optional[str],
+        structured_action: Optional[str],
+    ) -> Optional[str]:
+        """Advice text used for intent inference.
+
+        A definite structured action (already normalized through the shared
+        decision contract by the caller) maps onto the equivalent intent
+        keyword so execution agrees with the emitted public action; anything
+        unqualified keeps the legacy text semantics.
+        """
+        action = str(structured_action or "").strip().lower()
+        if action in cls._STRUCTURED_ACTION_INTENT_ADVICE:
+            return cls._STRUCTURED_ACTION_INTENT_ADVICE[action]
+        return operation_advice
 
     @classmethod
     def _contains_keyword(cls, text: str, keyword: str) -> bool:

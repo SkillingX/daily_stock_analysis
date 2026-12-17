@@ -222,8 +222,8 @@ _NEGATED_ACTION_PHRASES: Dict[DecisionAction, tuple[str, ...]] = {
 
 _GUARD_ACTIONS: tuple[DecisionAction, ...] = ("avoid", "alert")
 _ENGLISH_NEGATED_ACTION_TERMS: Dict[DecisionAction, tuple[str, ...]] = {
-    "avoid": ("buy",),
-    "hold": ("add", "accumulate", "sell", "reduce", "trim"),
+    "avoid": ("strong buy", "aggressive buy", "buy"),
+    "hold": ("strong sell", "add", "accumulate", "sell", "reduce", "trim"),
 }
 _ENGLISH_AVOIDED_HOLD_ACTION_TERMS = ("adding", "accumulating", "selling", "reducing", "trimming")
 _ENGLISH_DEFERRED_ACTION_TERMS = ("buy", "add", "accumulate", "sell", "reduce", "trim")
@@ -231,10 +231,30 @@ _FINANCIAL_COMPOUND_SENTINEL = "financialcompound"
 
 
 def _normalize_key(value: Any) -> str:
-    return str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+    # 英文弯撇号与直撇号在同一动作词表下归一（guardrail 侧已识别 Don’t）。
+    return (
+        str(value or "")
+        .strip()
+        .lower()
+        .replace("’", "'")
+        .replace("_", " ")
+        .replace("-", " ")
+    )
 
 
 def _mask_english_financial_compounds(text: str) -> str:
+    text = re.sub(
+        r"(?<![a-z0-9_])"
+        r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
+        r"no\s+(?:need\s+to\s+)?|need\s+not\s+|"
+        r"cannot\s+|can't\s+|cant\s+|"
+        r"do\s+not\s+|don't\s+|dont\s+|"
+        r"never\s+|avoid\s+)"
+        r"(?:strong\s+|aggressive\s+)?buy(?:ing)?\s+"
+        r"(?:on|with|using)\s+(?:margin|leverage)(?![a-z0-9_])",
+        _FINANCIAL_COMPOUND_SENTINEL,
+        text,
+    )
     text = re.sub(
         r"(?<![a-z0-9_])buy\s*back(?![a-z0-9_])",
         _FINANCIAL_COMPOUND_SENTINEL,
@@ -259,9 +279,10 @@ def _word_or_substring_match(text: str, phrase: str) -> bool:
 def _english_negated_action_matches(text: str) -> set[DecisionAction]:
     matches: set[DecisionAction] = set()
     negation_prefix = (
-        r"(?:not\s+(?:a\s+|an\s+|to\s+)?|"
+        r"(?:not\s+(?:(?:a|an)\s+|to\s+|(?:recommended|advised|suggested)\s+to\s+)?|"
         r"no\s+(?:need\s+to\s+)?|"
         r"need\s+not\s+|"
+        r"never\s+|"
         r"cannot\s+|can't\s+|cant\s+|"
         r"do\s+not\s+|don't\s+|dont\s+)"
     )
@@ -358,6 +379,41 @@ def localize_action_label(action: Any, language: Optional[str] = "zh") -> Option
     return _ACTION_LABELS[normalized][normalize_report_language(language)]
 
 
+def resolve_public_decision_action(
+    *,
+    operation_advice: Any = None,
+    explicit_action: Any = None,
+) -> Optional[DecisionAction]:
+    """Resolve one public action from advice text and the explicit action.
+
+    Issue #172: the single semantic resolution shared by the visible badge,
+    the emitted ``action``/``action_label`` fields, signal extraction and the
+    backtest execution override. Agreed values pass through unchanged; on a
+    contradiction the stale positive side never wins — an unambiguous negated
+    advice keeps its non-buy action over a stale buy/add, and a final
+    conservative structured action (e.g. a Compass sell) stays authoritative
+    over stale positive prose.
+    """
+
+    advice_action = normalize_decision_action(operation_advice)
+    explicit = normalize_decision_action(explicit_action)
+    if advice_action is None:
+        return explicit
+    if explicit is None:
+        return advice_action
+    if advice_action == explicit:
+        return advice_action
+    if advice_action in ("buy", "add") and explicit in ("buy", "add"):
+        # Both sides are bullish: the already-valid explicit action keeps its
+        # own strength (buy vs add distinction, e.g. explicit add beside 买入).
+        return explicit
+    if explicit in ("buy", "add"):
+        # Real contradiction: an unambiguous negated/conservative advice beats
+        # a stale positive explicit action.
+        return advice_action
+    return explicit
+
+
 def build_action_fields(
     *,
     operation_advice: Any = None,
@@ -370,11 +426,10 @@ def build_action_fields(
     if str(report_type or "").strip().lower() in _NON_STOCK_REPORT_TYPES:
         return {"action": None, "action_label": None}
 
-    action = normalize_decision_action(explicit_action)
-    if action is None:
-        advice_text = str(operation_advice or "").strip()
-        if advice_text:
-            action = normalize_decision_action(advice_text)
+    action = resolve_public_decision_action(
+        operation_advice=operation_advice,
+        explicit_action=explicit_action,
+    )
 
     return {
         "action": action,
