@@ -580,14 +580,10 @@ class BaseFetcher(ABC):
         处理：
         1. 确保日期列格式正确
         2. 数值类型转换
-        3. 去除空值行
+        3. 剔除收盘价无效的整根 K 线
         4. 按日期排序
         """
         df = df.copy()
-
-        # 确保日期列为 datetime 类型
-        if "date" in df.columns:
-            df["date"] = pd.to_datetime(df["date"])
 
         # 数值列类型转换
         numeric_cols = ["open", "high", "low", "close", "volume", "amount", "pct_chg"]
@@ -595,8 +591,33 @@ class BaseFetcher(ABC):
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        # 去除关键列为空的行
-        df = df.dropna(subset=["close", "volume"])
+        # 收盘价必须有限且为正：None/0/±inf 的 K 线不能进入下游分析（issue #170）。
+        # 成交量/成交额非有限或负值置为缺失（NaN）：价格有效的交易日保留，
+        # 量维度不可核实不伪造；日期无法解析的行整行单独丢弃，不拖垮兄弟行。
+        if "close" in df.columns:
+            close = df["close"]
+            valid_close = (
+                close.notna()
+                & ~close.isin([float("inf"), float("-inf")])
+                & (close > 0)
+            )
+            df = df.loc[valid_close]
+
+        for optional_col in ("volume", "amount"):
+            if optional_col in df.columns:
+                series = df[optional_col]
+                usable = (
+                    series.notna()
+                    & ~series.isin([float("inf"), float("-inf")])
+                    & (series >= 0)
+                )
+                df[optional_col] = series.where(usable)
+
+        if "date" in df.columns:
+            parsed_dates = pd.to_datetime(df["date"], errors="coerce")
+            if parsed_dates.isna().any():
+                df = df.loc[parsed_dates.notna()]
+            df["date"] = parsed_dates.loc[df.index]
 
         # 按日期升序排序
         df = df.sort_values("date", ascending=True).reset_index(drop=True)
@@ -618,13 +639,15 @@ class BaseFetcher(ABC):
         df["ma10"] = df["close"].rolling(window=10, min_periods=1).mean()
         df["ma20"] = df["close"].rolling(window=20, min_periods=1).mean()
 
-        # 量比：当日成交量 / 5日平均成交量
+        # 量比：当日成交量 / 前5日均量（shift 1）
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        # 该行为目前保留（按需求不改逻辑）。
-        avg_volume_5 = df["volume"].rolling(window=5, min_periods=1).mean()
-        df["volume_ratio"] = df["volume"] / avg_volume_5.shift(1)
-        df["volume_ratio"] = df["volume_ratio"].fillna(1.0)
+        # 该具名量比要求 5 个完整的有限先验样本（min_periods=5）：窗口内有
+        # 缺失/非有限/负样本时不产出伪测量值；不可计算一律 NaN（issue #170）。
+        # MA 仍为部分序列口径（min_periods=1），按既有政策保留。
+        prior_avg = df["volume"].rolling(window=5, min_periods=5).mean().shift(1)
+        ratio = df["volume"] / prior_avg.where(prior_avg > 0)
+        df["volume_ratio"] = ratio.replace([float("inf"), float("-inf")], float("nan"))
 
         # 保留2位小数
         for col in ["ma5", "ma10", "ma20", "volume_ratio"]:

@@ -7,7 +7,9 @@ Tools:
 """
 
 import logging
+import math
 from datetime import date
+from decimal import Decimal, DecimalException
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -16,6 +18,7 @@ if TYPE_CHECKING:
 import pandas as pd
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition
+from src.utils.data_processing import finite_nonnegative_volume
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +400,6 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict[str, An
     from src.core.market_policy import require_stock_market
     require_stock_market(stock_code)
     from src.services.history_loader import load_history_df
-    import pandas as pd
 
     df, source = load_history_df(stock_code, days=max(days + 20, 60))
 
@@ -412,67 +414,101 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict[str, An
             "error": f"Insufficient data for volume analysis (got {len(df)} days, need >= 5)"
         }
 
+    def _finite(value: Any) -> Optional[float]:
+        """非有限均值不是测量结果：缺失/不可用统一 null（issue #170）。"""
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if math.isfinite(parsed) else None
+
     close = df["close"]
     volume = df["volume"]
 
-    # Average volumes
-    avg_vol_5 = float(volume.tail(5).mean())
-    avg_vol_10 = float(volume.tail(10).mean())
-    avg_vol_20 = float(volume.tail(20).mean()) if len(df) >= 20 else avg_vol_10
-    latest_vol = float(volume.iloc[-1])
-    vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
-    vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
+    # Average volumes（窗口内含缺失量时均值可能为 NaN，导出前统一清洗）
+    avg_vol_5 = _finite(volume.tail(5).mean())
+    avg_vol_10 = _finite(volume.tail(10).mean())
+    avg_vol_20 = _finite(volume.tail(20).mean()) if len(df) >= 20 else avg_vol_10
+    latest_vol = _finite(volume.iloc[-1])
+    vol_ratio_5d = (
+        round(latest_vol / avg_vol_5, 2)
+        if avg_vol_5 is not None and avg_vol_5 > 0 and latest_vol is not None
+        else None
+    )
+    vol_ratio_20d = (
+        round(latest_vol / avg_vol_20, 2)
+        if avg_vol_20 is not None and avg_vol_20 > 0 and latest_vol is not None
+        else None
+    )
 
     # Price direction for each day
     price_up = (close.diff() > 0)  # type: ignore[operator]  # True = up day
 
     # Volume-price correlation (last N days)
     try:
-        import numpy as np
-
-        vp_corr = float(
-            pd.Series(volume.values, dtype=float).corr(
-                pd.Series(close.values, dtype=float)
-            )
-        )
-        vp_corr = round(vp_corr, 3)
+        pairs = df[["volume", "close"]].astype(float).replace(
+            [math.inf, -math.inf], float("nan")
+        ).dropna()
+        vp_corr = None
+        # Floating-point centering can give a constant decimal series nonzero variance.
+        if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
+            corr = float(pairs["volume"].corr(pairs["close"]))
+            vp_corr = round(corr, 3) if math.isfinite(corr) else None
     except Exception:
         vp_corr = None
 
     # Detect shrinking volume on up days (bearish divergence) vs expanding on up days (healthy)
+    # 无有效观测的一侧记 None：不得用 0.0 伪造方向性背离（issue #170）。
     up_days = df[price_up]
     down_days = df[~price_up]
-    avg_up_vol = float(up_days["volume"].mean()) if len(up_days) > 0 else 0
-    avg_down_vol = float(down_days["volume"].mean()) if len(down_days) > 0 else 0
+    avg_up_vol = _finite(up_days["volume"].mean()) if len(up_days) > 0 else None
+    avg_down_vol = _finite(down_days["volume"].mean()) if len(down_days) > 0 else None
 
     # Volume trend: compare last 5 days vs prior 5 days
     if len(volume) >= 10:
-        recent_5_avg = float(volume.tail(5).mean())
-        prior_5_avg = float(volume.iloc[-10:-5].mean())
-        vol_trend_pct = (
-            round((recent_5_avg - prior_5_avg) / prior_5_avg * 100, 1)
-            if prior_5_avg > 0
-            else 0
-        )
-        vol_trend = (
-            "放量"
-            if vol_trend_pct > 20
-            else "缩量"
-            if vol_trend_pct < -20
-            else "量能平稳"
-        )
+        # 两个窗口都必须有完整的 5 个有效样本：单观测均值不得伪造五日
+        # 方向标签（issue #170）。
+        recent_qualified = [
+            finite_nonnegative_volume(value) for value in volume.tail(5)
+        ]
+        prior_qualified = [
+            finite_nonnegative_volume(value) for value in volume.iloc[-10:-5]
+        ]
+        if all(v is not None for v in recent_qualified) and all(
+            v is not None for v in prior_qualified
+        ):
+            recent_5_avg = sum(recent_qualified) / 5
+            prior_5_avg = sum(prior_qualified) / 5
+            if prior_5_avg > 0:
+                vol_trend_pct = round((recent_5_avg - prior_5_avg) / prior_5_avg * 100, 1)
+                vol_trend = (
+                    "放量"
+                    if vol_trend_pct > 20
+                    else "缩量"
+                    if vol_trend_pct < -20
+                    else "量能平稳"
+                )
+            else:
+                # 对比基线为零：趋势不可用，不得伪造「量能平稳」。
+                vol_trend_pct = None
+                vol_trend = "量能不可核实"
+        else:
+            vol_trend_pct = None
+            vol_trend = "量能不可核实"
     else:
-        vol_trend_pct = 0
+        vol_trend_pct = None
         vol_trend = "数据不足"
 
     # High-volume days (> 2x 20d avg)
-    high_vol_days = int((volume > avg_vol_20 * 2).sum()) if avg_vol_20 > 0 else 0
+    high_vol_days = (
+        int((volume > avg_vol_20 * 2).sum()) if avg_vol_20 is not None and avg_vol_20 > 0 else 0
+    )
 
     # Volume-price pattern interpretation
     pattern = "未知"
-    if avg_up_vol > avg_down_vol * 1.3:
+    if avg_up_vol is not None and avg_down_vol is not None and avg_up_vol > avg_down_vol * 1.3:
         pattern = "量价配合良好（上涨放量、下跌缩量）"
-    elif avg_down_vol > avg_up_vol * 1.3:
+    elif avg_up_vol is not None and avg_down_vol is not None and avg_down_vol > avg_up_vol * 1.3:
         pattern = "量价背离（下跌放量、上涨缩量，偏空）"
     elif vol_ratio_5d and vol_ratio_5d > 1.5:
         pattern = "近期明显放量"
@@ -486,12 +522,12 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict[str, An
         "source": source,
         "period_days": len(df),
         "latest_volume": latest_vol,
-        "avg_volume_5d": round(avg_vol_5, 0),
-        "avg_volume_20d": round(avg_vol_20, 0),
+        "avg_volume_5d": round(avg_vol_5, 0) if avg_vol_5 is not None else None,
+        "avg_volume_20d": round(avg_vol_20, 0) if avg_vol_20 is not None else None,
         "volume_ratio_vs_5d": vol_ratio_5d,
         "volume_ratio_vs_20d": vol_ratio_20d,
-        "avg_up_day_volume": round(avg_up_vol, 0),
-        "avg_down_day_volume": round(avg_down_vol, 0),
+        "avg_up_day_volume": round(avg_up_vol, 0) if avg_up_vol is not None else None,
+        "avg_down_day_volume": round(avg_down_vol, 0) if avg_down_vol is not None else None,
         "volume_trend": vol_trend,
         "volume_trend_pct": vol_trend_pct,
         "high_volume_days": high_vol_days,
@@ -553,7 +589,27 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict[str, Any]:
     h: Any = df["high"].values
     l: Any = df["low"].values  # noqa: E741
     c: Any = df["close"].values
-    v: Optional[Any] = df["volume"].values if "volume" in df.columns else None
+
+    def has_breakout_volume() -> bool:
+        """放量突破必须有完整 5 日基线与有效的当日量（issue #170）。
+
+        只看本次实际加载的窗口；issue #169 的 volume_unverified 哨兵仅对
+        携带它的那个 frame 生效，pd.NA 的真值歧义按无效量处理。
+        """
+        if "volume" not in df:
+            return False
+        try:
+            if df.attrs.get("volume_unverified"):
+                return False
+            # Decimal 拒绝布尔/None/非有限等不可证实值，并在 1.5 倍边界保持
+            # 精确相等语义（浮点 sum/除法会在边界漂移）。
+            volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]
+            if not all(v.is_finite() and v >= 0 for v in volumes):
+                return False
+            avg_5d = sum(volumes[:-1], Decimal("0")) / 5
+            return avg_5d > 0 and volumes[-1] > avg_5d * Decimal("1.5")
+        except (DecimalException, TypeError, ValueError):
+            return False
 
     patterns_detected = []
     n = len(c)
@@ -724,7 +780,7 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict[str, Any]:
     # Upward breakout: closes above 20d high (excluding last day itself)
     if n >= 21:
         high_20d = max(h[n - 21 : n - 1])
-        if c[-1] > high_20d and (v is None or v[-1] > sum(v[n - 6 : n - 1]) / 5 * 1.5):
+        if c[-1] > high_20d and has_breakout_volume():
             patterns_detected.append(
                 {
                     "pattern": "放量突破20日高点",

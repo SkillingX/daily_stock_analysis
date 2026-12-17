@@ -9,6 +9,7 @@ Tools:
 """
 
 import logging
+import math
 from time import monotonic
 from inspect import signature
 from datetime import date
@@ -59,6 +60,17 @@ def _get_db() -> Any:
     from src.storage import get_db
 
     return get_db()
+
+
+def _finite_volume_ratio(value: Any) -> Optional[float]:
+    """保留真实零量比；不可计算/非有限的量比统一 null（issue #170）。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _normalize_history_days(days: Any) -> Tuple[int, Dict[str, Any]]:
@@ -516,11 +528,18 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict[str, Any]
             )
 
     # Convert DataFrame to list of dicts (last N records)
-    records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
+    # A float column cannot hold None: convert missing/非有限 bar fields at
+    # export（issue #170）。Providers 与旧缓存都可能带 NaN/inf 指标；
+    # 缺失量比导出为 null，与 get_analysis_context 同口径，不回填 1.0。
+    history = df.tail(min(effective_days, len(df)))
+    valid = history.notna() & ~history.isin([float("inf"), float("-inf")])
+    records = history.astype(object).where(valid, None).to_dict(orient="records")
     # Ensure date is string
     for r in records:
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume_ratio" in r:
+            r["volume_ratio"] = _finite_volume_ratio(r["volume_ratio"])
 
     response_code = stock_code
     if source == "db_cache" and records:

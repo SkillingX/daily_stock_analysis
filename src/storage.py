@@ -16,8 +16,11 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
+
+from src.utils.data_processing import finite_price_change_ratio, finite_volume_change_ratio
 from datetime import date as date_type, datetime, timedelta, timezone
 from typing import (
     Optional,
@@ -168,20 +171,27 @@ class StockDaily(Base):
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
+        # 遗留日线行可能已持久化 ±inf 数值（issue #170）：读取时统一视为不可用，
+        # 不改写历史数据；真实零值与 NULL（不可计算）保持原样。
+        def _finite(value: Any) -> Any:
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            return value
+
         return {
             "code": self.code,
             "date": self.date,
-            "open": self.open,
-            "high": self.high,
-            "low": self.low,
-            "close": self.close,
-            "volume": self.volume,
-            "amount": self.amount,
-            "pct_chg": self.pct_chg,
-            "ma5": self.ma5,
-            "ma10": self.ma10,
-            "ma20": self.ma20,
-            "volume_ratio": self.volume_ratio,
+            "open": _finite(self.open),
+            "high": _finite(self.high),
+            "low": _finite(self.low),
+            "close": _finite(self.close),
+            "volume": _finite(self.volume),
+            "amount": _finite(self.amount),
+            "pct_chg": _finite(self.pct_chg),
+            "ma5": _finite(self.ma5),
+            "ma10": _finite(self.ma10),
+            "ma20": _finite(self.ma20),
+            "volume_ratio": _finite(self.volume_ratio),
             "data_source": self.data_source,
         }
 
@@ -2050,7 +2060,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     @staticmethod
     def _normalize_sql_value(value: Any) -> Any:
-        return None if pd.isna(value) else value
+        # 缺失（NaN/None）与非有限（±inf，issue #170）都不是可存储的测量值：
+        # 统一落 NULL，保留真实零值。
+        if pd.isna(value):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
 
     def get_session(self) -> Session:
         """
@@ -4369,26 +4385,19 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         if yesterday_data:
             context["yesterday"] = yesterday_data.to_dict()
 
-            # 计算相比昨日的变化
-            if (
-                yesterday_data.volume is not None
-                and yesterday_data.volume > 0
-                and today_data.volume is not None
-            ):
-                context["volume_change_ratio"] = float(
-                    today_data.volume / yesterday_data.volume
-                )
+            # 计算相比昨日的变化（issue #170：价格与量解析相互独立，有限非负
+            # 分子 + 有限正分母，无定义不产出字段，不产出 inf/伪 0/NaN/-100%）
+            volume_change_ratio = finite_volume_change_ratio(
+                today_data.volume, yesterday_data.volume
+            )
+            if volume_change_ratio is not None:
+                context["volume_change_ratio"] = volume_change_ratio
 
-            if (
-                yesterday_data.close is not None
-                and yesterday_data.close > 0
-                and today_data.close is not None
-            ):
-                context["price_change_ratio"] = float(
-                    (today_data.close - yesterday_data.close)
-                    / yesterday_data.close
-                    * 100
-                )
+            price_change_ratio = finite_price_change_ratio(
+                today_data.close, yesterday_data.close
+            )
+            if price_change_ratio is not None:
+                context["price_change_ratio"] = price_change_ratio
 
             # 均线形态判断
             context["ma_status"] = self._analyze_ma_status(today_data)

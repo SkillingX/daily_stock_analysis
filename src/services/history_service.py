@@ -13,6 +13,7 @@ Responsibilities:
 from __future__ import annotations
 import json
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
@@ -229,22 +230,26 @@ class HistoryService:
                 if not value:
                     return None
             parsed = float(value)
-            return parsed if parsed == parsed else None
-        except (TypeError, ValueError):
+            # NaN 与 ±inf 都不是测量结果（issue #170）：None 让上层继续找
+            # 后续有限候选，不把无定义值暴露给 API。
+            return parsed if math.isfinite(parsed) else None
+        except (TypeError, ValueError, OverflowError):
             return None
-
-    @staticmethod
-    def _first_present(*values: Any) -> Any:
-        for value in values:
-            if value is not None and value != "":
-                return value
-        return None
 
     def _extract_history_market_fields(
         self, context_snapshot: Any
     ) -> Dict[str, Optional[float]]:
         snapshot_obj = parse_json_field(context_snapshot)
         realtime_fields = extract_realtime_detail_fields(snapshot_obj)
+
+        def _first_finite(*values: Any) -> Optional[float]:
+            """取首个可测量候选：非有限值（inf 等）不占用名额，
+            让后续有限候选生效（issue #170）。"""
+            for value in values:
+                parsed = self._safe_float(value)
+                if parsed is not None:
+                    return parsed
+            return None
 
         volume_ratio = None
         turnover_rate = None
@@ -257,12 +262,12 @@ class HistoryService:
                 if not isinstance(source, dict):
                     continue
                 if volume_ratio is None:
-                    volume_ratio = self._first_present(
+                    volume_ratio = _first_finite(
                         source.get("volume_ratio"),
                         source.get("volumeRatio"),
                     )
                 if turnover_rate is None:
-                    turnover_rate = self._first_present(
+                    turnover_rate = _first_finite(
                         source.get("turnover_rate"),
                         source.get("turnoverRate"),
                         source.get("turnover"),

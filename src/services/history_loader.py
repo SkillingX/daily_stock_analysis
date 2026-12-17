@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 import pandas as pd
 
+from src.utils.data_processing import finite_price_change_ratio, finite_volume_change_ratio
+
 logger = logging.getLogger(__name__)
 _CACHE_MIN_RECORDS = 30
 
@@ -421,17 +423,18 @@ def analysis_context_from_window(
         if is_ifind_daily_source(provider):
             context["daily_price_mode"] = "前复权(现金分红)"
     context["daily_history_as_of"] = str(today_row.get("date"))[:10]
-    try:
-        today_volume = float(today_row.get("volume")) if today_row.get("volume") is not None else None
-        yesterday_volume = float(yesterday_row.get("volume")) if yesterday_row.get("volume") is not None else None
-        today_close = float(today_row.get("close")) if today_row.get("close") is not None else None
-        yesterday_close = float(yesterday_row.get("close")) if yesterday_row.get("close") is not None else None
-    except (TypeError, ValueError):
-        return context
-    if yesterday_volume and yesterday_volume > 0 and today_volume is not None:
-        context["volume_change_ratio"] = float(today_volume / yesterday_volume)
-    if yesterday_close and yesterday_close > 0 and today_close is not None:
-        context["price_change_ratio"] = float((today_close - yesterday_close) / yesterday_close * 100)
+    # 涨跌幅与量比解析相互独立（issue #170）：pd.NA volume 不得丢弃有效的
+    # 价格变化；helper 内部完成有限性/正负资格判定，无定义不产出字段。
+    volume_change_ratio = finite_volume_change_ratio(
+        today_row.get("volume"), yesterday_row.get("volume")
+    )
+    if volume_change_ratio is not None:
+        context["volume_change_ratio"] = volume_change_ratio
+    price_change_ratio = finite_price_change_ratio(
+        today_row.get("close"), yesterday_row.get("close")
+    )
+    if price_change_ratio is not None:
+        context["price_change_ratio"] = price_change_ratio
     if analyze_ma is not None:
         context["ma_status"] = analyze_ma(
             SimpleNamespace(close=today_row.get("close"), ma5=today_row.get("ma5"),
