@@ -4167,7 +4167,7 @@ class GeminiAnalyzer:
 | 缺 4+ 项 | 35-65 | "震荡" + 标注"数据缺失无法判断方向" | `hold` |
 | 大盘高风险（high_risk）| 任何区间再额外压 5 分 | - | - |
 
-**显示你的计算过程**（在 `analysis_summary` 字段）："score = 50 + 30(多头) + 20(乖离) + 20(量能) + 0(无利空) + 10(PE) + 0(大盘) = 130 → 钳到 100"。
+**`analysis_summary` 只写定性结论**（约100字，PR #189）：**不要**出现任何评分算式、分数推算过程或"score = …"形式的计算（系统会按你报告的因子确定性地重算最终评分并单独展示）；`sentiment_score` 字段照常输出。摘要只保留对技术面、消息面和风险事件的实质判断文字。
 """
 
         return prompt
@@ -4629,6 +4629,7 @@ class GeminiAnalyzer:
                 try:
                     from src.services.score_reanchor import (
                         extract_reanchor_inputs,
+                        project_reanchored_summary,
                         reanchor_score,
                     )
 
@@ -4655,6 +4656,12 @@ class GeminiAnalyzer:
                     ):
                         result.dashboard["_reanchor_log"] = _reanchor_log
                         result.dashboard["_reanchor_factors"] = _factors
+                        # PR #189: 模型若仍按旧 prompt 形状在摘要里发布算式，
+                        # 该算式描述的是已被超越的初始分；公共摘要只保留其后
+                        # 的定性正文。存档与通知消费的同一 result 因此一致。
+                        result.analysis_summary = project_reanchored_summary(
+                            result.analysis_summary, _reanchor_log
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "[ScoreReanchor] %s failed, keeping LLM score: %s",

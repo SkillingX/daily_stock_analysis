@@ -35,6 +35,10 @@ from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.market_phase_summary import extract_market_phase_summary
 from src.daily_market_context_guardrail import project_guardrail_readback
+from src.services.score_reanchor import (
+    project_reanchored_summary,
+    reanchor_log_from_raw_result,
+)
 from src.schemas.decision_action import build_action_fields
 from src.utils.sniper_points import find_sniper_points
 from src.utils.data_processing import (
@@ -313,7 +317,12 @@ class HistoryService:
             "stock_name": record.name,
             "report_type": record.report_type,
             "trend_prediction": record.trend_prediction,
-            "analysis_summary": record.analysis_summary,
+            # PR #189: 存档老行的旧算式摘要按再锚定审计日志投影为权威解释，
+            # 仅内存投影，不回写 SQLite 行。
+            "analysis_summary": project_reanchored_summary(
+                record.analysis_summary,
+                reanchor_log_from_raw_result(raw_result),
+            ),
             "sentiment_score": (
                 projected_score
                 if projected_score is not None
@@ -629,7 +638,14 @@ class HistoryService:
             "report_type": record.report_type,
             "created_at": record.created_at.isoformat() if record.created_at else None,
             "model_used": model_used,
-            "analysis_summary": market_review_content or record.analysis_summary,
+            "analysis_summary": (
+                market_review_content
+                # PR #189: 大盘复盘内容原样保留；个股摘要做再锚定一致性投影。
+                or project_reanchored_summary(
+                    record.analysis_summary,
+                    reanchor_log_from_raw_result(raw_result),
+                )
+            ),
             "operation_advice": record.operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
@@ -983,8 +999,11 @@ class HistoryService:
                 news_summary=raw_result.get("news_summary", record.news_content or ""),
                 market_sentiment=raw_result.get("market_sentiment", ""),
                 hot_topics=raw_result.get("hot_topics", ""),
-                analysis_summary=raw_result.get(
-                    "analysis_summary", record.analysis_summary or ""
+                analysis_summary=project_reanchored_summary(
+                    raw_result.get(
+                        "analysis_summary", record.analysis_summary or ""
+                    ),
+                    reanchor_log_from_raw_result(raw_result),
                 ),
                 key_points=raw_result.get("key_points", ""),
                 risk_warning=raw_result.get("risk_warning", ""),

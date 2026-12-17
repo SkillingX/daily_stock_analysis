@@ -22,7 +22,10 @@ explanation string in ``_reanchor_log.factors``.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
+
+from icontract import ensure
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +92,113 @@ def _classify_volume(
     return raw
 
 
+_AFFIRMATIVE_BEARISH_TOKENS = (
+    "空头排列",
+    "空头",
+    "看空",
+    "bearish alignment",
+    "bearish",
+)
+# 规范中性/无方向标注（缠论缠绕、横盘等）：与标量 true 同样构成矛盾，
+# 不解析为确认多头。词集保持小而聚焦。
+_EXPLICIT_NEUTRAL_TOKENS = (
+    "缠绕",
+    "横盘",
+    "中性",
+    "sideways",
+    "neutral",
+)
+
+
+_STRUCTURE_SPLIT_RE = re.compile(r"[:：（(]")
+_MA_ANNOTATION_RE = re.compile(r"^ma\s*\d", re.IGNORECASE)
+
+
+def _canonical_alignment_parts(ma_alignment: Any) -> Tuple[str, str]:
+    """(规范标注词, 结构分隔符后的剩余标注)。
+
+    按结构分隔符（中英冒号/括号）切一刀取首段并归一小写；逗号引导的描述性
+    正文不是结构分隔符，整体不构成显式标注（``非空头排列``、
+    ``空头排列尚未确认``、``bearish alignment not confirmed``、
+    ``尚未形成空头排列，等待确认`` 均不匹配词表）。
+    """
+    if not isinstance(ma_alignment, str):
+        return "", ""
+    parts = _STRUCTURE_SPLIT_RE.split(ma_alignment.strip(), maxsplit=1)
+    label = parts[0].strip().lower()
+    remainder = parts[1].strip() if len(parts) == 2 else ""
+    return label, remainder
+
+
+def _canonical_alignment_label(ma_alignment: Any) -> str:
+    return _canonical_alignment_parts(ma_alignment)[0]
+
+
+def _affirms_bearish_with_annotation(ma_alignment: Any) -> bool:
+    """偏空确认证据：裸规范词，或结构分隔符后跟显式 MA 技术标注。
+
+    真实捕获形态 ``空头排列：MA5(120.04)<…`` 算确认；括号限定语
+    （``空头排列（尚未确认）``、``bearish alignment (not yet confirmed)``）
+    与其他散文后续缺少肯定性技术证据，保持中性。
+    """
+    label, remainder = _canonical_alignment_parts(ma_alignment)
+    if label not in _AFFIRMATIVE_BEARISH_TOKENS:
+        return False
+    return not remainder or bool(_MA_ANNOTATION_RE.match(remainder))
+
+
+@ensure(
+    lambda result: result in (True, False, None),
+    "MA 信号是三值结果：确认多头 / 确认空头 / 中性",
+)
+@ensure(
+    lambda is_bullish, ma_alignment, result: (
+        (result is False)
+        == (is_bullish is False and _affirms_bearish_with_annotation(ma_alignment))
+    ),
+    "确认空头当且仅当标量 false 且偏空标注带肯定性 MA 证据（或裸规范词）",
+)
+@ensure(
+    lambda is_bullish, ma_alignment, result: (
+        (result is True)
+        == (
+            is_bullish is True
+            and _canonical_alignment_label(ma_alignment)
+            not in _AFFIRMATIVE_BEARISH_TOKENS
+            and _canonical_alignment_label(ma_alignment)
+            not in _EXPLICIT_NEUTRAL_TOKENS
+        )
+    ),
+    "确认多头当且仅当标量 true 且规范标注词无偏空/中性矛盾",
+)
+def resolve_ma_alignment_signal(
+    is_bullish: Optional[bool], ma_alignment: Any
+) -> Optional[bool]:
+    """MA 信号资格判定（Layer 2 跨字段契约，PR #189）。
+
+    标量 ``is_bullish`` 与文本 ``ma_alignment`` 是两个独立上报的因子，两者
+    一致才构成确认信号，供 ``reanchor_score`` 施加 ±30 权重：
+
+    - ``true`` 且规范标注词无偏空/中性矛盾 → ``True``（确认多头，+30）；
+    - ``false`` 且偏空标注带肯定性 MA 证据（或裸规范词）→ ``False``
+      （确认空头，-30）；
+    - 无偏空佐证的 ``false``（另一生产方对任何"非多头"都写 false，含
+      括号限定语 ``空头排列（尚未确认）``）、与明确偏空或显式中性
+      （缠绕/横盘/sideways）矛盾的 ``true``、以及未知输入 → ``None``
+      （中性，不导入推断出的金融事实）。
+    """
+    label = _canonical_alignment_label(ma_alignment)
+    if is_bullish is True:
+        if label in _AFFIRMATIVE_BEARISH_TOKENS or label in _EXPLICIT_NEUTRAL_TOKENS:
+            return None
+        return True
+    if is_bullish is False:
+        if _affirms_bearish_with_annotation(ma_alignment):
+            return False
+        return None
+    return None
+
+
 # ----------------------------------------------------------------------
 # 评分
 # ----------------------------------------------------------------------
@@ -117,7 +227,15 @@ def extract_reanchor_inputs(
     dp: Dict[str, Any] = _nested_dict(dash, "data_perspective")
     intel: Dict[str, Any] = _nested_dict(dash, "intelligence")
 
-    is_bullish = _coerce_bool(_nested_dict(dp.get("trend_status") or {}, "is_bullish"))
+    trend_status: Dict[str, Any] = _nested_dict(dp, "trend_status")
+    # P1-fix (PR #189): trend_status 是对象、is_bullish 是标量布尔（prompt
+    # schema 与真实模型 JSON 均如此）。旧读取把标量值当 dict 取，丢弃了
+    # 权重最大的 MA 项。标量与 ma_alignment 文本的跨字段资格判定见
+    # resolve_ma_alignment_signal（Layer 2 契约）。
+    is_bullish = resolve_ma_alignment_signal(
+        _coerce_bool(trend_status.get("is_bullish")),
+        trend_status.get("ma_alignment"),
+    )
     bias_ma5 = _coerce_float(_nested_dict(dp, "price_position").get("bias_ma5"))
     volume_status = _nested_dict(dp, "volume_analysis").get("volume_status")
     risk_alerts = intel.get("risk_alerts")
@@ -242,3 +360,91 @@ def reanchor_score(
         "adjustments": adjustments,
     }
     return new_score, factors, log
+
+
+# ----------------------------------------------------------------------
+# PR #189：旧 prompt 形状的算式摘要与最终权威分数的一致性投影
+# ----------------------------------------------------------------------
+
+# 旧 prompt（评分锚定 C 修复）要求模型在 analysis_summary 里发布算式，例如
+# "score = 50 - 30(空头排列) + … = 30 → 区间钳至35。"（英文变体
+# "Score = … → clamped to 35."；钳制前总和可为负；也存在无箭头的确定算式
+# "score = 50 + 30(多头) … = 130"）。该算式描述的是模型自己的初始分，与
+# 系统再锚定后的权威分数矛盾。投影只匹配这种窄算式语法：行首
+# "score = 50"、至少一个 ±数字(标签) 项、以 "= <数字>" 收尾（带箭头形状
+# 还要求显式钳制动词 + 数字并止于句读），其后正文原样保留。
+_EQUATION_HEAD = (
+    r"^[Ss]core\s*=\s*50\b"
+    r"(?:\s*[+\-]\s*\d+(?:\.\d+)?(?:\s*\([^()]*\))?)+"
+    r"\s*=\s*-?\d+(?:\.\d+)?"
+)
+_SUPERSEDED_EQUATION_RES = (
+    # 带箭头钳制段：段内不越过句读，钳制动词后必须是（可选"至/到/to"连接词
+    # 的）数字并紧接句读或摘要结尾——钳制动词与正文之间不允许任意文本。
+    re.compile(
+        _EQUATION_HEAD
+        + r"\s*→\s*[^。.\n，,；;]*?(?:钳|clamped)\s*(?:至|到|to)?\s*-?\d+"
+        + r"(?:[。.，,；;]|$)"
+    ),
+    # 无箭头的确定算式。
+    re.compile(_EQUATION_HEAD + r"(?:[。.，,；;]|$)"),
+)
+
+
+def reanchor_log_from_raw_result(raw_result: Any) -> Optional[Dict[str, Any]]:
+    """Read the reanchor audit log from a persisted raw_result dict (or None)."""
+    if not isinstance(raw_result, dict):
+        return None
+    dashboard = raw_result.get("dashboard")
+    if not isinstance(dashboard, dict):
+        return None
+    log = dashboard.get("_reanchor_log")
+    return log if isinstance(log, dict) else None
+
+
+def _reanchor_audit_valid(reanchor_log: Any) -> bool:
+    """True when a parsable reanchor audit identifies the legacy prompt shape.
+
+    不要求 ``original_score != recomputed_score``：后续市场 guardrail 可能
+    再次修改最终公布分，凡携带有效再锚定审计的报告，其公共摘要都应是
+    纯定性正文。``original_score`` 允许显式 ``None``（模型省略可选的
+    ``sentiment_score`` 时 ``reanchor_score`` 的既有输出），但键必须存在、
+    ``recomputed_score`` 必须是整数且带 adjustments 列表；缺键/缺列表的
+    无审计历史 dict 保留原文。
+    """
+    if not isinstance(reanchor_log, dict):
+        return False
+    if "original_score" not in reanchor_log or "recomputed_score" not in reanchor_log:
+        return False
+    original = reanchor_log.get("original_score")
+    if original is not None and (
+        not isinstance(original, int) or isinstance(original, bool)
+    ):
+        return False
+    recomputed = reanchor_log.get("recomputed_score")
+    if not isinstance(recomputed, int) or isinstance(recomputed, bool):
+        return False
+    return isinstance(reanchor_log.get("adjustments"), list)
+
+
+def project_reanchored_summary(
+    analysis_summary: Any,
+    reanchor_log: Any,
+) -> Any:
+    """Project a legacy arithmetic summary onto the final authoritative score.
+
+    PR #189: 当 ``_reanchor_log`` 是有效再锚定审计时，把旧 prompt 形状的行首
+    算式从用户可见摘要中移除，保留其后的定性正文。窄键：无审计日志的历史行
+    （分数从未被再锚定）与形状不符的摘要一律原样返回，不做泛化自然语言
+    清洗，不改动存档行。仅算式独占摘要时结果为空串。
+    """
+    if not isinstance(analysis_summary, str) or not analysis_summary:
+        return analysis_summary
+    if not _reanchor_audit_valid(reanchor_log):
+        return analysis_summary
+    projected = analysis_summary
+    for equation_re in _SUPERSEDED_EQUATION_RES:
+        projected = equation_re.sub("", projected, count=1)
+        if projected != analysis_summary:
+            break
+    return projected.lstrip() if projected != analysis_summary else projected

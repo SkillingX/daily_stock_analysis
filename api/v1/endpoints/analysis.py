@@ -75,6 +75,10 @@ from src.market_phase_summary import (
 )
 from src.report_language import get_localized_stock_name, normalize_report_language
 from src.daily_market_context_guardrail import project_guardrail_readback
+from src.services.score_reanchor import (
+    project_reanchored_summary,
+    reanchor_log_from_raw_result,
+)
 from src.schemas.decision_action import build_action_fields
 from src.services.name_to_code_resolver import resolve_name_to_code
 from src.services.stock_code_utils import is_code_like
@@ -1189,7 +1193,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     action=action_fields["action"],
                     action_label=action_fields["action_label"],
                     trend_prediction=record.trend_prediction,
-                    analysis_summary=record.analysis_summary,
+                    # PR #189: 完成任务从 DB 记录恢复时，旧算式摘要按再锚定
+                    # 审计日志投影为权威解释（内存投影，不改存档行）。
+                    analysis_summary=project_reanchored_summary(
+                        record.analysis_summary,
+                        reanchor_log_from_raw_result(raw_dict),
+                    ),
                 ),
                 strategy=ReportStrategy(
                     ideal_buy=_stringify_report_strategy_value(
