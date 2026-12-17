@@ -42,7 +42,7 @@ from .base import (
     normalize_stock_code,
     _is_hk_market,
 )
-from .market_stats_reducer import reduce_market_stats_frame
+from .market_stats_reducer import normalize_trade_date, reduce_market_stats_frame
 from .realtime_types import UnifiedRealtimeQuote
 from src.config import get_config
 import os
@@ -867,6 +867,12 @@ class TushareFetcher(BaseFetcher):
                                 "volume": safe_float(row["vol"]),
                                 "amount": amount_yuan * 1000,  # 千元转元
                                 "amplitude": 0.0,  # Tushare index_daily 不直接返回振幅
+                                # issue #177：日线 trade_date 作日期证据，精确时点保持未知。
+                                "observed_trade_date": normalize_trade_date(
+                                    row.get("trade_date")
+                                ),
+                                "observed_at": None,
+                                "source": "tushare_index_daily",
                             }
                         )
                 except Exception as e:
@@ -923,7 +929,10 @@ class TushareFetcher(BaseFetcher):
                         fields="ts_code,name,close,pre_close,amount,trade_time",
                     )
                     if df is not None and not df.empty:
-                        return reduce_market_stats_frame(df)
+                        stats = reduce_market_stats_frame(df)
+                        if stats is not None:
+                            stats["source"] = "tushare_rt_k"
+                        return stats
 
                 except Exception as e:
                     logger.error(
@@ -968,7 +977,10 @@ class TushareFetcher(BaseFetcher):
                         df["amount"] = df["amount"] * 1000
 
                     if df is not None and not df.empty:
-                        return reduce_market_stats_frame(df)
+                        stats = reduce_market_stats_frame(df)
+                        if stats is not None:
+                            stats["source"] = "tushare_daily"
+                        return stats
                 except Exception as e:
                     logger.error(f"[Tushare] ts.pro_api().daily 获取数据失败: {e}")
 

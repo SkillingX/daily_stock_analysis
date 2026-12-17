@@ -68,7 +68,7 @@ from .base import (
     _is_hk_market,
     _is_etf_code as _is_a_share_etf_code,
 )
-from .market_stats_reducer import reduce_market_stats_frame
+from .market_stats_reducer import normalize_trade_date, parse_observed_at, reduce_market_stats_frame
 from .realtime_types import (
     UnifiedRealtimeQuote,
     RealtimeSource,
@@ -942,8 +942,18 @@ class EfinanceFetcher(BaseFetcher):
                 amt_col = "成交额" if "成交额" in df.columns else "amount"
                 amp_col = "振幅" if "振幅" in df.columns else "amplitude"
 
-                current = safe_float(item.get(price_col, 0))
-                change_amount = safe_float(item.get(chg_col, 0))
+                # issue #177 复审：缺列/缺值保持缺失（真实零保留），
+                # 不产 0.0 假价格/假涨跌点。
+                current = (
+                    safe_float(item.get(price_col))
+                    if price_col in df.columns
+                    else None
+                )
+                change_amount = (
+                    safe_float(item.get(chg_col))
+                    if chg_col in df.columns
+                    else None
+                )
                 open_price = 0.0
                 for column in open_cols:
                     candidate = safe_float(item.get(column), default=None)
@@ -959,18 +969,30 @@ class EfinanceFetcher(BaseFetcher):
                         "name": name,
                         "current": current,
                         "change": change_amount,
-                        "change_pct": safe_float(item.get(pct_col, 0)),
+                        # issue #177 复审：缺列/缺值保持明确缺失，不产 0.0 假平盘。
+                        "change_pct": (
+                            safe_float(item.get(pct_col))
+                            if pct_col in df.columns
+                            else None
+                        ),
                         "open": open_price,
                         "high": safe_float(item.get(high_col, 0)),
                         "low": safe_float(item.get(low_col, 0)),
                         "prev_close": (
                             (current - change_amount)
                             if current is not None and change_amount is not None
-                            else 0.0
+                            else None
                         ),
                         "volume": safe_float(item.get(vol_col, 0)),
                         "amount": safe_float(item.get(amt_col, 0)),
                         "amplitude": safe_float(item.get(amp_col, 0)),
+                        # issue #177：披露最新交易日与宿主更新时间原文；宿主
+                        # 本地展示串不能证明交易所时段，报告层按原样标注。
+                        "observed_trade_date": normalize_trade_date(
+                            item.get("交易日期") or item.get("最新交易日")
+                        ),
+                        "observed_at": parse_observed_at(item.get("更新时间"))[0],
+                        "source": "efinance_index_realtime",
                     }
                 )
 
@@ -1028,7 +1050,11 @@ class EfinanceFetcher(BaseFetcher):
                 _realtime_cache["data"] = df
                 _realtime_cache["timestamp"] = current_time
 
-            return reduce_market_stats_frame(df)
+            stats = reduce_market_stats_frame(df)
+            if stats is not None:
+                # issue #177：来源记录实际成功的接口，供报告逐字段背书。
+                stats["source"] = "efinance_full_market"
+            return stats
         except Exception as e:
             logger.error(
                 "[MarketStats] component=market_stats provider=EfinanceFetcher "

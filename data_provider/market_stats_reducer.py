@@ -14,6 +14,11 @@ A 股规则。归约输出逐字段可用的统计包：
 - ``observed_trade_date`` / ``observed_at`` 仅取自真正贡献家数或成交
   额的行，日期/时刻成对读取；贡献行日期冲突或格式不可核实时保持
   未知，绝不回填宿主报告时间。
+- 字段组组时钟（issue #177）：价格组（家数/涨跌停）与成交额组各自
+  收集贡献行的时间证据；仅在组内全部贡献行可证同一交易日、且全部
+  aware 时点落在同一连续盘段时发布（``breadth_observed_*`` /
+  ``amount_observed_*``），发布值为该组同盘段最新已证贡献行时点
+  （与行顺序无关）。首行时间不冒充整组口径，金额组的时点不背书家数。
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime, time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -132,6 +137,10 @@ def explicit_contradicts(
     return explicit_date is not None and aware_date is not None and aware_date != explicit_date
 
 
+# 组级贡献行时间证据：(时点原文, 已验证交易日)。
+_GroupRowClock = Tuple[Optional[str], Optional[str]]
+
+
 def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     """把全市场行情快照 DataFrame 归约为逐字段可用的市场统计包。"""
     if df is None or df.empty:
@@ -157,6 +166,9 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     observed_at: Optional[str] = None
     observed_trade_date: Optional[str] = None
     observation_conflict = False
+    # issue #177：价格组（家数/涨跌停）与金额组各自收集贡献行时间证据。
+    price_group_clocks: List[_GroupRowClock] = []
+    amount_group_clocks: List[_GroupRowClock] = []
     date_col = _pick_column(df, _TRADE_DATE_CANDIDATES)
     time_col = _pick_column(df, _OBSERVED_AT_CANDIDATES)
 
@@ -164,10 +176,10 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     # 其 naive 完整时间戳可作日期证据；其他展示时刻列不暗示日期。
     venue_dated_time_col = time_col == "trade_time"
 
-    def _observe(row_index: int) -> None:
+    def _observe(row_index: int) -> Tuple[Optional[str], Optional[str]]:
         nonlocal observed_at, observed_trade_date, observation_conflict
         if observation_conflict:
-            return
+            return None, None
         # 每个贡献行都解析时间证据：时间选定后仍需检测后续行的日期冲突。
         row_time, row_embedded_date, row_aware_date = (
             parse_observed_at(df[time_col].iat[row_index])
@@ -200,9 +212,10 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
             observed_trade_date = None
             observed_at = None
             observation_conflict = True
-            return
+            return None, None
         if row_time is not None and observed_at is None:
             observed_at = row_time
+        return row_time, row_date
 
     names = df[name_col] if name_col is not None else pd.Series([None] * len(df))
     amounts_series = df[amount_col] if amount_col is not None else pd.Series([None] * len(df))
@@ -219,7 +232,8 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
         previous_close = _positive_float(pre_close)
 
         # 行贡献只分类一次：金额被接受（有限正值）或价格行成立（有效价格
-        # 且非真实零成交）——任一成立即记录一次观测并计入合计来源。
+        # 且非真实零成交）——任一成立即记录一次观测并计入合计来源；时间
+        # 证据按行归属到对应字段组（金额组与价格组可不同时钟，issue #177）。
         row_counts = bool(
             has_price_inputs
             and price is not None
@@ -227,7 +241,11 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
             and not (raw_amount is not None and raw_amount == 0)
         )
         if traded_amount is not None or row_counts:
-            _observe(row_index)
+            row_time, row_group_date = _observe(row_index)
+            if traded_amount is not None:
+                amount_group_clocks.append((row_time, row_group_date))
+            if row_counts:
+                price_group_clocks.append((row_time, row_group_date))
         if traded_amount is not None:
             # 先除后加：单个有限元值缩放为亿元再累计，避免超大有限和溢出。
             amount_total += traded_amount / 1e8
@@ -283,6 +301,11 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     if not has_priced_rows and total_amount is None:
         return None
 
+    from src.core.market_observation import publish_group_clock
+
+    breadth_clock = publish_group_clock(price_group_clocks)
+    amount_clock = publish_group_clock(amount_group_clocks)
+
     return {
         "up_count": up_count if has_priced_rows else None,
         "down_count": down_count if has_priced_rows else None,
@@ -292,4 +315,10 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
         "total_amount": total_amount,
         "observed_trade_date": observed_trade_date,
         "observed_at": observed_at,
+        "breadth_observed_at": breadth_clock.latest_at,
+        "breadth_first_observed_at": breadth_clock.earliest_at,
+        "breadth_observed_trade_date": breadth_clock.trade_date,
+        "amount_observed_at": amount_clock.latest_at,
+        "amount_first_observed_at": amount_clock.earliest_at,
+        "amount_observed_trade_date": amount_clock.trade_date,
     }

@@ -142,15 +142,21 @@ export interface MarketReviewPayloadSection {
 export interface MarketReviewIndex {
   code: string;
   name: string;
-  current?: number;
-  change?: number;
-  changePct?: number;
+  // issue #177 复审：null 为源端未返回可核实的观察价/涨跌点（不产 0.0 占位）。
+  current?: number | null;
+  change?: number | null;
+  // issue #177：null 为源端未提供可信涨跌幅（明确缺失），真实平盘为 0。
+  changePct?: number | null;
   open?: number;
   high?: number;
   low?: number;
   volume?: number;
   amount?: number;
   amplitude?: number;
+  // issue #177：逐条观测证据；来源未提供时为 null/缺省。
+  observedAt?: string | null;
+  observedTradeDate?: string | null;
+  source?: string | null;
 }
 
 export interface MarketReviewBreadth {
@@ -167,6 +173,9 @@ export interface MarketReviewBreadth {
   // issue #171：新格式 payload 始终携带观测元数据键（值可空）；旧 payload 无键。
   observedTradeDate?: string | null;
   observedAt?: string | null;
+  // issue #177：成交额字段组自己的观测时点（null/缺省为未知），与家数组分开呈现。
+  amountObservedTradeDate?: string | null;
+  amountObservedAt?: string | null;
 }
 
 export interface MarketReviewPayload {
