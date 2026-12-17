@@ -321,6 +321,9 @@ class AnalysisHistory(Base):
     raw_result: Mapped[Optional[str]] = mapped_column(Text)
     news_content: Mapped[Optional[str]] = mapped_column(Text)
     context_snapshot: Mapped[Optional[str]] = mapped_column(Text)
+    # issue #173：按次运行/每只证券的最小输入状态（新闻检索结果 + 已采用行情
+    # 字段溯源），独立于 SAVE_CONTEXT_SNAPSHOT 持久化；旧记录 NULL。
+    run_metadata: Mapped[Optional[str]] = mapped_column(Text)
 
     # 狙击点位（用于回测）
     ideal_buy: Mapped[Optional[float]] = mapped_column(Float)
@@ -358,6 +361,7 @@ class AnalysisHistory(Base):
             "raw_result": self.raw_result,
             "news_content": self.news_content,
             "context_snapshot": self.context_snapshot,
+            "run_metadata": self.run_metadata,
             "ideal_buy": self.ideal_buy,
             "secondary_buy": self.secondary_buy,
             "stop_loss": self.stop_loss,
@@ -1578,6 +1582,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_supply_chain_deep_dive_column()  # [v3 PR-C]
             self._ensure_supply_chain_trace_id_column()  # 方案 C：Serenity 报告关联分析 query_id
             self._ensure_news_intel_source_columns()  # P3
+            self._ensure_analysis_history_run_metadata_column()  # issue #173
             self._ensure_fundamental_snapshot_columns()  # issue #71：旧库缺 as_of_date 时读取必然失败
             self._ensure_schema_migration_record()
             self._ensure_knowledge_base_fts()
@@ -1864,6 +1869,43 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     column,
                     exc,
                 )
+
+    def _ensure_analysis_history_run_metadata_column(self) -> None:
+        """issue #173：兼容缺 ``run_metadata`` 列的旧 ``analysis_history`` 表。
+
+        nullable TEXT 列，老记录保持 NULL（读回按无元数据处理）；新装用户走
+        ``Base.metadata.create_all`` 自动建列，已有用户走 best-effort ALTER，
+        幂等、不做任何数据回填。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns("analysis_history")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] failed to inspect columns; "
+                "skipping best-effort run_metadata column backfill: %s",
+                exc,
+            )
+            return
+        if "run_metadata" in existing:
+            return
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE analysis_history ADD COLUMN run_metadata TEXT"
+                )
+            logger.info(
+                "[AnalysisHistory] best-effort ADD COLUMN run_metadata TEXT OK"
+            )
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] best-effort ADD COLUMN run_metadata failed: %s",
+                exc,
+            )
 
     def _ensure_fundamental_snapshot_columns(self) -> None:
         """issue #71：兼容缺 ``as_of_date`` 列的旧 ``fundamental_snapshot`` 表。
@@ -2455,9 +2497,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         news_content: Optional[str],
         context_snapshot: Optional[Dict[str, Any]] = None,
         save_snapshot: bool = True,
+        run_metadata: Optional[Dict[str, Any]] = None,
     ) -> int:
         """
         保存分析结果历史记录。
+
+        ``run_metadata``（issue #173：按次运行/每只证券的新闻检索结果与已采用
+        行情字段溯源）独立于 ``save_snapshot`` 持久化——快照关闭时元数据仍落库。
 
         Returns:
             新保存的 AnalysisHistory.id；保存失败返回 0。
@@ -2470,6 +2516,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         context_text = None
         if save_snapshot and context_snapshot is not None:
             context_text = self._safe_json_dumps(context_snapshot)
+        run_metadata_text = None
+        if run_metadata is not None:
+            run_metadata_text = self._safe_json_dumps(run_metadata)
 
         try:
             research_framework_text = None
@@ -2514,6 +2563,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     raw_result=self._safe_json_dumps(raw_result),
                     news_content=news_content,
                     context_snapshot=context_text,
+                    run_metadata=run_metadata_text,
                     ideal_buy=sniper_points.get("ideal_buy"),
                     secondary_buy=sniper_points.get("secondary_buy"),
                     stop_loss=sniper_points.get("stop_loss"),

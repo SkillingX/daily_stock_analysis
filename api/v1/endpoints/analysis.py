@@ -89,6 +89,7 @@ from src.services.task_queue import (
     TaskStatus as TaskStatusEnum,
 )
 from src.services.run_diagnostics import build_run_diagnostic_summary
+from src.services.report_input_status import parse_report_run_metadata
 from src.services.run_flow import build_task_run_flow_snapshot
 from src.utils.data_processing import (
     normalize_model_used,
@@ -1241,6 +1242,9 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     diagnostic_summary=build_run_diagnostic_summary(
                         context_snapshot=context_snapshot,
                         raw_result=cast(Any, raw_result),
+                        run_metadata=parse_report_run_metadata(
+                            getattr(record, "run_metadata", None)
+                        ),
                         report_saved=True,
                         query_id=task_id,
                         stock_code=record.code,

@@ -260,11 +260,67 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+/** 单维度供应商尝试证据（issue #173 复审） */
+export interface NewsOutcomeAttempt {
+  provider: string;
+  success: boolean;
+  resultCount: number;
+  errorCategory?: string | null;
+}
+
+/** 单维度新闻检索结果（issue #173） */
+export interface NewsOutcomeDimension {
+  dimension: string;
+  provider: string;
+  success: boolean;
+  resultCount: number;
+  /** 失败类别（稳定码，如 timeout/rate_limited/business_error）；成功为 null */
+  errorCategory?: string | null;
+  attempts: NewsOutcomeAttempt[];
+}
+
+/** 本次运行新闻检索结果状态（issue #173） */
+export interface NewsOutcomeOverview {
+  status: 'success_with_results' | 'success_empty' | 'partial_failure' | 'all_failed' | 'unavailable';
+  serviceAvailable: boolean;
+  attemptedDimensions: number;
+  totalResults: number;
+  dimensions: NewsOutcomeDimension[];
+}
+
+/** 单个已采用行情字段的来源与观测时间 */
+export interface AdoptedQuoteFieldProvenance {
+  source?: string | null;
+  observedAt?: string | null;
+  fetchedAt?: string | null;
+  selectionReason?: string | null;
+  isStale?: boolean | null;
+}
+
+/** 已采用行情字段溯源 */
+export interface AdoptedQuoteProvenanceOverview {
+  quoteSource?: string | null;
+  fallbackFrom?: string | null;
+  providerTimestamp?: string | null;
+  fields: Record<string, AdoptedQuoteFieldProvenance>;
+}
+
+/** 按次运行/每只证券固化的报告输入状态（issue #173，version 1；旧记录为 null） */
+export interface ReportRunMetadata {
+  version: number;
+  queryId?: string | null;
+  stockCode?: string | null;
+  news: NewsOutcomeOverview;
+  adoptedQuoteFields?: AdoptedQuoteProvenanceOverview | null;
+  generatedAt?: string | null;
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
   rawResult?: Record<string, unknown>;
   contextSnapshot?: Record<string, unknown> & { marketReviewPayload?: MarketReviewPayload };
+  runMetadata?: ReportRunMetadata | null;
   analysisContextPackOverview?: AnalysisContextPackOverview | null;
   financialReport?: Record<string, unknown>;
   dividendMetrics?: Record<string, unknown>;

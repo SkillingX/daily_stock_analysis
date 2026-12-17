@@ -27,12 +27,14 @@ from api.v1.schemas.history import (
     ReportSummary,
     ReportStrategy,
     ReportDetails,
+    ReportRunMetadata,
     MarkdownReportResponse,
     RunDiagnosticSummaryResponse,
     StockBarItem,
     StockBarResponse,
 )
 from api.v1.schemas.common import ErrorResponse
+from pydantic import ValidationError
 from api.v1.schemas.run_flow import RunFlowSnapshot
 from src.storage import DatabaseManager
 from src.report_language import (
@@ -60,6 +62,22 @@ from src.market_phase_summary import extract_market_phase_summary
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _validated_run_metadata(raw: Any) -> Optional[ReportRunMetadata]:
+    """校验持久化 run_metadata；坏载荷降级为 None，不拖垮详情接口。
+
+    旧记录无元数据返回 None；shape 漂移（含 #175 扩展前的未知结构）按
+    防御性降级处理并记 warning，详情正文照常返回。
+    """
+    if raw is None:
+        return None
+    try:
+        return ReportRunMetadata.model_validate(raw)
+    except ValidationError:
+        # 不记录验证输入（载荷可能含敏感内容），只记固定消息
+        logger.warning("run_metadata 校验失败，按无元数据处理")
+        return None
 
 
 def _normalize_code_for_grouping(code: str) -> str:
@@ -496,6 +514,7 @@ def get_history_detail(
             news_content=result.get("news_content"),
             raw_result=result.get("raw_result"),
             context_snapshot=api_context_snapshot,
+            run_metadata=_validated_run_metadata(result.get("run_metadata")),
             analysis_context_pack_overview=analysis_context_pack_overview,  # type: ignore[arg-type]
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),

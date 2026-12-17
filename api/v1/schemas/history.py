@@ -269,6 +269,82 @@ class AnalysisContextPackOverview(BaseModel):
     )
 
 
+class NewsOutcomeDimension(BaseModel):
+    """单维度新闻检索结果"""
+
+    dimension: str = Field(..., description="检索维度标识")
+    provider: str = Field(..., description="搜索供应商")
+    success: bool = Field(..., description="该维度检索是否成功")
+    result_count: int = Field(0, description="该维度命中的结果条数")
+    error_category: Optional[str] = Field(
+        None, description="失败类别（稳定码，如 timeout/rate_limited/business_error）"
+    )
+    attempts: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="该维度的有界供应商尝试证据（provider/success/result_count/error_category）",
+    )
+
+
+class NewsOutcomeOverview(BaseModel):
+    """本次运行新闻检索结果状态（issue #173）"""
+
+    status: Literal[
+        "success_with_results",
+        "success_empty",
+        "partial_failure",
+        "all_failed",
+        "unavailable",
+    ] = Field(..., description="检索结果状态")
+    service_available: bool = Field(True, description="搜索服务是否可用")
+    attempted_dimensions: int = Field(0, description="实际执行的检索维度数")
+    total_results: int = Field(0, description="成功维度合计命中条数")
+    dimensions: List[NewsOutcomeDimension] = Field(default_factory=list)
+
+
+class AdoptedQuoteFieldProvenance(BaseModel):
+    """单个已采用行情字段的来源与观测时间"""
+
+    source: Optional[str] = Field(None, description="该字段的实际数据来源")
+    observed_at: Optional[str] = Field(
+        None, description="供应商观测时间；None 表示时间未知"
+    )
+    fetched_at: Optional[str] = Field(None, description="本系统获取时间")
+    selection_reason: Optional[str] = Field(
+        None, description="采纳方式（primary / quote_supplement）"
+    )
+    is_stale: Optional[bool] = Field(
+        None, description="是否过期；None 表示无法判定"
+    )
+
+
+class AdoptedQuoteProvenanceOverview(BaseModel):
+    """已采用行情字段溯源（逐字段来源与观测时间）"""
+
+    quote_source: Optional[str] = Field(None, description="最终主源")
+    fallback_from: Optional[str] = Field(
+        None, description="主源全失败时的失败首选源"
+    )
+    provider_timestamp: Optional[str] = Field(
+        None, description="主源观测时间；None 表示时间未知"
+    )
+    fields: Dict[str, AdoptedQuoteFieldProvenance] = Field(
+        default_factory=dict, description="按字段键索引的溯源记录"
+    )
+
+
+class ReportRunMetadata(BaseModel):
+    """按次运行/每只证券固化的报告输入状态（issue #173，version 1）"""
+
+    version: int = Field(1, description="契约版本")
+    query_id: Optional[str] = Field(None, description="关联 query_id")
+    stock_code: Optional[str] = Field(None, description="证券代码")
+    news: NewsOutcomeOverview = Field(..., description="新闻检索结果状态")
+    adopted_quote_fields: Optional[AdoptedQuoteProvenanceOverview] = Field(
+        None, description="已采用行情字段溯源；无行情时为 null"
+    )
+    generated_at: Optional[str] = Field(None, description="元数据生成时间")
+
+
 class ReportDetails(BaseModel):
     """报告详情区"""
 
@@ -276,6 +352,10 @@ class ReportDetails(BaseModel):
     raw_result: Optional[Any] = Field(None, description="原始分析结果（JSON）")
     context_snapshot: Optional[Any] = Field(
         None, description="分析时上下文快照（JSON）"
+    )
+    run_metadata: Optional[ReportRunMetadata] = Field(
+        None,
+        description="本次运行的报告输入状态（新闻检索结果 + 已采用行情字段溯源）；旧记录为 null",
     )
     analysis_context_pack_overview: Optional[AnalysisContextPackOverview] = Field(
         None,

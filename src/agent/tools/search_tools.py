@@ -96,15 +96,31 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict[str, Any
     service = _get_search_service()
 
     if not service.is_available:
-        return {"error": "No search engine available (no API keys configured)"}
+        return {
+            "error": "No search engine available (no API keys configured)",
+            "error_category": "unavailable",
+            "success": False,
+        }
 
     response = service.search_stock_news(stock_code, stock_name, max_results=5)
 
+    # issue #173 二次复审：有界尝试证据原样转发（无原始文本），缓存命中
+    # 与提前返回路径也在生产者侧挂载后到达这里。
+    raw_attempts = getattr(response, "attempts", None)
+    attempts = [dict(a) for a in (raw_attempts or []) if isinstance(a, dict)]
+
     if not response.success:
+        # issue #173 复审：工具输出只携带稳定错误类别（允许集合码），
+        # 不携带供应商原始异常字符串。
+        from src.services.report_input_status import normalize_error_category
+
         return {
             "query": response.query,
             "success": False,
-            "error": response.error_message,
+            "error_category": normalize_error_category(response.error_category)
+            or "provider_error",
+            "error": "search failed",
+            "attempts": attempts,
         }
 
     _persist_news_response(
@@ -119,6 +135,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict[str, Any
         "provider": response.provider,
         "success": True,
         "results_count": len(response.results),
+        "attempts": attempts,
         "results": [
             {
                 "title": r.title,
@@ -163,10 +180,16 @@ def _handle_search_comprehensive_intel(
     stock_code: str, stock_name: str, *, profile: str = "comprehensive"
 ) -> dict[str, Any]:
     """Multi-dimensional intelligence search."""
+    from src.services.report_input_status import normalize_error_category
+
     service = _get_search_service()
 
     if not service.is_available:
-        return {"error": "No search engine available (no API keys configured)"}
+        return {
+            "error": "No search engine available (no API keys configured)",
+            "error_category": "unavailable",
+            "success": False,
+        }
 
     intel_results = service.search_comprehensive_intel(
         stock_code=stock_code,
@@ -176,15 +199,31 @@ def _handle_search_comprehensive_intel(
     )
 
     if not intel_results:
-        return {"error": "Comprehensive intel search returned no results"}
+        return {
+            "error": "Comprehensive intel search returned no results",
+            "error_category": "provider_error",
+            "success": False,
+        }
 
     # Format into readable report
     report = service.format_intel_report(intel_results, stock_name) if profile != "business" else None
 
     # Also return structured data
+    # issue #173 复审：成功与失败维度都输出结构化证据
+    # （success/provider/results_count/error_category），失败维度不再静默
+    # 丢弃；错误只用稳定类别码，不携带供应商原始字符串。
     dimensions = {}
     for dim_name, response in intel_results.items():
-        if response and response.success:
+        response = response if response else None
+        success = bool(getattr(response, "success", False))
+        provider = str(getattr(response, "provider", None) or "unknown")
+        error_category = (
+            None
+            if success
+            else normalize_error_category(getattr(response, "error_category", None))
+            or "provider_error"
+        )
+        if success:
             _persist_news_response(
                 stock_code=stock_code,
                 stock_name=stock_name,
@@ -193,7 +232,14 @@ def _handle_search_comprehensive_intel(
             )
             dimensions[dim_name] = {
                 "query": response.query,
+                "provider": provider,
+                "success": True,
                 "results_count": len(response.results),
+                "attempts": [
+                    dict(a)
+                    for a in (getattr(response, "attempts", None) or [])
+                    if isinstance(a, dict)
+                ],
                 "results": [
                     {
                         "title": r.title,
@@ -207,9 +253,20 @@ def _handle_search_comprehensive_intel(
                     ]  # limit to 3 per dimension to save tokens
                 ],
             }
-
-        elif profile == "business":
-            dimensions[dim_name] = {"results": [], "error": "资料获取失败"}
+        else:
+            dimensions[dim_name] = {
+                "query": getattr(response, "query", ""),
+                "provider": provider,
+                "success": False,
+                "results_count": 0,
+                "results": [],
+                "error_category": error_category,
+                "attempts": [
+                    dict(a)
+                    for a in (getattr(response, "attempts", None) or [])
+                    if isinstance(a, dict)
+                ],
+            }
 
     if profile == "business":
         seen: list[dict[str, Any]] = []

@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Annotated, List, Dict, Any, Literal, Optional, Tuple, cast
@@ -149,6 +149,14 @@ class SearchResponse:
     title/link/snippet/date 实际类型，畸形行本地拒绝并计数、有效行全部保留
     （root 批准的最小共享适配器改动，issue #83）。既有构造/复制/缓存路径
     按默认值携带；调用方（板块准入）聚合计数，不解析 error_message。"""
+    # issue #173 复审：稳定错误类别（source_failure_reason 输出域的允许集合，
+    # 如 timeout/rate_limited/business_error/invalid_response/http_503）。
+    # 持久化与公开投影只读类别，不读 error_message 原始文本。
+    error_category: Optional[str] = None
+    # issue #173 复审：有界尝试证据（每次供应商尝试一条：
+    # provider/success/result_count/error_category），由 fallback 循环挂在
+    # 选中响应上；覆盖顺序无关，供状态聚合使用，不重复计新闻。
+    attempts: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_context(self, max_results: int = 5) -> str:
         """将搜索结果转换为可用于 AI 分析的上下文"""
@@ -251,7 +259,7 @@ class BaseSearchProvider(ABC):
         from src.patches.eastmoney_patch import request_deadline
         deadline = request_deadline.get()
         if deadline is not None and time.monotonic() >= deadline:
-            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message="搜索时限耗尽")
+            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message="搜索时限耗尽", error_category="timeout")
         api_key = api_key or self._get_next_key()
         if not api_key and self.requires_api_key:
             return SearchResponse(
@@ -260,6 +268,7 @@ class BaseSearchProvider(ABC):
                 provider=self._name,
                 success=False,
                 error_message=f"{self._name} 未配置 API Key",
+                error_category="invalid_configuration",
             )
 
         api_key = api_key or ""
@@ -290,12 +299,17 @@ class BaseSearchProvider(ABC):
             self._record_error(api_key)
             elapsed = time.time() - start_time
             logger.error(f"[{self._name}] 搜索 '{query}' 失败: {e}")
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self._name,
                 success=False,
                 error_message=str(e),
+                # issue #173 复审：公开/持久化路径只消费稳定类别；原始异常
+                # 文本保留在 error_message 仅供日志排障，不进报告或元数据。
+                error_category=source_failure_reason(e),
                 search_time=elapsed,
             )
 
@@ -366,13 +380,16 @@ class ZhipuSearchProvider(BaseSearchProvider):
             raw = asyncio.run(coro)
             items = TypeAdapter(list[_ZhipuSearchItem]).validate_python(raw, strict=True)
             results = [SearchResult(title=item.title, snippet=item.content[:1500], url=item.link, source=urlparse(item.link).netloc, published_date=item.published_date) for item in items[:max_results]]
-            return SearchResponse(query=query, results=results, provider=self.name, success=bool(results), error_message=None if results else "empty_result")
+            # issue #173 复审：校验通过的合法空载荷是成功空结果，不是失败
+            # （修复前 success=bool(results) 把合法空误标为失败）。
+            return SearchResponse(query=query, results=results, provider=self.name, success=True)
         except Exception as exc:
             if run := current_research.get():
                 run.check()
             reason = "invalid_response" if isinstance(exc, ValueError) else source_failure_reason(exc)
             # MCP errors can contain supplier text/headers; never expose them.
-            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message=f"zhipu:{reason}")
+            # error_category 是持久化/公开投影的唯一错误载体（稳定码）。
+            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message=f"zhipu:{reason}", error_category=reason)
         finally:
             mcp_client.current_call_id.reset(call_token)
 
@@ -550,12 +567,23 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                 error_msg = self._parse_http_error(response, api_key)
                 self._evidence(call_id, api_key, phase="end", http_status=response.status_code, duration_ms=int((time.monotonic() - started) * 1000))
                 self._log("warning", "[MiniMax] Search failed: %s", error_msg)
+                http_status = response.status_code
+                category = (
+                    "authentication_failed"
+                    if http_status in (401, 403)
+                    else "rate_limited"
+                    if http_status == 429
+                    else f"http_{http_status}"
+                    if isinstance(http_status, int) and 400 <= http_status <= 599
+                    else "source_error"
+                )
                 return SearchResponse(
                     query=query,
                     results=[],
                     provider=self.name,
                     success=False,
                     error_message=error_msg,
+                    error_category=category,
                 )
 
             data = response.json()
@@ -576,6 +604,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                     provider=self.name,
                     success=False,
                     error_message=error_msg,
+                    error_category="business_error",
                 )
 
             self._log("info", "[MiniMax] Search done call_id=%s", call_id)
@@ -654,6 +683,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                         f"供应商返回 {malformed_rows} 行数据全部字段类型畸形"
                         "（本地逐行拒绝，不冒充无新闻）"
                     ),
+                    error_category="invalid_response",
                     malformed_rows=malformed_rows,
                 )
 
@@ -683,28 +713,35 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category="timeout",
             )
         except requests.exceptions.RequestException as e:
             error_msg = self._bounded(f"Network error: {e}", api_key)
             self._evidence(call_id, phase="end", status="request_error", duration_ms=int((time.monotonic() - started) * 1000))
             self._log("error", "[MiniMax] %s", error_msg)
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category=source_failure_reason(e),
             )
         except Exception as e:
             error_msg = self._bounded(f"Unexpected error: {e}", api_key)
             self._evidence(call_id, phase="end", status="error", duration_ms=int((time.monotonic() - started) * 1000))
             self._log("error", "[MiniMax] %s", error_msg)
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category=source_failure_reason(e),
             )
 
     @staticmethod
@@ -2003,6 +2040,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -2066,6 +2104,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -2372,6 +2411,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -2412,6 +2452,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -2436,6 +2477,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -2456,6 +2498,29 @@ class SearchService:
         error_type: Optional[str] = None,
         error_message: Optional[Any] = None,
     ) -> None:
+        # issue #173 三次复审：诊断快照与 run-flow 事件是持久化/公开面，
+        # 错误只收稳定类别或本地安全短语——供应商原始文本（appid/token）
+        # 在这里折叠为类别码，不在各消费面逐个 regex 补救。
+        safe_error_message = error_message
+        if error_message is not None:
+            if isinstance(error_message, BaseException):
+                from data_provider.cross_source_validator import (
+                    source_failure_reason,
+                )
+
+                safe_error_message = source_failure_reason(error_message)
+            else:
+                from src.services.report_input_status import (
+                    normalize_error_category,
+                )
+
+                text = str(error_message)
+                if text and normalize_error_category(text) == "provider_error":
+                    # 非允许集合的自由文本（含本地长句）折叠为通用类别；
+                    # 稳定码与本地安全短语原样保留。
+                    safe_error_message = (
+                        str(error_type) if error_type else "provider_error"
+                    )
         record_provider_run(
             data_type="news_search",
             provider=provider,
@@ -2463,7 +2528,7 @@ class SearchService:
             success=success,
             latency_ms=latency_ms,
             error_type=error_type,
-            error_message=error_message,
+            error_message=safe_error_message,
             cache_hit=cache_hit,
             record_count=record_count,
         )
@@ -2582,6 +2647,8 @@ class SearchService:
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
+            # issue #173 复审：与综合情报同一套有界尝试证据
+            news_attempts: List[Dict[str, Any]] = []
             for provider in self._providers:
                 if run := current_research.get():
                     run.check()
@@ -2618,6 +2685,18 @@ class SearchService:
                     log_scope=f"{stock_code}:{provider.name}:stock_news",
                 )
                 had_provider_success = had_provider_success or bool(response.success)
+                news_attempts.append(
+                    {
+                        "provider": str(provider.name),
+                        "success": bool(response.success),
+                        "result_count": len(filtered_response.results or []),
+                        "error_category": (
+                            None
+                            if response.success
+                            else str(response.error_category or "provider_error")
+                        ),
+                    }
+                )
 
                 if filtered_response.success and filtered_response.results:
                     language_response, _preferred_count = (
@@ -2687,6 +2766,9 @@ class SearchService:
                             provider.name,
                             stats["direct_count"],
                         )
+                        # issue #173 二次复审：提前返回/写缓存前先挂尝试证据，
+                        # 缓存命中回放才与直查同形。
+                        limited_response.attempts = news_attempts
                         self._put_cache(cache_key, limited_response)
                         return limited_response
 
@@ -2749,6 +2831,7 @@ class SearchService:
                         )
 
             if best_ranked_response is not None:
+                best_ranked_response.attempts = news_attempts
                 self._put_cache(cache_key, best_ranked_response)
                 return best_ranked_response
 
@@ -2759,6 +2842,7 @@ class SearchService:
                     provider="Filtered",
                     success=True,
                     error_message=None,
+                    attempts=news_attempts,
                 )
 
             # 所有引擎都失败
@@ -2768,6 +2852,8 @@ class SearchService:
                 provider="None",
                 success=False,
                 error_message="所有搜索引擎都不可用或搜索失败",
+                error_category="provider_error",
+                attempts=news_attempts,
             )
         finally:
             if cache_owner and cache_event is not None:
@@ -3001,7 +3087,10 @@ class SearchService:
                 else search_days
             )
 
-            response = filtered_response = SearchResponse(query=dim["query"], results=[], provider="none", success=False, error_message="搜索时限耗尽")
+            response = filtered_response = SearchResponse(query=dim["query"], results=[], provider="none", success=False, error_message="搜索时限耗尽", error_category="timeout")
+            # issue #173 复审：有界尝试证据——每次供应商尝试一条稳定码记录，
+            # 最终挂在选中响应上；聚合语义与覆盖顺序无关。
+            dim_attempts: List[Dict[str, Any]] = []
             for provider in available_providers:
                 if run := current_research.get():
                     run.check()
@@ -3056,10 +3145,26 @@ class SearchService:
                     max_results=target_per_dimension,
                 )
                 results[dim["name"]] = filtered_response
+                dim_attempts.append(
+                    {
+                        "provider": str(provider.name),
+                        "success": bool(filtered_response.success),
+                        "result_count": len(filtered_response.results or []),
+                        "error_category": (
+                            None
+                            if filtered_response.success
+                            else str(filtered_response.error_category or "provider_error")
+                        ),
+                    }
+                )
                 if filtered_response.success and filtered_response.results and (run := current_research.get()):
                     run.retain("search_comprehensive_intel", {"results": [vars(item) for item in filtered_response.results]})
                 if filtered_response.success and filtered_response.results:
                     break
+            # 尝试证据挂到选中响应上（覆盖顺序无关；不复制新闻内容）
+            selected = results.get(dim["name"])
+            if selected is not None:
+                selected.attempts = dim_attempts
             search_count += 1
 
             if response.success:
@@ -3143,8 +3248,20 @@ class SearchService:
                                 f"依据: {'；'.join(r.relevance_reasons[:3])}"
                             )
                         lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+            elif resp.success:
+                # issue #173：检索成功但零命中，与失败区分开
+                lines.append("  检索成功但未命中相关结果")
             else:
-                lines.append("  未找到相关信息")
+                # issue #173 复审：失败原因只以稳定类别呈现（允许集合错误码 →
+                # 用户短语），供应商原始异常字符串不进报告输入。
+                from data_provider.cross_source_validator import source_failure_text
+                from src.services.report_input_status import normalize_error_category
+
+                category = normalize_error_category(resp.error_category)
+                reason_text = source_failure_text(category)
+                lines.append(
+                    f"  检索失败（{resp.provider}）：{reason_text or '供应商请求失败'}"
+                )
 
         return "\n".join(lines)
 

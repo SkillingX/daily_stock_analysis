@@ -30,9 +30,14 @@
 {% if e.data_freshness_badge %}
 {{ e.data_freshness_badge }}
 {% endif %}
-{% if intel %}
+{% if intel or news_status_line(result) %}
 ### 📰 {{ labels.info_heading }}
 
+{% set news_status = news_status_line(result) %}
+{% if news_status %}
+**⚠️ {{ news_status }}**
+
+{% endif %}
 {% if intel.get('sentiment_summary') %}
 **💭 {{ labels.sentiment_summary_label }}**: {{ intel.sentiment_summary }}
 {% endif %}

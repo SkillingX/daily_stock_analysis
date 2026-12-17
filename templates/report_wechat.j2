@@ -28,6 +28,10 @@
 📌 **{{ one_sentence[:80] }}**
 {% endif %}
 
+{% set news_status = news_status_line(result) %}
+{% if news_status %}
+⚠️ {{ news_status }}
+{% endif %}
 {% if intel.get('earnings_outlook') %}
 📊 {{ labels.earnings_outlook_label }}: {{ intel.earnings_outlook[:60] }}
 {% endif %}

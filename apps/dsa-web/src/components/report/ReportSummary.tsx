@@ -4,6 +4,8 @@ import { ReportOverview } from './ReportOverview';
 import { ReportStrategy } from './ReportStrategy';
 import { ReportDecisionSignals } from './ReportDecisionSignals';
 import { ReportNews } from './ReportNews';
+import { ReportNewsInputStatus } from './ReportNewsInputStatus';
+import { ReportQuoteProvenance } from './ReportQuoteProvenance';
 import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
@@ -95,6 +97,20 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
 
       {/* 从当前历史报告提取的结构化信号 */}
       <ReportDecisionSignals recordId={recordId} reportType={meta.reportType} />
+
+      {/* 本次分析输入的新闻检索状态（issue #173：失败/零命中/不可用与
+          补充资讯区分离展示；成功有结果与旧记录不渲染） */}
+      <ReportNewsInputStatus
+        runMetadata={details?.runMetadata}
+        language={reportLanguage}
+      />
+
+      {/* 已采纳行情字段溯源（issue #173 二次复审：逐字段实际来源与观测
+          时间，含整源接管与未知时间；被拒字段不显示；旧记录不渲染） */}
+      <ReportQuoteProvenance
+        provenance={details?.runMetadata?.adoptedQuoteFields}
+        language={reportLanguage}
+      />
 
       {/* 资讯区 */}
       <ReportNews recordId={recordId} limit={8} language={reportLanguage} />

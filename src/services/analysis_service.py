@@ -213,6 +213,7 @@ class AnalysisService:
         diagnostic_summary = build_run_diagnostic_summary(
             context_snapshot=context_snapshot,
             raw_result=result.to_dict() if hasattr(result, "to_dict") else None,
+            run_metadata=getattr(result, "report_run_metadata", None),
             report_saved=True,
             query_id=query_id,
             stock_code=result.code,

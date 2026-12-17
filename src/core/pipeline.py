@@ -45,6 +45,13 @@ from src.analyzer import (
     stabilize_decision_with_structure,
 )
 from src.notification import NotificationService, NotificationChannel
+from src.services.report_input_status import (
+    build_news_outcome_from_agent_log,
+    build_news_outcome_from_intel,
+    build_adopted_quote_provenance,
+    compose_report_run_metadata,
+    render_news_status_text,
+)
 from src.report_language import (
     infer_decision_type_from_advice,
     localize_confidence_level,
@@ -562,13 +569,21 @@ class StockAnalysisPipeline:
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
             news_result_count: Optional[int] = None
+            # issue #173：每次运行、每只证券固化新闻检索结果状态（成功有结果/
+            # 成功零命中/部分源失败/全失败/检索不可用），独立于快照持久化。
+            news_service_available = bool(
+                self.search_service is not None and self.search_service.is_available
+            )
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            if news_service_available:
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
 
                 # 使用多维度搜索（最多5次搜索）
                 intel_results = self.search_service.search_comprehensive_intel(
                     stock_code=code, stock_name=stock_name, max_searches=5
+                )
+                news_outcome = build_news_outcome_from_intel(
+                    intel_results or {}, service_available=True
                 )
 
                 # 格式化情报报告
@@ -576,9 +591,7 @@ class StockAnalysisPipeline:
                     news_context = self.search_service.format_intel_report(
                         intel_results, stock_name
                     )
-                    total_results = sum(
-                        len(r.results) for r in intel_results.values() if r.success
-                    )
+                    total_results = news_outcome["total_results"]
                     news_result_count = total_results
                     logger.info(
                         f"{stock_name}({code}) 情报搜索完成: 共 {total_results} 条结果"
@@ -602,6 +615,12 @@ class StockAnalysisPipeline:
                         logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
             else:
                 logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+                news_outcome = build_news_outcome_from_intel(
+                    None, service_available=False
+                )
+            news_status_text = render_news_status_text(
+                news_outcome, report_language=report_language
+            )
 
             # Step 5: 获取分析上下文（技术面数据）
             self._emit_progress(58, f"{stock_name}：正在整理分析上下文")
@@ -698,6 +717,7 @@ class StockAnalysisPipeline:
                 result = self.analyzer.analyze(
                     enhanced_context,
                     news_context=news_context,
+                    news_status_text=news_status_text,
                     progress_callback=self._emit_progress,
                     stream_progress_callback=_on_llm_stream,
                     analysis_context_pack_summary=analysis_context_pack_summary,
@@ -814,6 +834,19 @@ class StockAnalysisPipeline:
                         midtrend_compass=getattr(result, "midtrend_compass", None),
                     )
                     result.diagnostic_context_snapshot = context_snapshot
+                    # issue #173：报告输入状态独立于 SAVE_CONTEXT_SNAPSHOT 落库。
+                    # 溯源从实际采纳进报告上下文的行情 payload 构建（issue
+                    # #173 复审）：被 #169 拒绝/投影剥离的字段不得声称。
+                    report_run_metadata = compose_report_run_metadata(
+                        news_outcome=news_outcome,
+                        quote_provenance=build_adopted_quote_provenance(
+                            enhanced_context.get("realtime"),
+                            quote=realtime_quote,
+                        ),
+                        query_id=query_id,
+                        stock_code=code,
+                    )
+                    result.report_run_metadata = report_run_metadata
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -821,6 +854,7 @@ class StockAnalysisPipeline:
                         news_content=news_context,
                         context_snapshot=context_snapshot,
                         save_snapshot=self.save_context_snapshot,
+                        run_metadata=report_run_metadata,
                     )
                     valid_saved_history_id = (
                         isinstance(saved_history_id, int)
@@ -1725,6 +1759,21 @@ class StockAnalysisPipeline:
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
+                    # issue #173：Agent 路径同一套新闻输入状态契约——从本次
+                    # 运行的新闻工具调用归纳，独立于快照落库。溯源取采纳进
+                    # 上下文的投影 payload（agent_quote_dict），不读原始报价。
+                    agent_run_metadata = compose_report_run_metadata(
+                        news_outcome=build_news_outcome_from_agent_log(
+                            getattr(agent_result, "tool_calls_log", None)
+                        ),
+                        quote_provenance=build_adopted_quote_provenance(
+                            initial_context.get("realtime_quote"),
+                            quote=realtime_quote,
+                        ),
+                        query_id=query_id,
+                        stock_code=code,
+                    )
+                    result.report_run_metadata = agent_run_metadata
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -1732,6 +1781,7 @@ class StockAnalysisPipeline:
                         news_content=None,
                         context_snapshot=agent_context_snapshot,
                         save_snapshot=self.save_context_snapshot,
+                        run_metadata=agent_run_metadata,
                     )
                     valid_saved_history_id = (
                         isinstance(saved_history_id, int)

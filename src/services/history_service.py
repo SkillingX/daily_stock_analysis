@@ -33,6 +33,11 @@ from src.report_language import (
 )
 from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
+from src.services.report_input_status import (
+    news_status_line_for_result,
+    parse_report_run_metadata,
+    render_adopted_quote_provenance_text,
+)
 from src.market_phase_summary import extract_market_phase_summary
 from src.daily_market_context_guardrail import project_guardrail_readback
 from src.services.score_reanchor import (
@@ -443,6 +448,9 @@ class HistoryService:
                 getattr(record, "raw_result", None),
                 "raw_result",
             ),
+            run_metadata=parse_report_run_metadata(
+                getattr(record, "run_metadata", None)
+            ),
             report_saved=True,
             query_id=getattr(record, "query_id", None),
             stock_code=getattr(record, "code", None),
@@ -589,6 +597,11 @@ class HistoryService:
             except json.JSONDecodeError:
                 context_snapshot = record.context_snapshot
 
+        # issue #173：按次运行/每只证券的最小输入状态；旧记录与坏载荷为 None。
+        run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
+
         market_review_content = None
         if getattr(record, "report_type", None) == "market_review":
             market_review_content = self._extract_market_review_content(
@@ -677,6 +690,7 @@ class HistoryService:
             "news_content": market_review_content or record.news_content,
             "raw_result": raw_result,
             "context_snapshot": context_snapshot,
+            "run_metadata": run_metadata,
             "research_framework": research_framework,
             "bayesian_framework": bayesian_framework,
             "supply_chain": supply_chain,
@@ -922,6 +936,12 @@ class HistoryService:
                 "Failed to rebuild AnalysisResult from raw_result", record_id=record_id
             )
 
+        # issue #173 复审：进程重启后的历史/独立 Markdown 重建与通知渲染
+        # 消费同一份持久化元数据（统一 typed 读契约），新闻状态行真实。
+        result.report_run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
+
         # Generate Markdown report
         try:
             daily_provenance = self._extract_daily_provenance(record)
@@ -1107,17 +1127,37 @@ class HistoryService:
                     "",
                 ]
             )
+        # issue #173 二次复审：已采纳行情字段的实际来源与观测时间紧凑披露
+        # （含整源接管、未知时间；被拒字段不声称），与通知/详情同一元数据。
+        adopted_quote_line = render_adopted_quote_provenance_text(
+            (getattr(result, "report_run_metadata", None) or {}).get(
+                "adopted_quote_fields"
+            ),
+            report_language=report_language,
+        )
+        if adopted_quote_line:
+            report_lines.extend(
+                [
+                    f"> {labels['quote_provenance_label']}: {adopted_quote_line}",
+                    "",
+                ]
+            )
         report_lines.extend(["---", ""])
 
         # ========== 舆情与基本面概览（放在最前面）==========
         intel = dashboard.get("intelligence", {}) if dashboard else {}
-        if intel:
+        # issue #173 复审：新闻检索状态行与通知渲染同一份元数据；
+        # intel 为空时状态行独立成立（检索失败通常无舆情内容）。
+        news_status_line = news_status_line_for_result(result, report_language)
+        if intel or news_status_line:
             report_lines.extend(
                 [
                     f"### 📰 {labels['info_heading']}",
                     "",
                 ]
             )
+            if news_status_line:
+                report_lines.extend([f"**⚠️ {news_status_line}**", ""])
             # 舆情情绪总结
             if intel.get("sentiment_summary"):
                 report_lines.append(
@@ -1350,11 +1390,22 @@ class HistoryService:
                         f"**{volume_analysis_label}**: {result.volume_analysis}"
                     )
                 report_lines.append("")
-            # 消息面
-            if result.news_summary:
+            # 消息面（issue #173 复审：重建 Markdown 与通知消费同一份
+            # 持久化元数据，新闻检索状态行真实一致）
+            news_status_line = news_status_line_for_result(result, report_language)
+            if news_status_line:
                 report_lines.extend(
                     [
                         f"### 📰 {news_heading}",
+                        f"⚠️ {news_status_line}",
+                        "",
+                    ]
+                )
+            if result.news_summary:
+                if not news_status_line:
+                    report_lines.extend([f"### 📰 {news_heading}"])
+                report_lines.extend(
+                    [
                         f"{result.news_summary}",
                         "",
                     ]
