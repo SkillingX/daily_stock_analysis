@@ -16,6 +16,8 @@ except ImportError:  # pragma: no cover - dependency is present in supported ins
     xcals = None
 
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
+# 科创板号段判定共享自 realtime_types，保持既有测试/调用 import 路径（issue #169）。
+from .realtime_types import _is_star_market
 
 logger = logging.getLogger(__name__)
 
@@ -172,11 +174,18 @@ def _format_tencent_date(date_text: str) -> Optional[str]:
         return None
 
 
-def _lots_to_shares(volume: Any) -> Any:
+def _lots_to_shares(volume: Any, symbol: str = "") -> Any:
+    """Convert Tencent daily K-line volume to shares.
+
+    Tencent reports volume in lots (手, 100 shares) for most A-shares, but in
+    shares (股) for STAR Market stocks (688/689). Multiplying STAR Market volume
+    by 100 inflates it 100x (Refs #169).
+    """
     try:
-        return float(volume) * 100
+        value = float(volume)
     except (TypeError, ValueError):
         return volume
+    return value if _is_star_market(symbol) else value * 100
 
 
 def _extract_kline_rows(payload: dict[str, Any], *, symbol: str) -> list[dict[str, Any]]:
@@ -197,7 +206,7 @@ def _extract_kline_rows(payload: dict[str, Any], *, symbol: str) -> list[dict[st
                 "close": row[2],
                 "high": row[3],
                 "low": row[4],
-                "volume": _lots_to_shares(row[5]),
+                "volume": _lots_to_shares(row[5], symbol),
                 "amount": amount,
             }
         )

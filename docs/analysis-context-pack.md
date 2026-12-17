@@ -14,6 +14,8 @@
 | Agent executor message context | `AgentExecutor._build_user_message()` 注入首轮用户消息的上下文，适用于 `AGENT_ARCH=single` 路径，目前包含股票代码、报告类型、输出语言、`realtime_quote`、`news_context`。 | 单 Agent 首轮 LLM 消息 | 记录当前首轮可见字段；P0 不补 runtime 注入。 |
 | Agent orchestrator `AgentContext` | `AgentOrchestrator._build_context()` 写入多 Agent 共享上下文，适用于 `AGENT_ARCH=multi` 路径，可预注入 `realtime_quote`、`daily_history`、`trend_result`、`news_context`。 | Technical / Intel / Risk / Decision 多 Agent 链路 | 记录为 orchestrator 内部共享数据面；不预注入 `fundamental_context`，`trend_result` 是否存在取决于 caller 是否传入。 |
 
+普通分析用腾讯实时行情覆盖当日数据时，`enhanced_context.volume_change_ratio` 比较实时累计成交量与上一交易日全天成交量。计算昨量比前会核对腾讯报价所属交易日：报价必须通过当日 session 严格准入（带可解析 `provider_timestamp`、属于当前交易 session、时间在开盘后、不超前时钟、session 收盘后仅接受收盘时刻之后的报价），分母必须是 quote session 的上一实际交易日；前一交易日、盘前、无时间或未来时间戳的报价不覆盖 `today`、不追加当日伪 bar，也不广告供应商 `volume_ratio`（`field_meta["volume_ratio"]` 记录存在时按记录出处/时间判定，被拒绝的记录在消费副本中剔除）。计算昨量比与盘中量能指标前，管线将来源标记为 `EfinanceFetcher` 的 A 股日线成交量从手换为股；兼容历史 AkShare 东方财富、新浪和腾讯记录时，用成交额与日内价格区间确认单位（腾讯科创板日线在单位修复前的历史行可能放大 100 倍，同样按成交额核实）。无法确认的成交量不参与实时昨量比或量能因子，仅抑制需要量证据的指标，价格类指标照常；Agent 工具的实时 bar 合并与主管线共用同一准入与单位规则（issue #169）。
+
 ## P0 范围与非目标
 
 P0 的目标是让后续 P1/P2/P3 可以基于真实仓库边界设计 `AnalysisContextPack`，而不是提前改造运行时。

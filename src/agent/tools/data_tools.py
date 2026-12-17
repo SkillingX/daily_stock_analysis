@@ -382,6 +382,8 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
+    from data_provider.realtime_types import tencent_provider_volume_ratio
+
     response = {
         "code": quote.code,
         "name": quote.name,
@@ -390,7 +392,9 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         "change_amount": quote.change_amount,
         "volume": quote.volume,
         "amount": quote.amount,
-        "volume_ratio": quote.volume_ratio,
+        # Issue #169：Tencent 供应商量比随当日 session 准入投影，
+        # 未准入返回 None 标记不可用，其余字段 provenance 原样。
+        "volume_ratio": tencent_provider_volume_ratio(quote),
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
@@ -406,7 +410,10 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         if hasattr(quote.source, "value")
         else str(quote.source),
     }
-    from data_provider.realtime_types import quote_field_records
+    from data_provider.realtime_types import (
+        drop_rejected_volume_ratio_record,
+        quote_field_records,
+    )
     records = quote_field_records(quote)
     response["field_meta"] = records
     # 当前采用价作为核验主读数，逐字段保留真实来源。
@@ -430,6 +437,9 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
             if response["price"] is None and record["rule_eligible"]:
                 response["price"] = record["value"]
         response["cross_validation"] = _cv
+    # Issue #169：量比被投影拒绝时，其补充记录不再进模型提示词；
+    # 放在 _cv 写完 current_price 记录之后，避免提前重建副本丢掉核验记录。
+    response = drop_rejected_volume_ratio_record(response, response["volume_ratio"])
     return response
 
 

@@ -89,6 +89,69 @@ def _merge_today_realtime_bar(
         )
         return df
 
+    # Issue #169：与主管线共用同一条 Tencent 当日 session 准入与量单位规则。
+    # 前一交易日、当日盘前、时间缺失/畸形或超前时钟的腾讯报价不构造当日
+    # bar；量维度只在历史行单位可证且报价量非缺失时并入，缺失不伪造为零。
+    from data_provider.realtime_types import (
+        RealtimeSource,
+        _cn_daily_volume_in_shares,
+    )
+    from src.core.trading_calendar import (
+        get_market_now,
+        provider_quote_session_admission,
+    )
+
+    try:
+        from src.core.trading_calendar import (
+            get_market_for_stock as _resolve_market,
+        )
+
+        market = _resolve_market(stock_code) or "cn"
+    except Exception:
+        market = "cn"
+    quote_source = getattr(quote, "source", None)
+    tencent_cn = (
+        market == "cn"
+        and getattr(quote_source, "value", quote_source)
+        == RealtimeSource.TENCENT.value
+    )
+    if tencent_cn:
+        market_now = get_market_now(market)
+        if not provider_quote_session_admission(
+            quote,
+            session_date=market_now.date().isoformat(),
+            market=market,
+            market_now=market_now,
+        ):
+            logger.debug(
+                "analyze_trend(%s): 腾讯报价未通过当日 session 准入，回退历史",
+                stock_code,
+            )
+            return df
+
+    volume_value: Optional[float] = None
+    volume_unverified = False
+    if tencent_cn:
+        if (
+            "volume" in df.columns
+            and "data_source" in df.columns
+            and getattr(quote, "volume", None) is not None
+        ):
+            shares = [
+                _cn_daily_volume_in_shares(bar, code=stock_code)
+                for bar in df.to_dict("records")
+            ]
+            if all(value is not None for value in shares):
+                df = df.assign(volume=shares)
+                volume_value = float(quote.volume)
+            else:
+                volume_unverified = True
+        else:
+            # 量缺失（不伪造零）或历史来源/单位未建立：量维度不可核实。
+            volume_unverified = True
+    else:
+        volume_value = float(quote.volume or 0)
+
     # 构造今日 bar：open/high/low/close/volume/amount/pct_chg 取自实时行情；
     # 其余列（ma5/ma10/volume_ratio 等）留 NaN，由 StockTrendAnalyzer 内部重算。
     new_row = {
@@ -97,13 +160,18 @@ def _merge_today_realtime_bar(
         "high": float(quote.high or quote.price),
         "low": float(quote.low or quote.price),
         "close": float(quote.price),
-        "volume": float(quote.volume or 0),
         "amount": float(quote.amount or 0),
         "pct_chg": float(getattr(quote, "change_pct", None) or 0),
     }
+    if volume_value is not None:
+        new_row["volume"] = volume_value
     # 只填充 df 已有的列，缺失列自动 NaN
     row_for_df = {k: v for k, v in new_row.items() if k in df.columns}
     merged = pd.concat([df, pd.DataFrame([row_for_df])], ignore_index=True)
+    if volume_unverified:
+        # 与主管线同一 attrs 哨兵：量类指标（量比/量能趋势）据此置 null，
+        # 避免 analyzer 把缺失量当成正常数值输出。
+        merged.attrs["volume_unverified"] = True
     logger.info(
         "analyze_trend(%s): 盘中合并今日实时 bar (price=%.2f, 昨收=%.2f)",
         stock_code,
@@ -175,7 +243,7 @@ def _handle_analyze_trend(stock_code: str) -> dict[str, Any]:
         "bias_ma10": round(result.bias_ma10, 2),
         "bias_ma20": round(result.bias_ma20, 2),
         "volume_status": result.volume_status.value,
-        "volume_ratio_5d": round(result.volume_ratio_5d, 2),
+        "volume_ratio_5d": round(result.volume_ratio_5d, 2) if result.volume_ratio_5d is not None else None,
         "volume_trend": result.volume_trend,
         "support_ma5": result.support_ma5,
         "support_ma10": result.support_ma10,

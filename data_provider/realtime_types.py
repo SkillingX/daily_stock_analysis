@@ -18,6 +18,7 @@ import copy
 import logging
 import math
 import time
+from datetime import datetime
 from decimal import Decimal
 from threading import RLock
 from dataclasses import dataclass, field
@@ -79,6 +80,156 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
         return float(val)
     except (ValueError, TypeError):
         return default
+
+
+_CN_SHARES_PER_LOT = 100
+# 已知以「股」落库的 A 股日线来源。AkShare 同名混存东方财富（手）与新浪（股），
+# 腾讯科创板日线在单位修复前的历史行可能放大 100 倍，两者都不能盲目采信，
+# 须用成交额与日内价格区间核实（issue #169）。
+_CN_DAILY_SHARE_SOURCES = frozenset({"TushareFetcher", "YfinanceFetcher"})
+
+
+def _is_star_market(symbol: str) -> bool:
+    """Return True for STAR Market codes (688xxx, and 689xxx CDRs).
+
+    Accepts Tencent symbols (``sh688111``), bare codes (``688111``) and
+    suffixed codes (``688111.SH``).
+    """
+    code = (symbol or "").strip().lower()
+    if code[:2] in ("sh", "sz", "bj"):
+        code = code[2:]
+    return code.startswith(("688", "689"))
+
+
+def _cn_daily_volume_in_shares(bar: Dict[str, Any], code: str = "") -> Optional[float]:
+    """Resolve persisted daily volume units for a Tencent quote overlay.
+
+    历史行单位无法证实时返回 None（指标侧 fail closed，bar 原样保留）；
+    显式零是真停牌，原样返回 0.0（issue #169）。
+    """
+    volume = safe_float(bar.get("volume"))
+    if volume is None or not math.isfinite(volume) or volume < 0:
+        return None
+    if volume == 0:
+        return 0.0
+    source = bar.get("data_source") or bar.get("dataSource")
+    if source == "EfinanceFetcher":
+        return volume * _CN_SHARES_PER_LOT
+    if source in _CN_DAILY_SHARE_SOURCES:
+        return volume
+    if source == "TencentFetcher":
+        # 修复后腾讯日线科创板（688/689）直接以「股」落库，主板为手×100。
+        # 修复前的科创板历史行被放大 100 倍入库，不能重标为确认股：
+        # 仅在成交额与日内价格区间证实单位为股时采信，否则视为未知。
+        if not _is_star_market(str(code or bar.get("code") or "")):
+            return volume
+
+    # AkShare stores Eastmoney and Sina bars under the same source name.
+    # Accept only the unit that makes turnover per share consistent with the bar.
+    amount, low, high = (safe_float(bar.get(field)) for field in ("amount", "low", "high"))
+    if (
+        amount is None or not math.isfinite(amount) or amount <= 0
+        or low is None or not math.isfinite(low) or low <= 0
+        or high is None or not math.isfinite(high) or high < low
+    ):
+        return None
+    price_per_raw_unit = amount / volume
+    min_price, max_price = low * 0.99, high * 1.01
+    fits_shares = min_price <= price_per_raw_unit <= max_price
+    lot_price = price_per_raw_unit / _CN_SHARES_PER_LOT
+    fits_lots = min_price <= lot_price <= max_price
+    if fits_shares == fits_lots:
+        return None
+    return volume if fits_shares else volume * _CN_SHARES_PER_LOT
+
+
+def _provider_time_admitted(
+    provider_timestamp: Any, *, market: str, market_now: Optional[datetime] = None
+) -> bool:
+    """按单一 provider 时间戳执行同一当日 session 准入规则（issue #169）。"""
+    from types import SimpleNamespace
+    from src.core.trading_calendar import (
+        get_market_now,
+        provider_quote_session_admission,
+    )
+
+    now = get_market_now(market, current_time=market_now)
+    return provider_quote_session_admission(
+        SimpleNamespace(provider_timestamp=provider_timestamp),
+        session_date=now.date().isoformat(),
+        market=market,
+        market_now=now,
+    )
+
+
+def drop_rejected_volume_ratio_record(
+    payload: Dict[str, Any], ratio: Optional[float]
+) -> Dict[str, Any]:
+    """投影拒绝量比时，从消费副本移除 field_meta.volume_ratio 记录（issue #169）。
+
+    拒绝的补充记录不再随 payload 进模型提示词；其余记录与字段原样保留。
+    重建 field_meta 副本，绝不 mutate 原 quote 的记录。ratio 非 None 时
+    payload 原样返回。
+    """
+    if ratio is not None:
+        return payload
+    field_meta = payload.get("field_meta")
+    if isinstance(field_meta, dict):
+        payload["field_meta"] = {
+            key: (dict(value) if isinstance(value, dict) else value)
+            for key, value in field_meta.items()
+            if key != "volume_ratio"
+        }
+    return payload
+
+
+def tencent_provider_volume_ratio(
+    quote: Any, *, market: str = "cn", market_now: Optional[datetime] = None
+) -> Optional[float]:
+    """供应商字段 49 量比投影（issue #169）。
+
+    非 Tencent 锚源原样透传。Tencent 锚源未通过当日 session 准入（时间
+    缺失/畸形、前一交易日、当日盘前、超前时钟，或收盘后的盘中早期快照）
+    时返回 None，下游据此把供应商量比标记为不可用。
+
+    既有逐字段来源记录（``field_meta["volume_ratio"]``，issue #93 的
+    ``_merge_quote_fields`` 产物）优先于锚 quote 自身：非 Tencent 补充量比
+    挂在 Tencent 锚上时出处由记录承载、原样保留；Tencent 补充量比按记录
+    自带的 ``observed_at`` 做同一准入验证（价格锚源可以不同）。其余字段
+    不参与。
+    """
+    ratio = getattr(quote, "volume_ratio", None)
+    if market != "cn":
+        return ratio
+
+    # 既有逐字段来源记录优先于锚 quote：记录里有 source 时，用该 source
+    # 与其自身 observed_at 判定（Tencent 记录缺 observed_at 必须拒绝，
+    # 绝不借锚 quote 的时间）。
+    meta = getattr(quote, "field_meta", None)
+    record = meta.get("volume_ratio") if isinstance(meta, dict) else None
+    if isinstance(record, dict):
+        record_source = str(record.get("source") or "")
+        if record_source:
+            if "tencent" not in record_source.lower():
+                return ratio
+            observed_at = record.get("observed_at")
+            if not observed_at:
+                return None
+            admitted = _provider_time_admitted(
+                observed_at, market=market, market_now=market_now
+            )
+            return ratio if admitted else None
+
+    # 无已建立记录：按 quote 自身 source 与 provider_timestamp 判定。
+    source = getattr(quote, "source", None)
+    if getattr(source, "value", source) != RealtimeSource.TENCENT.value:
+        return ratio
+    admitted = _provider_time_admitted(
+        getattr(quote, "provider_timestamp", None),
+        market=market,
+        market_now=market_now,
+    )
+    return ratio if admitted else None
 
 
 @require(lambda default: default is None or isinstance(default, int),

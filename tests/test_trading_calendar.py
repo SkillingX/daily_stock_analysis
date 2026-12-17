@@ -756,3 +756,103 @@ class ComputeEffectiveRegionTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProviderQuoteSessionAdmissionTestCase(unittest.TestCase):
+    """Tencent 式实时报价的当日 session 准入（issue #169 返修）。"""
+
+    def _quote(self, provider_timestamp, **overrides):
+        from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
+
+        return UnifiedRealtimeQuote(
+            code="600408",
+            source=RealtimeSource.TENCENT,
+            price=3.8,
+            **{"provider_timestamp": provider_timestamp, **overrides},
+        )
+
+    def test_datetime_parses_to_market_local_and_rejects_bare_dates(self) -> None:
+        aware = trading_calendar.provider_quote_session_datetime(
+            self._quote("2026-12-17T12:04:26+08:00"), market="cn"
+        )
+        self.assertEqual(aware.isoformat(), "2026-12-17T12:04:26+08:00")
+        naive = trading_calendar.provider_quote_session_datetime(
+            self._quote("2026-12-17 12:04:26"), market="cn"
+        )
+        self.assertEqual(naive.isoformat(), "2026-12-17T12:04:26+08:00")
+        utc = trading_calendar.provider_quote_session_datetime(
+            self._quote("2026-12-17T04:04:26+00:00"), market="cn"
+        )
+        self.assertEqual(utc.isoformat(), "2026-12-17T12:04:26+08:00")
+        # 纯日期证据没有 time-of-day：时间不可用，整体不可准入。
+        for unusable in (None, "", "2026-12-17", date(2026, 12, 17), "not-a-time"):
+            quote = self._quote(unusable)
+            self.assertIsNone(
+                trading_calendar.provider_quote_session_datetime(quote, market="cn"),
+                unusable,
+            )
+
+    def test_admission_accepts_same_session_from_open_through_close(self) -> None:
+        session = "2026-12-17"
+        # 盘中时钟接受盘内各阶段报价。
+        intraday_clock = datetime(2026, 12, 17, 14, 58, tzinfo=ZoneInfo("Asia/Shanghai"))
+        for stamp in (
+            "2026-12-17T09:31:00+08:00",
+            "2026-12-17T12:04:26+08:00",
+            "2026-12-17T14:57:00+08:00",
+        ):
+            self.assertTrue(
+                trading_calendar.provider_quote_session_admission(
+                    self._quote(stamp),
+                    session_date=session,
+                    market="cn",
+                    market_now=intraday_clock,
+                ),
+                stamp,
+            )
+        # 收盘时钟只接受已完成时刻的报价：15:00 收盘样本保持接受。
+        close_clock = datetime(2026, 12, 17, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        self.assertTrue(
+            trading_calendar.provider_quote_session_admission(
+                self._quote("2026-12-17T15:00:00+08:00"),
+                session_date=session,
+                market="cn",
+                market_now=close_clock,
+            )
+        )
+        # 盘中早期快照（09:31，部分量）不得在收盘后冒充完整 bar。
+        self.assertFalse(
+            trading_calendar.provider_quote_session_admission(
+                self._quote("2026-12-17T09:31:00+08:00"),
+                session_date=session,
+                market="cn",
+                market_now=close_clock,
+            )
+        )
+
+    def test_admission_rejects_premarket_future_prior_day_and_missing(self) -> None:
+        session = "2026-12-17"
+        clock = datetime(2026, 12, 17, 12, 4, tzinfo=ZoneInfo("Asia/Shanghai"))
+        for stamp in (
+            "2026-12-17T09:00:00+08:00",  # 当日开盘前
+            "2026-12-17T15:30:00+08:00",  # 超前于冻结时钟
+            "2026-12-16T15:00:00+08:00",  # 前一交易日
+        ):
+            self.assertFalse(
+                trading_calendar.provider_quote_session_admission(
+                    self._quote(stamp),
+                    session_date=session,
+                    market="cn",
+                    market_now=clock,
+                ),
+                stamp,
+            )
+        # 时间不可用/畸形：fail closed
+        self.assertFalse(
+            trading_calendar.provider_quote_session_admission(
+                self._quote(None),
+                session_date=session,
+                market="cn",
+                market_now=clock,
+            )
+        )

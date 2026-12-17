@@ -9,13 +9,15 @@
 - df 为空 → 原样返回。
 """
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
 
+from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
 from src.agent.tools.analysis_tools import _merge_today_realtime_bar
 
 
@@ -167,3 +169,109 @@ class TestMergeTodayRealtimeBar:
         last = merged.iloc[-1]
         assert float(last["close"]) == 15.0
         assert float(last["high"]) == 12.5
+
+
+class TestMergeTodayRealtimeBarTencentAdmission:
+    """Tencent 报价的当日 session 准入与量单位共用规则（issue #169）。"""
+
+    today = date.today()
+
+    def _history(self):
+        df = _make_history_df(self.today - timedelta(days=1))
+        df["data_source"] = "EfinanceFetcher"
+        return df
+
+    def _quote(self, provider_timestamp, volume=2_000_000):
+        return UnifiedRealtimeQuote(
+            code="600176",
+            source=RealtimeSource.TENCENT,
+            price=64.82,
+            open_price=63.0,
+            high=65.4,
+            low=62.7,
+            volume=volume,
+            amount=2.4e7,
+            change_pct=2.9,
+            provider_timestamp=provider_timestamp,
+        )
+
+    def _merge(self, df, quote):
+        # 冻结市场时钟为当日收盘后（postmarket），与收盘时刻的 quote 语义一致。
+        frozen = datetime.combine(
+            self.today, datetime.min.time(), tzinfo=ZoneInfo("Asia/Shanghai")
+        ).replace(hour=16)
+
+        def _frozen_now(market, current_time=None):
+            # 透传 quote 自带时间给 phase 推断，仅冻结"现在"。
+            return current_time if current_time is not None else frozen
+
+        with patch(
+            "src.core.trading_calendar.is_market_open", return_value=True
+        ), patch(
+            "src.core.trading_calendar.get_market_for_stock", return_value="cn"
+        ), patch(
+            "src.core.trading_calendar.get_market_now", side_effect=_frozen_now
+        ), patch(
+            "src.agent.tools.data_tools._get_fetcher_manager"
+        ) as mock_mgr:
+            mock_mgr.return_value.get_realtime_quote.return_value = quote
+            return _merge_today_realtime_bar("600176", df)
+
+    def test_admitted_intraday_quote_merges_and_normalizes_history(self):
+        df = self._history()
+        quote = self._quote(f"{self.today.isoformat()}T07:01:00+00:00")
+        merged = self._merge(df, quote)
+        assert len(merged) == len(df) + 1
+        assert float(merged.iloc[-1]["close"]) == 64.82
+        # 历史量（手）×100 归一为股，当日量原值并入。
+        assert float(merged.iloc[0]["volume"]) == 100_000_000.0
+        assert float(merged.iloc[-1]["volume"]) == 2_000_000.0
+
+    def test_prior_day_and_missing_and_future_and_premarket_do_not_merge(self):
+        df = self._history()
+        yesterday = (self.today - timedelta(days=1)).isoformat()
+        for stamp in (
+            f"{yesterday}T07:00:00+08:00",  # 前一交易日
+            None,  # 时间缺失
+            "not-a-time",  # 畸形
+            f"{self.today.isoformat()}T17:00:00+08:00",  # 超前时钟
+            f"{self.today.isoformat()}T00:30:00+08:00",  # 当日盘前
+        ):
+            merged = self._merge(df, self._quote(stamp))
+            assert len(merged) == len(df), stamp
+
+    def test_missing_volume_merges_without_fabricated_zero(self):
+        df = self._history()
+        quote = self._quote(
+            f"{self.today.isoformat()}T07:01:00+00:00", volume=None
+        )
+        merged = self._merge(df, quote)
+        assert len(merged) == len(df) + 1
+        assert float(merged.iloc[-1]["close"]) == 64.82
+        assert pd.isna(merged.iloc[-1]["volume"])
+        # 历史量保持原样，不与当日量混合成单位不明的列。
+        assert float(merged.iloc[0]["volume"]) == 1_000_000.0
+        # 公共工具输出证明：attrs 哨兵让量比/量能指标输出 null 而非 NaN 数值。
+        assert bool(merged.attrs.get("volume_unverified"))
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        trend = StockTrendAnalyzer().analyze(merged, "600176")
+        assert trend.volume_ratio_5d is None
+        assert trend.volume_trend == "成交量数据无法核实"
+
+    def test_genuine_zero_volume_is_kept(self):
+        df = self._history()
+        quote = self._quote(f"{self.today.isoformat()}T07:01:00+00:00", volume=0)
+        merged = self._merge(df, quote)
+        assert len(merged) == len(df) + 1
+        assert float(merged.iloc[-1]["volume"]) == 0.0
+
+    def test_history_without_source_column_skips_volume_overlay(self):
+        df = _make_history_df(self.today - timedelta(days=1))
+        quote = self._quote(f"{self.today.isoformat()}T07:01:00+00:00")
+        merged = self._merge(df, quote)
+        assert len(merged) == len(df) + 1
+        assert float(merged.iloc[-1]["close"]) == 64.82
+        # 来源/单位未建立：当日量不并入，历史 bar 原样。
+        assert pd.isna(merged.iloc[-1]["volume"])
+        assert float(merged.iloc[0]["volume"]) == 1_000_000.0

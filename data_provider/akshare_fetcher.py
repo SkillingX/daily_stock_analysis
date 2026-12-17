@@ -29,6 +29,7 @@ import os
 import random
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Optional, Dict, Any, List, Tuple, cast
 
 import pandas as pd
@@ -151,14 +152,21 @@ def _is_hk_code(stock_code: str) -> bool:
     return code.isdigit() and len(code) == 5
 
 
+_TENCENT_VOLUME_TURNOVER_TOLERANCE = 0.10
+
+
 def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     """
-    将腾讯实时行情成交量归一为股。
+    将腾讯实时行情成交量归一为股（issue #169）。
 
-    腾讯返回内容对字段 6 的公开说明和实际返回不完全一致。优先使用
-    换手率、价格、流通市值交叉校验，在原值和旧的“手转股”结果中选择
-    更接近的一方。若无法交叉校验，则保留旧的“手转股”兜底逻辑，避免
-    传统腾讯返回内容回归为原成交量的 1/100。
+    腾讯返回内容对字段 6 的公开说明和实际返回不完全一致（主板为手、
+    科创板为股）。只在证据可证时采信，无法证实或矛盾时返回 None，
+    显式零是真停牌，返回 0：
+
+    1. 成交额÷候选股数 与当日 low-high 区间（±1% 价格四舍五入余量）比对，
+       唯一成立者胜出；
+    2. 换手率×流通市值推算量与候选做有界偏差比对（±10%），唯一成立者
+       胜出；不再在容差之外“选最近”，也不在无佐证时兜底 100x。
     """
     if len(fields) <= 6 or not fields[6]:
         return None
@@ -166,12 +174,34 @@ def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     raw_volume = safe_int(fields[6])
     if raw_volume is None:
         return None
+    if raw_volume == 0:
+        return 0
+
+    candidates = (raw_volume, raw_volume * 100)
+
+    amount = _parse_tencent_amount(fields)
+    low = safe_float(fields[34]) if len(fields) > 34 else None
+    high = safe_float(fields[33]) if len(fields) > 33 else None
+    if (
+        amount is not None
+        and amount > 0
+        and low is not None
+        and low > 0
+        and high is not None
+        and high >= low
+    ):
+        min_price, max_price = low * 0.99, high * 1.01
+        fits = [
+            min_price <= amount / candidate <= max_price
+            for candidate in candidates
+        ]
+        if sum(fits) == 1:
+            return candidates[fits.index(True)]
 
     price = safe_float(fields[3]) if len(fields) > 3 else None
     turnover_rate = safe_float(fields[38]) if len(fields) > 38 else None
     circ_mv_yi = safe_float(fields[44]) if len(fields) > 44 and fields[44] else None
     circ_mv = circ_mv_yi * 100000000 if circ_mv_yi is not None else None
-
     if (
         price
         and price > 0
@@ -182,12 +212,15 @@ def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     ):
         expected_volume = (circ_mv / price) * (turnover_rate / 100)
         if expected_volume > 0:
-            raw_delta = abs(raw_volume - expected_volume)
-            hand_to_share_volume = raw_volume * 100
-            hand_delta = abs(hand_to_share_volume - expected_volume)
-            return raw_volume if raw_delta <= hand_delta else hand_to_share_volume
+            within = [
+                abs(candidate - expected_volume) / expected_volume
+                <= _TENCENT_VOLUME_TURNOVER_TOLERANCE
+                for candidate in candidates
+            ]
+            if sum(within) == 1:
+                return candidates[within.index(True)]
 
-    return raw_volume * 100
+    return None
 
 
 def _parse_tencent_amount(fields: List[str]) -> Optional[float]:
@@ -1431,10 +1464,17 @@ class AkshareFetcher(BaseFetcher):
             # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
             # 使用 realtime_types.py 中的统一转换函数
             amount = _parse_tencent_amount(fields)
+            try:
+                provider_timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(
+                    tzinfo=ZoneInfo("Asia/Shanghai")
+                ).isoformat()
+            except ValueError:
+                provider_timestamp = None
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                provider_timestamp=provider_timestamp,
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,

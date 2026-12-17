@@ -5,7 +5,15 @@ import threading
 import time
 import unittest
 
-from data_provider.realtime_types import CircuitBreaker, RealtimeSource, UnifiedRealtimeQuote
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from data_provider.realtime_types import (
+    CircuitBreaker,
+    RealtimeSource,
+    UnifiedRealtimeQuote,
+    tencent_provider_volume_ratio,
+)
 
 
 class UnifiedRealtimeQuoteMetadataTestCase(unittest.TestCase):
@@ -170,3 +178,85 @@ class CircuitBreakerConcurrencyTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTencentProviderVolumeRatioProjection:
+    """供应商量比投影：session 准入与 field_meta 逐字段记录（issue #169）。"""
+
+    def _quote(self, source=RealtimeSource.TENCENT, provider_timestamp=None, volume_ratio=0.63, field_meta=None):
+        return UnifiedRealtimeQuote(
+            code="600408",
+            source=source,
+            price=3.8,
+            volume=44_661_300,
+            volume_ratio=volume_ratio,
+            provider_timestamp=provider_timestamp,
+            field_meta=field_meta or {},
+        )
+
+    def test_non_tencent_anchor_passes_ratio_through(self):
+        quote = self._quote(
+            source=RealtimeSource.EFINANCE, provider_timestamp=None
+        )
+        assert tencent_provider_volume_ratio(quote) == 0.63
+
+    def test_tencent_anchor_requires_session_admission(self):
+        clock = datetime(2026, 12, 17, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        admitted = self._quote(provider_timestamp="2026-12-17T15:00:00+08:00")
+        assert tencent_provider_volume_ratio(admitted, market_now=clock) == 0.63
+        for stamp in (None, "2026-12-16T15:00:00+08:00", "2026-12-17T00:30:00+08:00"):
+            assert tencent_provider_volume_ratio(
+                self._quote(provider_timestamp=stamp), market_now=clock
+            ) is None, stamp
+
+    def test_field_meta_sina_supplement_to_tencent_anchor_is_preserved(self):
+        # 新浪补充量比挂在 Tencent 锚上：出处由记录承载，不因锚 quote 时间误伤。
+        quote = self._quote(
+            provider_timestamp=None,
+            field_meta={
+                "volume_ratio": {
+                    "field": "volume_ratio",
+                    "value": 0.63,
+                    "source": "akshare_sina",
+                    "observed_at": "2026-12-17T09:40:00+08:00",
+                    "selection_reason": "quote_supplement",
+                }
+            },
+        )
+        assert tencent_provider_volume_ratio(quote) == 0.63
+
+    def test_field_meta_tencent_supplement_validated_by_own_timestamp(self):
+        # Tencent 补充量比挂非 Tencent 价格锚上：记录优先，按记录自己的
+        # observed_at 验证；合格保留、过期/无时间拒绝，绝不借锚时间。
+        clock = datetime(2026, 12, 17, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        def _efinance_anchor(record):
+            return self._quote(
+                source=RealtimeSource.EFINANCE,
+                provider_timestamp=None,
+                field_meta={"volume_ratio": record},
+            )
+
+        valid_record = {
+            "field": "volume_ratio",
+            "value": 0.63,
+            "source": "tencent",
+            "observed_at": "2026-12-17T15:00:00+08:00",
+            "selection_reason": "quote_supplement",
+        }
+        assert (
+            tencent_provider_volume_ratio(_efinance_anchor(valid_record), market_now=clock)
+            == 0.63
+        )
+
+        stale_record = {**valid_record, "observed_at": "2026-12-16T15:00:00+08:00"}
+        assert (
+            tencent_provider_volume_ratio(_efinance_anchor(stale_record), market_now=clock)
+            is None
+        )
+
+        undated_record = {**valid_record, "observed_at": None}
+        assert (
+            tencent_provider_volume_ratio(_efinance_anchor(undated_record), market_now=clock)
+            is None
+        )
