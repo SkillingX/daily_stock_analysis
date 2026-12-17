@@ -143,7 +143,8 @@ class YfinanceFetcher(BaseFetcher):
             return f"{base}.BJ"
 
         # A股：根据代码前缀判断市场
-        if code.startswith(('600', '601', '603', '688')):
+        # Shanghai: 600/601/603/605 main board, 688 STAR Market, 689 STAR CDRs
+        if code.startswith(('600', '601', '603', '605', '688', '689')):
             return f"{code}.SS"
         elif code.startswith(('000', '002', '300')):
             return f"{code}.SZ"

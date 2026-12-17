@@ -274,9 +274,9 @@ class PytdxFetcher(BaseFetcher):
             return 0, code
 
         # 根据代码前缀判断市场
-        # 上海：60xxxx, 68xxxx（科创板）
-        # 深圳：00xxxx, 30xxxx（创业板）, 002xxx（中小板）
-        if code.startswith(("60", "68")):
+        # 上海：60xxxx, 68xxxx（科创板）, 51/52/56/58xxxx（上交所 ETF）
+        # 深圳：00xxxx, 30xxxx（创业板）, 002xxx（中小板）, 15/16/18xxxx（深交所 ETF）
+        if code.startswith(("60", "68", "51", "52", "56", "58")):
             return 1, code  # 上海
         else:
             return 0, code  # 深圳
