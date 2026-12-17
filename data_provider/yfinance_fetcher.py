@@ -16,7 +16,7 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 
 import csv
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import StringIO
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -31,7 +31,13 @@ from tenacity import (
     before_sleep_log,
 )
 
-from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, is_bse_code
+from .base import (
+    BaseFetcher,
+    DataFetchError,
+    STANDARD_COLUMNS,
+    is_bse_code,
+    resolve_daily_end_bound,
+)
 from .realtime_types import UnifiedRealtimeQuote, RealtimeSource
 from .us_index_mapping import get_us_index_yf_symbol, is_us_stock_code
 
@@ -52,6 +58,75 @@ import os
 from typing import cast  # added by mypy_codemod
 
 logger = logging.getLogger(__name__)
+
+
+def _exclusive_end_date(end_date: str) -> str:
+    """把闭区间 YYYY-MM-DD ``end_date`` 转为 yfinance 的排除式 ``end``。
+
+    yfinance 文档明确 ``end`` 为排除式（inclusive start / exclusive end），
+    原样透传闭区间日历日会丢 end 当日 K 线（issue #168）。
+    """
+    try:
+        end_dt = datetime.strptime(str(end_date)[:10], "%Y-%m-%d")
+        return (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return end_date
+
+
+def _coerce_naive_dates(raw: Any) -> Any:
+    """把索引或列解析为 naive 日期序列；非日期形态返回 None。
+
+    与 ``_normalize_data`` 的既有日期识别一致：可解析日期（含单个坏值，
+    经 coercion 隔离）返回 naive 日期序列；全坏值/数字等非日期形态返回
+    None，由调用方原样放行，不猜测时间戳等想象布局（数字值不按 epoch
+    时间戳解读，数字索引让位于 Date 列识别）。
+    """
+    dtype = getattr(raw, "dtype", None)
+    if dtype is not None and pd.api.types.is_numeric_dtype(dtype):
+        return None
+    try:
+        parsed = pd.to_datetime(raw, errors="coerce")
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(parsed) == 0 or parsed.isna().all():
+        return None
+    if isinstance(parsed, pd.DatetimeIndex):
+        return parsed.tz_localize(None) if parsed.tz is not None else parsed
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        parsed = parsed.dt.tz_localize(None)
+    return parsed
+
+
+def _clamp_to_end_date(df: pd.DataFrame, end_date: str) -> pd.DataFrame:
+    """过滤严格晚于 ``end_date`` 的行。
+
+    以 ``end + 1 天`` 调用 SDK 后，本地按日历日夹取窗口上限：即使返回帧
+    含 end 之后的数据（缓存/上游泄漏），也不纳入窗口。日期来源与
+    ``_normalize_data`` 的既有识别一致——DatetimeIndex/可解析日期索引，
+    以及旧版兼容的扁平 ``Date``/``Datetime`` 列；coercion 隔离单个坏值，
+    坏值行随窗口外行一并剔除，不使整帧放弃过滤；无法识别为日期形态时
+    原样放行（保持旧行为）。
+    """
+    if df is None or df.empty:
+        return df
+    try:
+        end_ts = pd.Timestamp(str(end_date)[:10]).normalize()
+    except (TypeError, ValueError):
+        return df
+    dates = _coerce_naive_dates(df.index)
+    if dates is None:
+        for col in ("Date", "Datetime", "date", "datetime"):
+            if col in df.columns:
+                dates = _coerce_naive_dates(df[col])
+                if dates is not None:
+                    break
+    if dates is None:
+        return df
+    if isinstance(dates, pd.DatetimeIndex):
+        mask = dates.normalize() <= end_ts
+    else:
+        mask = dates.dt.normalize() <= end_ts
+    return df.loc[mask].copy()
 
 
 class YfinanceFetcher(BaseFetcher):
@@ -166,22 +241,31 @@ class YfinanceFetcher(BaseFetcher):
 
         流程：
         1. 转换股票代码格式
-        2. 调用 yfinance API
-        3. 处理返回数据
+        2. 把闭区间 end_date 夹到最近已完成交易日后转为 yfinance 排除式 end
+        3. 调用 yfinance API，本地夹取窗口上限后处理返回结构
         """
         import yfinance as yf
 
         # 转换代码格式
         yf_code = self._convert_stock_code(stock_code)
 
-        logger.debug(f"调用 yfinance.download({yf_code}, {start_date}, {end_date})")
+        # end_date 是闭区间日历日：夹到最近已完成交易日（盘中不泄漏当日未
+        # 完成 bar，休市日回落上一交易日），再 +1 天适配 yfinance 排除式
+        # end，保证 end 当日 K 线不被丢掉（issue #168）。
+        end_bound = resolve_daily_end_bound(end_date, stock_code)
+        yf_end_date = _exclusive_end_date(end_bound)
+
+        logger.debug(
+            f"调用 yfinance.download({yf_code}, {start_date}, {yf_end_date}) "
+            f"[requested end={end_date}]"
+        )
 
         try:
             # 使用 yfinance 下载数据
             df_raw: Any = yf.download(
                 tickers=yf_code,
                 start=start_date,
-                end=end_date,
+                end=yf_end_date,
                 progress=False,  # 禁止进度条
                 auto_adjust=True,  # 自动调整价格（复权）
                 multi_level_index=True
@@ -197,10 +281,13 @@ class YfinanceFetcher(BaseFetcher):
                 if mask.any():
                     df = df.loc[:, mask].copy()
 
+            # 本地夹取窗口上限：返回帧含 end 之后的数据时不泄漏
+            df = _clamp_to_end_date(df, end_bound)
+
             if df.empty:
                 raise DataFetchError(f"Yahoo Finance 未查询到 {stock_code} 的数据")
 
-            return cast(pd.DataFrame, df)
+            return df
 
         except Exception as e:
             if isinstance(e, DataFetchError):

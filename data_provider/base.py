@@ -72,6 +72,47 @@ STANDARD_COLUMNS = [
 ]
 
 
+def resolve_daily_end_bound(
+    end_date: str, stock_code: str
+) -> str:
+    """把闭区间日线 ``end_date`` 夹到最近已完成交易日的日历日（issue #168）。
+
+    日线窗口以 ``end_date`` 为闭区间日历日，但请求"今天"时不得泄漏当日未
+    完成 bar。最近已完成交易日经严格的 ``recent_completed_trading_sessions``
+    在市场本地时区解析（收盘前上一交易日、收盘后当日、休市日回落），与宿主
+    机时区无关；历史 ``end_date``（早于已完成交易日）不受影响。严格日历不可
+    用或超范围时无法验证今日 session 是否已完成，保守把上限压到市场本地昨日
+    自然日——宁可少当日 bar，也不接受当日未完成 bar。
+
+    Args:
+        end_date: 闭区间结束日历日（YYYY-MM-DD）
+        stock_code: 股票代码（用于推断市场，无法识别时按 A 股处理）
+
+    Returns:
+        YYYY-MM-DD 的窗口上限日历日；``end_date`` 无法解析时原样返回。
+    """
+    try:
+        end_day = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return end_date
+
+    from src.core.trading_calendar import (
+        get_market_for_stock,
+        get_market_now,
+        recent_completed_trading_sessions,
+    )
+
+    market = get_market_for_stock(stock_code) or "cn"
+    sessions = recent_completed_trading_sessions(market, 1)
+    if sessions is not None:
+        completed = sessions[0]
+    else:
+        from datetime import timedelta
+
+        completed = get_market_now(market).date() - timedelta(days=1)
+    return min(end_day, completed).strftime("%Y-%m-%d")
+
+
 def unwrap_exception(exc: Exception) -> Exception:
     """
     Follow chained exceptions and return the deepest non-cyclic cause.
