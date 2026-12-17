@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] efinance 空快照不再成为成功缓存（issue #167，移植 ZhuLinsen PR 2636 的空缓存 hunk）：`get_realtime_quote`、ETF 委托 `_get_etf_realtime_quote` 与 `get_market_stats` 的缓存命中条件补「数据非空」，供应商返回 None/空 DataFrame 时经 `circuit_breaker.record_inconclusive` 中性结算（半开探测退回 OPEN 重新冷却、CLOSED 下空操作，不记成败）、不写 A 股/ETF 共享缓存并按既有降级返回 None，TTL 内空→有效可重新取数，股票行情与大盘统计跨调用方共享恢复；`financial_refresh` 强刷绕过、空强刷保留先前有效缓存、600s max age、代理与限速策略、超时取消及 manager 兜底次序不变，`get_market_stats` 不预留该熔断器；部分/全无效行的统计校验归 issue #171。回归 `python -m pytest tests/test_efinance_main_indices.py`。
 - [修复] A 股代码路由（issue #166，移植 ZhuLinsen PR 2840 及 PR 2624/2623 的路由 hunk）：YfinanceFetcher 沪市前缀补 `605xxx`/`689xxx`（此前裸代码落默认深市分支，该源取不到日线）、TushareFetcher 与 BaostockFetcher 沪市前缀补 `689xxx`、PytdxFetcher 裸代码市场判定补上交所 ETF `51/52/56/58`；PR 2623 的 Pytdx end-date 修复归 issue #168。回归 `python -m pytest tests/test_a_share_fetcher_code_conversion.py`。
 - [修复] 大盘复盘涨跌停按所属板块计算科创板 CDR（issue #166，移植 ZhuLinsen PR 2841）：`data_provider.base.is_kc_cy_stock` 计入 `689xxx`，AkShare/Efinance/Tushare 复盘统计与 TickFlow 涨跌停比例将其从主板 ±10% 修正为科创板 ±20%。回归 `python -m pytest tests/test_star_cdr_price_limit.py`。
 

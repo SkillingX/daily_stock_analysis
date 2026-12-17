@@ -652,6 +652,7 @@ class EfinanceFetcher(BaseFetcher):
             if (
                 not refresh_this_stock
                 and _realtime_cache["data"] is not None
+                and not _realtime_cache["data"].empty
                 and current_time - _realtime_cache["timestamp"] < _realtime_cache["ttl"]
             ):
                 df = _realtime_cache["data"]
@@ -675,6 +676,17 @@ class EfinanceFetcher(BaseFetcher):
                 df = _ef_call_with_timeout(ef.stock.get_realtime_quotes)
 
                 api_elapsed = _time.time() - api_start
+
+                # 空快照不成为成功缓存：不结算熔断成败（半开探测退回 OPEN
+                # 重新冷却）、不写缓存，等待下次恢复
+                if df is None or df.empty:
+                    logger.info(
+                        f"[API返回] ef.stock.get_realtime_quotes 为空，跳过 {stock_code}，"
+                        f"耗时 {api_elapsed:.2f}s"
+                    )
+                    circuit_breaker.record_inconclusive(source_key)
+                    return None
+
                 logger.info(
                     f"[API返回] ef.stock.get_realtime_quotes 成功: 返回 {len(df)} 只股票, 耗时 {api_elapsed:.2f}s"
                 )
@@ -781,6 +793,7 @@ class EfinanceFetcher(BaseFetcher):
             if (
                 not refresh_this_stock
                 and _etf_realtime_cache["data"] is not None
+                and not _etf_realtime_cache["data"].empty
                 and current_time - _etf_realtime_cache["timestamp"]
                 < _etf_realtime_cache["ttl"]
             ):
@@ -802,24 +815,23 @@ class EfinanceFetcher(BaseFetcher):
                 df = _ef_call_with_timeout(ef.stock.get_realtime_quotes, ["ETF"])
                 api_elapsed = _time.time() - api_start
 
-                if df is not None and not df.empty:
+                # 空快照不成为成功缓存：不结算熔断成败（半开探测退回 OPEN
+                # 重新冷却）、不写缓存，等待下次恢复
+                if df is None or df.empty:
                     logger.info(
-                        f"[API返回] ETF 实时行情成功: {len(df)} 条, 耗时 {api_elapsed:.2f}s"
+                        f"[API返回] ETF 实时行情为空，跳过 {stock_code}，耗时 {api_elapsed:.2f}s"
                     )
-                    circuit_breaker.record_success(source_key)
-                else:
-                    logger.info(f"[API返回] ETF 实时行情为空, 耗时 {api_elapsed:.2f}s")
-                    df = pd.DataFrame()
+                    circuit_breaker.record_inconclusive(source_key)
+                    return None
+
+                logger.info(
+                    f"[API返回] ETF 实时行情成功: {len(df)} 条, 耗时 {api_elapsed:.2f}s"
+                )
+                circuit_breaker.record_success(source_key)
 
                 if not refresh_this_stock:
                     _etf_realtime_cache["data"] = df
                     _etf_realtime_cache["timestamp"] = current_time
-
-            if df is None or df.empty:
-                logger.info(
-                    f"[实时行情] ETF实时行情数据为空(efinance)，跳过 {stock_code}"
-                )
-                return None
 
             code_col = "股票代码" if "股票代码" in df.columns else "code"
             code_series = df[code_col].astype(str).str.zfill(6)
@@ -981,6 +993,7 @@ class EfinanceFetcher(BaseFetcher):
             current_time = time.time()
             if (
                 _realtime_cache["data"] is not None
+                and not _realtime_cache["data"].empty
                 and current_time - _realtime_cache["timestamp"] < _realtime_cache["ttl"]
             ):
                 df = _realtime_cache["data"]
@@ -1002,15 +1015,17 @@ class EfinanceFetcher(BaseFetcher):
                     "api=ef.stock.get_realtime_quotes action=request_complete elapsed=%.2fs",
                     elapsed,
                 )
+
+                # 空快照不成为成功缓存：不写缓存，等待下次恢复
+                if df is None or df.empty:
+                    logger.warning(
+                        "[MarketStats] component=market_stats provider=EfinanceFetcher "
+                        "api=ef.stock.get_realtime_quotes action=parse status=empty"
+                    )
+                    return None
+
                 _realtime_cache["data"] = df
                 _realtime_cache["timestamp"] = current_time
-
-            if df is None or df.empty:
-                logger.warning(
-                    "[MarketStats] component=market_stats provider=EfinanceFetcher "
-                    "api=ef.stock.get_realtime_quotes action=parse status=empty"
-                )
-                return None
 
             return self._calc_market_stats(df)
         except Exception as e:
