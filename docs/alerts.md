@@ -372,7 +372,7 @@ scope/type 校验是双向约束：`target_scope=market` 只能使用两类 Mark
 | `index` | `indices` 非空且至少一个 `change_pct != None` | `50` |
 | `limit` | `has_market_stats && limit_up_count != None && limit_down_count != None` 且统计观测日非已知昨日（真实 0/0 仍算可用） | `50` |
 
-`data_quality=unavailable` 表示 `index.available=false`（issue #171 保留该聚合门槛：缺指数时两类 market rule 返回 `skipped` 且不触发通知，不做 fallback 指数分触发，也不与同类 previous snapshot 比较）；`partial` 表示指数可用而其余维度部分缺失，`ok` 表示三项均 available。issue #171 起市场统计字段逐字段可空：缺失字段不再折算为零，`dimensions` 披露逐字段真实可用性；已知观测日早于报告日的统计是昨日证据，数值保留展示但 breadth/limit 维度标为不可用，观测日未知时不视为过期。`market_light_status` 在 `ok/partial` 下可触发；`partial` 触发时 diagnostics 必含 `missing_dimensions`。`market_light_score_drop` 直接比较 canonical aggregate score；任一侧 `partial` 仍允许比较，但 diagnostics 必含 `partial_comparison=true` 和 `missing_dimensions`。
+`data_quality=unavailable` 表示 `index.available=false`（issue #171 保留该聚合门槛：缺指数时两类 market rule 返回 `skipped` 且不触发通知，不做 fallback 指数分触发，也不与同类 previous snapshot 比较）；`partial` 表示指数可用而其余维度部分缺失，`ok` 表示三项均 available。issue #171 起市场统计字段逐字段可空：缺失字段不再折算为零，`dimensions` 披露逐字段真实可用性；已知观测日早于报告日的统计是昨日证据，数值保留展示但 breadth/limit 维度标为不可用，观测日未知时不视为过期。贡献行交易日互相矛盾（如陈旧行与当日行混发）的统计包在源端整包放弃，`DataFetcherManager` 自动尝试下一数据源——混合计数不再以「未知观测日」冒充当日宽度；逐行日期证据取「显式列合格值，缺失/不可核实时回退该行 aware 派生日（或 venue 已知完整 trade_time）」，宿主 naive 展示时刻仍不作日期证据；真正无日期元数据的源保持未知即可用的既有兼容。`market_light_status` 在 `ok/partial` 下可触发；`partial` 触发时 diagnostics 必含 `missing_dimensions`。`market_light_score_drop` 直接比较 canonical aggregate score；任一侧 `partial` 仍允许比较，但 diagnostics 必含 `partial_comparison=true` 和 `missing_dimensions`。
 
 ### 基线、交易日与去重
 

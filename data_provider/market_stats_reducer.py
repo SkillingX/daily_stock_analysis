@@ -180,6 +180,15 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
             if explicit_contradicts(row_date, row_aware_date):
                 # aware 时间戳上海日与同行显式交易日矛盾：弃时间戳、保留日期。
                 row_time = None
+            elif row_date is None:
+                # 显式单元格缺失/不可核实的行：回退到该行自身可核实的
+                # 证据（aware 派生日，或 venue 已知完整 trade_time 内嵌
+                # 日）；naive 展示时刻仍保持未知（issue #171 复审）——
+                # 否则 NULL 日期+昨日 aware 时间戳的行会躲过冲突检测，
+                # 混合包继续冒充当日宽度。
+                row_date = row_aware_date or (
+                    row_embedded_date if venue_dated_time_col else None
+                )
         else:
             row_date = row_aware_date or (
                 row_embedded_date if venue_dated_time_col else None
@@ -263,6 +272,13 @@ def reduce_market_stats_frame(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     total_amount: Optional[float] = None
     if amount_col is not None and has_amount_total and math.isfinite(amount_total):
         total_amount = amount_total
+
+    # 已知互相矛盾的贡献日（如陈旧行与当日行混发）不构成单日统计包：
+    # 混合计数会以「未知观测日」冒充当日宽度（82/强告警反例）。整包放弃
+    # （返回 None），由既有 manager 继续尝试下一数据源（issue #171 复审）；
+    # 真正无日期元数据的源保持既有兼容（观测未知、逐字段可用）。
+    if observation_conflict:
+        return None
 
     if not has_priced_rows and total_amount is None:
         return None

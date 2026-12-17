@@ -232,6 +232,75 @@ def tencent_provider_volume_ratio(
     return ratio if admitted else None
 
 
+def strip_rejected_volume_ratio(quote: Any, *, market: str = "cn") -> Any:
+    """采纳边界投影：未准入的供应商量比按缺失处理（issue #169 复审）。
+
+    DataFetcherManager 在 ``_quote_needs_supplement`` / ``_merge_quote_fields``
+    之前调用本投影：Tencent 锚源（或 Tencent 字段记录）的量比未通过当日
+    session 准入时，提前按缺失处理——主源角色不再过早停止补源，补充角色
+    不把未准入量比合并进锚 quote，消费端无需过晚拒绝。非 cn 市场与量比
+    本就缺失的 quote 原样返回；拒绝时返回最小浅副本（fetcher 持有的原
+    引用不被改写，契约同 ``sanitize_non_finite_quote_scalars``），同步移
+    除副本上的 ``field_meta["volume_ratio"]`` 记录；锚点价格、其余字段与
+    记录原样保留。
+    """
+    if market != "cn":
+        return quote
+    if getattr(quote, "volume_ratio", None) is None:
+        return quote
+    if tencent_provider_volume_ratio(quote, market=market) is not None:
+        return quote
+    cleaned = copy.copy(quote)
+    cleaned.volume_ratio = None
+    meta = getattr(cleaned, "field_meta", None)
+    if isinstance(meta, dict) and "volume_ratio" in meta:
+        cleaned.field_meta = {
+            key: (dict(value) if isinstance(value, dict) else value)
+            for key, value in meta.items()
+            if key != "volume_ratio"
+        }
+    return cleaned
+
+
+def project_analytical_quote_payload(
+    payload: Dict[str, Any], quote: Any, *, market: str = "cn"
+) -> Dict[str, Any]:
+    """分析视角行情 payload 的投影（issue #169 复审）。
+
+    ``_handle_get_realtime_quote`` 与 Agent 管线的两个行情 payload 键共用：
+    未通过当日 session 准入的 Tencent 报价，其原始 ``volume``/``amount``
+    在分析载荷里不得看起来仍是实时值——主管线的当日 bar 准入早已拒绝
+    它们，分析视角必须同一语义（置 None = 不可用）。价格、交叉验证与
+    溯源字段原样保留；量比随准入投影，独立合格的补充量比原样保留；
+    被拒量比的 field_meta 记录由调用方按既有顺序移除；原 quote 不被
+    改写。市场时钟最多读取一次。
+    """
+    source = getattr(quote, "source", None)
+    tencent_cn = (
+        market == "cn"
+        and getattr(source, "value", source) == RealtimeSource.TENCENT.value
+    )
+    now = None
+    admitted = True
+    if tencent_cn:
+        from src.core.trading_calendar import (
+            get_market_now,
+            provider_quote_session_admission,
+        )
+
+        now = get_market_now(market)
+        admitted = provider_quote_session_admission(
+            quote, session_date=now.date().isoformat(), market=market, market_now=now
+        )
+        if not admitted:
+            payload["volume"] = None
+            payload["amount"] = None
+    payload["volume_ratio"] = tencent_provider_volume_ratio(
+        quote, market=market, market_now=now
+    )
+    return payload
+
+
 @require(lambda default: default is None or isinstance(default, int),
          "default must be an int or None")
 @ensure(lambda result: result is None or isinstance(result, int),

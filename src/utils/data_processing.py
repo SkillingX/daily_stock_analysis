@@ -7,6 +7,8 @@ import json
 import math
 from typing import Any, Dict, List, Optional
 
+from icontract import ensure
+
 
 _MODEL_PLACEHOLDER_VALUES = {"unknown", "error", "none", "null", "n/a"}
 
@@ -28,23 +30,34 @@ def finite_nonnegative_volume(value: Any) -> Optional[float]:
     return number
 
 
+@ensure(
+    lambda result: result is None or math.isfinite(result),
+    "finite inputs must yield a finite ratio or None, never inf/NaN",
+)
 def finite_volume_change_ratio(latest_volume: Any, prior_volume: Any) -> Optional[float]:
     """量变化比（量比口径）：有限非负分子 + 有限正分母（issue #170）。
 
     合法零分子（真零量）仍输出 0.0；分子缺失/非有限或分母缺失/非有限/非正
-    一律 None，不产出 inf、伪 0 或 NaN。
+    一律 None，不产出 inf、伪 0 或 NaN；有限输入的商溢出为 inf 时同样返回
+    None（结果必须有限或缺失）。
     """
     numerator = finite_nonnegative_volume(latest_volume)
     denominator = finite_nonnegative_volume(prior_volume)
     if numerator is None or denominator is None or denominator <= 0:
         return None
-    return numerator / denominator
+    ratio = numerator / denominator
+    return ratio if math.isfinite(ratio) else None
 
 
+@ensure(
+    lambda result: result is None or math.isfinite(result),
+    "finite inputs must yield a finite ratio or None, never inf/NaN",
+)
 def finite_price_change_ratio(current_close: Any, prior_close: Any) -> Optional[float]:
     """涨跌幅：当前价与前收均为有限正值；无定义时 None（issue #170）。
 
-    close <= 0 不是合法报价，不得产出 -100% 之类的伪涨跌幅。
+    close <= 0 不是合法报价，不得产出 -100% 之类的伪涨跌幅；有限输入的
+    缩放溢出为 inf 时同样返回 None（结果必须有限或缺失）。
     """
     try:
         numerator = float(current_close) if current_close is not None else None
@@ -60,7 +73,8 @@ def finite_price_change_ratio(current_close: Any, prior_close: Any) -> Optional[
         or denominator <= 0
     ):
         return None
-    return (numerator - denominator) / denominator * 100
+    ratio = (numerator - denominator) / denominator * 100
+    return ratio if math.isfinite(ratio) else None
 
 
 def normalize_model_used(value: Any) -> Optional[str]:

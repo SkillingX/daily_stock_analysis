@@ -356,59 +356,8 @@ class BacktestEngineTestCase(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
 
-
-class BacktestEngineNegationTestCase(unittest.TestCase):
-    """Issue #172: execution semantics agree with the structured display action
-    for English negation and multi-clause advice."""
-
-    def test_sentence_start_negation_keeps_legacy_text_semantics(self) -> None:
-        """Issue #172 review: the text inference keeps its legacy semantics for
-        partially negated prose; the structured-action override at the service
-        layer (see BacktestServiceStructuredActionTestCase) drives execution."""
-        advice = "Not a strong buy. Keep exposure low."
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation(advice), "long"
-        )
-        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "up")
-
-    def test_do_not_buy_stays_cash(self) -> None:
-        advice = "Do not buy now. Wait for confirmation."
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation(advice), "cash"
-        )
-        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "flat")
-
-    def test_wait_first_advice_keeps_existing_conservative_priority(self) -> None:
-        """The engine's wait-before-buy priority is unchanged; a guarded report
-        of this advice would already be softened to 观望 before evaluation."""
-        advice = "Wait. Buy now."
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation(advice), "cash"
-        )
-
-    def test_margin_caveat_in_later_clause_stays_long(self) -> None:
-        advice = "Buy on pullbacks. Never buy on margin."
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation(advice), "long"
-        )
-        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "up")
-
-    def test_watch_advice_stays_cash(self) -> None:
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation("观望"), "cash"
-        )
-        self.assertEqual(
-            BacktestEngine.infer_position_recommendation("建议买入"), "long"
-        )
-
-
-class BacktestEngineStructuredActionTestCase(BacktestEngineTestCase):
-    """Issue #172 review: execution can be driven by the shared normalized
-    decision action while the stored advice text stays untouched."""
-
+    # Issue #172 复审：结构化动作场景并入基类，基线与场景各收集一次
     def test_structured_watch_overrides_negated_buy_prose(self) -> None:
         cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0)
         bars = self._bars(date(2024, 3, 1), [102, 104, 106])
@@ -484,4 +433,52 @@ class BacktestEngineStructuredActionTestCase(BacktestEngineTestCase):
                 "The market is not particularly weak and therefore we should buy some shares."
             ),
             "long",
+        )
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class BacktestEngineNegationTestCase(unittest.TestCase):
+    """Issue #172: execution semantics agree with the structured display action
+    for English negation and multi-clause advice."""
+
+    def test_sentence_start_negation_keeps_legacy_text_semantics(self) -> None:
+        """Issue #172 review: the text inference keeps its legacy semantics for
+        partially negated prose; the structured-action override at the service
+        layer (see BacktestServiceStructuredActionTestCase) drives execution."""
+        advice = "Not a strong buy. Keep exposure low."
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation(advice), "long"
+        )
+        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "up")
+
+    def test_do_not_buy_stays_cash(self) -> None:
+        advice = "Do not buy now. Wait for confirmation."
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation(advice), "cash"
+        )
+        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "flat")
+
+    def test_wait_first_advice_keeps_existing_conservative_priority(self) -> None:
+        """The engine's wait-before-buy priority is unchanged; a guarded report
+        of this advice would already be softened to 观望 before evaluation."""
+        advice = "Wait. Buy now."
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation(advice), "cash"
+        )
+
+    def test_margin_caveat_in_later_clause_stays_long(self) -> None:
+        advice = "Buy on pullbacks. Never buy on margin."
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation(advice), "long"
+        )
+        self.assertEqual(BacktestEngine.infer_direction_expected(advice), "up")
+
+    def test_watch_advice_stays_cash(self) -> None:
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation("观望"), "cash"
+        )
+        self.assertEqual(
+            BacktestEngine.infer_position_recommendation("建议买入"), "long"
         )

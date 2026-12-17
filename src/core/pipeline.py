@@ -34,6 +34,7 @@ from data_provider.realtime_types import (
     safe_float,
     _cn_daily_volume_in_shares,
     drop_rejected_volume_ratio_record,
+    project_analytical_quote_payload,
     tencent_provider_volume_ratio,
 )
 from src.analyzer import (
@@ -91,6 +92,11 @@ from src.services.decision_signal_extractor import (
 )
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.utils.data_processing import (
+    finite_nonnegative_volume,
+    finite_price_change_ratio,
+    finite_volume_change_ratio,
+)
 from src.core.research_run import ResearchStopped
 from src.core.trading_calendar import (
     build_market_phase_context,
@@ -1139,20 +1145,19 @@ class StockAnalysisPipeline:
                     price, trend_result.ma5, trend_result.ma10, trend_result.ma20
                 )
                 enhanced["date"] = market_today
-                if yesterday_close is not None:
-                    try:
-                        yc = float(yesterday_close)
-                        if yc > 0:
-                            enhanced["price_change_ratio"] = round(
-                                (price - yc) / yc * 100, 2
-                            )
-                    except (TypeError, ValueError):
-                        pass
+                # 旧的 price/volume_change_ratio 描述的是被替换的历史
+                # today 行：替换边界统一摘除（不论源），仅在共享资格检查
+                # 给出合格新值时重设——分母失效/溢出等不合格结果按缺失
+                # 处理，不残留旧值（issue #169/#170 复审）。
+                enhanced.pop("price_change_ratio", None)
+                enhanced.pop("volume_change_ratio", None)
                 yesterday = enhanced.get("yesterday")
-                if tencent_cn:
-                    # 腾讯实时量与日线量口径可能不一致，旧的量比不可信，
-                    # 仅在核对昨日归属与单位后重算（issue #169）。
-                    enhanced.pop("volume_change_ratio", None)
+                if yesterday_close is not None:
+                    price_change_ratio = finite_price_change_ratio(
+                        price, yesterday_close
+                    )
+                    if price_change_ratio is not None:
+                        enhanced["price_change_ratio"] = round(price_change_ratio, 2)
                 if vol is not None and isinstance(yesterday, dict):
                     if tencent_cn:
                         yesterday_date = str(yesterday.get("date") or "")[:10]
@@ -1175,9 +1180,12 @@ class StockAnalysisPipeline:
                     else:
                         yv = safe_float(yesterday.get("volume"))
                     latest_volume = safe_float(vol)
-                    if yv is not None and yv > 0 and latest_volume is not None:
+                    volume_change_ratio = finite_volume_change_ratio(
+                        latest_volume, yv
+                    )
+                    if volume_change_ratio is not None:
                         enhanced["volume_change_ratio"] = round(
-                            latest_volume / yv, 2
+                            volume_change_ratio, 2
                         )
 
         # ETF/index flag for analyzer prompt (Fixes #274)
@@ -1481,17 +1489,20 @@ class StockAnalysisPipeline:
                 report_language=report_language,
             )
 
+            agent_quote_dict: Optional[Dict[str, Any]] = None
             if realtime_quote:
                 agent_quote_dict = self._safe_to_dict(realtime_quote) or {}
-                # Issue #169：Tencent 供应商量比随 session 准入投影后再进
-                # Agent 视角，未准入标记为 None，其余字段 provenance 原样。
-                agent_quote_dict["volume_ratio"] = agent_ratio = (
-                    tencent_provider_volume_ratio(
-                        realtime_quote,
-                        market=get_market_for_stock(normalize_stock_code(code)) or "cn",
-                    )
+                # Issue #169：分析视角共用投影——量比随 session 准入，
+                # 未准入的 Tencent 报价原始量/额标记不可用（与主管线当日
+                # bar 准入同语义），价格与 provenance 原样。
+                project_analytical_quote_payload(
+                    agent_quote_dict,
+                    realtime_quote,
+                    market=get_market_for_stock(normalize_stock_code(code)) or "cn",
                 )
-                drop_rejected_volume_ratio_record(agent_quote_dict, agent_ratio)
+                drop_rejected_volume_ratio_record(
+                    agent_quote_dict, agent_quote_dict["volume_ratio"]
+                )
                 initial_context["realtime_quote"] = agent_quote_dict
             if trend_result:
                 initial_context["trend_result"] = self._safe_to_dict(trend_result)
@@ -1656,12 +1667,10 @@ class StockAnalysisPipeline:
                 # Agent path stores raw objects under agent-style keys (realtime_quote,
                 # trend_result) but the scoring engine expects enhanced_context-style
                 # keys (realtime, trend_analysis, today, yesterday).
-                if realtime_quote:
-                    rt = self._safe_to_dict(realtime_quote) or {}
-                    rt["volume_ratio"] = rt_ratio = tencent_provider_volume_ratio(
-                        realtime_quote, market=market
-                    )
-                    drop_rejected_volume_ratio_record(rt, rt_ratio)
+                if realtime_quote and agent_quote_dict:
+                    # 复用已投影的 agent_quote_dict（副本）：两次独立时钟
+                    # 投影可能在收盘边界给出互相矛盾的量比/量额语义。
+                    rt = dict(agent_quote_dict)
                     initial_context["realtime"] = rt
                 if trend_result:
                     tr = self._safe_to_dict(trend_result) or {}
@@ -2682,12 +2691,9 @@ class StockAnalysisPipeline:
             market == "cn"
             and getattr(source, "value", source) == RealtimeSource.TENCENT.value
         )
-        if tencent_cn_quote:
-            # Issue #169：Tencent 保留量缺失（None）语义，真零/缺失不得在
-            # 准入与单位核实前被 or 0 抹平；非 Tencent 保持既有 or 0 行为。
-            vol = getattr(realtime_quote, "volume", None)
-        else:
-            vol = getattr(realtime_quote, "volume", None) or 0
+        # Issue #169/#170 复审：量缺失（None）语义对任何源一致——缺失不得
+        # 在准入与单位核实前被 or 0 抹平为真实 0（停牌）。
+        vol = getattr(realtime_quote, "volume", None)
         amt = getattr(realtime_quote, "amount", None)
         pct = getattr(realtime_quote, "change_pct", None)
 
@@ -2734,8 +2740,17 @@ class StockAnalysisPipeline:
                 df.loc[idx, "high"] = high_p
             if low_p is not None:
                 df.loc[idx, "low"] = low_p
-            if vol:
-                df.loc[idx, "volume"] = vol
+            if not volume_unverified and "volume" in df.columns:
+                # 当日行被实时 bar 覆盖：有效新测量（真零为停牌语义、非零
+                # 为实时量）随报价写入；报价量缺失时保留存量当日行里合格
+                # 的量（如收盘后已落库的完整日量，不写成 NaN），存量不可
+                # 核实（负/非有限/缺失）则置缺失，不保留坏值前向携带
+                # （issue #170 复审）。Tencent 单位不可核实
+                # （volume_unverified）当日行量保持原样，不抹掉已落库值。
+                if vol is not None:
+                    df.loc[idx, "volume"] = vol
+                elif finite_nonnegative_volume(df.loc[idx, "volume"]) is None:
+                    df.loc[idx, "volume"] = float("nan")
             if amt is not None:
                 df.loc[idx, "amount"] = amt
             if pct is not None:

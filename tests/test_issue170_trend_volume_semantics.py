@@ -136,3 +136,44 @@ def test_unavailable_status_scores_neutral_not_normal():
     analyzer._generate_signal(normal)
 
     assert result.signal_score < normal.signal_score
+
+
+@pytest.mark.parametrize("prior_close", [0.0, -5.0])
+def test_direction_requires_qualified_prices(prior_close):
+    """量能方向必须来自合格价格：前收非正时不得崩溃或伪方向（issue #170 复审）。
+
+    量比本身仍可测量并保留；分类需要方向时，方向价格不合格 → 量维度显式
+    不可用，不得输出「量能正常」或按伪方向输出有利的缩量/放量判词。
+    """
+    closes = [10.0, 10.0, 10.0, 10.0, prior_close, 12.0]
+    result = _result()
+    StockTrendAnalyzer()._analyze_volume(
+        _frame([10.0] * 5 + [100.0], closes=closes), result
+    )
+
+    assert result.volume_ratio_5d is None  # 不可用维度不保留测量值（既有契约）
+    assert result.volume_status is UNAVAILABLE
+    assert "缩量" not in result.volume_trend
+    assert "放量" not in result.volume_trend
+
+
+def test_overflow_volume_ratio_is_unavailable():
+    """1e308 / 1e-308 溢出为 inf：有限输入的量比必须有限或缺失。"""
+    result = _result()
+    StockTrendAnalyzer()._analyze_volume(
+        _frame([1e-308] * 5 + [1e308]), result
+    )
+
+    assert result.volume_ratio_5d is None
+    assert result.volume_status is UNAVAILABLE
+
+
+def test_qualified_prices_keep_directional_semantics():
+    """合格价格下既有方向语义不变（对照组）。"""
+    result = _result()
+    closes = [10.0, 10.0, 10.0, 10.0, 10.0, 12.0]
+    StockTrendAnalyzer()._analyze_volume(
+        _frame([10.0] * 5 + [100.0], closes=closes), result
+    )
+
+    assert result.volume_status is VolumeStatus.HEAVY_VOLUME_UP

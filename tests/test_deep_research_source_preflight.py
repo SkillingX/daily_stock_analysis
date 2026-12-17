@@ -334,6 +334,22 @@ def source_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: p
             "sina": RuntimeError("sina unavailable"),
         }
     )
+    if scenario == "primary":
+        # issue #169 复审：供应商量比在采纳边界按当日 session 准入投影。
+        # 腾讯样本戳 2026-11-06T15:00:03+08（当日收盘完成、时间资格合格），
+        # 仅把市场时钟钉到同一交易所日收盘后即可保住早停语义；价格 TTL
+        # 时效时钟走真实 UTC now，stale-price 证据断言不受影响。
+        from datetime import datetime as _frozen_dt
+        from zoneinfo import ZoneInfo as _frozen_tz
+
+        frozen_market_now = _frozen_dt(2026, 11, 6, 15, 5, tzinfo=_frozen_tz("Asia/Shanghai"))
+
+        def _frozen_market_now(market, current_time=None):
+            return current_time if current_time is not None else frozen_market_now
+
+        monkeypatch.setattr(
+            "src.core.trading_calendar.get_market_now", _frozen_market_now
+        )
     # 真实生产 EfinanceFetcher（东财实时兜底）：出站在 requests.Session.send
     # 终端被脚本化；专属实时缓存清空、频控/UA 延迟关闭（防封禁休眠不在断言范围）
     import data_provider.efinance_fetcher as efinance_fetcher_module

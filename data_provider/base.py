@@ -47,7 +47,11 @@ from .ifind_fundamental_adapter import IfindFetcher, IfindSource
 from .tushare_ifind_fundamental_adapter import TushareIfindFundamentalAdapter
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 from .mx_data_adapter import MXSource, _cn_period_to_yyyymmdd
-from .realtime_types import CircuitBreaker, sanitize_non_finite_quote_scalars
+from .realtime_types import (
+    CircuitBreaker,
+    sanitize_non_finite_quote_scalars,
+    strip_rejected_volume_ratio,
+)
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -2836,6 +2840,11 @@ class DataFetcherManager:
                 # 契约）；确有非法字段时返回副本，fetcher 持有的原引用不被改。
                 if quote is not None:
                     quote = sanitize_non_finite_quote_scalars(quote)
+                if quote is not None:
+                    # Issue #169 复审：未准入的供应商量比在补源判据与合并
+                    # 之前按缺失处理（主源不早停、补充不入锚），锚点价格
+                    # 与其余事实经副本保留。
+                    quote = strip_rejected_volume_ratio(quote, market="cn")
                 if quote is not None and quote.has_basic_data():
                     record_provider_run(
                         data_type="realtime_quote",

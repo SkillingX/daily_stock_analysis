@@ -25,7 +25,7 @@ from src.repositories.stock_repo import StockRepository
 from src.daily_market_context_guardrail import guardrail_softening_evidenced
 from src.schemas.decision_action import (
     build_action_fields,
-    normalize_decision_action,
+    negated_buy_without_affirmative_exit,
     resolve_public_decision_action,
 )
 from src.storage import BacktestResult, BacktestSummary, DatabaseManager
@@ -652,11 +652,14 @@ class BacktestService:
 
         Issue #172 second review: the override is limited to actual affected
         cases — a recorded guardrail-evidenced final action (the guarded
-        Compass sell/watch shape), or a clear negated-buy prose under the
-        narrow normalized negation semantic. Arbitrary legacy prose (pinned
-        hold phrasing, plain negated-sell, watch wording) and rows without
-        stored action evidence keep the legacy text inference; already
-        evaluated rows are never remapped (force semantics unchanged).
+        Compass sell/watch shape), or an actual negated buy (shared
+        negation evidence, English ``avoid + buy`` included) with no
+        clearly affirmative exit (sell/reduce). Generic ``avoid``-normalized
+        prose (bare guard phrases, affirmative buy with a stray avoid
+        clause, negative sell, watch/hold wording, deferred or conditional
+        prose) and rows without stored action evidence keep the legacy text
+        inference; already evaluated rows are never remapped (force
+        semantics unchanged).
         """
         try:
             raw_result = parse_json_field(getattr(analysis, "raw_result", None))
@@ -676,9 +679,12 @@ class BacktestService:
                     explicit_action=explicit_action,
                 )
 
-            # Case B: a clear negated buy must not synthesize a fresh long
-            # from an unqualified bare buy in the legacy text inference.
-            if normalize_decision_action(advice_text) == "avoid":
+            # Case B: 明确的否定买入（且无明确肯定离场动作）不得从裸
+            # buy 文本伪造新多头。裸 guard 短语（avoid/回避）、肯定买入+
+            # 附带回避子句的普通文本、否定卖出/减仓、明确肯定卖出/减仓
+            # （legacy 已是更具体的离场语义）、watch/hold 与推迟/条件句
+            # 都不触发覆盖，保持 legacy 文本语义（issue #172 复审）。
+            if negated_buy_without_affirmative_exit(advice_text):
                 return resolve_public_decision_action(
                     operation_advice=advice_text,
                     explicit_action=explicit_action,

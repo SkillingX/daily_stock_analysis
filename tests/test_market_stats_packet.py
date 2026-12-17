@@ -219,13 +219,32 @@ def test_observation_comes_from_contributing_rows_only(efinance_fetcher):
     assert packet["observed_at"] == "2026-12-17T15:00:00"
 
 
-def test_conflicting_contributing_dates_disclose_unknown(efinance_fetcher):
-    """两个贡献行日期冲突：不得发布任何一侧，双观测字段保持未知。"""
-    frame = pd.DataFrame(
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # 当前日 + 前一日（陈旧行在前）
         [
             ["600519", "贵州茅台", 10.4, 10.0, 1_400_000_000.0, "2026-12-16", "2026-12-16T15:00:00"],
             ["600036", "招商银行", 9.9, 10.0, 520_000_000.0, "2026-12-17", "2026-12-17T15:00:00"],
         ],
+        # 反序：前一日 + 当前日
+        [
+            ["600036", "招商银行", 9.9, 10.0, 520_000_000.0, "2026-12-17", "2026-12-17T15:00:00"],
+            ["600519", "贵州茅台", 10.4, 10.0, 1_400_000_000.0, "2026-12-16", "2026-12-16T15:00:00"],
+        ],
+    ],
+    ids=["stale-first", "current-first"],
+)
+def test_conflicting_contributing_dates_reject_whole_packet(
+    efinance_fetcher, rows
+):
+    """两个贡献行日期互相矛盾：不是单日统计包，整包放弃（None）。
+
+    混合计数曾以「未知观测日」冒充当日宽度（82/强告警反例，issue #171
+    复审）；已知矛盾的包交还既有 manager 尝试下一数据源。
+    """
+    frame = pd.DataFrame(
+        rows,
         columns=["股票代码", "股票名称", "最新价", "昨收", "成交额", "交易日期", "更新时间"],
     )
 
@@ -235,9 +254,7 @@ def test_conflicting_contributing_dates_disclose_unknown(efinance_fetcher):
     ):
         packet = efinance_fetcher.get_market_stats()
 
-    assert packet is not None
-    assert packet["observed_trade_date"] is None
-    assert packet["observed_at"] is None
+    assert packet is None
 
 
 def test_malformed_date_and_timestamp_text_rejected(efinance_fetcher):
@@ -255,6 +272,54 @@ def test_malformed_date_and_timestamp_text_rejected(efinance_fetcher):
     assert packet is not None
     assert packet["observed_trade_date"] is None
     assert packet["observed_at"] is None
+
+
+def test_null_explicit_date_row_falls_back_to_aware_timestamp(efinance_fetcher):
+    """显式日期列整列存在但个别行单元格为 NULL：该行回退到自身 aware 派生日。
+
+    复审反例：NULL 日期+昨日 aware 时间戳的行不能躲过冲突检测——否则
+    NULL+12-16 与显式+12-17 的混合包继续冒充当日宽度（82/强告警）。
+    naive 宿主展示时刻仍不作日期证据。
+    """
+    frame = pd.DataFrame(
+        [
+            # NULL 显式日期 + aware 12-16 时间戳 → 行证据 12-16
+            ["600519", "贵州茅台", 10.4, 10.0, 1_400_000_000.0, None, "2026-12-16T15:00:00+08:00"],
+            # 显式 12-17 + aware 12-17 → 行证据 12-17
+            ["600036", "招商银行", 9.9, 10.0, 520_000_000.0, "2026-12-17", "2026-12-17T15:00:00+08:00"],
+        ],
+        columns=["股票代码", "股票名称", "最新价", "昨收", "成交额", "交易日期", "更新时间"],
+    )
+
+    with patch(
+        "data_provider.efinance_fetcher._ef_call_with_timeout",
+        side_effect=lambda fn, *a, **k: frame,
+    ):
+        packet = efinance_fetcher.get_market_stats()
+
+    assert packet is None  # 跨日矛盾：整包放弃，manager 尝试下一源
+
+
+def test_naive_timestamp_with_null_explicit_date_stays_unknown(efinance_fetcher):
+    """NULL 显式日期 + naive 宿主展示时刻：内嵌日历日不作证据，观测未知。"""
+    frame = pd.DataFrame(
+        [
+            ["600519", "贵州茅台", 10.4, 10.0, 1_400_000_000.0, None, "2026-12-17 15:00:00"],
+            ["600036", "招商银行", 9.9, 10.0, 520_000_000.0, "2026-12-17", "2026-12-17 15:00:00"],
+        ],
+        columns=["股票代码", "股票名称", "最新价", "昨收", "成交额", "交易日期", "更新时间"],
+    )
+
+    with patch(
+        "data_provider.efinance_fetcher._ef_call_with_timeout",
+        side_effect=lambda fn, *a, **k: frame,
+    ):
+        packet = efinance_fetcher.get_market_stats()
+
+    assert packet is not None
+    assert packet["observed_trade_date"] == "2026-12-17"  # 来自显式列
+    # naive 宿主串仍作时点证据透传（既有契约），但不作日期证据。
+    assert packet["observed_at"] == "2026-12-17 15:00:00"
 
 
 def test_native_efinance_time_columns_are_used(efinance_fetcher):
@@ -601,8 +666,12 @@ def test_aware_timestamp_matching_explicit_date_is_retained(efinance_fetcher):
     assert packet["observed_at"] == "2026-12-17T15:00:00+08:00"
 
 
-def test_cross_row_rt_k_time_conflict_discloses_unknown_with_amount_retained():
-    """两行 rt_k 全日期 trade_time 跨日冲突：统计保留、观测按冲突策略双未知。"""
+def test_cross_row_rt_k_time_conflict_rejects_whole_packet():
+    """两行 rt_k 全日期 trade_time 跨日冲突：混合包不是单日统计包，整包放弃。
+
+    旧契约保留统计+双未知观测，会把陈旧/当日混合计数冒充当日宽度（issue
+    #171 复审）；已知矛盾的包交还 manager 尝试下一数据源。
+    """
     fetcher = _make_tushare_fetcher()
     valid = pd.DataFrame(
         [
@@ -617,12 +686,7 @@ def test_cross_row_rt_k_time_conflict_discloses_unknown_with_amount_retained():
     ), patch.object(fetcher, "_call_api_with_rate_limit", return_value=valid):
         packet = fetcher.get_market_stats()
 
-    assert packet is not None
-    assert packet["up_count"] == 1
-    assert packet["down_count"] == 1
-    assert packet["total_amount"] == pytest.approx(19.2)
-    assert packet["observed_trade_date"] is None
-    assert packet["observed_at"] is None
+    assert packet is None
 
 
 def test_tushare_trade_time_with_full_date_supplies_date():
@@ -744,8 +808,16 @@ def test_tickflow_amount_only_row_with_clock_keeps_observation():
     assert packet["observed_trade_date"] == "2026-12-17"
 
 
-def test_tickflow_conflicting_contributing_dates_disclose_unknown():
-    """两个贡献行日期冲突时不发布任何一侧。"""
+@pytest.mark.parametrize(
+    "timestamps",
+    [
+        (1794898800000, 1797490800000),  # 前一日在前，当前日在后
+        (1797490800000, 1794898800000),  # 反序
+    ],
+    ids=["stale-first", "current-first"],
+)
+def test_tickflow_conflicting_contributing_dates_reject_whole_packet(timestamps):
+    """两个贡献行日期互相矛盾：不是单日统计包，整包放弃（None，issue #171）。"""
     fetcher = _tick_fetcher(
         [
             _tick_quote(
@@ -753,23 +825,52 @@ def test_tickflow_conflicting_contributing_dates_disclose_unknown():
                 last_price=10.4,
                 prev_close=10.0,
                 amount=1_400_000_000.0,
-                timestamp=1794898800000,  # 2026-12-17 前几天
+                timestamp=timestamps[0],
             ),
             _tick_quote(
                 symbol="600036.SH",
                 last_price=9.9,
                 prev_close=10.0,
                 amount=520_000_000.0,
+                timestamp=timestamps[1],
             ),
+        ]
+    )
+
+    assert fetcher.get_market_stats() is None
+
+
+def test_tickflow_each_contributing_row_observed_once(monkeypatch):
+    """每个实际贡献行只产生一次时间观测（金额行与价格行不重复观测）。"""
+    calls = {"count": 0}
+    original = TickFlowFetcher.__module__ and __import__(
+        "data_provider.tickflow_fetcher", fromlist=["_quote_observation"]
+    )._quote_observation
+
+    def _counting(quote):
+        calls["count"] += 1
+        return original(quote)
+
+    monkeypatch.setattr(
+        "data_provider.tickflow_fetcher._quote_observation", _counting
+    )
+    fetcher = _tick_fetcher(
+        [
+            # 单行同时贡献金额与价格：旧实现会观测两次。
+            _tick_quote(symbol="600519.SH"),
+            # 仅金额行
+            _tick_quote(symbol="600036.SH", last_price=0, prev_close=-1),
+            # 仅价格行（平盘）
+            _tick_quote(symbol="689009.SH", amount=None, last_price=10.0, prev_close=10.0),
         ]
     )
 
     packet = fetcher.get_market_stats()
 
     assert packet is not None
-    assert packet["down_count"] == 1
-    assert packet["observed_trade_date"] is None
-    assert packet["observed_at"] is None
+    assert packet["up_count"] == 1
+    assert packet["flat_count"] == 1
+    assert calls["count"] == 3  # 三个实际贡献行各观测一次
 
 
 def test_tickflow_negative_or_missing_amount_with_valid_price_still_counts():
@@ -875,6 +976,94 @@ def test_manager_falls_back_on_whole_invalid_packet_and_stops_on_partial():
     assert efinance_calls == [1]
     assert stats["up_count"] == 1
     assert stats["total_amount"] == 21.0
+
+
+def test_manager_tries_next_source_on_conflicting_contributor_days():
+    """贡献行交易日冲突：TickFlow 整包放弃，既有 manager 兜底到下一源。
+
+    复审链路回归（raw → manager）：混杂陈旧/当日行的包不再以「未知观测
+    日」冒充当日宽度（82/强告警反例）。
+    """
+    from data_provider.base import DataFetcherManager
+
+    tick = _tick_fetcher(
+        [
+            _tick_quote(
+                symbol="600519.SH",
+                timestamp=1794898800000,  # 2026-11-17（陈旧）
+            ),
+            _tick_quote(
+                symbol="600036.SH",
+                last_price=9.9,
+                prev_close=10.0,
+                amount=520_000_000.0,
+                # 默认时间戳 2026-12-17：与上一行构成已知矛盾
+            ),
+        ]
+    )
+    efinance = _stub_fetcher(
+        "EfinanceFetcher",
+        {
+            "up_count": 1,
+            "down_count": 1,
+            "flat_count": 1,
+            "limit_up_count": 0,
+            "limit_down_count": 0,
+            "total_amount": 21.0,
+            "observed_trade_date": "2026-12-17",
+            "observed_at": "2026-12-17T15:00:00+08:00",
+        },
+    )
+
+    manager = DataFetcherManager(fetchers=[efinance])
+    with patch.object(manager, "_get_tickflow_fetcher", return_value=tick):
+        stats = manager.get_market_stats(purpose="t")
+
+    assert stats["up_count"] == 1
+    assert stats["observed_trade_date"] == "2026-12-17"
+
+
+def test_genuine_undated_packet_keeps_established_usability():
+    """真正无日期元数据的源：观测未知仍按今日口径可用（既有兼容不变）。"""
+    from src.market_analyzer import MarketAnalyzer, MarketOverview
+
+    analyzer = MarketAnalyzer.__new__(MarketAnalyzer)
+    analyzer.profile = SimpleNamespace(has_market_stats=True)
+    overview = MarketOverview(date="2026-12-17")
+    overview.up_count = 82
+    overview.down_count = 0
+    overview.flat_count = 0
+    overview.limit_up_count = 2
+    overview.limit_down_count = 0
+    overview.total_amount = 9000.0
+    # 观测元数据未知（真正无日期列的源），未回填宿主时间。
+    overview.stats_observed_trade_date = None
+    overview.stats_observed_at = None
+
+    assert analyzer._today_market_stats_usable(overview) is True
+    reasons = analyzer._build_market_light_reasons_zh(overview, 80)
+    assert any("上涨家数占比" in reason for reason in reasons)
+
+
+def test_known_stale_packet_not_used_for_today_scores():
+    """已知观测日早于报告日：数值保留展示，但不进今日宽度评分（既有护栏）。"""
+    from src.market_analyzer import MarketAnalyzer, MarketOverview
+
+    analyzer = MarketAnalyzer.__new__(MarketAnalyzer)
+    analyzer.profile = SimpleNamespace(has_market_stats=True)
+    overview = MarketOverview(date="2026-12-17")
+    overview.up_count = 82
+    overview.down_count = 0
+    overview.flat_count = 0
+    overview.limit_up_count = 2
+    overview.limit_down_count = 0
+    overview.total_amount = 9000.0
+    overview.stats_observed_trade_date = "2026-12-16"
+    overview.stats_observed_at = "2026-12-16T15:00:00+08:00"
+
+    assert analyzer._today_market_stats_usable(overview) is False
+    scores = analyzer._build_market_light_scores(overview)
+    assert scores["dimensions"]["breadth"]["available"] is False
 
 
 def test_tickflow_valid_prices_with_missing_amount_keep_counts_and_real_zero_limits():

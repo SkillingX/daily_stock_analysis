@@ -334,32 +334,35 @@ class TickFlowFetcher(BaseFetcher):
                 continue
 
             amount = self._safe_float(quote.get("amount"))
-            if amount is not None and math.isfinite(amount) and amount > 0:
+            amount_qualified = (
+                amount is not None and math.isfinite(amount) and amount > 0
+            )
+            if amount_qualified:
                 stats["total_amount"] += amount / 1e8
-                # 金额贡献行的时钟是该金额的源证据。
-                _observe_contribution(quote)
 
             pure_code = normalize_stock_code(symbol)
             last_price = self._safe_float(quote.get("last_price"))
             prev_close = self._safe_float(quote.get("prev_close"))
 
-            # 价格资格独立：非正/非有限价格不得产生虚假涨跌方向。
-            if (
-                last_price is None
-                or not math.isfinite(last_price)
-                or last_price <= 0
-                or prev_close is None
-                or not math.isfinite(prev_close)
-                or prev_close <= 0
-            ):
-                continue
-
             # 真实零成交（停牌）行不计入涨跌家数（既有护栏）；金额未知或
-            # 非法（负/非有限）不否定价格行，仍计数并记录观测。
-            if amount is not None and amount == 0:
-                continue
+            # 非法（负/非有限）不否定价格行，仍计数。每个实际贡献行（金额
+            # 被接受或进入家数统计）只记录一次时间观测（issue #171 复审）。
+            row_counts = (
+                last_price is not None
+                and math.isfinite(last_price)
+                and last_price > 0
+                and prev_close is not None
+                and math.isfinite(prev_close)
+                and prev_close > 0
+                and not (amount is not None and amount == 0)
+            )
+            if amount_qualified or row_counts:
+                _observe_contribution(quote)
 
-            _observe_contribution(quote)
+            if not row_counts:
+                continue
+            if last_price is None or prev_close is None:  # row_counts 已保证；显式收窄类型
+                continue
 
             name = self._extract_name(quote)
             if not name:
@@ -387,6 +390,14 @@ class TickFlowFetcher(BaseFetcher):
 
         if valid_rows == 0 and stats["total_amount"] <= 0:
             logger.warning("[TickFlowFetcher] 市场统计未命中有效 A 股行情")
+            return None
+
+        # 已知互相矛盾的贡献日不构成单日统计包：混合计数以「未知观测日」
+        # 冒充当日宽度。整包放弃，manager 继续尝试下一数据源（issue #171）。
+        if observation_conflict:
+            logger.warning(
+                "[TickFlowFetcher] 市场统计贡献行交易日冲突，放弃该包"
+            )
             return None
 
         priced = valid_rows > 0

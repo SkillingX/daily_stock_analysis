@@ -50,30 +50,40 @@ def _merge_today_realtime_bar(
     if df is None or df.empty or "date" not in df.columns:
         return df
 
-    today = date.today()
     try:
-        last_date = pd.Timestamp(df.iloc[-1]["date"]).date()
+        last_date_raw = pd.Timestamp(df.iloc[-1]["date"]).date()
     except (ValueError, TypeError):
         return df
+    if not isinstance(last_date_raw, date) or pd.isna(last_date_raw):
+        # NaT/畸形日期行无法判定库内窗口，保守不合并。
+        return df
+    last_date: date = last_date_raw
+
+    # Issue #169 复审：market 与时钟只解析一次，陈旧库判据、交易日判据、
+    # session 准入与当日 bar 日期全程使用市场本地日期。宿主时区的
+    # ``date.today()`` 在异地宿主上会把前一交易日误判为已入库、把今日盘
+    # 中报价盖成宿主日期。
+    from src.core.trading_calendar import (
+        get_market_for_stock,
+        get_market_now,
+        is_market_open,
+    )
+
+    market = get_market_for_stock(stock_code) or "cn"
+    market_now = get_market_now(market)
+    today = market_now.date()
+
     # 守卫 2：今日已入库（收盘后）或 df 含未来日期 → 无需合并
     if last_date >= today:
         return df
 
-    # 守卫 3：今天非 A 股交易日 → 不合并（避免污染）
-    try:
-        from src.core.trading_calendar import get_market_for_stock, is_market_open
-
-        market = get_market_for_stock(stock_code) or "cn"
-        if not is_market_open(market, today):
-            logger.debug(
-                "analyze_trend(%s): 今天非交易日，跳过实时 bar 合并", stock_code
-            )
-            return df
-    except Exception:
-        # 交易日历不可用时保守起见仍尝试合并（实时行情本身能反映是否有成交）
+    # 守卫 3：今天非交易日 → 不合并（避免污染）。is_market_open 对日历
+    # 不可用自带 fail-open（按交易日处理），实时行情本身仍能反映成交。
+    if not is_market_open(market, today):
         logger.debug(
-            "analyze_trend(%s): 交易日历判断失败，继续尝试实时合并", stock_code
+            "analyze_trend(%s): 今天非交易日，跳过实时 bar 合并", stock_code
         )
+        return df
 
     # 取实时行情（复用 data_tools 的 fetcher manager singleton）
     try:
@@ -99,19 +109,8 @@ def _merge_today_realtime_bar(
         RealtimeSource,
         _cn_daily_volume_in_shares,
     )
-    from src.core.trading_calendar import (
-        get_market_now,
-        provider_quote_session_admission,
-    )
+    from src.core.trading_calendar import provider_quote_session_admission
 
-    try:
-        from src.core.trading_calendar import (
-            get_market_for_stock as _resolve_market,
-        )
-
-        market = _resolve_market(stock_code) or "cn"
-    except Exception:
-        market = "cn"
     quote_source = getattr(quote, "source", None)
     tencent_cn = (
         market == "cn"
@@ -119,10 +118,9 @@ def _merge_today_realtime_bar(
         == RealtimeSource.TENCENT.value
     )
     if tencent_cn:
-        market_now = get_market_now(market)
         if not provider_quote_session_admission(
             quote,
-            session_date=market_now.date().isoformat(),
+            session_date=today.isoformat(),
             market=market,
             market_now=market_now,
         ):
@@ -135,11 +133,14 @@ def _merge_today_realtime_bar(
     volume_value: Optional[float] = None
     volume_unverified = False
     if tencent_cn:
-        if (
-            "volume" in df.columns
-            and "data_source" in df.columns
-            and getattr(quote, "volume", None) is not None
-        ):
+        if getattr(quote, "volume", None) is None:
+            # 报价量缺失：不伪造零，量维度不可核实。
+            volume_unverified = True
+        else:
+            # 单位核实复用共享助手：显式 data_source/dataSource 来源、
+            # 已知落库单位来源与成交额×日内价格区间的独立证据都由
+            # _cn_daily_volume_in_shares 判定；无法证实的行保持原样
+            # （量维度不可核实），bar 不被整体拒绝。
             shares = [
                 _cn_daily_volume_in_shares(bar, code=stock_code)
                 for bar in df.to_dict("records")
@@ -149,11 +150,10 @@ def _merge_today_realtime_bar(
                 volume_value = float(quote.volume)
             else:
                 volume_unverified = True
-        else:
-            # 量缺失（不伪造零）或历史来源/单位未建立：量维度不可核实。
-            volume_unverified = True
     else:
-        volume_value = float(quote.volume or 0)
+        # 非 Tencent：量缺失保持缺失（不伪造为零），真零原样写入。
+        volume = getattr(quote, "volume", None)
+        volume_value = float(volume) if volume is not None else None
 
     # 构造今日 bar：open/high/low/close/volume/amount/pct_chg 取自实时行情；
     # 其余列（ma5/ma10/volume_ratio 等）留 NaN，由 StockTrendAnalyzer 内部重算。
@@ -480,14 +480,21 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict[str, An
             recent_5_avg = sum(recent_qualified) / 5
             prior_5_avg = sum(prior_qualified) / 5
             if prior_5_avg > 0:
-                vol_trend_pct = round((recent_5_avg - prior_5_avg) / prior_5_avg * 100, 1)
-                vol_trend = (
-                    "放量"
-                    if vol_trend_pct > 20
-                    else "缩量"
-                    if vol_trend_pct < -20
-                    else "量能平稳"
-                )
+                # 共享资格输入上的算术仍须有限（issue #170 复审）：
+                # 5×1e-300 vs 5×1e300 的比值溢出为 inf 不得标「放量」。
+                pct_raw = (recent_5_avg - prior_5_avg) / prior_5_avg * 100
+                if math.isfinite(pct_raw):
+                    vol_trend_pct = round(pct_raw, 1)
+                    vol_trend = (
+                        "放量"
+                        if vol_trend_pct > 20
+                        else "缩量"
+                        if vol_trend_pct < -20
+                        else "量能平稳"
+                    )
+                else:
+                    vol_trend_pct = None
+                    vol_trend = "量能不可核实"
             else:
                 # 对比基线为零：趋势不可用，不得伪造「量能平稳」。
                 vol_trend_pct = None

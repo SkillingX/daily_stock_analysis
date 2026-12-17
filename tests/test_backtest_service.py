@@ -33,6 +33,8 @@ class BacktestServiceTestCase(unittest.TestCase):
         Config._instance = None
         DatabaseManager.reset_instance()
         self.db = DatabaseManager.get_instance()
+        # Issue #172 复审：结构化动作场景并入基类（附带 advice 索引）
+        self._advice_by_query_id: Dict[str, str] = {}
 
         # Ensure analysis is old enough for default min_age_days=14
         old_created_at = datetime(2024, 1, 1, 0, 0, 0)
@@ -899,16 +901,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                 1,
             )
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-class BacktestServiceStructuredActionTestCase(BacktestServiceTestCase):
-    """Issue #172 review: the shared normalized decision action drives new
-    evaluations through the real service; legacy text semantics and already
-    evaluated rows stay untouched."""
-
+    # Issue #172 复审：结构化动作场景并入基类，基线与场景各收集一次
     def _seed_raw_analysis(
         self,
         *,
@@ -976,10 +969,6 @@ class BacktestServiceStructuredActionTestCase(BacktestServiceTestCase):
         ]
         assert len(matched) == 1, (query_id, items)
         return matched[0]
-
-    def setUp(self) -> None:
-        super().setUp()
-        self._advice_by_query_id: Dict[str, str] = {}
 
     def test_negated_buy_prose_executes_nonbuy_via_structured_watch(self) -> None:
         advice = "Not a strong buy. Keep exposure low."
@@ -1151,3 +1140,172 @@ class BacktestServiceStructuredActionTestCase(BacktestServiceTestCase):
             message = f"{advice}: {item}"
             self.assertEqual(item["position_recommendation"], expected_position, message)
             self.assertEqual(item["direction_expected"], expected_direction, message)
+
+    def test_generic_avoid_prose_keeps_legacy_text_semantics(self) -> None:
+        """Issue #172 review round 3: normalized-``avoid`` generic prose is not
+        a negated buy — the legacy text inference keeps up/long."""
+        contrasts = [
+            (
+                "q-buy-avoid-clause",
+                "Buy at 10, avoid overpaying.",
+                date(2024, 3, 1),
+                "long",
+                "up",
+            ),
+            (
+                "q-huibi-clause",
+                "回避追高，建议分批买入",
+                date(2024, 3, 6),
+                "long",
+                "up",
+            ),
+        ]
+        for query_id, advice, analysis_date, expected_position, expected_direction in contrasts:
+            self._advice_by_query_id[query_id] = advice
+            self._seed_raw_analysis(
+                query_id=query_id,
+                analysis_date=analysis_date,
+                operation_advice=advice,
+                action=None,
+            )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 2)
+
+        for query_id, advice, _, expected_position, expected_direction in contrasts:
+            item = self._evaluation_for(query_id)
+            message = f"{advice}: {item}"
+            self.assertEqual(item["position_recommendation"], expected_position, message)
+            self.assertEqual(item["direction_expected"], expected_direction, message)
+
+    def test_negated_buy_with_affirmative_exit_keeps_legacy_semantics(self) -> None:
+        """Negated buy plus a clearly affirmative exit (sell/reduce) keeps the
+        legacy exit inference (down/cash), not flattened to avoid/cash."""
+        contrasts = [
+            (
+                "q-negated-with-sell",
+                "Do not buy; sell the existing position.",
+                date(2024, 3, 6),
+                "cash",
+                "down",
+            ),
+            (
+                "q-negated-with-reduce",
+                "Do not buy; reduce the existing position.",
+                date(2024, 3, 16),
+                "cash",
+                "down",
+            ),
+            (
+                "q-negated-cn-reduce",
+                "不要买入，先减仓。",
+                date(2024, 3, 26),
+                "cash",
+                "down",
+            ),
+            (
+                "q-negated-with-hold",
+                "Do not buy more. Hold the existing position.",
+                date(2024, 3, 31),
+                "long",
+                "not_down",
+            ),
+            (
+                "q-negated-with-buy",
+                "Do not buy above 11. Buy at 10.",
+                date(2024, 4, 5),
+                "long",
+                "up",
+            ),
+        ]
+        for query_id, advice, analysis_date, expected_position, expected_direction in contrasts:
+            self._advice_by_query_id[query_id] = advice
+            self._seed_raw_analysis(
+                query_id=query_id,
+                analysis_date=analysis_date,
+                operation_advice=advice,
+                action=None,
+            )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 5)
+
+        for query_id, advice, _, expected_position, expected_direction in contrasts:
+            item = self._evaluation_for(query_id)
+            message = f"{advice}: {item}"
+            self.assertEqual(item["position_recommendation"], expected_position, message)
+            self.assertEqual(item["direction_expected"], expected_direction, message)
+
+    def test_avoid_strong_buy_executes_nonbuy(self) -> None:
+        """Genuine negated buys execute non-buy regardless of watch/wait
+        clauses: ``avoid + article + buy terms`` and negated buy followed by
+        a wait clause both execute flat/cash, not legacy up/long."""
+        contrasts = [
+            (
+                "q-avoid-strong-buy",
+                "Avoid a strong buy; keep exposure low.",
+                date(2024, 3, 21),
+                "cash",
+                "flat",
+            ),
+            (
+                "q-negated-with-wait",
+                "Not a strong buy. Wait for confirmation.",
+                date(2024, 4, 1),
+                "cash",
+                "flat",
+            ),
+        ]
+        for query_id, advice, analysis_date, expected_position, expected_direction in contrasts:
+            self._advice_by_query_id[query_id] = advice
+            self._seed_raw_analysis(
+                query_id=query_id,
+                analysis_date=analysis_date,
+                operation_advice=advice,
+                action=None,
+            )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 2)
+
+        for query_id, advice, _, expected_position, expected_direction in contrasts:
+            item = self._evaluation_for(query_id)
+            message = f"{advice}: {item}"
+            self.assertEqual(item["position_recommendation"], expected_position, message)
+            self.assertEqual(item["direction_expected"], expected_direction, message)
+
+    def test_explicit_chinese_buy_negation_executes_nonbuy(self) -> None:
+        """避免买入/不建议买入 are explicit negated buys already in the shared
+        avoid vocabulary: they execute non-buy (flat/cash), not legacy long."""
+        contrasts = [
+            ("q-bimian-buy", "避免买入", date(2024, 3, 8), None, "cash", "flat"),
+            (
+                "q-bujianyi-stale-buy",
+                "不建议买入",
+                date(2024, 3, 13),
+                "buy",
+                "cash",
+                "flat",
+            ),
+        ]
+        for query_id, advice, analysis_date, action, expected_position, expected_direction in contrasts:
+            self._advice_by_query_id[query_id] = advice
+            self._seed_raw_analysis(
+                query_id=query_id,
+                analysis_date=analysis_date,
+                operation_advice=advice,
+                action=action,
+            )
+
+        summary = BacktestService(self.db).run_backtest(code="600519", force=True)
+        self.assertGreaterEqual(summary["completed"], 2)
+
+        for query_id, advice, _, _, expected_position, expected_direction in contrasts:
+            item = self._evaluation_for(query_id)
+            message = f"{advice}: {item}"
+            self.assertEqual(item["position_recommendation"], expected_position, message)
+            self.assertEqual(item["direction_expected"], expected_direction, message)
+
+
+if __name__ == "__main__":
+    unittest.main()

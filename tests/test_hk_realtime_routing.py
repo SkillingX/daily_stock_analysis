@@ -3,15 +3,9 @@
 Regression tests for Hong Kong realtime quote routing.
 """
 
-import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-
-if "litellm" not in sys.modules:
-    sys.modules["litellm"] = MagicMock()
-if "json_repair" not in sys.modules:
-    sys.modules["json_repair"] = MagicMock()
+from unittest.mock import patch
 
 from data_provider.base import DataFetcherManager
 

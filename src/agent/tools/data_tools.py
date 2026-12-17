@@ -394,7 +394,7 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
-    from data_provider.realtime_types import tencent_provider_volume_ratio
+    from data_provider.realtime_types import project_analytical_quote_payload
 
     response = {
         "code": quote.code,
@@ -404,9 +404,6 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         "change_amount": quote.change_amount,
         "volume": quote.volume,
         "amount": quote.amount,
-        # Issue #169：Tencent 供应商量比随当日 session 准入投影，
-        # 未准入返回 None 标记不可用，其余字段 provenance 原样。
-        "volume_ratio": tencent_provider_volume_ratio(quote),
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
@@ -422,6 +419,17 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         if hasattr(quote.source, "value")
         else str(quote.source),
     }
+    # Issue #169 复审：分析视角投影——供应商量比随当日 session 准入；
+    # 未准入的 Tencent 报价原始量/额标记不可用（主管线当日 bar 准入
+    # 同语义），价格与交叉验证/溯源字段原样。
+    from data_provider.base import normalize_stock_code
+    from src.core.trading_calendar import get_market_for_stock
+
+    project_analytical_quote_payload(
+        response,
+        quote,
+        market=get_market_for_stock(normalize_stock_code(stock_code)) or "cn",
+    )
     from data_provider.realtime_types import (
         drop_rejected_volume_ratio_record,
         quote_field_records,

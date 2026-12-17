@@ -73,6 +73,26 @@ def test_volume_analysis_zero_volume_keeps_zero_avg(serve_history):
 
     assert result["latest_volume"] == 0
     assert result["avg_volume_5d"] == 0
+
+
+def test_volume_analysis_overflow_trend_pct_is_unavailable(serve_history):
+    """5×1e-300 vs 5×1e300 的五日趋势比值溢出：不得标「放量」或输出 inf。"""
+    serve_history([10] * 10, [1e-300] * 5 + [1e300] * 5)
+
+    result = analysis_tools._handle_get_volume_analysis(STOCK_CODE, days=10)
+
+    assert result["volume_trend_pct"] is None
+    assert result["volume_trend"] == "量能不可核实"
+
+
+def test_volume_analysis_truthful_zero_recent_keeps_negative_pct(serve_history):
+    """近期真零对正基线：-100% 仍为有限测量，不被不可核实吞掉。"""
+    serve_history([10] * 10, [100.0] * 5 + [0.0] * 5)
+
+    result = analysis_tools._handle_get_volume_analysis(STOCK_CODE, days=10)
+
+    assert result["volume_trend_pct"] == -100.0
+    assert result["volume_trend"] == "缩量"
     assert result["volume_ratio_vs_5d"] is None
 
 
