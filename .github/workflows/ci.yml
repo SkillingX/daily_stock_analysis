@@ -2,6 +2,13 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      # 默认 false：普通手动 CI 不跑重量级 Windows 桌面构建；需要验收候选产物时显式开启。
+      desktop_artifacts:
+        description: 'Build Windows desktop artifacts (backend PyInstaller + Electron NSIS)'
+        type: boolean
+        required: false
+        default: false
   pull_request:
     branches: [main]
 
@@ -15,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
+      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -25,6 +33,13 @@ jobs:
           filters: |
             frontend:
               - 'apps/dsa-web/**'
+            desktop:
+              - 'apps/dsa-desktop/**'
+              - 'scripts/build-backend.ps1'
+              - 'scripts/build-desktop.ps1'
+              - 'scripts/build-all.ps1'
+              - 'scripts/verify-desktop-updater-artifacts.ps1'
+              - 'templates/**'
 
   ai-governance:
     name: ai-governance
@@ -173,6 +188,56 @@ jobs:
           assert '退役' in capital_prompt, 'Capital retirement rules missing from image'
           print('All Docker imports OK')
           "
+
+  # Issue #178：Windows 候选产物普通构建测试（不发 tag、不发布、不产生 Release 资产）。
+  # build-backend.ps1 内含打包模板目录存在性与数量校验，失败即构建失败。
+  # 注意：手动运行（desktop_artifacts=true）取 github.sha；在候选分支验证产物时，
+  # 必须把运行时的实际 SHA 与候选提交核对，不能只看 job 绿灯。
+  desktop-windows-build:
+    name: desktop-windows-build
+    runs-on: windows-latest
+    needs: [changes, ai-governance]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+      || github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true'
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # PR 显式取 PR head SHA（避免 merge commit 偏移）；手动触发取 github.sha。
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+      - name: Build desktop candidate (publish never)
+        env:
+          DSA_SKIP_DEVMODE_CHECK: 'true'
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+      - name: Verify packaged desktop template resources
+        run: |
+          $winUnpacked = 'apps\dsa-desktop\dist\win-unpacked'
+          if (!(Test-Path $winUnpacked)) { throw 'Electron win-unpacked output missing after build.' }
+          $packagedBackend = Join-Path $winUnpacked 'resources\backend\stock_analysis'
+          if (!(Test-Path (Join-Path $packagedBackend 'stock_analysis.exe'))) { throw "Packaged backend entry missing: $packagedBackend\stock_analysis.exe" }
+          $bundledTemplates = @(Get-ChildItem (Join-Path $packagedBackend '_internal\templates') -Filter '*.j2' -File)
+          $sourceTemplates = @(Get-ChildItem 'templates' -Filter '*.j2' -File)
+          if ($bundledTemplates.Count -eq 0) { throw 'Electron bundle carries no report templates.' }
+          if ($bundledTemplates.Count -ne $sourceTemplates.Count) { throw "Electron bundle template count mismatch: expected $($sourceTemplates.Count), got $($bundledTemplates.Count)." }
+          Write-Host "Electron bundle templates OK: $($bundledTemplates.Count) .j2 files."
+      - name: Desktop node tests
+        run: npm test
+        working-directory: apps/dsa-desktop
+      - name: Verify updater artifacts
+        run: powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-updater-artifacts.ps1 -DistDir apps/dsa-desktop/dist
 
   web-gate:
     name: web-gate

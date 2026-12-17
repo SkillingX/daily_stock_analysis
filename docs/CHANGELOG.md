@@ -640,6 +640,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] PDF 文件名日期漂移：endpoint 在 record 缺 `created_at` 字段（如测试 mock / 历史数据迁移）时回退到今天，违反 `docs/pdf-download-filename-plan.md` "日期取 `created_at` 而非下载当天"。改为从 `report_id`（格式 `{code}_{YYYYMMDDHHmm}[_seq]`）推断日期兜底。`test_no_store_coexists_with_content_disposition` 通过。
 - [修复] 统一环境变量模型渠道的密钥判定。设置遵循 LiteLLM YAML 优先级，按对应级别提示不可用模型，保留本地免密和已有直连凭据，Anspire 共享密钥为空时提示配置（#142）。
 
+- [修复] Docker、macOS 与 Windows 产物携带 Jinja 报告模板（issue #178，移植 ZhuLinsen PR 2764）：Dockerfile 补 `COPY templates/`，macOS/Windows PyInstaller 构建补 `--add-data templates` 并在打包后校验 `_internal/templates` 存在性与 `.j2` 数量，electron-builder extraResources 整树拷贝打包后端使模板随桌面包分发；容器与桌面端的三路渲染（普通 / 深研 / 代表性专项）从安装资源根读取模板，不依赖源码 checkout；CI 新增 `desktop-windows-build` 普通构建测试作业（windows-latest，跑 `build-all.ps1`、Desktop node 测试与 updater 产物校验，不发 tag、不发布）。回归 `python -m pytest tests/test_packaging_build_scripts.py tests/test_installed_template_renderers.py`。
+- [修复] `.env.example` 不再携带真实样式的 `TUSHARE_TOKEN` 值：示例文件随桌面产物分发并首启复制进用户 `.env`，现收敛为注释空赋值（与相邻凭据变量惯例一致），首启后按未配置处理；新增守卫测试防止真实凭据回归示例文件。
 ## [3.22.0] - 2026-06-13
 
 ### 发布亮点

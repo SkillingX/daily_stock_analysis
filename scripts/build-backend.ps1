@@ -90,6 +90,7 @@ $pyInstallerArgs = @(
   '--noconsole',
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
+  '--add-data', 'templates;templates',
   '--collect-data', 'litellm',
   '--collect-data', 'tiktoken',
   '--collect-all', 'alphasift'
@@ -155,6 +156,20 @@ if (-not (Test-Path $packagedStrategies)) {
 $packagedStrategyCount = @(Get-ChildItem -Path $packagedStrategies -Filter '*.yaml' -File).Count
 if ($packagedStrategyCount -ne $sourceStrategyCount) {
   throw "Packaged strategies count mismatch: expected $sourceStrategyCount, got $packagedStrategyCount."
+}
+
+Write-Host 'Verifying packaged report templates...'
+$sourceTemplateCount = @(Get-ChildItem -Path 'templates' -Filter '*.j2' -File).Count
+$packagedTemplates = Join-Path 'dist\backend\stock_analysis' '_internal\templates'
+if (-not (Test-Path $packagedTemplates)) {
+  $packagedTemplates = Join-Path 'dist\backend\stock_analysis' 'templates'
+}
+if (-not (Test-Path $packagedTemplates)) {
+  throw 'Packaged templates directory not found under dist\backend\stock_analysis.'
+}
+$packagedTemplateCount = @(Get-ChildItem -Path $packagedTemplates -Filter '*.j2' -File).Count
+if ($packagedTemplateCount -ne $sourceTemplateCount) {
+  throw "Packaged templates count mismatch: expected $sourceTemplateCount, got $packagedTemplateCount."
 }
 
 Write-Host 'Backend build completed.'

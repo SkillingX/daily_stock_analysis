@@ -87,6 +87,8 @@ docker-compose -f ./docker/docker-compose.yml exec -u dsa stock-analyzer python 
 - `./logs/` - 日志文件
 - `./reports/` - 分析报告
 
+Jinja 报告模板随镜像分发在 `/app/templates`（Issue #178）：普通报告、深研与专项报告的容器内渲染直接读取镜像内置模板，不需要挂载源码或模板目录。`REPORT_TEMPLATES_DIR` 仅由普通报告 renderer 收取，可用它指向挂载目录替换普通报告模板；深研与专项模板固定使用包内目录。
+
 ### 6. 权限说明
 
 Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./reports` 对应挂载目录的权限，然后降权为非 root 用户 (`dsa`, UID 1000) 运行应用。普通部署不需要手动 `chown` / `chmod`。

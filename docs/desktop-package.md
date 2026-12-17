@@ -234,7 +234,9 @@ win-unpacked/
   resources/
     .env.example              <- 配置模板
     backend/
-      stock_analysis.exe      <- 后端服务
+      stock_analysis/         <- extraResources 整树拷贝的打包后端
+        stock_analysis.exe    <- 后端服务
+        _internal/templates/  <- Jinja 报告模板（Issue #178 随包分发，渲染不依赖源码 checkout）
 ```
 
 ## 配置文件说明

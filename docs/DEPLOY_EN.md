@@ -83,6 +83,8 @@ Data is automatically saved to host directories:
 - `./logs/` - Log files
 - `./reports/` - Analysis reports
 
+Jinja report templates ship with the image at `/app/templates` (issue #178): rendering of ordinary, deep-research and specialty reports inside the container reads the image-bundled templates and does not require mounting the source tree or template directory. `REPORT_TEMPLATES_DIR` is consumed only by the ordinary report renderer; point it at a mounted directory to replace ordinary-report templates, while deep-research and specialty templates always use the bundled directory.
+
 ### 6. Permissions
 
 The Docker image startup entrypoint automatically creates and fixes ownership for the mounted `./data`, `./logs`, and `./reports` directories, then drops privileges to the non-root `dsa` user (UID 1000). Normal deployments do not require manual host-side `chown` / `chmod`.
