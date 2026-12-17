@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, TypedDict
 
 from src.agent.llm_adapter import LLMToolAdapter, ToolCall
-from src.agent.tools.registry import ToolRegistry
+from src.agent.tools.registry import ToolRegistry, classify_tool_result
 from src.agent.stock_scope import StockScope
 from src.llm.attempt import ENTRY_AGENT, attempt_scope
 
@@ -112,6 +112,67 @@ def serialize_tool_result(result: Any) -> str:
         except (TypeError, ValueError):
             return str(result)
     return str(result)
+
+
+_SAFE_TERMINAL_CODE = re.compile(r"^[a-z0-9_]{2,48}$")
+
+
+def _tool_terminal_message(status: str, result: Any) -> str:
+    """公共终态文案：固定安全短语 + 白名单稳定类别码（issue #174 复审）。
+
+    供应商/生产者的自由错误文本、异常串、原始输入一律不进入 SSE 事件与
+    恢复摘要——此前复制 ``error`` 再 sanitize 的方案漏掉 api_key 等形态。
+    内部模型侧 result 与 tool_calls_log 不受影响。``timeout``/``cancelled``
+    的可读原因由停止路径的固定 reason_text 提供，这里只给工具等待超时的
+    固定文案；``failed`` 组合稳定类别码（snake_case 白名单形态，如 #173
+    的 ``error_category`` 与 guard 的 ``stock_scope_violation``）。
+    """
+    if status == "timeout":
+        return "工具执行超时"
+    if status != "failed":
+        return ""
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except (TypeError, ValueError):
+            result = None
+    if isinstance(result, dict):
+        for key in ("error_category", "error"):
+            value = result.get(key)
+            if isinstance(value, str) and _SAFE_TERMINAL_CODE.fullmatch(value):
+                return f"工具执行失败（{value}）"
+    return "工具执行失败"
+
+
+def _stopped_tool_outcome(stopped_exc: Any) -> tuple[str, str, str]:
+    """一个因取消/预算停止而未完成的调用的终态三元组（issue #174）。
+
+    返回 ``(result_str, status, message)``：用户取消 → ``cancelled``；报告
+    预算截止 → ``timeout``（模型侧文案与既有预算分支一致）。可读原因取自
+    异常文本（``ResearchStopped(reason_text)``）。
+    """
+    from src.core.research_run import current_research
+
+    # 异常自带的结构化原因优先（专项独立作用域内 current_research 已清除，
+    # 父取消经 parent_check 抛出）；无标注时回退 run 状态/既有 report_budget。
+    exc_reason = getattr(stopped_exc, "stop_reason", None)
+    run = current_research.get()
+    stop_kind = (
+        exc_reason
+        or (run.stop_reason if run is not None else None)
+        or "report_budget"
+    )
+    cancelled_stop = stop_kind == "cancelled"
+    status = "cancelled" if cancelled_stop else "timeout"
+    reason_text = str(stopped_exc) or (
+        "用户已取消本次研究" if cancelled_stop else "报告总时间预算已用完"
+    )
+    result_str = json.dumps(
+        {"error": reason_text, "cancelled": True}
+        if cancelled_stop
+        else {"error": "Research budget exhausted", "timeout": True}
+    )
+    return result_str, status, reason_text
 
 
 def _normalize_tool_stock_code(value: Any) -> Any:
@@ -625,7 +686,19 @@ def run_agent_loop(
             else:
                 last_tool = tool_calls_log[-1].get("tool", "")
                 label = labels.get(last_tool, last_tool)
-                thinking_msg = f"「{label}」已完成，继续深入分析..."
+                # issue #174 复审：按共享终态如实措辞——失败/超时的调用不得
+                # 在下一步被宣布为「已完成」。
+                last_status = tool_calls_log[-1].get("status")
+                if last_status == "failed":
+                    thinking_msg = f"「{label}」未完成（失败），继续深入分析..."
+                elif last_status == "timeout":
+                    thinking_msg = f"「{label}」未完成（超时），继续深入分析..."
+                elif last_status == "cancelled":
+                    thinking_msg = f"「{label}」未完成（已取消），继续深入分析..."
+                elif last_status == "partial":
+                    thinking_msg = f"「{label}」部分完成，继续深入分析..."
+                else:
+                    thinking_msg = f"「{label}」已完成，继续深入分析..."
             progress_callback(
                 {"type": "thinking", "step": step + 1, "message": thinking_msg}
             )
@@ -854,7 +927,7 @@ def _execute_tools(
     """
 
     from src.patches.eastmoney_patch import eastmoney_patch, request_deadline
-    from src.core.research_run import completion_tracker, current_research
+    from src.core.research_run import ResearchStopped, completion_tracker, current_research
 
     if tool_wait_timeout_seconds is not None:
         eastmoney_patch(budget_only=True)
@@ -862,7 +935,10 @@ def _execute_tools(
 
     def _exec_single(
         tc_item: ToolCall,
-    ) -> tuple[ToolCall, str, bool, float, bool, Optional[Dict[str, Any]]]:
+    ) -> tuple[ToolCall, str, bool, float, bool, Optional[Dict[str, Any]], str]:
+        from src.agent.tools.registry import ToolNotFoundError
+        from src.core.research_run import ResearchStopped, parent_cancel_check
+
         t0 = time.monotonic()
         cache_key = _build_tool_cache_key(tc_item.name, tc_item.arguments)
         guard_result = _guard_tool_stock_scope(
@@ -880,7 +956,7 @@ def _execute_tools(
                 guard_result.get("expected_stock_code"),
                 guard_result.get("allowed_stock_codes"),
             )
-            return tc_item, result_str, False, dur, False, guard_result
+            return tc_item, result_str, False, dur, False, guard_result, "failed"
 
         if (
             cache_key
@@ -893,6 +969,7 @@ def _execute_tools(
                 tc_item.name,
                 tc_item.arguments,
             )
+            # 缓存只存放非重试失败结果，命中即终态失败（issue #174）。
             return (
                 tc_item,
                 non_retriable_tool_results[cache_key],
@@ -900,6 +977,7 @@ def _execute_tools(
                 dur,
                 True,
                 None,
+                "failed",
             )
 
         try:
@@ -907,8 +985,6 @@ def _execute_tools(
             # is not on current_research here, so the same narrow callback the
             # model admission uses gates each real tool dispatch. A cancel that
             # lands while a tool-call response returns stops outbound fetches.
-            from src.core.research_run import parent_cancel_check
-
             check = parent_cancel_check.get()
             if check is not None:
                 check()
@@ -920,42 +996,78 @@ def _execute_tools(
             finally:
                 request_deadline.reset(token)
             res_str = serialize_tool_result(res)
-            ok = True
+            # issue #174：正常返回也要按生产者契约定终态——结构化失败
+            # （顶层 error / success=False / 失败 status）不再是成功；
+            # 显式部分成功契约保留已验证部分；空列表/零行仍为成功。
+            status = classify_tool_result(res)
+            ok = status != "failed"
             if (
                 cache_key
                 and non_retriable_tool_results is not None
                 and _is_non_retriable_tool_result(res)
             ):
                 non_retriable_tool_results[cache_key] = res_str
-        except Exception as e:
-            res_str = json.dumps({"error": str(e)})
+        except ResearchStopped:
+            # issue #174：取消/预算停止不得降级为工具失败终态；
+            # 由 _execute_tools 统一发出 cancelled/timeout 终态后传播。
+            raise
+        except ToolNotFoundError as e:
+            # 本地注册表协议答复（请求名 + 可用名清单，无外部数据），
+            # 原样进入模型侧结果供纠错；公共终态文案仍走白名单。
+            res_str = json.dumps({"error": str(e), "retriable": False})
             ok = False
+            status = "failed"
+            logger.warning("Tool '%s' not found in registry", tc_item.name)
+        except Exception as e:
+            # issue #174 复审：非结构化异常的模型侧结果也用固定安全文案，
+            # 原始异常串（供应商/凭据/输入）不进入 outbound tool message；
+            # 已知 scope guard 与生产者结构化契约形状不受影响。
+            res_str = json.dumps({"error": "Tool execution failed"})
+            ok = False
+            status = "failed"
             logger.warning("Tool '%s' failed: %s", tc_item.name, e)
         dur = round(time.monotonic() - t0, 2)
-        return tc_item, res_str, ok, dur, False, None
+        return tc_item, res_str, ok, dur, False, None, status
 
     results: List[_ToolExecutionResult] = []
 
     if len(tool_calls) == 1:
         tc = tool_calls[0]
         if progress_callback:
-            progress_callback({"type": "tool_start", "step": step, "tool": tc.name})
-        timeout_triggered = False
-        if tool_wait_timeout_seconds and tool_wait_timeout_seconds > 0:
+            progress_callback(
+                {"type": "tool_start", "step": step, "tool": tc.name, "call_id": tc.id}
+            )
+        batch_t0 = time.monotonic()
+        abandoned = False
+        stop_message = ""
+        stop_exc: Optional[ResearchStopped] = None
+        research_run = current_research.get()
+        if (tool_wait_timeout_seconds and tool_wait_timeout_seconds > 0) or research_run is not None:
+            # 与并行路径一致：run 在位时经 wait_for 轮询，取消/预算停止
+            # 才能在等待循环内被观察，未完成调用各得一个终态（issue #174）。
             pool = ThreadPoolExecutor(max_workers=1)
             ctx = contextvars.copy_context()
             try:
                 future = pool.submit(ctx.run, _exec_single, tc)
                 if (tracker := completion_tracker()) is not None:  # 在途跟踪（见 completion_tracker）
                     tracker(future)
-                research_run = current_research.get()
                 try:
-                    _, result_str, success, dur, cached, guard_result = (
+                    _, result_str, success, dur, cached, guard_result, status = (
                         research_run.wait_for(future, tool_wait_timeout_seconds) if research_run is not None
                         else future.result(timeout=tool_wait_timeout_seconds)
                     )
+                except ResearchStopped as stopped:
+                    # issue #174：取消/预算停止各得可读终态，不得误报为超时。
+                    abandoned = True
+                    future.cancel()
+                    result_str, status, stop_message = _stopped_tool_outcome(stopped)
+                    success = False
+                    dur = round(time.monotonic() - batch_t0, 2)
+                    cached = False
+                    guard_result = None
+                    stop_exc = stopped
                 except FuturesTimeoutError:
-                    timeout_triggered = True
+                    abandoned = True
                     future.cancel()
                     timeout_label = f"{tool_wait_timeout_seconds:.2f}s"
                     logger.warning(
@@ -971,30 +1083,43 @@ def _execute_tools(
                         }
                     )
                     success = False
+                    status = "timeout"
                     dur = round(tool_wait_timeout_seconds, 2)
                     cached = False
                     guard_result = None
             finally:
-                pool.shutdown(
-                    wait=not timeout_triggered, cancel_futures=timeout_triggered
-                )
+                pool.shutdown(wait=not abandoned, cancel_futures=abandoned)
         else:
-            _, result_str, success, dur, cached, guard_result = _exec_single(tc)
+            try:
+                _, result_str, success, dur, cached, guard_result, status = _exec_single(tc)
+            except ResearchStopped as stopped:
+                # 无等待超时配置时取消同样发生在直接执行路径（issue #174）。
+                result_str, status, stop_message = _stopped_tool_outcome(stopped)
+                success = False
+                dur = round(time.monotonic() - batch_t0, 2)
+                cached = False
+                guard_result = None
+                stop_exc = stopped
         if progress_callback:
-            progress_callback(
-                {
-                    "type": "tool_done",
-                    "step": step,
-                    "tool": tc.name,
-                    "success": success,
-                    "duration": dur,
-                }
-            )
+            done_event: Dict[str, Any] = {
+                "type": "tool_done",
+                "step": step,
+                "tool": tc.name,
+                "success": success,
+                "duration": dur,
+                "call_id": tc.id,
+                "status": status,
+            }
+            message = stop_message or _tool_terminal_message(status, result_str)
+            if message:
+                done_event["message"] = message
+            progress_callback(done_event)
         log_entry = {
             "step": step,
             "tool": tc.name,
             "arguments": tc.arguments,
             "success": success,
+            "status": status,
             "duration": dur,
             "result_length": len(result_str),
             "result": result_str,
@@ -1006,6 +1131,8 @@ def _execute_tools(
                     log_entry["timeout"] = True
             except (TypeError, ValueError, json.JSONDecodeError):
                 pass
+        if status == "cancelled":
+            log_entry["cancelled"] = True
         if guard_result is not None:
             log_entry.update(
                 {
@@ -1017,15 +1144,22 @@ def _execute_tools(
             )
         tool_calls_log.append(log_entry)
         results.append({"tc": tc, "result_str": result_str})
+        if stop_exc is not None:
+            # 已开始调用已拿到终态后，按既有契约把停止传播给上层（issue #174）。
+            raise stop_exc
     else:
         for tc in tool_calls:
             if progress_callback:
-                progress_callback({"type": "tool_start", "step": step, "tool": tc.name})
+                progress_callback(
+                    {"type": "tool_start", "step": step, "tool": tc.name, "call_id": tc.id}
+                )
 
         pool = ThreadPoolExecutor(max_workers=min(len(tool_calls), 5))
         timeout_triggered = False
+        batch_t0 = time.monotonic()
         futures: Dict[Any, Any] = {}
         pending: Set[Any] = set()
+        raising_future: Optional[Any] = None
         try:
             futures = {
                 pool.submit(contextvars.copy_context().run, _exec_single, tc): tc
@@ -1042,24 +1176,34 @@ def _execute_tools(
             )
             for future in completed_futures:
                 pending.discard(future)
-                tc_item, result_str, success, dur, cached, guard_result = (
+                # issue #174 复审：记录当前处理的 future——若 future.result()
+                # 自身抛出 ResearchStopped（工具在派发后检测到取消），触发
+                # 调用已不在 pending 里，except 分支仍须为它补发终态。
+                raising_future = future
+                tc_item, result_str, success, dur, cached, guard_result, status = (
                     future.result()
                 )
+                raising_future = None
                 if progress_callback:
-                    progress_callback(
-                        {
-                            "type": "tool_done",
-                            "step": step,
-                            "tool": tc_item.name,
-                            "success": success,
-                            "duration": dur,
-                        }
-                    )
+                    done_event: Dict[str, Any] = {
+                        "type": "tool_done",
+                        "step": step,
+                        "tool": tc_item.name,
+                        "success": success,
+                        "duration": dur,
+                        "call_id": tc_item.id,
+                        "status": status,
+                    }
+                    message = _tool_terminal_message(status, result_str)
+                    if message:
+                        done_event["message"] = message
+                    progress_callback(done_event)
                 log_entry = {
                     "step": step,
                     "tool": tc_item.name,
                     "arguments": tc_item.arguments,
                     "success": success,
+                    "status": status,
                     "duration": dur,
                     "result_length": len(result_str),
                     "result": result_str,
@@ -1082,6 +1226,60 @@ def _execute_tools(
                     )
                 tool_calls_log.append(log_entry)
                 results.append({"tc": tc_item, "result_str": result_str})
+        except ResearchStopped as stopped:
+            # issue #174：取消/预算停止时，每个已开始调用在离开前各得一个
+            # 终态；迟到完成不再被等待，也不得成为证据。触发调用（result()
+            # 处抛出者）已移出 pending，这里一并补发。
+            timeout_triggered = True
+            stop_result_str, stop_status, stop_reason_text = _stopped_tool_outcome(stopped)
+            stop_cancelled = stop_status == "cancelled"
+            batch_dur = round(time.monotonic() - batch_t0, 2)
+            stopped_pairs: list[tuple[Any, Any]] = []
+            if raising_future is not None and raising_future in futures:
+                stopped_pairs.append((raising_future, futures[raising_future]))
+            stopped_pairs.extend(
+                (future, tc_item)
+                for future, tc_item in futures.items()
+                if future in pending and future is not raising_future
+            )
+            logger.warning(
+                "Tool batch stopped (%s) at step %d; %d call(s) marked %s",
+                stop_reason_text,
+                step,
+                len(stopped_pairs),
+                stop_status,
+            )
+            for future, tc_item in stopped_pairs:
+                future.cancel()
+                if progress_callback:
+                    progress_callback(
+                        {
+                            "type": "tool_done",
+                            "step": step,
+                            "tool": tc_item.name,
+                            "success": False,
+                            "duration": batch_dur,
+                            "call_id": tc_item.id,
+                            "status": stop_status,
+                            "message": stop_reason_text,
+                        }
+                    )
+                tool_calls_log.append(
+                    {
+                        "step": step,
+                        "tool": tc_item.name,
+                        "arguments": tc_item.arguments,
+                        "success": False,
+                        "status": stop_status,
+                        "duration": batch_dur,
+                        "result_length": len(stop_result_str),
+                        "result": stop_result_str,
+                        "cached": False,
+                        **({"cancelled": True} if stop_cancelled else {"timeout": True}),
+                    }
+                )
+                results.append({"tc": tc_item, "result_str": stop_result_str})
+            raise
         except FuturesTimeoutError:
             timeout_triggered = True
             timeout_label = (
@@ -1109,6 +1307,9 @@ def _execute_tools(
                                 "tool": tc_item.name,
                                 "success": False,
                                 "duration": round(tool_wait_timeout_seconds or 0.0, 2),
+                                "call_id": tc_item.id,
+                                "status": "timeout",
+                                "message": "工具执行超时",
                             }
                         )
                     tool_calls_log.append(
@@ -1117,6 +1318,7 @@ def _execute_tools(
                             "tool": tc_item.name,
                             "arguments": tc_item.arguments,
                             "success": False,
+                            "status": "timeout",
                             "duration": round(tool_wait_timeout_seconds or 0.0, 2),
                             "result_length": len(result_str),
                             "result": result_str,

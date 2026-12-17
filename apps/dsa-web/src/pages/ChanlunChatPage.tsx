@@ -19,6 +19,7 @@ import {
 } from '../stores/chanlunChatStore';
 import { downloadSession } from '../utils/chatExport';
 import { isNearBottom } from '../utils/chatScroll';
+import { toolStepStatusClass, toolStepVerb } from '../utils/toolStepStatus';
 import { getReportText } from '../utils/reportLanguage';
 
 const QUICK_QUESTIONS = [
@@ -247,7 +248,7 @@ const ChanlunChatPage: React.FC = () => {
     const last = steps[steps.length - 1];
     if (last.type === 'thinking') return last.message || 'AI 正在思考...';
     if (last.type === 'tool_start') return `${last.display_name || last.tool}...`;
-    if (last.type === 'tool_done') return `${last.display_name || last.tool} 完成`;
+    if (last.type === 'tool_done') return `${last.display_name || last.tool} ${toolStepVerb(last)}`;
     if (last.type === 'generating') return last.message || '正在生成分析...';
     return '处理中...';
   };
@@ -295,9 +296,10 @@ const ChanlunChatPage: React.FC = () => {
           statusClass = 'chat-progress-item-tool';
           iconClass = 'chat-progress-dot-tool';
         } else if (step.type === 'tool_done') {
-          stepText = `${step.display_name || step.tool} (${step.duration}s)`;
-          statusClass = step.success ? 'chat-progress-item-success' : 'chat-progress-item-danger';
-          iconClass = step.success ? 'chat-progress-dot-success' : 'chat-progress-dot-danger';
+          stepText = `${step.display_name || step.tool} ${toolStepVerb(step)}（${(step.duration ?? 0).toFixed(1)}s）`;
+          if (step.message) stepText += `：${step.message}`;
+          statusClass = toolStepStatusClass(step).item;
+          iconClass = toolStepStatusClass(step).dot;
         } else if (step.type === 'generating') {
           stepText = step.message || '生成分析';
           statusClass = 'chat-progress-item-generating';

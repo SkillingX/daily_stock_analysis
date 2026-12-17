@@ -176,6 +176,22 @@ search_stock_news_tool = ToolDefinition(
 # ============================================================
 
 
+def _intel_top_status(dimensions: dict[str, dict[str, Any]]) -> str:
+    """按已核验维度成败发布综合情报的安全顶层状态（issue #174 复审）。
+
+    全败 → ``failed``（不再伪装成功满足层级覆盖）；一成一败 → ``partial``；
+    全成（含合法空维度）→ ``ok``。分类器据此定终态；#173 reducer 仍按
+    维度聚合，兼容。
+    """
+    dimension_success = [bool(d.get("success")) for d in dimensions.values()]
+    failed_count = dimension_success.count(False)
+    if failed_count == 0:
+        return "ok"
+    if failed_count == len(dimension_success):
+        return "failed"
+    return "partial"
+
+
 def _handle_search_comprehensive_intel(
     stock_code: str, stock_name: str, *, profile: str = "comprehensive"
 ) -> dict[str, Any]:
@@ -280,8 +296,8 @@ def _handle_search_comprehensive_intel(
             dimension["results"] = unique
             dimension["results_count"] = len(unique)
             dimension["duplicate_results_omitted"] = len(records) - len(unique)
-        return {"dimensions": dimensions}
-    return {"report": report, "dimensions": dimensions}
+        return {"status": _intel_top_status(dimensions), "dimensions": dimensions}
+    return {"status": _intel_top_status(dimensions), "report": report, "dimensions": dimensions}
 
 
 search_comprehensive_intel_tool = ToolDefinition(

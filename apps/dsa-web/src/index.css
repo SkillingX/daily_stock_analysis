@@ -1644,6 +1644,18 @@ textarea {
   box-shadow: 0 0 0 3px hsl(var(--destructive) / 0.12);
 }
 
+/* issue #174：部分成功 / 超时 / 取消的中间态样式 */
+.chat-progress-item-warning {
+  border-color: hsl(var(--warning) / 0.18);
+  background: hsl(var(--warning) / 0.08);
+  color: hsl(var(--warning));
+}
+
+.chat-progress-dot-warning {
+  background: hsl(var(--warning));
+  box-shadow: 0 0 0 3px hsl(var(--warning) / 0.12);
+}
+
 .home-accent-pill-link {
   display: inline-flex;
   align-items: center;

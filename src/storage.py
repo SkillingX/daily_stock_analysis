@@ -1057,6 +1057,10 @@ class ConversationMessage(Base):
         String(20), nullable=False
     )  # user, assistant, system
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # issue #174：挂在本条 assistant 消息上的用户可见工具步骤摘要（JSON 文本，
+    # 只含工具名/调用标识/终态/时长与脱敏原因）。NULL 表示旧消息或无工具轮次；
+    # 模型上下文（get_conversation_history）不读取此列。
+    steps_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, index=True
     )
@@ -1583,6 +1587,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_supply_chain_trace_id_column()  # 方案 C：Serenity 报告关联分析 query_id
             self._ensure_news_intel_source_columns()  # P3
             self._ensure_analysis_history_run_metadata_column()  # issue #173
+            self._ensure_conversation_message_steps_column()  # issue #174
             self._ensure_fundamental_snapshot_columns()  # issue #71：旧库缺 as_of_date 时读取必然失败
             self._ensure_schema_migration_record()
             self._ensure_knowledge_base_fts()
@@ -1904,6 +1909,44 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         except Exception as exc:
             logger.warning(
                 "[AnalysisHistory] best-effort ADD COLUMN run_metadata failed: %s",
+                exc,
+            )
+
+    def _ensure_conversation_message_steps_column(self) -> None:
+        """issue #174：兼容缺 ``steps_summary`` 列的旧 ``conversation_messages`` 表。
+
+        沿用既有 startup ensure-column 惯例：nullable TEXT 列，幂等；历史行
+        保持 NULL（旧消息继续可读，恢复摘要只对新生成的 assistant 消息存在）。
+        新装用户走 create_all 自动建列。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            inspector = inspect(self._engine)
+            existing_columns = {
+                column["name"]
+                for column in inspector.get_columns("conversation_messages")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[ConversationMessage] failed to inspect columns; "
+                "skipping best-effort steps_summary column backfill: %s",
+                exc,
+            )
+            return
+        if "steps_summary" in existing_columns:
+            return
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE conversation_messages ADD COLUMN steps_summary TEXT"
+                )
+            logger.info(
+                "[ConversationMessage] best-effort ADD COLUMN steps_summary TEXT OK"
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ConversationMessage] best-effort ADD COLUMN steps_summary failed: %s",
                 exc,
             )
 
@@ -4564,13 +4607,29 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         return f"no-url:{code}:{digest}"
 
     def save_conversation_message(
-        self, session_id: str, role: str, content: str
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        steps_summary: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
         """
         保存 Agent 对话消息
+
+        ``steps_summary``（issue #174）：可选的用户可见工具步骤摘要（已脱敏的
+        终态列表），随 assistant 消息持久化，供重开会话恢复实时步骤终态。
         """
         with self.session_scope() as session:
-            msg = ConversationMessage(session_id=session_id, role=role, content=content)
+            msg = ConversationMessage(
+                session_id=session_id,
+                role=role,
+                content=content,
+                steps_summary=(
+                    json.dumps(steps_summary, ensure_ascii=False, default=str)
+                    if steps_summary
+                    else None
+                ),
+            )
             session.add(msg)
             session.flush()
             return int(msg.id)
@@ -4915,6 +4974,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> List[Dict[str, Any]]:
         """
         获取单个会话的完整消息列表（用于前端恢复历史）
+
+        issue #174：assistant 消息若携带 ``steps_summary``（用户可见工具步骤
+        终态摘要，持久化前已脱敏）则一并返回；旧消息或解析失败的摘要保持缺省，
+        不回退为原始内容。
         """
         with self.session_scope() as session:
             stmt = (
@@ -4924,8 +4987,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             )
             messages = session.execute(stmt).scalars().all()
-            return [
-                {
+            projected: List[Dict[str, Any]] = []
+            for msg in messages:
+                item: Dict[str, Any] = {
                     "id": str(msg.id),
                     "role": msg.role,
                     "content": msg.content,
@@ -4933,8 +4997,19 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     if msg.created_at
                     else None,
                 }
-                for msg in messages
-            ]
+                if msg.steps_summary:
+                    try:
+                        summary = json.loads(msg.steps_summary)
+                        if isinstance(summary, list) and summary:
+                            item["steps_summary"] = summary
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            "[ConversationMessage] invalid steps_summary on "
+                            "message %s; omitted from readback",
+                            msg.id,
+                        )
+                projected.append(item)
+            return projected
 
     def delete_conversation_session(self, session_id: str) -> int:
         """

@@ -263,3 +263,80 @@ class AgentSingleNewsToolOutcomeTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComprehensiveIntelTopLevelStatusTestCase(unittest.TestCase):
+    """真实综合情报生产者按已核验维度证据发布安全顶层状态（issue #174 复审）。"""
+
+    def test_partial_when_one_dimension_fails(self) -> None:
+        tool_output = _handler_with_intel(
+            {
+                "latest_news": _intel_response(success=True, count=1),
+                "risk_check": _intel_response(success=False, error_category="timeout"),
+            }
+        )
+        self.assertEqual(tool_output["status"], "partial")
+
+    def test_all_failed_dimensions_publish_failed_status(self) -> None:
+        tool_output = _handler_with_intel(
+            {
+                "latest_news": _intel_response(success=False, error_category="timeout"),
+                "risk_check": _intel_response(success=False, error_category="rate_limited"),
+            }
+        )
+        self.assertEqual(tool_output["status"], "failed")
+
+    def test_all_success_including_empty_publishes_ok(self) -> None:
+        tool_output = _handler_with_intel(
+            {
+                "latest_news": _intel_response(success=True, count=0),
+                "risk_check": _intel_response(success=True, count=2),
+            }
+        )
+        self.assertEqual(tool_output["status"], "ok")
+
+    def test_all_failed_does_not_satisfy_news_tool_coverage(self) -> None:
+        """全败综合情报不得满足层级工具组覆盖（#174 复审）。"""
+        from src.agent.deep_research_validator import DeepResearchValidator
+
+        tool_output = _handler_with_intel(
+            {
+                "latest_news": _intel_response(success=False, error_category="timeout"),
+                "risk_check": _intel_response(success=False, error_category="rate_limited"),
+            }
+        )
+        validator = DeepResearchValidator()
+        result = validator.validate(
+            "消息面：新闻显示政策有分歧，市场流动性收紧。",
+            [
+                {
+                    "tool": "search_comprehensive_intel",
+                    "success": False,
+                    "status": "failed",
+                    "result": json.dumps(tool_output),
+                }
+            ],
+        )
+        self.assertIn("消息面与产业政策", result.missing_tool_groups)
+
+    def test_successful_empty_satisfies_news_tool_coverage(self) -> None:
+        """成功零命中的综合情报是已核验结果，照常满足覆盖。"""
+        from src.agent.deep_research_validator import DeepResearchValidator
+
+        tool_output = _handler_with_intel(
+            {"latest_news": _intel_response(success=True, count=0)}
+        )
+        validator = DeepResearchValidator()
+        result = validator.validate(
+            "消息面：新闻显示政策有分歧，市场流动性收紧。",
+            [
+                {
+                    "tool": "search_comprehensive_intel",
+                    "success": True,
+                    "status": "success",
+                    "result": json.dumps(tool_output),
+                },
+                {"tool": "get_market_indices", "success": True, "status": "success"},
+            ],
+        )
+        self.assertNotIn("消息面与产业政策", result.missing_tool_groups)

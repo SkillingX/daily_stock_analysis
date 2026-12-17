@@ -403,8 +403,10 @@ async def agent_chat_stream(request: ChatRequest):
     Chat with the AI Agent, streaming progress via SSE.
     Each SSE event is a JSON object with a 'type' field:
       - thinking: AI is deciding next action
-      - tool_start: a tool call has begun
-      - tool_done: a tool call finished
+      - tool_start: a tool call has begun; carries the tool call id (call_id)
+      - tool_done: a tool call finished; carries call_id, terminal status
+        ('success'/'partial'/'failed'/'timeout'/'cancelled') and an optional
+        sanitized message describing the failure reason (issue #174)
       - generating: final answer being generated
       - done: analysis complete, contains 'content' and 'success'
       - error: error occurred, contains 'message'
