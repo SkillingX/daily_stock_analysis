@@ -160,10 +160,15 @@ class ResearchStopped(TimeoutError):
     （``cancelled``/``report_budget``）。专项独立作用域内 current_research
     已清除，终态标注改由异常自带原因驱动；缺省 None 保持既有调用方兼容
     （无 run 上下文时按既有 report_budget 语义降级）。
+
+    位置参数形状与父类 ``TimeoutError`` 完全一致（``*args``，含无参与裸
+    ``.args``）：此前 ``reason_text`` 必填破坏了既有 ``ResearchStopped()``
+    构造兼容（issue #174 回归收尾）。``stop_reason`` 仅限关键字，带结构化
+    原因的抛出点必须显式 ``stop_reason=`` 传入。
     """
 
-    def __init__(self, reason_text: str, stop_reason: str | None = None) -> None:
-        super().__init__(reason_text)
+    def __init__(self, *args: object, stop_reason: str | None = None) -> None:
+        super().__init__(*args)
         self.stop_reason = stop_reason
 
 
@@ -297,7 +302,9 @@ class ResearchRun:
         if self.remaining() <= 0:
             self.stop("report_budget")
         if self.stop_reason or self.finalized:
-            raise ResearchStopped(self.reason_text, self.stop_reason or "report_budget")
+            raise ResearchStopped(
+                self.reason_text, stop_reason=self.stop_reason or "report_budget"
+            )
 
     @property
     def reason_text(self) -> str:

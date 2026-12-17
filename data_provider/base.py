@@ -5941,13 +5941,25 @@ class DataFetcherManager:
             sector = sector if isinstance(sector, dict) else {}
             stock_ok = stock_flow["status"] == "ok"
             stock_failed = _capital_block_status(stock_flow["status"]) == "failed"
+            # 行业榜可用行按既有结果契约判定（top/bottom 任一非空；行由
+            # 适配器数值化后产出，缺席/空/不可用行不构成 partial）。
+            sector_rankings = sector.get("sector_rankings") or {}
+            sector_has_rows = bool(sector_rankings.get("top")) or bool(
+                sector_rankings.get("bottom")
+            )
+            # issue #174 回归收尾：个股全部窗口失败但已独立核验的行业榜有
+            # 可用行时，顶层如实 partial（行业-only partial），不得整块误标
+            # failed 抹掉有效行业事实；行业榜缺席/空时无任何已验证事实仍为
+            # failed。无行业榜（深研范围）不新增出站，状态只看个股资金。
             block_status = (
-                "failed"
+                "partial"
+                if stock_failed and sector_has_rows
+                else "failed"
                 if stock_failed
                 else ("ok" if stock_ok and not sector_error and not sector.get("errors") else "partial")
             )
             return self._build_fundamental_block(
-                block_status, {"stock_flow": stock_flow, "sector_rankings": sector.get("sector_rankings", {})},
+                block_status, {"stock_flow": stock_flow, "sector_rankings": sector_rankings},
                 [{"provider": str(stock_flow.get("source") or "choice"), "result": stock_flow["status"], "duration_ms": cost_ms}],
                 stock_flow["errors"] + sector.get("errors", []) + ([sector_error] if sector_error else []),
             )

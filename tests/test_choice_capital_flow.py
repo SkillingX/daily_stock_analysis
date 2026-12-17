@@ -108,6 +108,54 @@ def test_failed_calendar_never_falls_back_to_weekdays_or_legacy(native_flow, mon
     assert "choice:permission_denied" in result["errors"]
     assert result["inflow_10d"] is None and result["coverage"] == {}
 
+
+def test_stock_all_failed_sector_only_partial_keeps_verified_rows(native_flow, monkeypatch):
+    """issue #174 回归收尾：个股全部窗口失败时顶层状态按已验证事实如实定级。
+
+    include-sector 公开工具在已独立核验的行业榜有可用行时如实 partial
+    （行业-only partial），不整块误标 failed 抹掉有效行业事实；行业榜
+    空缺席时无任何已验证事实仍为 failed；无行业榜路径（深研范围）零新增
+    行业出站，状态只看个股资金。
+    """
+    calls, dates = native_flow
+    failed = {
+        "status": "failed",
+        "source": "choice",
+        "main_net_inflow": None,
+        "inflow_5d": None,
+        "inflow_10d": None,
+        "errors": ["choice:invalid_response"],
+    }
+    monkeypatch.setattr(
+        "data_provider.capital_flow_provider.get_main_inflow_cumulative",
+        lambda code, **kwargs: dict(failed),
+    )
+    manager = data_tools._get_fetcher_manager()
+    monkeypatch.setattr(
+        manager._fundamental_adapter,
+        "_call_df_candidates",
+        lambda candidates: (pd.DataFrame([{"板块名称": "半导体", "主力净流入": 123}]), "public_sector", []),
+    )
+
+    result = data_tools._handle_get_capital_flow("300260", include_sector_flows=True)
+    assert result["status"] == "partial"
+    assert result["sector_rankings"]["top_inflow_sectors"][0]["name"] == "半导体"
+    assert "choice:invalid_response" in result["errors"]
+
+    # 行业榜空：无任何已验证事实，仍为 failed。
+    monkeypatch.setattr(
+        manager._fundamental_adapter,
+        "_call_df_candidates",
+        lambda candidates: (pd.DataFrame(), "public_sector", []),
+    )
+    empty = data_tools._handle_get_capital_flow("300260", include_sector_flows=True)
+    assert empty["status"] == "failed"
+
+    # 无行业榜（深研范围）：零行业出站，状态只看个股资金。
+    no_sector = data_tools._handle_get_capital_flow("300260", include_sector_flows=False)
+    assert no_sector["status"] == "failed"
+    assert "sector_rankings" not in no_sector
+
 from tests.test_choice_integration import choice_transport
 
 def test_research_orchestration_force_refresh_reaches_real_supply_tool_cache(choice_transport, monkeypatch, tmp_path):

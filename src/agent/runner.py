@@ -116,18 +116,32 @@ def serialize_tool_result(result: Any) -> str:
 
 _SAFE_TERMINAL_CODE = re.compile(r"^[a-z0-9_]{2,48}$")
 
+# 预算停止的模型侧固定错误码（_stopped_tool_outcome 产出；终态文案按同一
+# 常量区分「报告预算停止」与「工具等待超时」，两类都呈 timeout 终态）。
+_RESEARCH_BUDGET_STOP_ERROR = "Research budget exhausted"
+
 
 def _tool_terminal_message(status: str, result: Any) -> str:
     """公共终态文案：固定安全短语 + 白名单稳定类别码（issue #174 复审）。
 
     供应商/生产者的自由错误文本、异常串、原始输入一律不进入 SSE 事件与
     恢复摘要——此前复制 ``error`` 再 sanitize 的方案漏掉 api_key 等形态。
-    内部模型侧 result 与 tool_calls_log 不受影响。``timeout``/``cancelled``
-    的可读原因由停止路径的固定 reason_text 提供，这里只给工具等待超时的
-    固定文案；``failed`` 组合稳定类别码（snake_case 白名单形态，如 #173
-    的 ``error_category`` 与 guard 的 ``stock_scope_violation``）。
+    内部模型侧 result 与 tool_calls_log 不受影响。停止终态（``cancelled``
+    与预算停止的 ``timeout``）给固定停止短语，与停止路径的 reason_text
+    同源；纯工具等待超时给工具超时固定文案；``failed`` 组合稳定类别码
+    （snake_case 白名单形态，如 #173 的 ``error_category`` 与 guard 的
+    ``stock_scope_violation``）。
     """
+    if status == "cancelled":
+        return "用户已取消本次研究"
     if status == "timeout":
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except (TypeError, ValueError):
+                result = None
+        if isinstance(result, dict) and result.get("error") == _RESEARCH_BUDGET_STOP_ERROR:
+            return "报告总时间预算已用完"
         return "工具执行超时"
     if status != "failed":
         return ""
@@ -170,7 +184,7 @@ def _stopped_tool_outcome(stopped_exc: Any) -> tuple[str, str, str]:
     result_str = json.dumps(
         {"error": reason_text, "cancelled": True}
         if cancelled_stop
-        else {"error": "Research budget exhausted", "timeout": True}
+        else {"error": _RESEARCH_BUDGET_STOP_ERROR, "timeout": True}
     )
     return result_str, status, reason_text
 
@@ -606,7 +620,7 @@ def run_agent_loop(
         A :class:`RunLoopResult` with the final content, stats, and the
         (mutated) messages list.
     """
-    from src.core.research_run import current_research
+    from src.core.research_run import current_research, parent_cancel_check
     research_run = current_research.get()
     labels = thinking_labels or _THINKING_TOOL_LABELS
     tool_decls = tool_registry.to_openai_tools()
@@ -839,6 +853,15 @@ def run_agent_loop(
                     }
                 )
 
+            # issue #124/#174 复审收尾：专项独立作用域内父取消经窄回调在工具
+            # 批次后、下一次模型调用前核对——已停止的 run 不再进入适配器
+            # （真实准入会把停止轮转成通用 provider=error，ResearchStopped
+            # 必须从正常 runner 边界权威传播）。普通深研 scope 该回调为空，
+            # 停止由顶部 research_run 门处理，此处零行为变化。
+            parent_check = parent_cancel_check.get()
+            if parent_check is not None:
+                parent_check()
+
             remaining_timeout = _remaining_timeout_seconds(
                 start_time, max_wall_clock_seconds
             )
@@ -980,14 +1003,23 @@ def _execute_tools(
                 "failed",
             )
 
+        # Independent-specialty tool admission (issue #124): the parent run
+        # is not on current_research here, so the same narrow callback the
+        # model admission uses gates each real tool dispatch. A cancel that
+        # lands while a tool-call response returns stops outbound fetches.
         try:
-            # Independent-specialty tool admission (issue #124): the parent run
-            # is not on current_research here, so the same narrow callback the
-            # model admission uses gates each real tool dispatch. A cancel that
-            # lands while a tool-call response returns stops outbound fetches.
             check = parent_cancel_check.get()
             if check is not None:
                 check()
+        except ResearchStopped as stopped:
+            # 准入边界即父已取消（pre-admission）：本次调用从未开始，按既有
+            # 契约零供应商出站、结构化取消/预算终态随结果返回，不上抛
+            # （issue #124 回归收尾；in-flight 停止仍由外层等待路径权威上抛，
+            # 阻断其后的模型/适配器派发）。
+            result_str, status, _ = _stopped_tool_outcome(stopped)
+            dur = round(time.monotonic() - t0, 2)
+            return tc_item, result_str, False, dur, False, None, status
+        try:
             token = request_deadline.set(batch_deadline)
             try:
                 if batch_deadline is not None and time.monotonic() >= batch_deadline:
@@ -1209,6 +1241,9 @@ def _execute_tools(
                     "result": result_str,
                     "cached": cached,
                 }
+                # 预准入取消经正常完成路径返回时，与停止路径同一日志标记。
+                if status == "cancelled":
+                    log_entry["cancelled"] = True
                 if guard_result is not None:
                     log_entry.update(
                         {

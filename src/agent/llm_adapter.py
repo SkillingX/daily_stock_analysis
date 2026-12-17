@@ -1269,7 +1269,9 @@ class LLMToolAdapter:
             # The run's own cancellation watcher cancelled the task: keep the
             # existing ResearchStopped semantics for the fallback loop.
             if run is not None and run.stop_reason:
-                raise ResearchStopped(run.reason_text, run.stop_reason or "report_budget") from None
+                raise ResearchStopped(
+                    run.reason_text, stop_reason=run.stop_reason or "report_budget"
+                ) from None
             raise
         finally:
             attempt = attempt_box.get("attempt")

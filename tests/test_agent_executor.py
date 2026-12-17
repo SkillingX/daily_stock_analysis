@@ -2663,9 +2663,13 @@ class TestStandaloneParentCancelTerminal(unittest.TestCase):
     """专项独立作用域内父取消的终态标注（issue #174 复审收尾）。
 
     ``standalone_specialty_scope`` 局部清除 current_research；父取消经
-    ``parent_cancel_check``（= 父 run.check）在派发边界抛出。终态原因必须
-    来自 ResearchStopped 自带的结构化 stop_reason，不得因 current_research
-    缺席而误标 timeout。
+    ``parent_cancel_check``（= 父 run.check）在工具派发准入边界翻译为
+    结构化取消/预算终态（零供应商出站，不上抛——issue #124 契约）；
+    run_agent_loop 在工具批次后、下一次模型调用前核对同一父取消回调，
+    ResearchStopped 从正常 runner 边界权威传播——真实适配器不被再次
+    进入（只发生初始模型/适配器调用），不把停止轮转成通用
+    provider=error。终态原因必须来自 ResearchStopped 自带的结构化
+    stop_reason，不得因 current_research 缺席而误标 timeout。
     """
 
     def _run_standalone(self, stop_reason: str):
@@ -2678,15 +2682,23 @@ class TestStandaloneParentCancelTerminal(unittest.TestCase):
 
         parent = ResearchRun(timeout_seconds=30.0)
         events = []
+        handler_calls: list[str] = []
+
+        def _echo_handler(message: str) -> dict:
+            handler_calls.append(message)
+            return {"echo": message, "status": "ok"}
+
         registry = ToolRegistry()
         registry.register(
             ToolDefinition(
                 name="echo",
                 description="echo",
                 parameters=[ToolParameter(name="message", type="string", description="m")],
-                handler=lambda message: {"echo": message, "status": "ok"},
+                handler=_echo_handler,
             )
         )
+        # 普通 fake 模型响应：不 mock 私有准入门——runner 的新父取消核对
+        # 应在第二次 adapter 调用发生前让 ResearchStopped 传播。
         adapter = _make_mock_adapter()
         adapter.call_with_tools.side_effect = [
             LLMResponse(
@@ -2703,7 +2715,7 @@ class TestStandaloneParentCancelTerminal(unittest.TestCase):
         def _progress(event):
             events.append(event)
             # 两个 tool_start 都在派发前发出；此时停止父 run，两个派发的
-            # parent check 都会抛 ResearchStopped。
+            # parent check 都会把准入翻译成结构化终态（零 handler 派发）。
             if event.get("type") == "tool_start" and event.get("call_id") == "call_s2":
                 parent.stop(stop_reason)
 
@@ -2725,13 +2737,16 @@ class TestStandaloneParentCancelTerminal(unittest.TestCase):
                     raised_exc = stopped
         finally:
             parent.finish()
-        return events, raised_exc
+        return events, raised_exc, adapter, handler_calls
 
     def test_standalone_parent_cancel_labels_cancelled(self):
         from src.core.research_run import ResearchStopped
 
-        events, raised = self._run_standalone("cancelled")
+        events, raised, adapter, handler_calls = self._run_standalone("cancelled")
         self.assertIsInstance(raised, ResearchStopped)
+        # 只有初始模型/适配器调用发生；停止后 runner 在下一次调用前传播。
+        self.assertEqual(adapter.call_with_tools.call_count, 1)
+        self.assertEqual(handler_calls, [])  # 父取消后零工具派发
         dones = [e for e in events if e.get("type") == "tool_done"]
         self.assertEqual(
             sorted(e["call_id"] for e in dones), ["call_s1", "call_s2"]
@@ -2743,8 +2758,10 @@ class TestStandaloneParentCancelTerminal(unittest.TestCase):
     def test_standalone_budget_stop_labels_timeout(self):
         from src.core.research_run import ResearchStopped
 
-        events, raised = self._run_standalone("report_budget")
+        events, raised, adapter, handler_calls = self._run_standalone("report_budget")
         self.assertIsInstance(raised, ResearchStopped)
+        self.assertEqual(adapter.call_with_tools.call_count, 1)
+        self.assertEqual(handler_calls, [])
         dones = [e for e in events if e.get("type") == "tool_done"]
         self.assertEqual(
             sorted(e["call_id"] for e in dones), ["call_s1", "call_s2"]
