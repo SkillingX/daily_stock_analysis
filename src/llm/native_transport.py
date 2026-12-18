@@ -161,6 +161,31 @@ class NativePartialDeliveryError(NativeProviderError):
         self.timeout_phase = timeout_phase
 
 
+class NativeStreamStopRequested(Exception):
+    """请求级停止探针在流在途时触发（Web SSE 客户端断开等）。
+
+    ``stream_stop = True``：调用方适配层以此终局整个调用，不进入任何
+    部署/模型回退（断开的请求不再产生第二次物理出站）。流经
+    ``_LimitedStream`` 既有收尾归还名额并落审计行；无 run 上下文的早关
+    按既有 close 语义落截断终态。
+    """
+
+    stream_stop = True
+
+
+# 请求级在途流停止探针：绑定方（问股 SSE 端点经适配器）在客户端断开时
+# 置位共享标志；泵的取块轮询每片核对。ContextVar 只在绑定线程的调用上下文
+# 内可见——普通报告/深研路径不绑定，行为不变。
+_stream_stop_probe: ContextVar[Any] = ContextVar(
+    "native_stream_stop_probe", default=None
+)
+
+
+def set_stream_stop_probe(check: Any) -> Any:
+    """为调用方上下文绑定请求级在途流停止探针；返回 reset token。"""
+    return _stream_stop_probe.set(check)
+
+
 # ---------------------------------------------------------------------------
 # 部署解析：从规范 model_list 判定原生可接管性。
 # ---------------------------------------------------------------------------
@@ -272,6 +297,51 @@ def native_draft_block_reason(*, model: str, base_url: str) -> str | None:
         )
     if not (base_url or "").strip():
         return "draft has no base_url; native transport requires an explicit endpoint"
+    return None
+
+
+def native_kept_reason(model: str, model_list: Any | None) -> str:
+    """`LLM_NATIVE_TRANSPORT=native` 下别名保持 LiteLLM 的明确原因。"""
+    entries = [
+        entry
+        for entry in model_list or []
+        if isinstance(entry, dict)
+        and str(entry.get("model_name") or "").strip() == model
+    ]
+    if not entries:
+        return "no matching model_list deployment (legacy/direct path keeps LiteLLM)"
+    params = entries[0].get("litellm_params") or {}
+    return native_block_reason(params) or "unknown"
+
+
+def resolve_opted_in_native_plan(
+    model: str,
+    config: Any,
+    *,
+    labels_seen: set[str] | None = None,
+) -> NativePlan | None:
+    """启用原生传输时解析可接管的部署计划；保持 LiteLLM 时记录一次性标签。
+
+    ``LLM_NATIVE_TRANSPORT=native`` 仅接管已验证形态（openai 兼容 + 显式
+    api_base）的部署；其余渠道保持既有 LiteLLM 路径并给出一次明确原因
+    标签。普通分析（#183）、Agent 工具回合与图像识股（#185）共用同一
+    解析入口，避免各入口重复路由判定。
+    """
+    if getattr(config, "llm_native_transport", "") != "native":
+        return None
+    plan = resolve_native_plan(model, config.llm_model_list)
+    if plan is not None:
+        return plan
+    reason = native_kept_reason(model, config.llm_model_list)
+    if labels_seen is None or model not in labels_seen:
+        if labels_seen is not None:
+            labels_seen.add(model)
+        logger.warning(
+            "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s keeps "
+            "the LiteLLM path: %s",
+            model,
+            reason,
+        )
     return None
 
 
@@ -393,6 +463,27 @@ def _current_attempt() -> Any:
     from src.llm.attempt import current_attempt
 
     return current_attempt.get()
+
+
+def _current_run_stop() -> Exception | None:
+    """Owning research run 已停止或请求级探针触发时返回可抛异常；否则 None。
+
+    消费线程与请求线程同体（泵的轮询切片内联核对），不需要独立监视线程。
+    无 run 上下文且无绑定探针（普通报告/渠道测试）恒为 None，行为不变。
+    """
+    from src.core.research_run import ResearchStopped, current_research
+
+    run = current_research.get()
+    if run is not None and run.stop_reason:
+        return ResearchStopped(
+            run.reason_text, stop_reason=run.stop_reason or "report_budget"
+        )
+    probe = _stream_stop_probe.get()
+    if probe is not None and callable(probe) and probe():
+        return NativeStreamStopRequested(
+            "native stream stop requested by the owning request"
+        )
+    return None
 
 
 def _mark_attempt_outbound(attempt: Any) -> None:
@@ -640,9 +731,23 @@ class _PumpedByteStream:
             except Exception:  # noqa: BLE001 - 清理失败不掩盖原始结果
                 pass
 
-    def chunks(self, deadline: float | None) -> Iterator[bytes]:
-        """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。"""
+    def chunks(
+        self, deadline: float | None, *, check_stop: bool = True
+    ) -> Iterator[bytes]:
+        """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。
+
+        流消费（默认）在每次取块前核对停止事实——owning run 的停止或请求
+        级探针。``chunks`` 的取块轮询本身就是有界切片（无块至多 0.5s 一醒），
+        停止在同一轮询上及时中断，消费线程不需要第二条监视线程；
+        ``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。非流式
+        响应体读取（``check_stop=False``）不在途中中断：#183 语义是已出站
+        的完整响应返回后按取消事实记账，取消只阻止新工作。
+        """
         while True:
+            if check_stop:
+                run_stop = _current_run_stop()
+                if run_stop is not None:
+                    raise run_stop
             wait: float | None
             if deadline is not None:
                 wait = deadline - monotonic()
@@ -677,12 +782,16 @@ class _PumpedByteStream:
 def _read_body_bounded(
     pump: _PumpedByteStream, deadline: float | None, attempt: Any
 ) -> str:
-    """有界读取完整响应体；预算耗尽标记 attempt 超时后抛错。"""
+    """有界读取完整响应体；预算耗尽标记 attempt 超时后抛错。
+
+    非流式响应体不在途中核对停止：#183 语义是已出站的完整响应返回后按
+    取消事实记账（``cancelled_in_flight``），取消只阻止新工作。
+    """
     from src.llm.attempt import STATUS_TIMEOUT
 
     chunks: list[bytes] = []
     try:
-        for chunk in pump.chunks(deadline):
+        for chunk in pump.chunks(deadline, check_stop=False):
             chunks.append(chunk)
     except NativeTimeoutError:
         if attempt is not None and attempt.status == "in_flight":
@@ -909,6 +1018,7 @@ class NativeStreamIterator:
         chunk: dict[str, Any] = {
             "id": frame.get("id"),
             "object": frame.get("object") or "chat.completion.chunk",
+            "created": frame.get("created") or 0,
             "model": frame.get("model") or self._wire_model,
             "choices": choices,
         }

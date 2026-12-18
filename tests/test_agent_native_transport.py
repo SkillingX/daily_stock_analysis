@@ -1,0 +1,570 @@
+# -*- coding: utf-8 -*-
+"""issue #185：Agent 工具回合与图像识股的原生传输迁移。
+
+全部用例走回环 HTTP/SSE 供应商（ThreadingHTTPServer），不 mock 传输/账本/
+名额/聚合层。断言：工具分片聚合与 call id 契约、纯元数据断流后的有界模型
+回退、已交付内容后零回退零执行、run 取消与请求级断连的名额归还、逐请求
+审计的 Agent 调用契约（无 stock attribution 不带 stock_code）、图像识股
+部署自带凭据、不支持协议保持 LiteLLM 与默认传输不变。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import socket
+import threading
+import time
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# 回环供应商：脚本化 SSE/JSON 响应，记录每个物理请求事实。
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def native_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Native opt-in 配置 + 可脚本化回环供应商（主/备两个别名 + Vision）。"""
+    state: dict[str, Any] = {
+        "count": 0,
+        "active": 0,
+        "requests": [],
+        "script_queue": [],
+        # 首块后挂住不终结（断连/取消用例）；客户端断开即收尾。
+        "stall_after_first": False,
+        "first_chunk_event": threading.Event(),
+    }
+    lock = threading.Lock()
+
+    class Provider(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            request = json.loads(raw or b"{}")
+            auth = self.headers.get("Authorization", "")
+            with lock:
+                state["count"] += 1
+                state["active"] += 1
+                state["requests"].append(
+                    {"path": self.path, "auth": auth, "body": request}
+                )
+                behavior = dict(state["script_queue"].pop(0)) if state["script_queue"] else {}
+            try:
+                if not request.get("stream"):
+                    payload = {
+                        "id": "fixture", "object": "chat.completion", "created": 0,
+                        "model": "fixture",
+                        "choices": [{
+                            "index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": behavior.get(
+                                "content", '[{"code":"600002","name":"样本","confidence":"high"}]'
+                            )},
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    }
+                    data = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                frames: list[dict[str, Any]] = list(behavior.get("frames") or [])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for frame in frames:
+                    payload = {
+                        "id": "fixture", "object": "chat.completion.chunk",
+                        "created": 0, "model": "fixture",
+                        **frame,
+                    }
+                    self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
+                    self.wfile.flush()
+                if state["stall_after_first"]:
+                    state["first_chunk_event"].set()
+                    # 挂住直到客户端断开（观测 EOF）或守卫到期。
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        try:
+                            self.connection.settimeout(0.0)
+                            if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                                return
+                        except OSError:
+                            pass
+                        time.sleep(0.02)
+                    return
+                if behavior.get("done", True):
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}/v1"
+    backup = f"http://127.0.0.1:{server.server_port}/agent-backup/v1"
+    vision = f"http://127.0.0.1:{server.server_port}/vision/v1"
+    try:
+        from src.config import Config
+        from src.storage import DatabaseManager
+
+        config = Config()
+        config.llm_native_transport = "native"
+        config.llm_model_list = [
+            {
+                "model_name": "openai/fixture",
+                "litellm_params": {
+                    "model": "openai/fixture", "api_base": base,
+                    "api_key": "fixture-primary-key",
+                },
+            },
+            {
+                # 备用别名：模型级回退次序（纯元数据断流后）。
+                "model_name": "openai/fixture-backup",
+                "litellm_params": {
+                    "model": "openai/fixture-backup", "api_base": backup,
+                    "api_key": "fixture-primary-key",
+                },
+            },
+            {
+                "model_name": "openai/fixture-vision",
+                "litellm_params": {
+                    "model": "openai/fixture-vision", "api_base": vision,
+                    "api_key": "vision-deployment-key",
+                },
+            },
+        ]
+        config.litellm_model = "openai/fixture"
+        config.agent_litellm_model = "openai/fixture"
+        config.litellm_fallback_models = ["openai/fixture-backup"]
+        config.llm_temperature = 0.3
+        config.deep_research_llm_concurrency = 1
+        config.vision_model = "openai/fixture-vision"
+        monkeypatch.setattr(Config, "_instance", config)
+        monkeypatch.setattr(DatabaseManager, "_instance", None)
+        database = DatabaseManager(f"sqlite:///{tmp_path / 'native-agent.sqlite'}")
+        monkeypatch.setattr(DatabaseManager, "_instance", database)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        from src.llm import concurrency
+
+        monkeypatch.setattr(concurrency, "_slots", None)
+        monkeypatch.setattr(concurrency, "_in_flight", 0)
+        yield {"config": config, "base": base, "backup": backup, "vision": vision}, state
+    finally:
+        server.shutdown()
+        server.server_close()
+        from src.llm import concurrency
+
+        concurrency._slots = None
+
+
+def _tool_frames() -> list[dict[str, Any]]:
+    """分片工具回合：reasoning 与工具分片交错，arguments 跨帧拼接。
+
+    真实 OpenAI 兼容 wire 形态：工具 name 在首片完整送达，arguments 按
+    片段分帧；reasoning delta 可与工具分片交错出现。
+    """
+    return [
+        # reasoning_content 原样回放校验：含首尾空白，聚合不得 strip。
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "  先想  "}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "call_native_1", "type": "function",
+             "function": {"name": "get_stock_backtest_summary", "arguments": ""}},
+        ]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "{\"stock"}},
+        ]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "_code\":\"600002\"}"}},
+        ]}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10}},
+    ]
+
+
+def _audit_rows() -> list[dict[str, Any]]:
+    """读取真实 SQLite llm_usage 行（call_type, stock_code, total_tokens）。"""
+    from src.storage import DatabaseManager
+
+    rows = DatabaseManager.get_instance().get_llm_usage_records(
+        datetime.now() - timedelta(hours=1),
+        datetime.now() + timedelta(hours=1),
+        limit=200,
+    )
+    return [
+        {
+            "call_type": row["call_type"],
+            "stock_code": row.get("stock_code"),
+            "total_tokens": row["total_tokens"],
+        }
+        for row in rows
+    ]
+
+
+def test_native_tool_round_aggregates_fragments_usage_and_reasoning_verbatim(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """分片聚合复用既有 builder：call id/name/arguments 正确、reasoning 原样、
+    usage 只取供应商尾帧、attempt ok；回放消息保持工具与 reasoning 表示。"""
+    env, state = native_env
+    state["script_queue"] = [{"frames": _tool_frames()}]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "get_stock_backtest_summary",
+            "parameters": {"type": "object", "properties": {"stock_code": {"type": "string"}}},
+        },
+    }]
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    with attempt_scope(ENTRY_AGENT, "step1"):
+        response = adapter.call_with_tools(
+            [{"role": "user", "content": "查 600002"}], tools
+        )
+    assert response.provider != "error", response.content
+    assert response.finish_reason == "tool_calls"
+    # reasoning 原样（含首尾空白），不 strip、不丢。
+    assert response.reasoning_content == "  先想  ", response.reasoning_content
+    assert len(response.tool_calls) == 1
+    call = response.tool_calls[0]
+    assert call.id == "call_native_1"
+    assert call.name == "get_stock_backtest_summary"
+    assert call.arguments == {"stock_code": "600002"}
+    # usage 只来自供应商尾帧（显式事实），不来自 builder 估算。
+    assert response.usage.get("total_tokens") == 10
+    # 回放契约：assistant 消息携带同一 id 与 reasoning，转换后进 wire。
+    openai_messages = adapter._convert_messages([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": call.id, "name": call.name, "arguments": call.arguments,
+            }],
+            "reasoning_content": response.reasoning_content,
+        },
+        {"role": "tool", "tool_call_id": call.id, "content": "工具结果"},
+    ])
+    assistant = next(m for m in openai_messages if m["role"] == "assistant")
+    assert assistant["tool_calls"][0]["id"] == "call_native_1"
+    assert assistant["reasoning_content"] == "  先想  "
+    tool_msg = next(m for m in openai_messages if m["role"] == "tool")
+    assert tool_msg["tool_call_id"] == "call_native_1"
+    assert len(state["requests"]) == 1
+    request = state["requests"][0]
+    assert request["body"]["stream"] is True
+    assert request["body"]["tools"][0]["function"]["name"] == "get_stock_backtest_summary"
+    # 部署未声明 reasoning_effort 时不上送该键。
+    assert "reasoning_effort" not in request["body"]
+
+
+def test_native_metadata_only_drop_falls_back_to_backup_model(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """纯元数据帧后断流：共享预算内按模型回退次序到备用别名并成功。"""
+    env, state = native_env
+    state["script_queue"] = [
+        # 主别名：合法元数据帧后干净 EOF（无终结帧，非完整响应）。
+        {"frames": [{"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}], "done": False},
+        # 备用别名：完整文本回合。
+        {"frames": [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "备份恢复"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+        ]},
+    ]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    with attempt_scope(ENTRY_AGENT, "step1"):
+        response = adapter.call_text([{"role": "user", "content": "hello"}])
+    assert response.provider != "error", response.content
+    assert response.content == "备份恢复"
+    assert response.usage.get("total_tokens") == 5
+    assert len(state["requests"]) == 2
+    assert state["requests"][0]["path"] == "/v1/chat/completions"
+    assert state["requests"][1]["path"] == "/agent-backup/v1/chat/completions"
+    rows = [row for row in _audit_rows() if row["call_type"] == "agent"]
+    # 备用回合的供应商用量落成审计行（记录按最新在前）。
+    assert rows and rows[0]["total_tokens"] == 5
+
+
+def test_native_delivered_tool_delta_drop_ends_without_fallback_or_execution(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """已交付工具 delta 后断流：结构化部分交付终局——零回退、零执行。"""
+    env, state = native_env
+    state["script_queue"] = [
+        {"done": False, "frames": [
+            {"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "incomplete-native", "type": "function",
+                 "function": {"name": "get_stock_backtest_summary", "arguments": "{"}},
+            ]}, "finish_reason": None}]},
+        ]},
+    ]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    tools = [{
+        "type": "function",
+        "function": {"name": "get_stock_backtest_summary", "parameters": {"type": "object"}},
+    }]
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    with attempt_scope(ENTRY_AGENT, "step1"):
+        response = adapter.call_with_tools([{"role": "user", "content": "查"}], tools)
+    assert response.provider == "error"
+    # 结构化部分交付事实进错误文案：工具 delta 已交付（0 文本字符）。
+    assert "delivering" in (response.content or "").lower()
+    assert "tool deltas" in (response.content or "").lower()
+    # 零回退：只有第一次物理出站；分片 arguments 未被解析执行。
+    assert len(state["requests"]) == 1
+
+
+def test_native_run_cancel_mid_read_releases_slot(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """流在途时 owning run 取消：及时终局、名额归还、下一次调用可用。"""
+    env, state = native_env
+    state["stall_after_first"] = True
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "取消前"}, "finish_reason": None}]},
+    ]}]
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.core.research_run import ResearchRun
+
+    adapter = LLMToolAdapter(env["config"])
+    run = ResearchRun(60)
+
+    def cancel_soon() -> None:
+        state["first_chunk_event"].wait(timeout=5)
+        time.sleep(0.15)
+        run.stop("cancelled")
+
+    threading.Thread(target=cancel_soon, daemon=True).start()
+    with run.bind():
+        response = adapter.call_text([{"role": "user", "content": "hello"}])
+    # 既有回退循环语义：停止并入 provider=error 聚合，取消事实保留在文案上。
+    assert response.provider == "error"
+    assert "取消" in (response.content or "")
+    assert run.stop_reason == "cancelled"
+    # 名额已归还：并发=1 下同进程内立刻再发一请求应成功。
+    state["stall_after_first"] = False
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "再次可用"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]}]
+    follow = adapter.call_text([{"role": "user", "content": "hello"}])
+    assert follow.content == "再次可用"
+
+
+def test_native_client_disconnect_probe_closes_stream_and_keeps_no_fallback(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """请求级停止探针（Web SSE 断开）：流及时收尾、无回退出站、名额归还。"""
+    env, state = native_env
+    state["stall_after_first"] = True
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "断开前"}, "finish_reason": None}]},
+    ]}]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    stop_flag = threading.Event()
+    adapter.bind_stream_stop_check(stop_flag.is_set)
+
+    def disconnect_soon() -> None:
+        state["first_chunk_event"].wait(timeout=5)
+        time.sleep(0.15)
+        stop_flag.set()
+
+    threading.Thread(target=disconnect_soon, daemon=True).start()
+    response = adapter.call_text([{"role": "user", "content": "hello"}])
+    # 终局：不回退（只有一个物理出站），调用以失败收尾。
+    assert response.provider == "error"
+    assert len(state["requests"]) == 1
+    # 名额已归还：并发=1 下下一次调用正常完成（真实端点逐请求新建实例，
+    # 此处解除绑定等价模拟新请求）。
+    adapter.bind_stream_stop_check(None)
+    state["stall_after_first"] = False
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "断开后可用"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]}]
+    follow = adapter.call_text([{"role": "user", "content": "hello"}])
+    assert follow.content == "断开后可用"
+
+
+def test_native_agent_audit_row_keeps_call_shape_without_stock_attribution(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """逐请求审计：Agent 事实行不带 stock attribution（call_type=agent、
+    stock_code 为空）；普通报告 attempt 仍显式带 stock_code。"""
+    env, state = native_env
+    state["script_queue"] = [{"frames": _tool_frames()}]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    with attempt_scope(ENTRY_AGENT, "step1"):
+        response = adapter.call_with_tools([{"role": "user", "content": "查"}], [])
+    assert response.provider != "error"
+    rows = [row for row in _audit_rows() if row["call_type"] == "agent"]
+    assert rows and rows[0]["total_tokens"] == 10
+    assert all(not row["stock_code"] for row in rows)
+
+    # 普通报告 attempt：同一写入口在带 stock attribution 时保持显式 stock_code。
+    # （真实生命周期中 admission 从 attempt_stock_code 上下文读入该字段。）
+    from src.llm import concurrency
+    from src.llm.attempt import ENTRY_ANALYSIS, ModelAttempt
+
+    attempt = ModelAttempt(
+        run_id="", entry=ENTRY_ANALYSIS, target_model="openai/fixture",
+        wire_model="openai/fixture", outbound=True, stock_code="600519",
+        usage_presence="provided",
+        usage_provided={"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+    )
+    with attempt_scope(ENTRY_ANALYSIS, "report", stock_code="600519"):
+        concurrency._persist_attempt_audit(attempt)
+    rows = [row for row in _audit_rows() if row["call_type"] == "analysis"]
+    assert rows and rows[0]["stock_code"] == "600519"
+    assert rows[0]["total_tokens"] == 5
+
+
+def test_native_vision_uses_deployment_credentials_without_legacy_keys(
+    native_env: tuple[dict[str, Any], dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """图像识股原生接管：部署自带凭据，legacy env key 缺席也照常工作；
+    legacy litellm 请求方法零调用；图像字节按声明 MIME 原样上送。"""
+    env, state = native_env
+    import base64
+    import litellm
+
+    def unexpected_legacy_call(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Legacy model method called in native verification")
+
+    monkeypatch.setattr(litellm, "completion", unexpected_legacy_call)
+
+    config = env["config"]
+    config.openai_api_keys = []  # Vision 专用 YAML 部署，无 legacy env key。
+    config.openai_base_url = None
+
+    # 最小合法 PNG：签名 + 填充（服务端 magic 校验只看签名）。
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 12
+    from src.services.image_stock_extractor import extract_stock_codes_from_image
+
+    state["script_queue"] = [{"content": '[{"code":"600002","name":"样本证券","confidence":"high"}]'}]
+    items, _raw = extract_stock_codes_from_image(png_bytes, "image/png")
+    assert [code for code, _name, _conf in items] == ["600002"]
+    assert len(state["requests"]) == 1
+    request = state["requests"][0]
+    assert request["path"] == "/vision/v1/chat/completions"
+    assert request["auth"] == "Bearer vision-deployment-key"
+    assert "stream" not in request["body"]
+    content = request["body"]["messages"][0]["content"]
+    image_part = next(p for p in content if p.get("type") == "image_url")
+    data_url = image_part["image_url"]["url"]
+    assert data_url.startswith("data:image/png;base64,")
+    assert base64.b64decode(data_url.split(",", 1)[1], validate=True) == png_bytes
+    text_part = next(p for p in content if p.get("type") == "text")
+    assert "股票代码" in text_part["text"]  # EXTRACT_PROMPT 未改动
+
+
+def test_unsupported_vision_protocol_keeps_litellm_with_one_time_label(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """不支持的原生协议（gemini/）：保持 LiteLLM 路径并记录一次性标签。"""
+    env, state = native_env
+    config = env["config"]
+    config.vision_model = "gemini/gemini-2.0-flash"
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "keeps the LiteLLM path" in record.getMessage():
+                records.append(record)
+
+    handler = _Capture(level=logging.WARNING)
+    native_logger = logging.getLogger("src.llm.native_transport")
+    native_logger.addHandler(handler)
+    try:
+        from src.llm.native_transport import resolve_opted_in_native_plan
+
+        seen: set[str] = set()
+        assert resolve_opted_in_native_plan(
+            "gemini/gemini-2.0-flash", config, labels_seen=seen
+        ) is None
+        assert records and "gemini" in records[0].getMessage()
+        # 同一实例对同一别名不再重复标签。
+        assert resolve_opted_in_native_plan(
+            "gemini/gemini-2.0-flash", config, labels_seen=seen
+        ) is None
+        assert len(records) == 1
+    finally:
+        native_logger.removeHandler(handler)
+
+
+def test_default_transport_keeps_litellm_agent_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认（未配置 native）：Agent 路径保持既有 LiteLLM 行为。"""
+    from src.config import Config
+    from src.storage import DatabaseManager
+
+    config = Config()
+    config.llm_native_transport = ""
+    config.llm_model_list = [
+        {
+            "model_name": "openai/fixture",
+            "litellm_params": {"model": "openai/fixture", "api_key": "k" * 10},
+        },
+    ]
+    config.litellm_model = "openai/fixture"
+    config.agent_litellm_model = "openai/fixture"
+    config.litellm_fallback_models = []
+    config.deep_research_llm_concurrency = 1
+    monkeypatch.setattr(Config, "_instance", config)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(
+        DatabaseManager, "_instance", DatabaseManager(f"sqlite:///{tmp_path / 'legacy.sqlite'}")
+    )
+    from src.llm import concurrency
+
+    monkeypatch.setattr(concurrency, "_slots", None)
+    monkeypatch.setattr(concurrency, "_in_flight", 0)
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.native_transport import resolve_opted_in_native_plan
+
+    assert resolve_opted_in_native_plan("openai/fixture", config) is None
+    adapter = LLMToolAdapter(config)
+    # litellm 路径可被 monkeypatch 观测：未配置真实端点时返回聚合错误响应。
+    import litellm
+
+    def failing_acompletion(**_kwargs: Any) -> Any:
+        raise RuntimeError("legacy path observed")
+
+    monkeypatch.setattr(litellm, "acompletion", failing_acompletion)
+    response = adapter.call_text([{"role": "user", "content": "hello"}])
+    assert response.provider == "error"
+    assert "legacy path observed" in (response.content or "")

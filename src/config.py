@@ -3995,7 +3995,7 @@ class Config:
                 for p in _all_providers
                 if p in _VISION_KEY_MAP
             )
-            if not _has_any_key:
+            if not _has_any_key and not self._native_vision_credentials_present():
                 _checked = sorted(_all_providers & _VISION_KEY_MAP.keys())
                 issues.append(
                     ConfigIssue(
@@ -4010,6 +4010,34 @@ class Config:
                 )
 
         return issues
+
+    def _native_vision_credentials_present(self) -> bool:
+        """原生接管已覆盖生效 Vision 别名时不发 legacy 缺钥告警。
+
+        仅在 ``LLM_NATIVE_TRANSPORT=native`` 且生效 Vision 别名可被原生
+        完全接管时成立：凭据以部署声明为准（部署 ``api_key`` 或显式
+        ``authorization`` 附加头）。判定走共享 ``resolve_native_plan``，
+        不在此重复路由规则；不可接管（含缺 key 的部署）时保持既有缺钥
+        告警输出。
+        """
+        if (self.llm_native_transport or "") != "native":
+            return False
+        vision_alias = (self.vision_model or "").strip()
+        if not vision_alias:
+            return False
+        from src.llm.native_transport import resolve_native_plan
+
+        plan = resolve_native_plan(vision_alias, self.llm_model_list)
+        if plan is None:
+            return False
+        return any(
+            deployment.api_key
+            or any(
+                str(name).lower() == "authorization" and str(value).strip()
+                for name, value in deployment.extra_headers.items()
+            )
+            for deployment in plan.deployments
+        )
 
     def validate(self) -> List[str]:
         """Return validation messages as plain strings (backward-compatible).

@@ -2721,41 +2721,17 @@ class GeminiAnalyzer:
     def _resolve_native_transport_plan(self, model: str, config: Config) -> Any:
         """Return a native plan when the model is opted in and fully native-capable.
 
-        ``LLM_NATIVE_TRANSPORT=native`` 时仅接管已验证形态（openai 兼容 +
-        显式 api_base）的部署；其余渠道保持 LiteLLM 路径并记录一次性明确
-        标签，保证过渡期默认行为与回滚不变。
+        共享 opt-in 解析入口（``src.llm.native_transport``）：普通分析、
+        Agent 工具回合与图像识股用同一判定与一次性保持标签，保证过渡期
+        默认行为与回滚不变。
         """
-        if getattr(config, "llm_native_transport", "") != "native":
-            return None
-        from src.llm.native_transport import (
-            native_block_reason,
-            resolve_native_plan,
-        )
+        from src.llm.native_transport import resolve_opted_in_native_plan
 
-        plan = resolve_native_plan(model, config.llm_model_list)
-        if plan is not None:
-            return plan
-        reason: str
-        entries = [
-            entry
-            for entry in config.llm_model_list or []
-            if isinstance(entry, dict)
-            and str(entry.get("model_name") or "").strip() == model
-        ]
-        if not entries:
-            reason = "no matching model_list deployment (legacy/direct path keeps LiteLLM)"
-        else:
-            params = entries[0].get("litellm_params") or {}
-            reason = native_block_reason(params) or "unknown"
-        if model not in self._native_transport_labels_emitted:
-            self._native_transport_labels_emitted.add(model)
-            logger.warning(
-                "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s keeps "
-                "the LiteLLM path: %s",
-                model,
-                reason,
-            )
-        return None
+        return resolve_opted_in_native_plan(
+            model,
+            config,
+            labels_seen=self._native_transport_labels_emitted,
+        )
 
     def _dispatch_litellm_completion(
         self,

@@ -702,6 +702,107 @@ class TestVisionKeyValidation:
         issues = cfg.validate_structured()
         assert not any(i.field == "VISION_MODEL" for i in issues)
 
+    def test_native_yaml_vision_deployment_key_suppresses_warning(self):
+        """Native YAML-only Vision deployment with its own key needs no legacy key.
+
+        issue #185: LLM_NATIVE_TRANSPORT=native 时，生效 Vision 别名被原生
+        完全接管且部署自带 api_key —— 无 legacy env key 也不再告警。
+        """
+        cfg = _make_config(
+            llm_native_transport="native",
+            llm_model_list=[
+                {
+                    "model_name": "openai/vision-probe",
+                    "litellm_params": {
+                        "model": "openai/vision-probe",
+                        "api_base": "http://127.0.0.1:9/v1",
+                        "api_key": "sk-declared-vision-key-1",
+                    },
+                },
+            ],
+            vision_model="openai/vision-probe",
+            openai_api_keys=[],
+            gemini_api_keys=[],
+            anthropic_api_keys=[],
+            deepseek_api_keys=[],
+        )
+        issues = cfg.validate_structured()
+        assert not any(
+            i.field == "VISION_MODEL" and i.severity == "warning" for i in issues
+        )
+
+    def test_native_yaml_vision_explicit_auth_header_suppresses_warning(self):
+        """A declared explicit authorization header counts as credentials."""
+        cfg = _make_config(
+            llm_native_transport="native",
+            llm_model_list=[
+                {
+                    "model_name": "openai/vision-probe",
+                    "litellm_params": {
+                        "model": "openai/vision-probe",
+                        "api_base": "http://127.0.0.1:9/v1",
+                        "extra_headers": {"Authorization": "Bearer gateway-key"},
+                    },
+                },
+            ],
+            vision_model="openai/vision-probe",
+            openai_api_keys=[],
+            gemini_api_keys=[],
+            anthropic_api_keys=[],
+            deepseek_api_keys=[],
+        )
+        issues = cfg.validate_structured()
+        assert not any(
+            i.field == "VISION_MODEL" and i.severity == "warning" for i in issues
+        )
+
+    def test_native_yaml_vision_deployment_without_key_still_warns(self):
+        """A native-capable deployment without any declared key keeps the warning."""
+        cfg = _make_config(
+            llm_native_transport="native",
+            llm_model_list=[
+                {
+                    "model_name": "openai/vision-probe",
+                    "litellm_params": {
+                        "model": "openai/vision-probe",
+                        "api_base": "http://127.0.0.1:9/v1",
+                    },
+                },
+            ],
+            vision_model="openai/vision-probe",
+            openai_api_keys=[],
+            gemini_api_keys=[],
+            anthropic_api_keys=[],
+            deepseek_api_keys=[],
+        )
+        issues = cfg.validate_structured()
+        warn = [i for i in issues if i.field == "VISION_MODEL"]
+        assert warn and warn[0].severity == "warning"
+
+    def test_non_native_yaml_vision_deployment_without_legacy_key_warns(self):
+        """Default (LiteLLM) transport keeps the legacy-key warning unchanged."""
+        cfg = _make_config(
+            llm_native_transport="",
+            llm_model_list=[
+                {
+                    "model_name": "openai/vision-probe",
+                    "litellm_params": {
+                        "model": "openai/vision-probe",
+                        "api_base": "http://127.0.0.1:9/v1",
+                        "api_key": "sk-declared-vision-key-1",
+                    },
+                },
+            ],
+            vision_model="openai/vision-probe",
+            openai_api_keys=[],
+            gemini_api_keys=[],
+            anthropic_api_keys=[],
+            deepseek_api_keys=[],
+        )
+        issues = cfg.validate_structured()
+        warn = [i for i in issues if i.field == "VISION_MODEL"]
+        assert warn and warn[0].severity == "warning"
+
 
 # ---------------------------------------------------------------------------
 # Env alias compatibility

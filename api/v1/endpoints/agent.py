@@ -6,6 +6,7 @@ Agent API endpoints.
 import asyncio
 import json
 import logging
+import threading
 import uuid
 from typing import Any, Dict, List, Optional, cast
 
@@ -418,6 +419,9 @@ async def agent_chat_stream(request: ChatRequest):
     session_id = request.session_id or str(uuid.uuid4())
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[Any] = asyncio.Queue()
+    # 请求级停止标志：生成器关闭（客户端断开/超时/完成）时置位；工作线程
+    # 内的原生流消费据此收尾。跨线程共享，仅覆盖本次请求。
+    stop_flag = threading.Event()
 
     # Pass explicit skills into context for the orchestrator.
     # Direct assignment so caller-provided skills always take precedence.
@@ -436,6 +440,12 @@ async def agent_chat_stream(request: ChatRequest):
     def run_sync():
         try:
             executor = _build_executor(config, skills or None)
+            # 请求级停止探针：SSE 生成器关闭（客户端断开）时置位 stop_flag，
+            # 在途原生流在共享泵的有界取块轮询上及时关闭物理连接并归还名额，
+            # 且不产生回退出站。仅绑定本次请求新建的适配器实例。
+            adapter = getattr(executor, "llm_adapter", None)
+            if adapter is not None and hasattr(adapter, "bind_stream_stop_check"):
+                adapter.bind_stream_stop_check(stop_flag.is_set)
             result = executor.chat(
                 message=request.message,
                 session_id=session_id,
@@ -456,7 +466,14 @@ async def agent_chat_stream(request: ChatRequest):
                 loop,
             )
         except Exception as exc:
-            logger.error(f"Agent stream error: {exc}")
+            if getattr(exc, "stream_stop", False):
+                logger.info(
+                    "Agent chat stream stopped after client disconnect "
+                    "(session %s)",
+                    session_id,
+                )
+            else:
+                logger.error(f"Agent stream error: {exc}")
             asyncio.run_coroutine_threadsafe(
                 queue.put({"type": "error", "message": str(exc)}),
                 loop,
@@ -493,6 +510,9 @@ async def agent_chat_stream(request: ChatRequest):
                 if event.get("type") in ("done", "error"):
                     break
         finally:
+            # 生成器结束（客户端断开/完成/超时）即通知工作线程收尾；正常
+            # 完成时置位无副作用（已无在途流）。
+            stop_flag.set()
             try:
                 await asyncio.wait_for(fut, timeout=5.0)
             except asyncio.CancelledError:

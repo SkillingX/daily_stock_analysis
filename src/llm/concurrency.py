@@ -618,12 +618,14 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
         # legacy winner-only row carried; every observed attempt row stays
         # equivalent.
         usage.update(attempt.usage_hmac_fields)
-        row_id = persist_llm_usage(
-            usage,
-            model_for_usage,
-            call_type=entry,
-            stock_code=attempt.stock_code or None,
-        )
+        # Callers without stock attribution keep the historical call shape
+        # (the stock_code kwarg is omitted entirely, matching the Agent
+        # executor's pre-#183 persist contract); ordinary report attempts
+        # keep passing their stock attribution explicitly.
+        audit_kwargs: dict[str, Any] = {"call_type": entry}
+        if attempt.stock_code:
+            audit_kwargs["stock_code"] = attempt.stock_code
+        row_id = persist_llm_usage(usage, model_for_usage, **audit_kwargs)
         if row_id is not None:
             attempt.usage_record_id = row_id
 

@@ -15,9 +15,12 @@
   显式 `api_base` 的 openai 兼容部署（不为它们发明默认端点）。同一别名下
   任一部署不可接管时，整个别名保持 LiteLLM，避免半套路径。
 - **本批入口**：普通个股分析报告（`GeminiAnalyzer._call_litellm` 的流式与
-  非流式）与渠道测试诊断（`POST /api/v1/config/llm/test-channel`，
-  含 json/tools/stream/vision 能力探测）。其余工单入口（Scheduler、Agent
-  工具回合、深研等）未转换，由后续工单复用同一边界扩展。
+  非流式）、渠道测试诊断（`POST /api/v1/config/llm/test-channel`，
+  含 json/tools/stream/vision 能力探测），以及 #185 迁移的 Agent 工具回合
+  （`LLMToolAdapter` 的 `call_with_tools`/`call_text` 共享 completion 路径）
+  与图像识股（`/api/v1/stocks/extract-from-image`）。三处入口共用同一
+  opt-in 解析入口（`resolve_opted_in_native_plan`，一次性保持标签）；
+  其余工单入口（Scheduler、深研等）未转换，由后续工单复用同一边界扩展。
 - **LiteLLM 依赖保留**：本批不移除依赖；默认（未配置或 `litellm`）行为与
   回滚方式完全不变。
 
@@ -95,6 +98,40 @@
   在途取消不插行。默认/legacy 模式保持既有单 winner 持久化，回滚行为
   不变。
 
+## Agent 工具回合与图像识股（issue #185 复用语义）
+
+- **聚合与解析契约**：Agent 流聚合复用进程内既有的
+  `litellm.stream_chunk_builder`（工具片段按 index 合并、reasoning_content
+  原样拼接不 strip、最终工具 JSON 校验与 legacy 路径同源），供应商块按
+  wire 原样收集；LLMResponse 的用量只取观测块（顶层 usage 尾帧，最后值
+  生效），绝不用 builder 估算。**该进程内 builder 是原生 Agent/Vision
+  路径保留的一个 LiteLLM 进程内依赖，列为 #188 最终移除工单的拆除项**
+  （传输本身为原生：`tests/test_agent_native_transport.py` 在原生模式对
+  legacy litellm 请求方法打桩断言零调用）。
+- **部分交付即终局**：已交付文本或工具 delta 后中断，边界抛结构化
+  `NativePartialDeliveryError`，适配层以失败终局整个调用——不跨部署/
+  跨模型回退（已交付回合不可重放），分片参数不会被解析执行。
+- **有界回退**：纯元数据帧后断流（零交付）按剩余共享预算走既有模型
+  回退（`call_completion` 的跨别名次序）；预算耗尽零出站快速失败。
+- **取消与断连**：流在途时 owning run 取消保持既有 `ResearchStopped`
+  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点在
+  生成器关闭时置位）由共享泵的有界取块轮询核对——物理连接及时关闭、
+  名额归还、零回退出站。二者共用 `_LimitedStream` 既有收尾（终态落账、
+  名额归还），无第二条监视线程。非流式响应体读取不在途中中断（#183
+  语义：已出站的完整响应返回后按取消事实记账）。
+- **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的
+  调用（Agent/深研等）保持既有调用形状（`persist_llm_usage` 不带
+  `stock_code` 关键字），普通报告 attempt 仍显式带 stock_code。
+- **图像识股凭据**：Vision 专用 YAML/Channels 部署的 `api_base`/
+  `api_key`/`extra_headers` 由部署自带——原生接管先于 legacy 凭据解析，
+  不要求 legacy env key、不套用 legacy aihubmix 头；配置校验的 Vision
+  缺钥告警对原生接管的生效别名豁免（部署声明 key 或显式 authorization
+  头即视为有凭据）。EXTRACT_PROMPT 未改动。
+- **供应商表示保留**：MiniMax（如 M3.1-Flash）等在工具回合单独 delta 上
+  发送 `reasoning_content` 的形态，聚合后经 LLMResponse 原样进入回放
+  消息（assistant 消息携带 reasoning_content 与同 id 工具调用），回放
+  表示与 legacy 路径一致，不扩模型支持面、不改提示词。
+
 ## 已知边界（本批显式限制）
 
 - 协议仅 OpenAI 兼容 Chat Completions；Anthropic Messages / Gemini REST /
@@ -103,10 +140,9 @@
   套餐的 Scheduler 专用路由在 #184 验收。
 - 参数恢复（温度等被拒后的单次重试）沿用 `generation_params` 既有机制，
   每次恢复重试是独立的物理请求与审计行。
-- 工具回合重放保护（已交付工具不得再次执行）属 #174/#185 的工具适配层，
-  本批路径无工具执行，边界已提供结构化部分交付信号
-  （`delivered_tool_calls`），且该信号的 `failoverable=False` 阻止跨部署
-  自动回退把已交付工具当可重放。
+- 工具回合重放保护（已交付工具不得再次执行）由 #185 的工具适配层按
+  结构化部分交付信号终局实现（`delivered_tool_calls` + `failoverable=False`
+  阻止跨部署自动回退把已交付工具当可重放）。
 
 ## 回滚
 
