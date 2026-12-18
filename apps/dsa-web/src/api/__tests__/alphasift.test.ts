@@ -290,4 +290,39 @@ describe('alphasiftApi', () => {
     expect(result.result?.dailyEnrichCount).toBe(4);
     expect(result.result?.postAnalyzers).toEqual(['scorecard']);
   });
+
+  it('forwards engine=builtin on screening submissions', async () => {
+    post.mockResolvedValueOnce({
+      data: { enabled: true, candidates: [], candidate_count: 0, engine: 'builtin' },
+    });
+    post.mockResolvedValueOnce({
+      data: {
+        task_id: 'builtin-task-1',
+        trace_id: 'builtin-task-1',
+        status: 'pending',
+        message: '内置选股任务已提交',
+        strategy: 'dual_low',
+        market: 'cn',
+        max_results: 5,
+        engine: 'builtin',
+      },
+    });
+
+    await alphasiftApi.screen({ market: 'cn', strategy: 'dual_low', maxResults: 5, engine: 'builtin' });
+    const accepted = await alphasiftApi.startScreen({ market: 'cn', strategy: 'dual_low', maxResults: 5, engine: 'builtin' });
+
+    expect(post).toHaveBeenNthCalledWith(
+      1,
+      '/api/v1/alphasift/screen',
+      { market: 'cn', strategy: 'dual_low', max_results: 5, engine: 'builtin' },
+      { timeout: 180000 }
+    );
+    expect(post).toHaveBeenNthCalledWith(2, '/api/v1/alphasift/screen/tasks', {
+      market: 'cn',
+      strategy: 'dual_low',
+      max_results: 5,
+      engine: 'builtin',
+    });
+    expect(accepted.engine).toBe('builtin');
+  });
 });

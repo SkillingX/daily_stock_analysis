@@ -771,6 +771,7 @@ describe('StockScreeningPage', () => {
       market: 'cn',
       strategy: 'shrink_pullback',
       maxResults: 3,
+      engine: 'external',
     });
   });
 
@@ -1074,5 +1075,82 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText('贵州茅台最新公告')).toBeInTheDocument();
     expect(screen.getByText('DSA 增强提示')).toBeInTheDocument();
     expect(screen.getByText('stock_news_unavailable')).toBeInTheDocument();
+  });
+
+  it('disables the builtin engine option while SCREENING_BUILTIN_ENABLED is off', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: false, strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /内置引擎/ })).toBeDisabled();
+    expect(screen.getByText(/内置选股未启用/)).toBeInTheDocument();
+  });
+
+  it('switches to the builtin engine and submits engine=builtin with snapshot disclosure', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun01',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      candidateCount: 1,
+      candidates: [
+        {
+          rank: 1,
+          code: '600000',
+          name: '样本股份',
+          score: 70.1,
+          reason: '因子拆解（快照时点字段）：value 80.0',
+          riskFlags: [],
+          factorScores: { value: 80, stability: 70 },
+          raw: {},
+        },
+      ],
+      eligibleCount: 4800,
+      afterFilterCount: 42,
+      snapshotSource: 'akshare_em',
+      snapshotAsOf: '2026-12-18T10:30:00+08:00',
+      snapshotPhase: 'intraday',
+      sessionDate: '2026-12-18',
+      dataScope: '因子数据全部来自快照时点字段；pe_ratio 为东方财富动态市盈率（f9）口径，非 PE(TTM)',
+      funnel: [
+        { stage: 'snapshot_rows', countIn: 5000, countOut: 5000 },
+        { stage: 'hard_filter', countIn: 4800, countOut: 42 },
+      ],
+      degradation: ['snapshot_session_unknown: 快照会话状态未知，时点披露以观测时间为准'],
+      llmRanked: false,
+      rankingMode: 'factor',
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+
+    expect(screen.getByText('双低选股（内置）')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith(
+        expect.objectContaining({ engine: 'builtin', strategy: 'dual_low' })
+      )
+    );
+    expect(await screen.findByText(/引擎：内置规则 v1\.2 · 规则排序（零生成调用）/)).toBeInTheDocument();
+    expect(screen.getByText(/快照：akshare_em · 2026-12-18T10:30:00\+08:00/)).toBeInTheDocument();
+    expect(screen.getByText(/hard_filter：4800 → 42/)).toBeInTheDocument();
+    expect(screen.getByText(/pe_ratio 为东方财富动态市盈率（f9）口径，非 PE\(TTM\)/)).toBeInTheDocument();
+    expect(screen.getByText('内置引擎提示')).toBeInTheDocument();
   });
 });

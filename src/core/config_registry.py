@@ -701,6 +701,31 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             },
         ],
     },
+    "SCREENING_BUILTIN_ENABLED": {
+        "title": "Builtin Rule Screening",
+        "description": "Enable the built-in A-share dual-low rule screening engine (deterministic, zero model generation calls). Disabled by default; independent from the external AlphaSift switch.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 19,
+        "help_key": "settings.data_source.SCREENING_BUILTIN_ENABLED",
+        "examples": [
+            "SCREENING_BUILTIN_ENABLED=false",
+            "SCREENING_BUILTIN_ENABLED=true",
+        ],
+        "docs": [
+            {
+                "label": "内置选股说明",
+                "href": "https://github.com/SkillingX/daily_stock_analysis/blob/main/docs/builtin-screening.md",
+            },
+        ],
+    },
     "REALTIME_SOURCE_PRIORITY": {
         "title": "Realtime Source Priority",
         "description": "Comma-separated priority for realtime quote providers.",

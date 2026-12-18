@@ -747,6 +747,53 @@ class ScheduledTaskLog(Base):
         }
 
 
+class ScreeningRun(Base):
+    """内置规则选股的一次可回读运行（engine=builtin，见 src/services/screening/）。"""
+
+    __tablename__ = "screening_runs"
+
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    engine: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    market: Mapped[str] = mapped_column(String(8), nullable=False)
+    strategy: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    strategy_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    snapshot_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    snapshot_as_of: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    snapshot_phase: Mapped[str] = mapped_column(String(16), nullable=False)
+    session_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    snapshot_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    eligible_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    after_filter_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    params_json: Mapped[str] = mapped_column(Text, nullable=False)
+    result_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now, index=True
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "engine": self.engine,
+            "market": self.market,
+            "strategy": self.strategy,
+            "strategy_version": self.strategy_version,
+            "status": self.status,
+            "snapshot_source": self.snapshot_source,
+            "snapshot_as_of": self.snapshot_as_of.isoformat() if self.snapshot_as_of else None,
+            "snapshot_phase": self.snapshot_phase,
+            "session_date": self.session_date,
+            "snapshot_count": self.snapshot_count,
+            "eligible_count": self.eligible_count,
+            "after_filter_count": self.after_filter_count,
+            "candidate_count": self.candidate_count,
+            "params": json.loads(self.params_json) if self.params_json else None,
+            "result": json.loads(self.result_json) if self.result_json else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 

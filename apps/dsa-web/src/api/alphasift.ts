@@ -5,6 +5,16 @@ import { toCamelCase } from './utils';
 const ALPHASIFT_SCREEN_TIMEOUT_MS = 180000;
 const ALPHASIFT_INSTALL_TIMEOUT_MS = 300000;
 
+export type ScreeningEngine = 'external' | 'builtin';
+
+export type BuiltinScreeningStatusBlock = {
+  enabled: boolean;
+  engine?: string;
+  strategy?: string;
+  strategyVersion?: string;
+  market?: string;
+};
+
 export type AlphaSiftStatus = {
   enabled: boolean;
   available: boolean;
@@ -13,6 +23,7 @@ export type AlphaSiftStatus = {
   version?: string | null;
   strategyCount?: number | null;
   diagnostics?: Record<string, string>;
+  builtin?: BuiltinScreeningStatusBlock | null;
 };
 
 export type AlphaSiftInstallResponse = {
@@ -180,14 +191,27 @@ export type AlphaSiftHotspotsResponse = {
 };
 
 export type AlphaSiftScreenResponse = {
-  enabled: boolean;
+  enabled?: boolean;
+  engine?: ScreeningEngine;
   candidates: AlphaSiftCandidate[];
   candidateCount: number;
   runId?: string;
   strategy?: string;
+  strategyVersion?: string;
   market?: string;
   snapshotCount?: number;
+  eligibleCount?: number;
   afterFilterCount?: number;
+  funnel?: Array<{ stage: string; countIn: number; countOut: number }>;
+  filterWaterfall?: Array<{ filter: string; before: number; after: number; removed: number }>;
+  snapshotSource?: string;
+  snapshotAsOf?: string;
+  snapshotPhase?: string;
+  sessionDate?: string;
+  dataScope?: string;
+  effectiveFactorWeights?: Record<string, number>;
+  rankingMode?: string;
+  degradation?: string[];
   llmRanked?: boolean;
   llmMarketView?: string;
   llmSelectionLogic?: string;
@@ -220,6 +244,7 @@ export type AlphaSiftScreenAccepted = {
   strategy: string;
   market: string;
   maxResults: number;
+  engine?: ScreeningEngine;
 };
 
 export type AlphaSiftScreenTaskStatus = {
@@ -230,6 +255,7 @@ export type AlphaSiftScreenTaskStatus = {
   message?: string | null;
   error?: string | null;
   result?: AlphaSiftScreenResponse | null;
+  engine?: ScreeningEngine | null;
 };
 
 async function setAlphaSiftEnabled(value: 'true' | 'false'): Promise<void> {
@@ -248,20 +274,22 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftStatus>(response.data);
   },
 
-  async screen(payload: { market: string; strategy: string; maxResults: number }): Promise<AlphaSiftScreenResponse> {
+  async screen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine }): Promise<AlphaSiftScreenResponse> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
+      ...(payload.engine ? { engine: payload.engine } : {}),
     }, { timeout: ALPHASIFT_SCREEN_TIMEOUT_MS });
     return toCamelCase<AlphaSiftScreenResponse>(response.data);
   },
 
-  async startScreen(payload: { market: string; strategy: string; maxResults: number }): Promise<AlphaSiftScreenAccepted> {
+  async startScreen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine }): Promise<AlphaSiftScreenAccepted> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen/tasks', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
+      ...(payload.engine ? { engine: payload.engine } : {}),
     });
     return toCamelCase<AlphaSiftScreenAccepted>(response.data);
   },

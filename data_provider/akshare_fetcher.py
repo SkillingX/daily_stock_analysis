@@ -423,6 +423,17 @@ def _terminate_akshare_process(process) -> None:
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
 
 
+def fetch_full_market_spot_frame() -> pd.DataFrame:
+    """A 股全市场实时快照原始帧（东方财富 spot 接口，有限超时）。"""
+    import akshare as ak
+
+    return _akshare_call_with_timeout(
+        ak.stock_zh_a_spot_em,
+        timeout=_AKSHARE_HISTORY_CALL_TIMEOUT,
+        call_name="ak.stock_zh_a_spot_em",
+    )
+
+
 class AkshareFetcher(BaseFetcher):
     """
     Akshare 数据源实现
@@ -1026,6 +1037,18 @@ class AkshareFetcher(BaseFetcher):
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
 
+        return df
+
+    def get_market_snapshot(self) -> pd.DataFrame:
+        """
+        获取 A 股全市场实时快照（东方财富）。
+
+        供内置规则选股（src/services/screening/）使用：单次调用返回
+        全市场原始帧，列保持供应商原样，由调用方归一化。
+        """
+        df = fetch_full_market_spot_frame()
+        if df is None or df.empty:
+            raise RuntimeError("akshare 返回空 A 股快照")
         return df
 
     def get_realtime_quote(

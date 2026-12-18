@@ -195,6 +195,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响 Web 自动补全和后端股票名称解析使用的股票简称新鲜度。'],
     notes: ['远程下载失败时会继续使用已有缓存或随应用打包的内置索引。'],
   },
+  'settings.data_source.SCREENING_BUILTIN_ENABLED': {
+    title: '内置规则选股',
+    summary: '控制是否启用内置 A 股双低规则选股引擎。',
+    usage: '默认关闭。设为 true 后，选股页可选择“内置引擎”：确定性规则评分、零模型生成调用，运行结果持久化供读回。',
+    valueNotes: ['与外部 AlphaSift 开关相互独立，互不依赖。', '因子数据来自全市场快照时点字段；pe_ratio 为东财动态市盈率口径（f9），非 PE(TTM)。'],
+    impact: ['启用后选股请求可显式传 engine=builtin 走内置路径；未启用时该入口返回 403。'],
+    notes: ['运行历史保存到 SQLite（screening_runs）；同一快照与策略版本可复算，同分按证券代码稳定排序。'],
+  },
   'settings.data_source.ALPHASIFT_ENABLED': {
     title: 'AlphaSift 选股',
     summary: '控制是否启用内置 AlphaSift 选股页。',
@@ -1201,6 +1209,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['The system checks for updates every 48 hours to avoid frequent GitHub access.', 'Remote check failures do not block WebUI or analysis.'],
     impact: ['Affects stock-name freshness for Web autocomplete and backend stock-name resolution.'],
     notes: ['When remote download fails, the app keeps using an existing cache or the bundled index.'],
+  },
+  'settings.data_source.SCREENING_BUILTIN_ENABLED': {
+    title: 'Builtin Rule Screening',
+    summary: 'Controls the built-in A-share dual-low rule screening engine.',
+    usage: 'Disabled by default. When true, the screening page offers the built-in engine: deterministic rule scoring with zero model generation calls, and persisted runs readable afterwards.',
+    valueNotes: ['Independent from the external AlphaSift switch.', 'Factor data comes from full-market snapshot-time fields; pe_ratio uses the Eastmoney dynamic PE caliber (f9), not PE(TTM).'],
+    impact: ['Screening requests can explicitly pass engine=builtin; without this switch the built-in path returns 403.'],
+    notes: ['Run history is stored in SQLite (screening_runs); the same snapshot and strategy version reproduce the same ranking, and ties break stably by symbol code.'],
   },
   'settings.data_source.ALPHASIFT_ENABLED': {
     title: 'AlphaSift Screening',

@@ -4,25 +4,42 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.deps import get_config_dep
 from api.v1.errors import api_error
 from src.config import Config
+from src.core.market_policy import MarketDisabledError
 from src.services.alphasift_service import AlphaSiftService
+from src.services.screening.builtin_engine import (
+    ENGINE_ID,
+    STRATEGY_ID,
+    STRATEGY_MARKET,
+    STRATEGY_VERSION,
+)
+from src.services.screening.service import (
+    BuiltinScreeningService,
+    ScreeningDisabledError,
+)
 from src.services.task_queue import TaskStatus as QueueTaskStatus
 from src.services.task_queue import get_task_queue
 
 router = APIRouter()
+
+ScreeningEngine = Literal["external", "builtin"]
+_BUILTIN_SCREEN_TASK_TYPE = "builtin_screening"
+_EXTERNAL_SCREEN_TASK_TYPE = "alphasift_screen"
 
 
 class AlphaSiftScreenRequest(BaseModel):
     market: str = Field("cn", min_length=1, max_length=16)
     strategy: str = Field("dual_low", min_length=1, max_length=64)
     max_results: int = Field(20, ge=1, le=100)
+    # engine=builtin 时走内置规则选股（显式启用路径）；默认保留外部 AlphaSift 行为。
+    engine: ScreeningEngine = "external"
 
 
 class AlphaSiftStrategyResponse(BaseModel):
@@ -45,6 +62,7 @@ class AlphaSiftScreenAccepted(BaseModel):
     strategy: str
     market: str
     max_results: int
+    engine: ScreeningEngine = "external"
 
 
 class AlphaSiftScreenTaskStatus(BaseModel):
@@ -55,10 +73,87 @@ class AlphaSiftScreenTaskStatus(BaseModel):
     message: Optional[str] = None
     error: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
+    engine: Optional[ScreeningEngine] = None
+
+
+# 内置选股运行读回：新增载荷采用严格 Pydantic 契约（三层防御 Layer 3），
+# 不沿袭外部 AlphaSift 路由的宽松风格；旧外部 payload 保持不变。
+class BuiltinScreeningRunPayload(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    run_id: Annotated[str, Field(min_length=6, max_length=32)]
+    engine: Literal["builtin"]
+    market: Literal["cn"]
+    strategy: Annotated[str, Field(min_length=1, max_length=64)]
+    strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
+    status: Literal["completed"]
+    snapshot_source: Annotated[str, Field(min_length=1, max_length=32)]
+    snapshot_as_of: Annotated[str, Field(min_length=10, max_length=64)]
+    snapshot_phase: Annotated[str, Field(min_length=1, max_length=16)]
+    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    snapshot_count: Annotated[int, Field(ge=0)]
+    eligible_count: Annotated[int, Field(ge=0)]
+    after_filter_count: Annotated[int, Field(ge=0)]
+    candidate_count: Annotated[int, Field(ge=0)]
+    params: Dict[str, Any]
+    result: Dict[str, Any]
+    created_at: Annotated[str, Field(min_length=10, max_length=64)]
+
+
+class BuiltinScreeningRunListResponse(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    engine: Literal["builtin"]
+    total: Annotated[int, Field(ge=0)]
+    runs: List[BuiltinScreeningRunPayload]
 
 
 def _service(config: Config) -> AlphaSiftService:
     return AlphaSiftService(config=config)
+
+
+def _builtin_service(config: Config) -> BuiltinScreeningService:
+    return BuiltinScreeningService(config)
+
+
+def _ensure_builtin_enabled(config: Config) -> None:
+    if not bool(getattr(config, "screening_builtin_enabled", False)):
+        raise api_error(
+            403,
+            "screening_builtin_disabled",
+            "内置选股未启用：设置 SCREENING_BUILTIN_ENABLED=true 后可用",
+        )
+
+
+def _ensure_builtin_target(request: AlphaSiftScreenRequest) -> None:
+    """内置路径只接受其 pinned 支持的市场与策略；其余值显式拒绝，不静默忽略。"""
+    if request.market != STRATEGY_MARKET:
+        raise api_error(
+            422,
+            "screening_builtin_invalid_target",
+            f"内置选股当前仅支持 {STRATEGY_MARKET} 市场，收到 market={request.market}",
+        )
+    if request.strategy != STRATEGY_ID:
+        raise api_error(
+            422,
+            "screening_builtin_invalid_target",
+            f"内置选股当前仅提供 {STRATEGY_ID} 策略，收到 strategy={request.strategy}",
+        )
+
+
+def _ensure_builtin_request(request: AlphaSiftScreenRequest, config: Config) -> None:
+    _ensure_builtin_target(request)
+    _ensure_builtin_enabled(config)
+
+
+def _builtin_status_block(config: Config) -> Dict[str, Any]:
+    return {
+        "enabled": bool(getattr(config, "screening_builtin_enabled", False)),
+        "engine": ENGINE_ID,
+        "strategy": STRATEGY_ID,
+        "strategy_version": STRATEGY_VERSION,
+        "market": STRATEGY_MARKET,
+    }
 
 
 def _screening_task_not_found(task_id: str) -> HTTPException:
@@ -71,7 +166,9 @@ def _screening_task_not_found(task_id: str) -> HTTPException:
 
 @router.get("/status")
 def alphasift_status(config: Config = Depends(get_config_dep)) -> Dict[str, Any]:
-    return _service(config).status()
+    payload = _service(config).status()
+    payload["builtin"] = _builtin_status_block(config)
+    return payload
 
 
 @router.get("/strategies")
@@ -129,20 +226,31 @@ def alphasift_start_screen_task(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> AlphaSiftScreenAccepted:
+    use_builtin = request.engine == "builtin"
+    if use_builtin:
+        _ensure_builtin_request(request, config)
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
 
     def run_screen() -> Dict[str, Any]:
-        task_queue.update_task_progress(
-            task_id,
-            20,
-            "正在执行 AlphaSift 选股，外部数据源较慢时会持续后台运行",
-        )
-        result = _service(config).screen(
-            strategy=request.strategy,
-            market=request.market,
-            max_results=request.max_results,
-        )
+        if use_builtin:
+            task_queue.update_task_progress(
+                task_id,
+                20,
+                "正在执行内置规则选股（零生成调用）",
+            )
+            result = _builtin_service(config).screen(max_results=request.max_results)
+        else:
+            task_queue.update_task_progress(
+                task_id,
+                20,
+                "正在执行 AlphaSift 选股，外部数据源较慢时会持续后台运行",
+            )
+            result = _service(config).screen(
+                strategy=request.strategy,
+                market=request.market,
+                max_results=request.max_results,
+            )
         task_queue.update_task_progress(
             task_id,
             90,
@@ -150,12 +258,16 @@ def alphasift_start_screen_task(
         )
         return result
 
+    report_type = _BUILTIN_SCREEN_TASK_TYPE if use_builtin else _EXTERNAL_SCREEN_TASK_TYPE
+    submitted_message = (
+        "内置选股任务已提交" if use_builtin else "AlphaSift 选股任务已提交"
+    )
     task = task_queue.submit_background_task(
         run_screen,
         stock_code="alphasift_screen",
         stock_name=f"{request.strategy} / {request.market}",
-        report_type="alphasift_screen",
-        message="AlphaSift 选股任务已提交",
+        report_type=report_type,
+        message=submitted_message,
         task_id=task_id,
         trace_id=task_id,
     )
@@ -163,20 +275,25 @@ def alphasift_start_screen_task(
         task_id=task.task_id,
         trace_id=task.trace_id or task.task_id,
         status=task.status.value if isinstance(task.status, QueueTaskStatus) else str(task.status),
-        message=task.message or "AlphaSift 选股任务已提交",
+        message=task.message or submitted_message,
         strategy=request.strategy,
         market=request.market,
         max_results=request.max_results,
+        engine=request.engine,
     )
 
 
 @router.get("/screen/tasks/{task_id}", response_model=AlphaSiftScreenTaskStatus)
 def alphasift_screen_task_status(task_id: str) -> AlphaSiftScreenTaskStatus:
     task = get_task_queue().get_task(task_id)
-    if task is None or task.report_type != "alphasift_screen":
+    if task is None or task.report_type not in (
+        _BUILTIN_SCREEN_TASK_TYPE,
+        _EXTERNAL_SCREEN_TASK_TYPE,
+    ):
         raise _screening_task_not_found(task_id)
 
     result = task.result if task.status == QueueTaskStatus.COMPLETED and isinstance(task.result, dict) else None
+    engine_value = "builtin" if task.report_type == _BUILTIN_SCREEN_TASK_TYPE else "external"
     return AlphaSiftScreenTaskStatus(
         task_id=task.task_id,
         trace_id=task.trace_id or task.task_id,
@@ -185,7 +302,52 @@ def alphasift_screen_task_status(task_id: str) -> AlphaSiftScreenTaskStatus:
         message=task.message,
         error=task.error,
         result=result,
+        engine=engine_value,
     )
+
+
+@router.get("/screen/runs", response_model=BuiltinScreeningRunListResponse)
+def builtin_screening_runs(
+    limit: int = Query(20, ge=1, le=100),
+    config: Config = Depends(get_config_dep),
+) -> BuiltinScreeningRunListResponse:
+    _ensure_builtin_enabled(config)
+    try:
+        runs = _builtin_service(config).list_runs(limit=limit)
+    except Exception as exc:
+        raise api_error(
+            424,
+            "builtin_screening_runs_failed",
+            f"内置选股运行历史读取失败：{exc}",
+        ) from exc
+    return BuiltinScreeningRunListResponse(
+        engine="builtin",
+        total=len(runs),
+        runs=[BuiltinScreeningRunPayload(**run) for run in runs],
+    )
+
+
+@router.get("/screen/runs/{run_id}", response_model=BuiltinScreeningRunPayload)
+def builtin_screening_run_detail(
+    run_id: str,
+    config: Config = Depends(get_config_dep),
+) -> BuiltinScreeningRunPayload:
+    _ensure_builtin_enabled(config)
+    try:
+        run = _builtin_service(config).get_run(run_id)
+    except Exception as exc:
+        raise api_error(
+            424,
+            "builtin_screening_runs_failed",
+            f"内置选股运行读取失败：{exc}",
+        ) from exc
+    if run is None:
+        raise api_error(
+            404,
+            "screening_run_not_found",
+            f"选股运行 {run_id} 不存在",
+        )
+    return BuiltinScreeningRunPayload(**run)
 
 
 @router.post("/screen")
@@ -194,6 +356,22 @@ def alphasift_screen(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
+    if request.engine == "builtin":
+        _ensure_builtin_request(request, config)
+        try:
+            return _builtin_service(config).screen(max_results=request.max_results)
+        except (ScreeningDisabledError, MarketDisabledError) as exc:
+            raise api_error(
+                403,
+                "screening_market_disabled",
+                f"当前部署未启用该市场的选股：{exc}",
+            ) from exc
+        except Exception as exc:
+            raise api_error(
+                424,
+                "builtin_screening_failed",
+                f"内置选股运行失败：{exc}",
+            ) from exc
     return _service(config).screen(
         strategy=request.strategy,
         market=request.market,
