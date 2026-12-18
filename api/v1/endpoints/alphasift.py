@@ -165,7 +165,7 @@ class BuiltinScreeningRunPayload(BaseModel):
     after_filter_count: Annotated[int, Field(ge=0)]
     candidate_count: Annotated[int, Field(ge=0)]
     params: Dict[str, Any]
-    result: Dict[str, Any]
+    result: BuiltinScreeningRunResultPayload
     created_at: Annotated[str, Field(min_length=10, max_length=64)]
 
 
@@ -318,6 +318,15 @@ def alphasift_start_screen_task(
                 "正在执行内置规则选股（零生成调用）",
             )
             result = _builtin_service(config).screen(max_results=request.max_results)
+            # 与同步路径共用同一严格结果模型先行验证；结构损坏的任务按
+            # failed 落账，不产生 succeeded 的畸形结果。
+            validated = BuiltinScreeningRunResultPayload(**result)
+            task_queue.update_task_progress(
+                task_id,
+                90,
+                f"选股已完成，正在整理 {validated.candidate_count} 条候选",
+            )
+            return validated.model_dump()
         else:
             task_queue.update_task_progress(
                 task_id,

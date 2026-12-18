@@ -526,5 +526,96 @@ class RiskAndPortfolioTest(unittest.TestCase):
                 _run(_snapshot(rows))
 
 
+class RawPrecisionAndFlagTest(unittest.TestCase):
+    """硬过滤边界的原始精度与显式市场标志归一化。"""
+
+    def test_pe_threshold_keeps_raw_decimal_precision(self) -> None:
+        """f115 原始文本 15.000…001 在 float64 会舍入为 15，raw 判定应拒收。"""
+        raw = pd.DataFrame(
+            [
+                {"f12": "600001", "f13": 1, "f14": "超精度PE", "f2": 10.0, "f3": 0.5,
+                 "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                 "f115": "15.000000000000000001", "f124": 1797561000},
+                {"f12": "600002", "f13": 1, "f14": "精确上界", "f2": 10.0, "f3": 0.5,
+                 "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                 "f115": 15.0, "f124": 1797561000},
+            ]
+        )
+        df = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        result = _run(df, now=_BASE_OBSERVED)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600001", codes)
+        self.assertIn("600002", codes)
+        pe_step = next(
+            step for step in result["filter_waterfall"] if step["filter"] == "pe_ttm_max"
+        )
+        self.assertEqual(1, pe_step["removed_out_of_range"])
+
+    def test_float_zero_market_flag_still_checked(self) -> None:
+        """跨行 dtype 把显式 f13=0 变 0.0 时仍按数值归一化校验市场一致性。"""
+        rows = [
+            _snapshot_row("600001", "沪码深标float", market_flag=0.0),
+            _snapshot_row("000002", "深码深标float", market_flag=0.0),
+        ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600001", codes)
+        self.assertIn("000002", codes)
+
+
+class SessionWindowTest(unittest.TestCase):
+    """会话窗口资格：过期会话行剔除、全过期拒绝、盘前窗口回退。"""
+
+    def test_older_session_rows_excluded_with_disclosure(self) -> None:
+        """盘中运行时混入的上一会话观测被剔除并披露，不参与排名。"""
+        rows = [
+            _snapshot_row("600050", "当日观测"),
+            _snapshot_row(
+                "600051",
+                "上一会话观测",
+                observed_at=_BASE_OBSERVED - pd.Timedelta(days=1),
+            ),
+        ]
+        result = _run(_snapshot(rows), now=_BASE_OBSERVED)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600051", codes)
+        self.assertIn("600050", codes)
+        self.assertEqual(
+            1, result["qualification_counts"].get("stale_session_rows")
+        )
+        self.assertTrue(
+            any("snapshot_stale_session_rows" in item for item in result["degradation"])
+        )
+
+    def test_all_stale_sessions_refuse_as_unavailable(self) -> None:
+        rows = [
+            _snapshot_row(
+                "600051",
+                "上一会话观测",
+                observed_at=_BASE_OBSERVED - pd.Timedelta(days=1),
+            )
+        ]
+        with self.assertRaises(builtin_engine.SnapshotClockUnqualifiedError) as ctx:
+            _run(_snapshot(rows), now=_BASE_OBSERVED)
+        self.assertIn("snapshot_stale_unavailable", str(ctx.exception))
+
+    def test_premarket_fetch_uses_previous_completed_session(self) -> None:
+        """盘前抓取：上一已完成会话内的观测仍合格（合法使用最后完成会话）。"""
+        premarket_now = _BASE_OBSERVED - pd.Timedelta(hours=2)  # 08:30 盘前
+        rows = [
+            # 上一交易日（12-17）的盘中观测
+            _snapshot_row(
+                "600050",
+                "昨收观测",
+                observed_at=_BASE_OBSERVED - pd.Timedelta(days=1),
+            )
+        ]
+        result = _run(_snapshot(rows), now=premarket_now)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+
+
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()

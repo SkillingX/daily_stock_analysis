@@ -1124,7 +1124,7 @@ describe('StockScreeningPage', () => {
       snapshotFetchedAt: '2026-12-18T10:31:00+08:00',
       snapshotPhase: 'intraday',
       sessionDate: '2026-12-18',
-      dataScope: '因子数据全部来自快照时点字段；pe_ratio 为东方财富动态市盈率（f9）口径，非 PE(TTM)',
+      dataScope: '因子数据全部来自快照时点字段；pe_ttm 为东方财富 clist f115 市盈率 TTM 口径',
       funnel: [
         { stage: 'snapshot_rows', countIn: 5000, countOut: 5000 },
         { stage: 'hard_filter', countIn: 4800, countOut: 42 },
@@ -1152,7 +1152,7 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText(/供应商观测 2026-12-18T10:30:00\+08:00/)).toBeInTheDocument();
     expect(screen.getByText(/抓取 2026-12-18T10:31:00\+08:00/)).toBeInTheDocument();
     expect(screen.getByText(/hard_filter：4800 → 42/)).toBeInTheDocument();
-    expect(screen.getByText(/pe_ratio 为东方财富动态市盈率（f9）口径，非 PE\(TTM\)/)).toBeInTheDocument();
+    expect(screen.getByText(/pe_ttm 为东方财富 clist f115 市盈率 TTM 口径/)).toBeInTheDocument();
     expect(screen.getByText('内置引擎提示')).toBeInTheDocument();
   });
 

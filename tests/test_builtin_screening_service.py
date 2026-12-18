@@ -30,7 +30,7 @@ def _raw_fixture_rows() -> List[Dict[str, Any]]:
             "f23": 0.5,
             "f100": "银行",
             "f115": 6.0,
-            "f124": 1766032200,
+            "f124": 1797561000,
         },
         {
             "f12": "000001",
@@ -46,13 +46,13 @@ def _raw_fixture_rows() -> List[Dict[str, Any]]:
             "f23": 0.7,
             "f100": "银行",
             "f115": 5.0,
-            "f124": 1766032200,
+            "f124": 1797561000,
         },
         # 非股票证券与矛盾市场标志：准入层剔除
-        {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
-        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
-        {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1766032200},
-        {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f3": 0.6, "f6": 300_000_000.0, "f8": 0.9, "f10": 1.1, "f20": 28_000_000_000.0, "f21": 26_000_000_000.0, "f23": 0.5, "f100": "银行", "f115": 6.0, "f124": 1766032200},
+        {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1797561000},
+        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1797561000},
+        {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1797561000},
+        {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f3": 0.6, "f6": 300_000_000.0, "f8": 0.9, "f10": 1.1, "f20": 28_000_000_000.0, "f21": 26_000_000_000.0, "f23": 0.5, "f100": "银行", "f115": 6.0, "f124": 1797561000},
     ]
 
 
@@ -76,8 +76,8 @@ class AkshareMarketSnapshotTest(unittest.TestCase):
             "data": {
                 "total": 2,
                 "diff": [
-                    {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f23": 0.5, "f115": 6.0, "f124": 1766032200},
-                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f2": 12.0, "f23": 0.7, "f115": 5.0, "f124": 1766032200},
+                    {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f23": 0.5, "f115": 6.0, "f124": 1797561000},
+                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f2": 12.0, "f23": 0.7, "f115": 5.0, "f124": 1797561000},
                 ],
             }
         }
@@ -106,7 +106,7 @@ class AkshareMarketSnapshotTest(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 fetcher.get_market_snapshot()
-        self.assertIn("不完整", str(ctx.exception))
+        self.assertIn("行数不一致", str(ctx.exception))
 
     def test_empty_snapshot_raises(self) -> None:
         from data_provider.akshare_fetcher import AkshareFetcher
@@ -200,7 +200,6 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         run_id = result["run_id"]
 
         # 模拟重启：重置 DB 单例并新建实例指向同一文件库
-        import tempfile
         from pathlib import Path
 
         DatabaseManager.reset_instance()
@@ -210,20 +209,8 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
 
         stored = restarted.get_run(run_id)
         self.assertIsNotNone(stored)
-        snapshot_payload = restarted._ensure_repo().get_snapshot_payload(run_id)
-        self.assertIsNotNone(snapshot_payload)
-        frame = __import__("pandas").DataFrame(
-            snapshot_payload["rows"], columns=snapshot_payload["columns"]
-        )
-        if "observed_at" in frame.columns:
-            frame["observed_at"] = pd.to_datetime(frame["observed_at"])
-        replay = builtin_engine.run_screen(
-            frame,
-            max_results=stored["params"]["requested_max_results"],
-            snapshot_source=stored["snapshot_source"],
-            snapshot_fetched_at=stored["snapshot_as_of"],
-            now=pd.Timestamp(stored["result"]["snapshot_observed_at"]),
-        )
+        replay = restarted.recompute_run(run_id)
+        self.assertIsNotNone(replay)
         self.assertEqual(
             [item["code"] for item in stored["result"]["candidates"]],
             [item["code"] for item in replay["candidates"]],
@@ -231,6 +218,44 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         self.assertEqual(
             [item["factor_scores"] for item in stored["result"]["candidates"]],
             [item["factor_scores"] for item in replay["candidates"]],
+        )
+
+    def test_market_flag_survives_replay_and_contradiction_excluded_twice(self) -> None:
+        """矛盾市场标志行在原始运行与重启重放中都被排除，资格计数一致。"""
+        rows = _raw_fixture_rows() + [
+            # 沪市代码带深市标志（f13=0）：准入层矛盾剔除
+            {"f12": "600999", "f13": 0, "f14": "矛盾市场行", "f2": 10.0, "f3": 0.5,
+             "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0,
+             "f21": 18_000_000_000.0, "f23": 1.0, "f100": "银行", "f115": 9.0,
+             "f124": 1797561000},
+        ]
+        svc = _service_with_db(self.db)
+        with patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(rows)
+        ):
+            original = svc.screen(max_results=5)
+        self.assertNotIn("600999", [item["code"] for item in original["candidates"]])
+        original_mismatches = original["qualification_counts"].get("market_mismatch_rows")
+
+        from pathlib import Path
+
+        DatabaseManager.reset_instance()
+        restarted_db = DatabaseManager(db_url=f"sqlite:///{Path(self._tmpdir.name) / 'screening_service.db'}")
+        restarted = _service_with_db(restarted_db)
+        replay = restarted.recompute_run(original["run_id"])
+        self.assertIsNotNone(replay)
+        self.assertNotIn("600999", [item["code"] for item in replay["candidates"]])
+        self.assertEqual(
+            original_mismatches,
+            replay["qualification_counts"].get("market_mismatch_rows"),
+        )
+        self.assertEqual(
+            [item["rank"] for item in original["candidates"]],
+            [item["rank"] for item in replay["candidates"]],
+        )
+        self.assertEqual(
+            original["qualification_counts"].get("duplicates_removed_rows"),
+            replay["qualification_counts"].get("duplicates_removed_rows"),
         )
 
     def test_list_runs_returns_newest_first(self) -> None:

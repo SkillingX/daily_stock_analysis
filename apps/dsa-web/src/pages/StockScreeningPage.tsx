@@ -151,7 +151,7 @@ const getCandidateReason = (item: AlphaSiftCandidate) => {
   if (typeof summary === 'string') {
     return summary;
   }
-  return 'AlphaSift 返回候选，但没有给出文字摘要。请查看下方因子、风险和原始字段。';
+  return '候选未附文字摘要，请查看下方因子与风险披露。';
 };
 
 const getSignal = (item: AlphaSiftCandidate) => {
@@ -1398,7 +1398,9 @@ const StockScreeningPage: React.FC = () => {
           <div>
             <h2 className="text-base font-semibold text-foreground">选股结果</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary-text">
-              AlphaSift 返回候选后，DSA 会对前几名补充行情、基本面、新闻和辅助摘要。
+              {isBuiltinRun
+                ? '内置引擎按固定规则评分排序；候选不追加新闻或基本面增强，因子披露见展开详情。'
+                : 'AlphaSift 返回候选后，DSA 会对前几名补充行情、基本面、新闻和辅助摘要。'}
             </p>
           </div>
           <div className="flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-2 text-xs text-secondary-text">

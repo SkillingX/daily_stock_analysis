@@ -442,8 +442,8 @@ _EASTMONEY_CLIST_TIMEOUT_SECONDS = 15.0
 _EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS = 60.0
 
 
-def _fetch_eastmoney_clist_page(page: int) -> Dict[str, Any]:
-    """拉取东财 clist 一页原始响应（含短退避重试与形状校验）。"""
+def _fetch_eastmoney_clist_page(page: int, *, deadline: float) -> Dict[str, Any]:
+    """拉取东财 clist 一页原始响应；超时/重试绑定到剩余总预算。"""
     params = {
         "pn": str(page),
         "pz": str(_EASTMONEY_CLIST_PAGE_SIZE),
@@ -458,11 +458,16 @@ def _fetch_eastmoney_clist_page(page: int) -> Dict[str, Any]:
     }
     last_error: Optional[BaseException] = None
     for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"eastmoney clist 快照总预算耗尽（页 {page} 前）：预算 {_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS:g}s"
+            )
         try:
             response = requests.get(
                 _EASTMONEY_CLIST_URL,
                 params=params,
-                timeout=_EASTMONEY_CLIST_TIMEOUT_SECONDS,
+                timeout=max(min(_EASTMONEY_CLIST_TIMEOUT_SECONDS, remaining), 0.1),
                 headers={
                     "User-Agent": "Mozilla/5.0",
                     "Accept": "application/json,text/plain,*/*",
@@ -481,9 +486,9 @@ def _fetch_eastmoney_clist_page(page: int) -> Dict[str, Any]:
             ValueError,
         ) as exc:
             last_error = exc
-            if attempt >= 2:
+            if attempt >= 2 or time.monotonic() >= deadline:
                 break
-            time.sleep((0.3, 0.8)[attempt])
+            time.sleep(min((0.3, 0.8)[attempt], max(deadline - time.monotonic(), 0.0)))
     raise RuntimeError(f"eastmoney clist 快照获取失败：{last_error}")
 
 
@@ -499,28 +504,26 @@ def fetch_full_market_spot_frame() -> pd.DataFrame:
     page = 1
     deadline = time.monotonic() + _EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS
     while page <= _EASTMONEY_CLIST_MAX_PAGES:
-        if time.monotonic() > deadline:
-            raise RuntimeError(
-                "eastmoney clist 快照总预算超限："
-                f"已取 {len(rows)} 行 / 预期 {declared_total} 行，预算 {_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS:g}s"
-            )
-        payload = _fetch_eastmoney_clist_page(page)
+        payload = _fetch_eastmoney_clist_page(page, deadline=deadline)
         data = payload.get("data") or {}
         diff = data.get("diff") or []
         if declared_total is None:
+            raw_total = data.get("total")
             try:
-                declared_total = int(data.get("total") or 0)
+                declared_total = int(raw_total)  # type: ignore[arg-type]
             except (TypeError, ValueError):
-                declared_total = 0
+                raise RuntimeError(
+                    f"eastmoney clist 首页缺少有效 total（got {raw_total!r}），分页收敛不可靠"
+                ) from None
         if not diff:
             break
         rows.extend(item for item in diff if isinstance(item, dict))
         if declared_total and len(rows) >= declared_total:
             break
         page += 1
-    if declared_total and rows and len(rows) < declared_total:
+    if declared_total and rows and len(rows) != declared_total:
         raise RuntimeError(
-            f"eastmoney clist 返回不完整：预期 {declared_total} 行，实得 {len(rows)} 行"
+            f"eastmoney clist 行数不一致：预期 {declared_total} 行，实得 {len(rows)} 行"
         )
     if not rows:
         raise RuntimeError("eastmoney clist 返回空 A 股快照")

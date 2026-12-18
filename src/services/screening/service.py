@@ -34,6 +34,7 @@ class ScreeningDisabledError(RuntimeError):
 _SNAPSHOT_STORE_COLUMNS = (
     "code",
     "name",
+    "market_flag",
     "price",
     "change_pct",
     "amount",
@@ -93,7 +94,7 @@ class BuiltinScreeningService:
         result["run_id"] = run_id
         result["requested_max_results"] = max_results
         result["persisted"] = self._persist_run(result, session, normalized)
-        return cast(Dict[str, Any], result)
+        return result
 
     def _snapshot_store_payload(self, normalized: pd.DataFrame) -> Dict[str, Any]:
         """实际用于本次运行的归一化输入（紧凑列式 JSON，供重启后复算）。"""
@@ -126,7 +127,8 @@ class BuiltinScreeningService:
             strategy_version=result["strategy_version"],
             status="completed",
             snapshot_source=result["snapshot_source"],
-            snapshot_as_of=cast(datetime, session["fetched_at"]),
+            snapshot_as_of=session["fetched_at"].isoformat(),
+            snapshot_observed_at=str(result.get("snapshot_observed_at") or ""),
             snapshot_phase=result["snapshot_phase"],
             session_date=result["session_date"],
             snapshot_count=int(result["snapshot_count"]),
@@ -147,6 +149,31 @@ class BuiltinScreeningService:
             ]
             return False
         return True
+
+    def recompute_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """用存储的归一化输入与固定记录时钟零出站复算一次运行。
+
+        相位、会话日、排名与资格计数全部来自同一纯函数；复算只作一致性
+        验证，不回写存储，也不通过 Web 暴露原始重放载荷。
+        """
+        stored = self.get_run(run_id)
+        if stored is None:
+            return None
+        snapshot_payload = self._ensure_repo().get_snapshot_payload(run_id)
+        if snapshot_payload is None:
+            return None
+        frame = pd.DataFrame(snapshot_payload["rows"], columns=snapshot_payload["columns"])
+        if "observed_at" in frame.columns:
+            frame["observed_at"] = pd.to_datetime(frame["observed_at"])
+        return builtin_engine.run_screen(
+            frame,
+            max_results=stored["params"].get(
+                "requested_max_results", stored["result"].get("requested_max_results", 20)
+            ),
+            snapshot_source=stored["snapshot_source"],
+            snapshot_fetched_at=stored["snapshot_as_of"],
+            now=pd.Timestamp(stored["snapshot_as_of"]),
+        )
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:
         return self._ensure_repo().list(limit=limit, engine=builtin_engine.ENGINE_ID)

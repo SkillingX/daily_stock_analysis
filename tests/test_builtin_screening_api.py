@@ -312,6 +312,29 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         response = client.get(f"/api/v1/alphasift/screen/tasks/{task.task_id}")
         self.assertEqual(response.status_code, 404)
 
+    def test_queued_structurally_malformed_result_marks_task_failed(self) -> None:
+        """结果先过统一严格模型验证：损坏结果的任务 failed，不产出 succeeded 畸形。"""
+        broken = {"engine": "builtin", "run_id": "abc123def456"}  # 缺绝大多数必需字段
+        self.mock_service.screen.return_value = broken
+        client = self._client(self._config())
+        accepted = client.post(
+            "/api/v1/alphasift/screen/tasks",
+            json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+        )
+        self.assertEqual(accepted.status_code, 202)
+        task_id = accepted.json()["task_id"]
+        from src.services.task_queue import get_task_queue
+
+        waited = 0.0
+        while waited < 5.0:
+            task = get_task_queue().get_task(task_id)
+            if task is not None and task.status in (QueueTaskStatus.COMPLETED, QueueTaskStatus.FAILED):
+                break
+            time.sleep(0.05)
+            waited += 0.05
+        status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
+        self.assertEqual("failed", status.json()["status"], status.json())
+
     # --- 运行读回（严格契约） ---
 
     def test_list_runs_endpoint(self) -> None:
@@ -356,70 +379,6 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertEqual("1.2", builtin["strategy_version"])
 
     # --- 零生成验证：已配置真实 loopback 模型，两个实际端点零出站 ---
-
-    def test_builtin_paths_make_zero_true_outbounds_with_configured_model(self) -> None:
-        """配置指向本机 loopback OpenAI 兼容模型后，同步与后台路径零真实出站。"""
-        requests_received: List[Any] = []
-
-        class _LoopbackHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length") or 0)
-                self.rfile.read(length)
-                requests_received.append(self.path)
-                body = b'{"choices":[{"message":{"content":"{}"}}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            base_url = f"http://127.0.0.1:{server.server_port}/v1"
-            config = self._config()
-            config.litellm_model = "loopback-test-model"
-            config.llm_api_key = "sk-loopback"
-            config.openai_base_url = base_url
-            self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
-            client = self._client(config)
-            with patch(
-                "src.services.screening.service._fetch_snapshot_frame",
-                return_value=pd.DataFrame(),
-            ):
-                sync_response = client.post(
-                    "/api/v1/alphasift/screen",
-                    json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
-                )
-                self.assertEqual(sync_response.status_code, 200, sync_response.text)
-                accepted = client.post(
-                    "/api/v1/alphasift/screen/tasks",
-                    json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
-                )
-                self.assertEqual(accepted.status_code, 202)
-                task_id = accepted.json()["task_id"]
-                from src.services.task_queue import get_task_queue
-
-                waited = 0.0
-                while waited < 5.0:
-                    task = get_task_queue().get_task(task_id)
-                    if task is not None and task.status in (
-                        QueueTaskStatus.COMPLETED,
-                        QueueTaskStatus.FAILED,
-                    ):
-                        break
-                    time.sleep(0.05)
-                    waited += 0.05
-                status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
-            self.assertEqual(status.json()["status"], "completed", status.json())
-            self.assertEqual([], requests_received, "规则模式不得发起任何模型出站请求")
-        finally:
-            server.shutdown()
-            server.server_close()
 
     def test_external_compatibility_test_still_passes_shape(self) -> None:
         """外部路径返回保持旧形状（engine=external 标识，含旧字段）。"""
@@ -474,7 +433,7 @@ _EASTMONEY_FIXTURE_ROWS: List[Dict[str, Any]] = [
         "f23": 0.5,
         "f100": "银行",
         "f115": 6.0,
-        "f124": 1766032200,
+        "f124": 1797561000,
     },
     {
         "f12": "000001",
@@ -490,11 +449,11 @@ _EASTMONEY_FIXTURE_ROWS: List[Dict[str, Any]] = [
         "f23": 0.7,
         "f100": "银行",
         "f115": 5.0,
-        "f124": 1766032200,
+        "f124": 1797561000,
     },
-    {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
-    {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
-    {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1766032200},
+    {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1797561000},
+    {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1797561000},
+    {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1797561000},
 ]
 
 
@@ -599,13 +558,78 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         completion_sentinel.assert_not_called()
 
 
+    def test_real_service_loopback_model_zero_outbound_on_both_paths(self) -> None:
+        """已配置本机 loopback 模型的真实服务：sync 与 queue 实际端点零出站。"""
+        import litellm
+
+        requests_received: List[Any] = []
+
+        class _LoopbackHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                requests_received.append(self.path)
+                body = b'{"choices":[{"message":{"content":"{}"}}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.config.litellm_model = "loopback-test-model"
+            self.config.llm_api_key = "sk-loopback"
+            self.config.openai_base_url = f"http://127.0.0.1:{server.server_port}/v1"
+            completion_sentinel = MagicMock(side_effect=AssertionError("litellm 不得被触达"))
+            with patch(
+                "src.services.screening.service._fetch_snapshot_frame",
+                return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
+            ), patch.object(litellm, "completion", completion_sentinel):
+                client = self._client()
+                sync_response = client.post(
+                    "/api/v1/alphasift/screen",
+                    json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
+                )
+                self.assertEqual(sync_response.status_code, 200, sync_response.text)
+                accepted = client.post(
+                    "/api/v1/alphasift/screen/tasks",
+                    json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
+                )
+                self.assertEqual(accepted.status_code, 202)
+                task_id = accepted.json()["task_id"]
+                from src.services.task_queue import get_task_queue
+
+                waited = 0.0
+                while waited < 5.0:
+                    task = get_task_queue().get_task(task_id)
+                    if task is not None and task.status in (
+                        QueueTaskStatus.COMPLETED,
+                        QueueTaskStatus.FAILED,
+                    ):
+                        break
+                    time.sleep(0.05)
+                    waited += 0.05
+                status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
+            self.assertEqual("completed", status.json()["status"], status.json())
+            self.assertEqual([], requests_received, "已配置模型下规则模式零真实出站")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
     def test_all_valuations_missing_is_disclosed_as_insufficient_data(self) -> None:
         """必需估值字段全部缺失：明确 insufficient_data 披露，不与越界空结果混淆。"""
         import litellm
 
         rows = [
-            {"f12": "600000", "f13": 1, "f14": "缺失估值", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": "-", "f124": 1766032200},
-            {"f12": "000001", "f13": 0, "f14": "越界价格", "f2": 100.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": 9.0, "f124": 1766032200},
+            {"f12": "600000", "f13": 1, "f14": "缺失估值", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": "-", "f124": 1797561000},
+            {"f12": "000001", "f13": 0, "f14": "越界价格", "f2": 100.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": 9.0, "f124": 1797561000},
         ]
         with patch(
             "src.services.screening.service._fetch_snapshot_frame",

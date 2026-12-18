@@ -131,6 +131,16 @@ RISK_VETO_HIGH = False
 
 _ST_DELIST_PATTERN = re.compile(r"ST|退")
 
+# 硬过滤直接消费的数值列：这些列保留原始十进制文本伴随列做精确阈值判定。
+_HARD_FILTER_NUMERIC_COLUMNS = (
+    "price",
+    "change_pct",
+    "amount",
+    "total_mv",
+    "pe_ttm",
+    "pb_ratio",
+)
+
 _SNAPSHOT_NUMERIC_COLUMNS = (
     "price",
     "change_pct",
@@ -187,6 +197,11 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") ->
             df = df.rename(columns={found: target})
     for column in _SNAPSHOT_NUMERIC_COLUMNS:
         if column in df.columns:
+            if column in _HARD_FILTER_NUMERIC_COLUMNS:
+                # 硬过滤边界保留供应商原始十进制文本：pd.to_numeric 的 float64
+                # 会丢超精度字面量（如 15.000000000000000001 被舍入为 15.0），
+                # 阈值判定必须用原始精度，float 转换推迟到资格判定之后。
+                df[f"{column}__text"] = df[column].map(_raw_decimal_text)
             df[column] = pd.to_numeric(df[column], errors="coerce")
     if "code" in df.columns:
         df["code"] = df["code"].map(_normalize_a_share_code)
@@ -197,6 +212,19 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") ->
     if "industry" not in df.columns:
         df["industry"] = ""
     return df.reset_index(drop=True)
+
+
+def _raw_decimal_text(value: Any) -> Optional[str]:
+    """原始单元格 → 有限十进制文本；缺失/不可解析/非有限返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return str(number) if number.is_finite() else None
 
 
 def _parse_vendor_timestamp(value: Any) -> Optional[pd.Timestamp]:
@@ -215,14 +243,37 @@ def _parse_vendor_timestamp(value: Any) -> Optional[pd.Timestamp]:
         return None
 
 
+def _market_flag_value(market_flag: Any) -> Optional[int]:
+    """显式市场标志归一化为 0/1；数值型（0/0.0/1/1.0）均接受，缺失返回 None。
+
+    字符串 "0"/"1" 同样接受；其他无法明确解释的值返回 None（按缺失处理，
+    不猜测）。 None/NaN 与缺列走缺失路径，数值化避免 0.0 这类跨行 dtype
+    副作用把显式标志误判为缺失。
+    """
+    if market_flag is None:
+        return None
+    if isinstance(market_flag, float):
+        if math.isnan(market_flag):
+            return None
+        if market_flag.is_integer():
+            return int(market_flag)
+        return None
+    if isinstance(market_flag, bool):
+        return None
+    if isinstance(market_flag, int):
+        return market_flag if market_flag in (0, 1) else None
+    text = str(market_flag).strip()
+    if text in ("0", "1"):
+        return int(text)
+    return None
+
+
 def _market_flag_matches_code(market_flag: Any, code: str) -> bool:
-    """f13 市场标志（1=沪，0=深/北）与 6 位代码前缀一致性。"""
-    if market_flag is None or (isinstance(market_flag, float) and math.isnan(market_flag)):
+    """f13 市场标志（1=沪，0=深/北）与 6 位代码前缀一致性；缺失不猜。"""
+    flag = _market_flag_value(market_flag)
+    if flag is None:
         return True
-    flag = str(market_flag).strip()
-    if flag not in {"0", "1"}:
-        return True
-    if flag == "1":
+    if flag == 1:
         return code.startswith("6")
     return not code.startswith("6")
 
@@ -333,8 +384,13 @@ def _is_missing(value: Any) -> bool:
     "硬过滤判定通过时字段不得缺失（未知不得当作通过）",
 )
 def _passes_numeric_filter(row: pd.Series, column: str, *, min_value: Any, max_value: Any) -> bool:
-    """闭区间数值过滤；缺失或不可解析不通过（对齐上游 ge/le + notna）。"""
-    value = _dec(_field(row, column))
+    """闭区间数值过滤；缺失或不可解析不通过（对齐上游 ge/le + notna）。
+
+    优先使用供应商原始十进制文本（``{column}__text``）做精确阈值判定，
+    避免 float64 转换在边界值上改变资格结果。
+    """
+    raw_text = row.get(f"{column}__text") if hasattr(row, "get") else None
+    value = _dec(raw_text) if raw_text else _dec(_field(row, column))
     if value is None:
         return False
     if min_value is not None:
@@ -378,11 +434,12 @@ def apply_hard_filters(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, A
     current = df
     if HARD_FILTERS.get("exclude_st"):
         mask = current.apply(_passes_st_filter, axis=1)
+        assert isinstance(mask, pd.Series), "apply(axis=1) 返回按行 Series"
         removed = int((~mask).sum())
         waterfall.append(
             {"filter": "exclude_st", "before": len(current), "after": int(mask.sum()), "removed": removed}
         )
-        current = cast(pd.DataFrame, current[mask])
+        current = current.loc[mask.to_numpy(dtype=bool)]
     for name, column, min_key, max_key in _NUMERIC_FILTER_SPECS:
         min_value = HARD_FILTERS.get(min_key) if min_key else None
         max_value = HARD_FILTERS.get(max_key) if max_key else None
@@ -393,6 +450,7 @@ def apply_hard_filters(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, A
             ),
             axis=1,
         )
+        assert isinstance(mask, pd.Series), "apply(axis=1) 返回按行 Series"
         removed = int((~mask).sum())
         waterfall.append(
             {
@@ -404,7 +462,7 @@ def apply_hard_filters(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, A
                 "removed_out_of_range": removed - missing_count,
             }
         )
-        current = cast(pd.DataFrame, current[mask])
+        current = current.loc[mask.to_numpy(dtype=bool)]
     return current, waterfall
 
 
@@ -457,7 +515,9 @@ def _numeric_column(df: pd.DataFrame, column: str) -> pd.Series:
     """
     if column not in df.columns:
         return pd.Series(float("nan"), index=df.index)
-    return cast(pd.Series, pd.to_numeric(df[column], errors="coerce"))
+    numeric = pd.to_numeric(df[column], errors="coerce")
+    assert isinstance(numeric, pd.Series), "Series 输入的 to_numeric 返回 Series"
+    return numeric
 
 
 def _log10_series(values: pd.Series) -> pd.Series:
@@ -466,7 +526,7 @@ def _log10_series(values: pd.Series) -> pd.Series:
 
 
 def _rank_score(series: pd.Series, *, lower_is_better: bool, na_score: float = 50.0) -> pd.Series:
-    numeric = cast(pd.Series, pd.to_numeric(series, errors="coerce"))
+    numeric = pd.to_numeric(series, errors="coerce")
     if int(numeric.notna().sum()) == 0:
         return pd.Series(float(na_score), index=series.index)
     ranks = numeric.rank(ascending=not lower_is_better, na_option="keep", pct=True) * 100
@@ -777,7 +837,65 @@ def _qualification_counts() -> Dict[str, int]:
         "market_mismatch_rows": 0,
         "duplicates_removed_rows": 0,
         "duplicate_conflict_rows": 0,
+        "stale_session_rows": 0,
     }
+
+
+def _valid_session_window(now: pd.Timestamp) -> Tuple[pd.Timestamp, pd.Timestamp, str]:
+    """now 时刻的权威快照会话窗口（真实交易日历）。
+
+    盘中与收盘后使用当日 session；开盘前与非交易日使用上一已完成 session。
+    返回 (窗口开盘, 窗口收盘, 会话日)。本引擎消费观测 spot，不引入当日
+    未完成日线概念。
+    """
+    import exchange_calendars as xcals
+
+    from src.core.trading_calendar import MARKET_EXCHANGE
+
+    calendar = xcals.get_calendar(MARKET_EXCHANGE[STRATEGY_MARKET])
+    local_date = now.date()
+    if calendar.is_session(local_date):
+        session = calendar.date_to_session(local_date, direction="previous")
+        session_open = pd.Timestamp(calendar.session_open(session)).tz_convert(now.tz)
+        session_close = pd.Timestamp(calendar.session_close(session)).tz_convert(now.tz)
+        assert isinstance(session_open, pd.Timestamp)
+        assert isinstance(session_close, pd.Timestamp)
+        if now >= session_open:
+            return session_open, session_close, str(session.date())
+        # 开盘前：上一已完成会话
+        session = calendar.previous_session(session)
+    else:
+        session = calendar.date_to_session(local_date, direction="previous")
+    session_open = pd.Timestamp(calendar.session_open(session)).tz_convert(now.tz)
+    session_close = pd.Timestamp(calendar.session_close(session)).tz_convert(now.tz)
+    assert isinstance(session_open, pd.Timestamp)
+    assert isinstance(session_close, pd.Timestamp)
+    return session_open, session_close, str(session.date())
+
+
+def _qualify_session_window(
+    clocked: pd.DataFrame,
+    *,
+    now: pd.Timestamp,
+    counts: Dict[str, int],
+    degradation: List[str],
+) -> pd.DataFrame:
+    """会话窗口资格：早于当前有效会话的旧行不得参与本次规则与排名。"""
+    window_open, _window_close, session_date = _valid_session_window(now)
+    observed = clocked["observed_at"]
+    in_window = cast(pd.Series, observed >= window_open)
+    stale_rows = int((~in_window).sum())
+    if stale_rows:
+        counts["stale_session_rows"] = stale_rows
+        degradation.append(
+            f"snapshot_stale_session_rows={stale_rows}: 早于当前有效会话（{session_date} 开盘）的观测已剔除，"
+            "不参与规则与排名"
+        )
+    if int(in_window.sum()) == 0:
+        raise SnapshotClockUnqualifiedError(
+            f"snapshot_stale_unavailable: 快照全部观测早于当前有效会话（{session_date}），上游数据过期不可用"
+        )
+    return clocked.loc[in_window.to_numpy(dtype=bool)].reset_index(drop=True)
 
 
 def _qualify_snapshot_clock(
@@ -791,10 +909,10 @@ def _qualify_snapshot_clock(
         raise SnapshotClockUnqualifiedError(
             "snapshot_clock_unknown: 快照缺少可确认的供应商观测时间戳（f124）"
         )
-    observed = cast(pd.Series, df["observed_at"])
-    known_mask = cast(pd.Series, observed.notna())
+    observed = df["observed_at"]
+    known_mask = observed.notna()
     counts["clock_unknown_rows"] = int((~known_mask).sum())
-    if not known_mask.any():
+    if int(known_mask.sum()) == 0:
         raise SnapshotClockUnqualifiedError(
             "snapshot_clock_unknown: 快照全部行缺少有效的供应商观测时间戳"
         )
@@ -809,7 +927,7 @@ def _qualify_snapshot_clock(
         degradation.append(
             f"snapshot_clock_future_rows={counts['clock_future_rows']}: 观测时间晚于抓取时刻的行已剔除，不得当作有效数据"
         )
-    qualified = cast(pd.DataFrame, df[known_mask & ~future_mask]).reset_index(drop=True)
+    qualified = df.loc[(known_mask & ~future_mask).to_numpy(dtype=bool)].reset_index(drop=True)
     if len(qualified) == 0:
         raise SnapshotClockUnqualifiedError(
             "snapshot_clock_unavailable: 快照无可确认的供应商观测时点"
@@ -831,6 +949,7 @@ def _deduplicate_rows(df: pd.DataFrame, counts: Dict[str, int]) -> pd.DataFrame:
         column
         for column in (
             "name",
+            "industry",
             "price",
             "change_pct",
             "amount",
@@ -843,12 +962,19 @@ def _deduplicate_rows(df: pd.DataFrame, counts: Dict[str, int]) -> pd.DataFrame:
         )
         if column in df.columns
     ]
+    text_columns = {"name", "industry"}
 
     def _row_signature(row: pd.Series) -> Tuple[Any, ...]:
-        return tuple(
-            (_finite_or_none(row.get(column)) if column != "observed_at" else row.get(column))
-            for column in key_columns
-        )
+        signature: List[Any] = []
+        for column in key_columns:
+            if column == "observed_at":
+                signature.append(row.get(column))
+            elif column in text_columns:
+                signature.append(_safe_name(row.get(column)))
+            else:
+                # 非有限原始值按缺失归一，保证重复判定一致
+                signature.append(_finite_or_none(row.get(column)))
+        return tuple(signature)
 
     group_indexes: Dict[str, List[int]] = {}
     group_signatures: Dict[str, set] = {}
@@ -884,9 +1010,8 @@ def _factor_data_coverage(df: pd.DataFrame) -> Dict[str, int]:
     coverage: Dict[str, int] = {}
     for factor, columns in _SOFT_FACTOR_INPUTS.items():
         non_missing = [
-            int(pd.notna(df[column]).sum())
+            int(pd.notna(df[column]).sum()) if column in df.columns else 0
             for column in columns
-            if column in df.columns
         ]
         coverage[factor] = min(non_missing) if non_missing else 0
     return coverage
@@ -895,7 +1020,7 @@ def _factor_data_coverage(df: pd.DataFrame) -> Dict[str, int]:
 def _candidate_missing_factors(row: pd.Series) -> List[str]:
     missing: List[str] = []
     for factor, columns in _SOFT_FACTOR_INPUTS.items():
-        if any(pd.isna(row.get(column)) for column in columns if column in row.index):
+        if any(column not in row.index or pd.isna(row.get(column)) for column in columns):
             missing.append(factor)
     return missing
 
@@ -934,9 +1059,10 @@ def run_screen(
     df = snapshot if isinstance(snapshot, pd.DataFrame) else pd.DataFrame(snapshot)
     snapshot_count = len(df)
 
-    # 1. 供应商时钟资格（未来/未知时钟行不得进入筛选）
+    # 1. 供应商时钟与会话窗口资格（未知/未来/过期会话行不得进入筛选）
     clocked, counts, clock_degradation = _qualify_snapshot_clock(df, now=effective_now)
     degradation.extend(clock_degradation)
+    clocked = _qualify_session_window(clocked, now=effective_now, counts=counts, degradation=degradation)
     clocked_count = len(clocked)
     observed_max = clocked["observed_at"].max()
     observed_min = clocked["observed_at"].min()
@@ -1131,7 +1257,7 @@ def _infer_phase_at(observed_at: pd.Timestamp) -> str:
 
     phase_value = infer_market_phase(STRATEGY_MARKET, current_time=observed_at.to_pydatetime())
     phase = phase_value.value if isinstance(phase_value, MarketPhase) else str(phase_value)
-    return cast(str, phase)
+    return phase
 
 
 def _session_date_for_observation(observed_at: pd.Timestamp, degradation: List[str]) -> str:
@@ -1147,14 +1273,14 @@ def _session_date_for_observation(observed_at: pd.Timestamp, degradation: List[s
         calendar = xcals.get_calendar(MARKET_EXCHANGE[STRATEGY_MARKET])
         local_date = observed_at.date()
         if calendar.is_session(local_date):
-            return cast(str, local_date.isoformat())
+            return local_date.isoformat()
         return cast(str, calendar.date_to_session(local_date, direction="previous").date().isoformat())
     except Exception as exc:
         logger.warning("快照会话日判定回退到观测本地日期: %s", exc)
         degradation.append(
             "snapshot_session_calendar_unavailable: 交易日历不可用，会话日按观测本地日期披露"
         )
-        return cast(str, observed_at.date().isoformat())
+        return observed_at.date().isoformat()
 
 
 def _data_scope_note(
