@@ -1,19 +1,22 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ReportQuoteProvenance } from '../ReportQuoteProvenance';
+import { toCamelCase } from '../../../api/utils';
 import type { AdoptedQuoteProvenanceOverview } from '../../../types/analysis';
 
+// 原始 API 形状（snake_case）经真实 toCamelCase 归一后再入组件——与
+// historyApi.getDetail 的深转同一路径，不复刻其行为。
 function provenance(
-  fields: AdoptedQuoteProvenanceOverview['fields'],
-  overrides: Partial<AdoptedQuoteProvenanceOverview> = {},
+  fields: Record<string, Record<string, unknown>>,
+  overrides: Record<string, unknown> = {},
 ): AdoptedQuoteProvenanceOverview {
-  return {
-    quoteSource: 'efinance',
-    fallbackFrom: null,
-    providerTimestamp: '2026-12-17T10:00:00+00:00',
+  return toCamelCase<AdoptedQuoteProvenanceOverview>({
+    quote_source: 'efinance',
+    fallback_from: null,
+    provider_timestamp: '2026-12-17T10:00:00+00:00',
     fields,
     ...overrides,
-  };
+  });
 }
 
 describe('ReportQuoteProvenance', () => {
@@ -23,17 +26,17 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'efinance',
-            observedAt: '2026-12-17T10:00:00+00:00',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: false,
+            observed_at: '2026-12-17T10:00:00+00:00',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: false,
           },
           volume_ratio: {
             source: 'akshare_em',
-            observedAt: '2026-12-17T09:59:00+00:00',
-            fetchedAt: null,
-            selectionReason: 'quote_supplement',
-            isStale: false,
+            observed_at: '2026-12-17T09:59:00+00:00',
+            fetched_at: null,
+            selection_reason: 'quote_supplement',
+            is_stale: false,
           },
         })}
         language="zh"
@@ -55,13 +58,13 @@ describe('ReportQuoteProvenance', () => {
           {
             price: {
               source: 'tencent',
-              observedAt: null,
-              fetchedAt: null,
-              selectionReason: 'primary',
-              isStale: null,
+              observed_at: null,
+              fetched_at: null,
+              selection_reason: 'primary',
+              is_stale: null,
             },
           },
-          { quoteSource: 'tencent', fallbackFrom: 'efinance', providerTimestamp: null },
+          { quote_source: 'tencent', fallback_from: 'efinance', provider_timestamp: null },
         )}
         language="zh"
       />,
@@ -93,10 +96,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'efinance',
-            observedAt: null,
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: null,
+            observed_at: null,
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: null,
           },
         })}
         language="zh"
@@ -112,10 +115,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'efinance',
-            observedAt: null,
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: null,
+            observed_at: null,
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: null,
           },
         })}
         language="en"
@@ -132,10 +135,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T03:34:56+00:00',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: false,
+            observed_at: '2026-12-18T03:34:56+00:00',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: false,
           },
         })}
         language="zh"
@@ -153,10 +156,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T11:34:56+08:00',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: false,
+            observed_at: '2026-12-18T11:34:56+08:00',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: false,
           },
         })}
         language="zh"
@@ -172,10 +175,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T03:34:56-05:30',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: false,
+            observed_at: '2026-12-18T03:34:56-05:30',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: false,
           },
         })}
         language="zh"
@@ -199,9 +202,9 @@ describe('ReportQuoteProvenance', () => {
             price: {
               source: 'tencent',
               observedAt,
-              fetchedAt: null,
-              selectionReason: 'primary',
-              isStale: null,
+              fetched_at: null,
+              selection_reason: 'primary',
+              is_stale: null,
             },
           })}
           language="zh"
@@ -220,10 +223,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T11:34:56',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: null,
+            observed_at: '2026-12-18T11:34:56',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: null,
           },
         })}
         language="zh"
@@ -239,10 +242,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T11:34:56',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: null,
+            observed_at: '2026-12-18T11:34:56',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: null,
           },
         })}
         language="en"
@@ -258,10 +261,10 @@ describe('ReportQuoteProvenance', () => {
         provenance={provenance({
           price: {
             source: 'tencent',
-            observedAt: '2026-12-18T03:34trash',
-            fetchedAt: null,
-            selectionReason: 'primary',
-            isStale: null,
+            observed_at: '2026-12-18T03:34trash',
+            fetched_at: null,
+            selection_reason: 'primary',
+            is_stale: null,
           },
         })}
         language="zh"
@@ -270,5 +273,73 @@ describe('ReportQuoteProvenance', () => {
     const line = screen.getByTestId('report-quote-provenance');
     expect(line.textContent).toContain('观测时间未知');
     expect(line.textContent).not.toContain('03:34');
+  });
+
+  it('shows user-facing labels for camelized multiword field keys in both languages', () => {
+    // 真实 API 读回把动态 fields 键深度驼峰化（含数字后缀 change60D/high52W）；
+    // 原始 API 形状经同一 toCamelCase 入组件后应显示用户标签而非键名直出。
+    const rawFields = {
+      change_pct: {
+        source: 'efinance',
+        observed_at: '2026-12-18T03:34:56+00:00',
+        fetched_at: null,
+        selection_reason: 'primary',
+        is_stale: false,
+      },
+      turnover_rate: {
+        source: 'akshare_em',
+        observed_at: null,
+        fetched_at: null,
+        selection_reason: 'quote_supplement',
+        is_stale: null,
+      },
+      volume_ratio: {
+        source: 'akshare_em',
+        observed_at: null,
+        fetched_at: null,
+        selection_reason: 'quote_supplement',
+        is_stale: null,
+      },
+      pb_ratio: {
+        source: 'efinance',
+        observed_at: null,
+        fetched_at: null,
+        selection_reason: 'primary',
+        is_stale: null,
+      },
+      circ_mv: {
+        source: 'efinance',
+        observed_at: null,
+        fetched_at: null,
+        selection_reason: 'primary',
+        is_stale: null,
+      },
+      high_52w: {
+        source: 'efinance',
+        observed_at: null,
+        fetched_at: null,
+        selection_reason: 'primary',
+        is_stale: null,
+      },
+    };
+    const zh = render(
+      <ReportQuoteProvenance provenance={provenance(rawFields)} language="zh" />,
+    );
+    const zhLine = zh.getByTestId('report-quote-provenance').textContent ?? '';
+    for (const label of ['涨跌幅', '换手率', '量比', '市净率', '流通市值', '52周最高']) {
+      expect(zhLine).toContain(label);
+    }
+    expect(zhLine).not.toContain('changePct');
+    expect(zhLine).not.toContain('turnoverRate');
+    zh.unmount();
+    const en = render(
+      <ReportQuoteProvenance provenance={provenance(rawFields)} language="en" />,
+    );
+    const enLine = en.getByTestId('report-quote-provenance').textContent ?? '';
+    for (const label of ['change %', 'turnover', 'volume ratio', 'P/B', 'float cap', '52w high']) {
+      expect(enLine).toContain(label);
+    }
+    expect(enLine).not.toContain('pbRatio');
+    en.unmount();
   });
 });

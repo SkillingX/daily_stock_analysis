@@ -3,6 +3,7 @@ import type {
   AdoptedQuoteProvenanceOverview,
   ReportLanguage,
 } from '../../types/analysis';
+import { toCamelCase } from '../../api/utils';
 import { normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportQuoteProvenanceProps {
@@ -10,7 +11,9 @@ interface ReportQuoteProvenanceProps {
   language?: ReportLanguage;
 }
 
-const FIELD_LABELS_ZH: Record<string, string> = {
+// 后端字段键为 snake_case；历史 API 读回经深度 toCamelCase 会连同动态
+// fields 键一并驼峰化（含数字后缀如 high52W），标签表用同一函数转一次对齐。
+const FIELD_LABELS_ZH: Record<string, string> = toCamelCase<Record<string, string>>({
   price: '价格',
   change_pct: '涨跌幅',
   change_amount: '涨跌额',
@@ -30,9 +33,9 @@ const FIELD_LABELS_ZH: Record<string, string> = {
   change_60d: '60日涨跌',
   high_52w: '52周最高',
   low_52w: '52周最低',
-};
+});
 
-const FIELD_LABELS_EN: Record<string, string> = {
+const FIELD_LABELS_EN: Record<string, string> = toCamelCase<Record<string, string>>({
   price: 'price',
   change_pct: 'change %',
   change_amount: 'change',
@@ -52,7 +55,7 @@ const FIELD_LABELS_EN: Record<string, string> = {
   change_60d: '60d change',
   high_52w: '52w high',
   low_52w: '52w low',
-};
+});
 
 // 与重建 Markdown 共用的最小 ISO 子集：YYYY-MM-DD[T ]HH:MM[:SS[.小数]][Z|±HH:MM]。
 // 偏移限 HH≤23 MM≤59、拒绝 0000 年；日历/时刻非法（如 02-30、25:99、24:00）
