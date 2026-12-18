@@ -44,14 +44,20 @@
 
 {{ degraded_note(business) }}
 {% set vs = business['vs_market_leader'] if business['vs_market_leader'] is defined else {} %}
-{% if vs.comparison is defined and vs.comparison is sequence %}
+{% set comparison = vs.comparison if vs is mapping and vs.comparison is defined else none %}
+{% set table_rows = comparison|select('mapping')|list if comparison is sequence and comparison is not string and comparison is not mapping else [] %}
+{% if table_rows %}
 **与龙头对比表**
 {% if vs.对比基准 %}*对比基准：{{ vs.对比基准 }}*
 {% endif %}
 | 对比维度 | 本公司 | 板块龙头 | 评价 |
 |---------|--------|---------|------|
-{% for row in vs.comparison %}
+{% for row in table_rows %}
 | {{ row.metric }} | {{ row[stock_name] if row[stock_name] is defined else row.get('本公司', '数据缺失') }} | {{ row['板块龙头'] if row['板块龙头'] is defined else row.get('leader', '') }} | {{ row.level or '' }} |
+{% endfor %}
+
+{% for note in comparison if note is string and note|trim %}
+- {{ note|trim }}
 {% endfor %}
 {% elif vs is mapping %}
 {{ vs|cn }}

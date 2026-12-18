@@ -467,6 +467,7 @@ def _render_markdown(name: str, code: str, as_of: str, dims: Dict[str, Any], rep
     )
     env.filters["cn"] = partial(_format_cn, labels={
         **KEY_ZH_MAP, "value": "说明", "industry_rank": "行业地位", "demand_backdrop": "需求背景",
+        "comparison": "对比说明",
     })
     md = env.get_template("fundamentals_report.j2").render(
         stock_name=name, stock_code=code, as_of=as_of, report_id=report_id,
