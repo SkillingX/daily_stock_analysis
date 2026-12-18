@@ -226,6 +226,45 @@ def _linked_ids(markdown: str) -> set[str]:
 
 
 class TestSpecialtyLinkEndToEnd:
+    @pytest.mark.parametrize(
+        ("comparison", "has_table"),
+        [
+            ("同业口径待核对", False),
+            (["同业口径待核对"], False),
+            ({"口径说明": "同业口径待核对"}, False),
+            ([{"metric": "同比增速", "本公司": "0%", "leader": "-1%", "level": "中性"}, "同业口径待核对"], True),
+        ],
+        ids=["text", "text-list", "mapping", "mixed-rows"],
+    )
+    def test_full_deep_research_archives_text_comparison(
+        self,
+        specialty_http: tuple[str, dict[str, int]],
+        monkeypatch: pytest.MonkeyPatch,
+        comparison: str | dict[str, str] | list[str | dict[str, str]],
+        has_table: bool,
+    ) -> None:
+        from src.services import fundamentals_service
+
+        payload = {**_BUSINESS_PAYLOAD, "vs_market_leader": {"comparison": comparison}}
+        monkeypatch.setattr(fundamentals_service, "_research_dim", lambda *args, **kwargs: payload)
+
+        base, _ = specialty_http
+        with httpx.Client(base_url=base, timeout=30, trust_env=False) as client:
+            done = _full_sse(client)
+            linked_ids = _linked_ids(done["markdown"])
+            assert len(linked_ids) == 1
+            fd_id = linked_ids.pop()
+            saved = client.get(f"/api/v1/fundamentals/reports/{fd_id}").raise_for_status().json()
+            markdown = saved["data"]["markdown"]
+            assert "同业口径待核对" in markdown
+            assert ("**与龙头对比表**" in markdown) is has_table
+            if has_table:
+                assert "| 同比增速 | 0% | -1% | 中性 |" in markdown
+            else:
+                assert "**对比说明**" in markdown
+
+            assert _generate_specialty(client) == fd_id
+
     def test_full_deep_research_links_existing_specialty_through_sse(
         self, specialty_http: Tuple[str, Dict[str, int]]
     ):
