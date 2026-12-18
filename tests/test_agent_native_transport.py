@@ -756,3 +756,125 @@ def test_native_done_without_finish_does_not_replay_meaningful_tool_delta(
     assert state["count"] == 1, (state["count"], response.provider, response.content)
     assert response.provider == "error"
     assert not response.tool_calls
+
+
+def test_native_late_503_after_stop_cannot_dispatch_litellm_fallback(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """请求关闭后主别名迟到 503：跨协议（LiteLLM 备用别名）零新出站。
+
+    主别名重定向到独立的慢 503 供应商；探针在主请求在途时置位。回退循环
+    的下一别名是 anthropic/LiteLLM 协议——已关闭的请求不得再派发任何
+    物理请求。"""
+    env, state = native_env
+    seen = threading.Event()
+    stopped = threading.Event()
+    release = threading.Event()
+
+    class Slow503Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            seen.set()
+            assert release.wait(4)
+            self.send_error(503, "delayed local model failure")
+
+    primary = ThreadingHTTPServer(("127.0.0.1", 0), Slow503Provider)
+    primary.daemon_threads = True
+    threading.Thread(target=primary.serve_forever, daemon=True).start()
+    try:
+        from src.agent.llm_adapter import LLMToolAdapter
+
+        config = env["config"]
+        config.llm_model_list[0]["litellm_params"]["api_base"] = (
+            f"http://127.0.0.1:{primary.server_port}/v1"
+        )
+        config.llm_model_list[1]["litellm_params"]["model"] = (
+            "anthropic/claude-3-5-sonnet-20241022"
+        )
+        adapter = LLMToolAdapter(config)
+        adapter.bind_stream_stop_check(stopped.is_set)
+        result: list[Any] = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                adapter.call_text([{"role": "user", "content": "迟到 503"}], timeout=5)
+            )
+        )
+        worker.start()
+        assert seen.wait(3)
+        stopped.set()
+        release.set()
+        worker.join(timeout=7)
+        assert result and result[0].provider == "error"
+        assert state["count"] == 0, (
+            state["count"],
+            [item["path"] for item in state["requests"]],
+        )
+    finally:
+        release.set()
+        primary.shutdown()
+        primary.server_close()
+
+
+def test_native_dribbled_headers_do_not_extend_first_window(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """逐字节滴灌的半截 header 不能重置首帧窗口：绝对单调截止按配置窗口
+    终结（而不是按滴灌节奏拖满共享预算）；传输收敛后名额归还、后续调用
+    立即可用（无重叠供应商/名额复用）。"""
+    import time as time_module
+
+    env, state = native_env
+
+    class DribbleHeadersProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow:")
+                self.wfile.flush()
+                for _ in range(22):
+                    self.wfile.write(b" a")
+                    self.wfile.flush()
+                    time_module.sleep(0.045)
+                self.wfile.write(b"\r\nContent-Length: 0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    primary = ThreadingHTTPServer(("127.0.0.1", 0), DribbleHeadersProvider)
+    primary.daemon_threads = True
+    threading.Thread(target=primary.serve_forever, daemon=True).start()
+    try:
+        from src.agent.llm_adapter import LLMToolAdapter
+
+        config = env["config"]
+        config.llm_model_list[0]["litellm_params"]["api_base"] = (
+            f"http://127.0.0.1:{primary.server_port}/v1"
+        )
+        config.llm_stream_first_chunk_timeout = 0.18
+        config.litellm_fallback_models = []
+        adapter = LLMToolAdapter(config)
+        begin = time.monotonic()
+        answer = adapter.call_text(
+            [{"role": "user", "content": "滴灌 header"}], timeout=0.5
+        )
+        elapsed = time.monotonic() - begin
+        assert answer.provider == "error"
+        assert elapsed < 0.75, round(elapsed, 3)
+        # 名额已归还：主别名恢复后同一进程内立即再发应成功（无名额泄漏，
+        # 无与已终结请求重叠的出站）。
+        config.llm_model_list[0]["litellm_params"]["api_base"] = env["base"]
+        state["script_queue"] = [{"frames": [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "再次可用"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]}]
+        follow = adapter.call_text([{"role": "user", "content": "hello"}])
+        assert follow.content == "再次可用"
+    finally:
+        primary.shutdown()
+        primary.server_close()

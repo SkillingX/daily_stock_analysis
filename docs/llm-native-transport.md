@@ -63,24 +63,33 @@
   出站的单调时钟起算，慢头部无法用只到 header 的响应重置窗口），其后每次
   读间隔受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算仍由调用
   方预算派生——到期按实际受限窗口归属 `first_response`/`idle_chunk`/
-  `response_total`（attempt 账本 `timeout_phase` 保留）。未注入窗口的
-  普通分析/渠道测试路径行为不变。传输层 read 上限在 header 期取首帧窗口、
-  header 后放宽到两窗之上（httpcore 经 `network_stream` 扩展按次读取
-  `request.extensions['timeout']['read']`，httpx 0.27.0/httpcore 1.0.2 与
-  0.29.0/httpcore 1.0.9 环回实证），消费者窗口恒先到期，传输上限只在消费
-  侧停摆时兜底；未来版本若不再按引用读取该扩展，退化方向是更紧的 body
-  读上限，不是无界流。
+  `response_total`（attempt 账本 `timeout_phase` 保留）。窗口路径的物理
+  `send` 在既有泵线程内执行，header 等待的截止由消费侧的**绝对单调截止**
+  强制执行：httpx read 是不活动超时，逐字节滴灌的半截 header 会不断重置
+  它，只有绝对截止能按配置窗口（而非滴灌节奏）终结请求。未注入窗口的
+  普通分析/渠道测试路径行为不变（send 仍在调用线程同步执行）。传输层
+  read 上限在 header 期取首帧窗口、header 后放宽到两窗之上（httpcore 经
+  `network_stream` 扩展按次读取 `request.extensions['timeout']['read']`，
+  httpx 0.27.0/httpcore 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证），消费
+  者窗口恒先到期，传输上限只在消费侧停摆时兜底；未来版本若不再按引用读
+  取该扩展，退化方向是更紧的 body 读上限，不是无界流。
 - **早关与超时收尾**：泵线程 `stop()` 幂等（终结出口与既有 close 收尾
-  先后到达只 join 一次）；仅当泵线程仍阻塞在读上时，经 httpx 公开扩展
-  `network_stream` 取原始 socket 先 `shutdown(SHUT_RDWR)` 再关 fd——
-  `close()` 只关 fd 不会打断另一线程已阻塞的 `recv`（macOS/BSD 实测停到
-  读超时），shutdown 后毫秒级退出；自然耗尽路径（读已到 EOF、线程已退
-  出）不触碰低层 socket。
+  先后到达只 join 一次）；仅当泵线程仍阻塞时中止传输——body 期经 httpx
+  公开扩展 `network_stream` 取原始 socket 先 `shutdown(SHUT_RDWR)` 再关
+  fd（`close()` 只关 fd 不会打断另一线程已阻塞的 `recv`，macOS/BSD 实测
+  停到读超时）；send 在途（header 未到）时优先 shutdown 经 trace 扩展
+  捕获的已完成连接流，连接未完成则先关 client/连接池再 join——收敛顺序
+  保证先物理关闭再释放名额/进入回退，晚到的 send 线程不与后续模型竞争
+  （有界 join 是最后防线）。自然耗尽路径不触碰低层 socket。
+  `http11.send_request_headers.complete` 里程碑（httpx 文档化的 trace
+  扩展，回调只记录事实、不落任何日志——请求可能携带凭据）是 header 等待
+  期截止/停止时的出站记账依据：请求字节已完整写出才算出站，连接未完成
+  或未写出不计。
 - **排队取消零出站**：名额等待超时/取消发生在请求出站前，审计行
   `outbound=false`，零物理请求。请求级停止探针同样在准入边界核对——已关
-  闭的请求不在共享名额上空等（既有有界轮询切片上及时退出），获准后、
-  任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对一次，零
-  新出站；审计终态保持 `stopped_pre_outbound`（区别于在途取消
+  闭的请求不在共享名额上空等（同步与异步准入共用同一有界轮询核对），
+  获准后、任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对
+  一次，零新出站；审计终态保持 `stopped_pre_outbound`（区别于在途取消
   `cancelled_in_flight`），名额仅在传输关闭/所有权结束后归还。
 - **终结裁定收敛一处**：流迭代器只做观测（usage/finish_reason/交付
   事实），终结状态由 `_LimitedStream` 单点裁定，优先级为 owning-run
@@ -145,14 +154,16 @@
 - **有界回退**：纯元数据帧后断流（零交付）按剩余共享预算走既有模型
   回退（`call_completion` 的跨别名次序）；预算耗尽零出站快速失败。
 - **取消与断连**：流在途时 owning run 取消保持既有 `ResearchStopped`
-  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点在
-  生成器关闭时置位）由共享泵的有界取块轮询核对——物理连接及时关闭、
-  名额归还、零回退出站。探针同时覆盖流在途之前：排队等待中的关闭经
-  准入边界的有界轮询及时退出，获准后任何物理派发前最后核对，已关闭的
-  请求零新出站、零重试、零回退（审计保持 `stopped_pre_outbound`）。
-  二者共用 `_LimitedStream` 既有收尾（终态落账、名额归还），无第二条
-  监视线程。非流式响应体读取不在途中中断（#183 语义：已出站的完整响应
-  返回后按取消事实记账）。
+  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点仅在
+  显式启用原生传输时绑定，默认/回滚配置的请求行为不变）由共享泵的有界
+  取块轮询核对——物理连接及时关闭、名额归还、零回退出站。探针同时覆盖
+  流在途之前与之后：排队等待中的关闭经准入边界的有界轮询及时退出，获准
+  后任何物理派发前最后核对；模型回退循环的每个别名派发前也核对——请求
+  已关闭时，即使下一配置是 LiteLLM 协议的备用别名（原生不可接管的渠道）
+  也不得再出站。已关闭的请求零新出站、零重试、零回退（审计保持
+  `stopped_pre_outbound`）。二者共用 `_LimitedStream` 既有收尾（终态
+  落账、名额归还），无第二条监视线程。非流式响应体读取不在途中中断
+  （#183 语义：已出站的完整响应返回后按取消事实记账）。
 - **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的
   调用（Agent/深研等）保持既有调用形状（`persist_llm_usage` 不带
   `stock_code` 关键字），普通报告 attempt 仍显式带 stock_code。

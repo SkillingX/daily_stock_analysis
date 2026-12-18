@@ -23,7 +23,6 @@ from litellm.router import Router
 from src.llm.attempt import (
     STATUS_OK,
     STATUS_PARSE_ERROR,
-    attempt_entry,
     current_attempt,
     last_attempt,
 )
@@ -57,6 +56,7 @@ from src.llm.generation_params import (
 )
 from src.llm.native_transport import (
     NativePartialDeliveryError,
+    NativeStreamStopRequested,
     dispatch_native_plan,
     resolve_opted_in_native_plan,
     set_stream_stop_probe,
@@ -723,10 +723,17 @@ class LLMToolAdapter:
 
         问股 SSE 端点在生成器关闭（客户端断开）时置位共享标志并绑定到此
         适配器实例；绑定后该请求的原生流在共享泵的有界取块轮询上及时收尾
-        ——物理连接关闭、名额归还、不产生任何回退出站。只作用于本次请求
-        新建的适配器实例，不进入全局状态，也不影响 legacy 传输路径。
+        ——物理连接关闭、名额归还、不产生任何回退出站。探针同时在模型
+        回退循环的每个别名派发前核对：请求已关闭时，即使下一个配置的是
+        LiteLLM 协议别名也不得再出站。只作用于本次请求新建的适配器实例，
+        不进入全局状态，也不影响 legacy 传输路径。
         """
         self._stream_stop_check = check
+
+    def _request_stop_requested(self) -> bool:
+        """请求级停止探针当前是否触发（owning 客户端已关闭）。"""
+        check = self._stream_stop_check
+        return bool(check()) if callable(check) else False
 
     @staticmethod
     def _register_custom_model_pricing() -> None:
@@ -912,6 +919,19 @@ class LLMToolAdapter:
         last_error: Optional[Exception] = None
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
+            if self._request_stop_requested():
+                # 请求级停止跨别名生效：绑定探针的请求（问股 SSE 客户端断
+                # 开）在任何后续配置模型——包括 LiteLLM 协议的备用别名——
+                # 上不得再产生任何物理出站；重试与退避同样被拦下。
+                logger.info(
+                    "Agent LLM stream stop requested before %s; ending call "
+                    "without further dispatch",
+                    model,
+                )
+                last_error = NativeStreamStopRequested(
+                    "native stream stop requested by the owning request"
+                )
+                break
             remaining_timeout = timeout
             if timeout is not None:
                 remaining_timeout = max(

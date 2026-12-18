@@ -442,9 +442,15 @@ async def agent_chat_stream(request: ChatRequest):
             executor = _build_executor(config, skills or None)
             # 请求级停止探针：SSE 生成器关闭（客户端断开）时置位 stop_flag，
             # 在途原生流在共享泵的有界取块轮询上及时关闭物理连接并归还名额，
-            # 且不产生回退出站。仅绑定本次请求新建的适配器实例。
+            # 且不产生任何回退出站（含跨协议的备用别名）。仅绑定本次请求
+            # 新建的适配器实例，且仅在显式启用原生传输时绑定——默认/回滚
+            # 配置的请求行为保持不变。
             adapter = getattr(executor, "llm_adapter", None)
-            if adapter is not None and hasattr(adapter, "bind_stream_stop_check"):
+            if (
+                adapter is not None
+                and getattr(config, "llm_native_transport", "") == "native"
+                and hasattr(adapter, "bind_stream_stop_check")
+            ):
                 adapter.bind_stream_stop_check(stop_flag.is_set)
             result = executor.chat(
                 message=request.message,

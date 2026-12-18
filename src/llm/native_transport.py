@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
 from collections.abc import Callable
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, NoReturn
 from urllib.parse import urlparse
 
 import httpx
@@ -635,63 +635,74 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         if remaining is not None and remaining <= first_timeout:
             read_cap = remaining
             header_phase = "response_total"
-    client = httpx.Client(timeout=_httpx_timeout(remaining, read_cap=read_cap))
-    request = client.build_request("POST", url, json=body, headers=headers)
-    try:
-        # 请求行日志在 send 内同步记录：脱敏开关只需覆盖 send 作用域。
-        redact_token = _native_send_redact.set(True)
-        try:
-            response = client.send(request, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-            # 连接未建立：请求未出进程，不记出站事实。
-            if attempt is not None:
-                attempt.transport_observed = True
-            if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
-                _note_attempt_timeout_phase(attempt, header_phase)
-                raise NativeTimeoutError(
-                    f"native transport connect failed: {type(exc).__name__}",
-                    failoverable=True,
-                    timeout_phase=header_phase,
-                ) from exc
-            raise NativeProviderError(
-                f"native transport connection failed: {type(exc).__name__}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            # 请求已写出（读等待/写中失败）：记出站事实。
-            _mark_attempt_outbound(attempt)
-            if isinstance(exc, httpx.TimeoutException):
-                _note_attempt_timeout_phase(attempt, header_phase)
-                raise NativeTimeoutError(
-                    f"native transport read timeout: {type(exc).__name__}",
-                    failoverable=True,
-                    timeout_phase=header_phase,
-                ) from exc
-            raise NativeProviderError(
-                f"native transport request failed: {type(exc).__name__}"
-            ) from exc
-        finally:
-            _native_send_redact.reset(redact_token)
-    except BaseException:
-        client.close()
-        raise
-
-    _mark_attempt_outbound(attempt)
+    body_cap: float | None = None
     if call_kwargs.get("stream") and first_timeout is not None:
-        # header 已到达：把 body 逐读的传输上限放宽到两个消费者窗口之上
-        # （精确窗口由 NativeStreamIterator 的绝对截止执行，永不早于消费
-        # 者窗口触发）。httpcore 在 body 读生成器首次迭代时读取
-        # request.extensions['timeout']['read']（httpx 0.27.0/httpcore
-        # 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证均按此采纳），此后泵的
-        # 每次读采用新上限；未来版本若改为拷贝/快照该 dict，本行退化为
-        # 无效——body 读沿用发送期上限（更紧、阶段归属仍由消费者窗口如
-        # 实标注），不会变成无界流。
+        # body 逐读的传输上限放宽到两个消费者窗口之上（精确窗口由
+        # NativeStreamIterator 的绝对截止执行，永不早于消费者窗口触发）。
         body_cap = max(first_timeout, idle_timeout or 0.0) + _BODY_READ_SLACK_SECONDS
         if remaining is not None:
             body_cap = min(body_cap, remaining)
-        timeout_extension = request.extensions.get("timeout")
-        if isinstance(timeout_extension, dict):
-            timeout_extension["read"] = body_cap
-    pump = _PumpedByteStream(response)
+    client = httpx.Client(timeout=_httpx_timeout(remaining, read_cap=read_cap))
+    request = client.build_request("POST", url, json=body, headers=headers)
+    first_frame_deadline = (
+        send_started + first_timeout if first_timeout is not None else None
+    )
+
+    owned_send = bool(call_kwargs.get("stream") and first_timeout is not None)
+    if owned_send:
+        # Agent 窗口路径：物理 send 在泵线程内执行，header 等待由消费侧的
+        # 绝对单调截止约束——httpx read 是不活动超时，逐字节滴灌的半截
+        # header 会不断重置它，只有绝对截止能按配置窗口（send→header→首帧
+        # 一窗）终结请求。到期先 stop（shutdown 唤醒阻塞的 header 读、
+        # 物理关闭完成后）才释放名额/进入回退，无并发遗留 attempt。
+        pump = _PumpedByteStream(
+            client=client, request=request, body_read_cap=body_cap
+        )
+        try:
+            response = pump.wait_for_headers(
+                deadline,
+                window=lambda: (first_frame_deadline, "first_response"),
+            )
+        except httpx.HTTPError as exc:
+            pump.stop()
+            client.close()
+            _raise_for_send_failure(exc, attempt, header_phase)
+        except BaseException:
+            if pump.headers_sent:
+                # header 字节已完整写出后等到期的停止/截止是已出站事实；
+                # 连接未完成或请求未写出不算出站（取消排队/无连接不计）。
+                _mark_attempt_outbound(attempt)
+            pump.stop()
+            client.close()
+            raise
+    else:
+        try:
+            # 请求行日志在 send 内同步记录：脱敏开关只需覆盖 send 作用域。
+            redact_token = _native_send_redact.set(True)
+            try:
+                response = client.send(request, stream=True)
+            except httpx.HTTPError as exc:
+                _raise_for_send_failure(exc, attempt, header_phase)
+            finally:
+                _native_send_redact.reset(redact_token)
+        except BaseException:
+            client.close()
+            raise
+
+    _mark_attempt_outbound(attempt)
+    if not owned_send:
+        if call_kwargs.get("stream") and first_timeout is not None:
+            # header 已到达：httpcore 在 body 读生成器首次迭代时读取
+            # request.extensions['timeout']['read']（httpx 0.27.0/
+            # httpcore 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证均按此采
+            # 纳），此后泵的每次读采用新上限；send 模式已在泵线程内、
+            # 首次 body 读之前放宽；未来版本若改为拷贝/快照该 dict，
+            # 本行退化为无效——body 读沿用发送期上限（更紧、阶段归属
+            # 仍由消费者窗口如实标注），不会变成无界流。
+            timeout_extension = request.extensions.get("timeout")
+            if isinstance(timeout_extension, dict):
+                timeout_extension["read"] = body_cap
+        pump = _PumpedByteStream(response)
     if response.status_code != 200:
         try:
             error_body_text = _read_body_bounded(pump, deadline, attempt)
@@ -739,6 +750,45 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         )
     _adopt_non_stream_response(attempt, payload)
     return payload
+
+
+def _raise_for_send_failure(
+    exc: BaseException,
+    attempt: Any,
+    header_phase: str,
+) -> NoReturn:
+    """send 阶段失败的既有归类：connect 族不记出站，其余记出站。
+
+    同步 send 与泵线程 send 的失败事件共用同一映射（connect 未出进程只
+    记 transport_observed；读写失败记出站事实；超时按 header 阶段归属），
+    恒以结构化传输错误抛出。
+    """
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        # 连接未建立：请求未出进程，不记出站事实。
+        if attempt is not None:
+            attempt.transport_observed = True
+        if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
+            _note_attempt_timeout_phase(attempt, header_phase)
+            raise NativeTimeoutError(
+                f"native transport connect failed: {type(exc).__name__}",
+                failoverable=True,
+                timeout_phase=header_phase,
+            ) from exc
+        raise NativeProviderError(
+            f"native transport connection failed: {type(exc).__name__}"
+        ) from exc
+    # 请求已写出（读等待/写中失败）：记出站事实。
+    _mark_attempt_outbound(attempt)
+    if isinstance(exc, httpx.TimeoutException):
+        _note_attempt_timeout_phase(attempt, header_phase)
+        raise NativeTimeoutError(
+            f"native transport read timeout: {type(exc).__name__}",
+            failoverable=True,
+            timeout_phase=header_phase,
+        ) from exc
+    raise NativeProviderError(
+        f"native transport request failed: {type(exc).__name__}"
+    ) from exc
 
 
 def _note_attempt_timeout_phase(attempt: Any, phase: str) -> None:
@@ -801,10 +851,38 @@ class _PumpedByteStream:
     ``chunks(deadline)`` 在每次取块时强制执行——未完成行的滴流、近截止
     帧之后的间隔都同样受限。与 ``_consume_litellm_stream`` 的 pump+queue
     先例同构。
+
+    两种构造形态：``response`` 直接给出时（#183 普通路径不变）泵只搬运
+    body 字节；``client``+``request`` 给出时（Agent 窗口路径）物理
+    ``send`` 也在泵线程内执行——header 等待与首帧的绝对截止由消费侧
+    ``wait_for_headers`` 强制执行：httpx read 是不活动超时，逐字节滴灌的
+    半截 header 会不断重置它，只有消费者侧的绝对单调截止能按配置窗口
+    （而非滴灌节奏）终结请求。到期先 ``stop()``（shutdown 唤醒阻塞读）
+    再抛错，物理关闭完成后才释放名额/进入回退，无并发遗留 attempt。
     """
 
-    def __init__(self, response: httpx.Response) -> None:
+    def __init__(
+        self,
+        response: httpx.Response | None = None,
+        *,
+        client: httpx.Client | None = None,
+        request: httpx.Request | None = None,
+        body_read_cap: float | None = None,
+    ) -> None:
+        if response is None and (client is None or request is None):
+            raise ValueError("pump needs a response or a client+request to send")
         self._response = response
+        self._client = client
+        self._request = request
+        self._body_read_cap = body_read_cap
+        self._wire_stream: Any = None
+        self._headers_sent = False
+        if response is None and request is not None:
+            # 物理发里程碑（httpx 文档化的 trace 扩展）：header 字节完整
+            # 写出→出站事实；TCP/TLS 完成→可 shutdown 的底层流（header
+            # 等待期收尾用）。回调只记录事实，不落任何日志/请求内容
+            # （请求可能携带凭据）。
+            request.extensions["trace"] = self._trace_send_milestone
         self._queue: Queue[Any] = Queue(maxsize=512)
         self._stop = threading.Event()
         self._joined = False
@@ -821,8 +899,38 @@ class _PumpedByteStream:
             except Full:
                 continue
 
+    def _trace_send_milestone(self, name: str, info: Any) -> None:
+        """记录 send 里程碑事实（不落日志）：header 已写出 / 连接已完成。"""
+        if name.endswith(".send_request_headers.complete"):
+            self._headers_sent = True
+        elif name.endswith(".connect_tcp.complete") or name.endswith(
+            ".start_tls.complete"
+        ):
+            self._wire_stream = info.get("stream")
+
+    @property
+    def headers_sent(self) -> bool:
+        """物理请求字节已完整写出（``send_request_headers.complete``）。"""
+        return self._headers_sent
+
     def _pump(self) -> None:
         try:
+            if self._response is None:
+                # send 在泵线程内执行：headers 事件先入队，随后线程内把
+                # body 逐读上限放宽（必须发生在首次 body 读之前——
+                # httpcore 在 body 读生成器首次迭代时读取该值）。请求行
+                # 日志在 send 内同步记录：脱敏开关须覆盖本线程的 send
+                # 作用域（新线程不继承调用方 context）。
+                redact_token = _native_send_redact.set(True)
+                try:
+                    self._response = self._client.send(self._request, stream=True)
+                finally:
+                    _native_send_redact.reset(redact_token)
+                if self._body_read_cap is not None:
+                    timeout_extension = self._request.extensions.get("timeout")
+                    if isinstance(timeout_extension, dict):
+                        timeout_extension["read"] = self._body_read_cap
+                self._offer(("headers", self._response))
             for chunk in self._response.iter_bytes():
                 if self._stop.is_set():
                     break
@@ -832,27 +940,22 @@ class _PumpedByteStream:
             self._offer(("error", exc))
         finally:
             try:
-                self._response.close()
+                if self._response is not None:
+                    self._response.close()
             except Exception:  # noqa: BLE001 - 清理失败不掩盖原始结果
                 pass
 
-    def chunks(
+    def _events(
         self,
         deadline: float | None,
         *,
         check_stop: bool = True,
         window: Callable[[], tuple[float | None, str]] | None = None,
-    ) -> Iterator[bytes]:
-        """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。
+    ) -> Iterator[tuple[str, Any]]:
+        """共享的有界取块循环：停止核对、绝对截止/阶段窗口、传输层超时归属。
 
-        流消费（默认）在每次取块前核对停止事实——owning run 的停止或请求
-        级探针。``chunks`` 的取块轮询本身就是有界切片（无块至多 0.5s 一醒），
-        停止在同一轮询上及时中断，消费线程不需要第二条监视线程；
-        ``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。非流式
-        响应体读取（``check_stop=False``）不在途中中断：#183 语义是已出站
-        的完整响应返回后按取消事实记账，取消只阻止新工作。
-
-        ``window``：可选的阶段窗口供应器，每次轮询返回
+        每次轮询本身就是有界切片（无块至多 0.5s 一醒），停止在同一轮询上
+        及时中断，消费线程不需要第二条监视线程。``window`` 每次轮询返回
         ``(绝对截止, 阶段名)``；与 overall 预算取更紧者执行，到期按该阶段
         归属抛 :class:`NativeTimeoutError`（``first_response`` /
         ``idle_chunk``，overall 绑定时 ``response_total``）。泵的传输层
@@ -890,8 +993,6 @@ class _PumpedByteStream:
                 )
             except Empty:
                 continue
-            if kind == "eof":
-                return
             if kind == "error":
                 if window is not None and isinstance(payload, httpx.TimeoutException):
                     raise NativeTimeoutError(
@@ -901,6 +1002,51 @@ class _PumpedByteStream:
                         timeout_phase=_effective_window_phase(deadline, window),
                     ) from payload
                 raise payload
+            yield kind, payload
+
+    def wait_for_headers(
+        self,
+        deadline: float | None,
+        *,
+        window: Callable[[], tuple[float | None, str]] | None = None,
+    ) -> httpx.Response:
+        """等待泵线程完成物理 send 并返回响应（headers 已到）。
+
+        绝对截止与阶段窗口在消费侧执行（逐字节滴灌的半截 header 无法重置
+        它）；到期由调用方 ``stop()`` 关闭物理传输后传播
+        :class:`NativeTimeoutError`。对端在 header 前干净断开按供应商错误
+        处理。
+        """
+        for kind, payload in self._events(deadline, window=window):
+            if kind == "headers":
+                return payload
+            if kind == "eof":
+                raise NativeProviderError(
+                    "native transport closed before response headers"
+                )
+            # bytes 不会先于 headers 出现；防御性跳过。
+        raise NativeProviderError("native transport closed before response headers")
+
+    def chunks(
+        self,
+        deadline: float | None,
+        *,
+        check_stop: bool = True,
+        window: Callable[[], tuple[float | None, str]] | None = None,
+    ) -> Iterator[bytes]:
+        """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。
+
+        流消费（默认）在每次取块前核对停止事实——owning run 的停止或请求
+        级探针；``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。
+        非流式响应体读取（``check_stop=False``）不在途中中断：#183 语义是
+        已出站的完整响应返回后按取消事实记账，取消只阻止新工作。
+        """
+        for kind, payload in self._events(deadline, check_stop=check_stop, window=window):
+            if kind == "eof":
+                return
+            if kind == "headers":
+                # headers 已被 wait_for_headers 消费；body 模式不会出现。
+                continue
             yield payload
 
     def stop(self) -> None:
@@ -910,15 +1056,45 @@ class _PumpedByteStream:
             return
         self._joined = True
         self._stop.set()
-        # 仅在泵线程仍活（可能阻塞在 socket 读）时唤醒底层 socket：
+        # 仅在泵线程仍活（可能阻塞在 socket 读/connect 上）时中止传输：
         # 自然耗尽路径（读已到 EOF、线程已退出）不触碰低层 socket。
         if self._thread.is_alive():
-            _unblock_response_reader(self._response)
+            if self._response is not None:
+                _unblock_response_reader(self._response)
+            elif self._wire_stream is not None:
+                # send 在途（header 未到）且连接已建立：shutdown 该连接流
+                # 唤醒阻塞在 header 读上的 send。
+                self._shutdown_wire_stream()
+            elif self._client is not None:
+                # 连接尚未完成：先关 client/连接池中止 send 再做有界 join
+                # ——close 先拆掉传输，send 线程尽快退出，不会与后续模型
+                # 竞争（名额在 call 返回/抛出后才释放，传输已先收敛）。
+                try:
+                    self._client.close()
+                except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
+                    pass
         try:
-            self._response.close()
+            if self._response is not None:
+                self._response.close()
         except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
             pass
         self._thread.join(timeout=0.5)
+
+    def _shutdown_wire_stream(self) -> None:
+        """shutdown send 在途连接的底层 socket（唤醒阻塞的 header 读）。"""
+        get_extra = getattr(self._wire_stream, "get_extra_info", None)
+        if get_extra is None:
+            return
+        try:
+            sock = get_extra("socket")
+        except Exception:  # noqa: BLE001 - 扩展信息缺失不阻塞收尾
+            return
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def _read_body_bounded(

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [修复] 逐字节滴灌的半截 header 不再拖长 Agent 首帧窗口（issue #185 r2 复审阻塞项）：窗口路径的物理 send 移入既有泵线程，header 等待由消费侧绝对单调截止约束（httpx read 是不活动超时，滴灌会不断重置它），send→header→首帧仍一窗按 `LLM_STREAM_FIRST_CHUNK_TIMEOUT` 终结；`http11.send_request_headers.complete` trace 里程碑（仅记录事实不落日志）作为 header 期截止/停止的出站记账依据，连接未完成不计出站；传输先收敛再释放名额，晚到 send 线程不与后续模型竞争。回归 `python -m pytest tests/test_agent_native_transport.py`。
+- [修复] 请求关闭后跨协议回退零出站（issue #185 r2 复审阻塞项）：请求级停止探针在模型回退循环每个别名派发前核对——主别名迟到失败后，即使下一配置是 LiteLLM 协议（如 anthropic/）的备用别名也不得再派发；同步与异步准入共用同一探针核对（排队中关闭及时退出、派发前最后核对）。探针绑定收口到显式启用原生传输的请求，默认/回滚配置行为不变。
 - [修复] 已关闭/排队中关闭的 Agent 请求零新出站（issue #185 复审阻塞项）：请求级停止探针在准入边界与每次物理派发（部署/模型回退、参数恢复重试）前经既有有界轮询核对——排队等待中的关闭及时退出、获准后零物理请求、不重试不回退，审计终态保持 `stopped_pre_outbound` 并与在途取消可区分，名额仅在传输关闭后归还；无探针路径（普通分析/渠道测试）行为不变。回归 `python -m pytest tests/test_agent_native_transport.py`。
 - [修复] Agent 原生传输恢复与 legacy 一致的流阶段窗口（issue #185 复审阻塞项）：header 等待与首个 SSE 帧共享 `LLM_STREAM_FIRST_CHUNK_TIMEOUT` 一个窗口（从该次物理出站起算，慢头部不能只靠 header 重置窗口），其后逐读受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算与取消/部分交付优先规则不变，`timeout_phase` 按实际受限窗口如实归属（`first_response`/`idle_chunk`/`response_total`）；未注入窗口的普通分析路径与 #183 行为保持一致。
 - [修复] 已交付工具 delta 后流终结不可重放（issue #185 复审阻塞项）：[DONE] 无供应商 finish 帧或终结后聚合载荷非法（如分片拼出非法 JSON 工具参数）时，Agent 适配层以结构化部分交付终局（`cause=done_without_finish`/`invalid_payload`）——零回退、零执行已交付分片；元数据 only（零交付）仍按剩余预算回退。

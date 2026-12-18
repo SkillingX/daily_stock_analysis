@@ -795,10 +795,18 @@ async def limited_acompletion(call: Callable[..., Awaitable[Any]], **kwargs: Any
             except BaseException as exc:
                 _fail_attempt(attempt, exc, started)
                 raise
+            stop = _request_stop()
+            if stop is not None:
+                # 请求已关闭：与同步准入同一探针，及时退出排队、零出站。
+                raise stop
             await asyncio.sleep(min(0.025, remaining) if remaining is not None else 0.025)
         release = slots.release
         try:
             remaining = _remaining(deadline)
+            stop = _request_stop()
+            if stop is not None:
+                # 准入后、物理派发前的最后一次核对：排队期间关闭的请求零出站。
+                raise stop
             if remaining is not None:
                 kwargs["timeout"] = remaining
             if current_research.get() is not None:
