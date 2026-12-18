@@ -155,7 +155,8 @@ const getCandidateReason = (item: AlphaSiftCandidate) => {
 };
 
 const getSignal = (item: AlphaSiftCandidate) => {
-  const rawSignal = item.raw.action ?? item.raw.signal ?? item.raw.recommendation;
+  const raw = item.raw || {};
+  const rawSignal = raw.action ?? raw.signal ?? raw.recommendation;
   return typeof rawSignal === 'string' && rawSignal.trim() ? rawSignal : '观察';
 };
 
@@ -168,7 +169,7 @@ const getFactorEntries = (item: AlphaSiftCandidate) =>
 const toMessageList = (values: string[] | undefined) =>
   Array.isArray(values) ? values.map((value) => String(value).trim()).filter(Boolean) : [];
 
-const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'efinance', 'akshare_em', 'em_datacenter', 'baostock']);
+const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'efinance', 'akshare_em', 'em_datacenter', 'baostock', 'eastmoney_clist']);
 const MAX_MESSAGE_DETAIL_LENGTH = 96;
 
 const truncateMessageDetail = (value: string, maxLength = MAX_MESSAGE_DETAIL_LENGTH) => {
@@ -491,11 +492,7 @@ const StockScreeningPage: React.FC = () => {
   const isBuiltinRun = screeningEngine === 'builtin';
   const screenMessages = useMemo(() => getScreenMessages(screenMeta), [screenMeta]);
   const builtinDegradations = useMemo(
-    () =>
-      (screenMeta?.degradation || []).filter((value) => {
-        const text = String(value || '').trim();
-        return text && !text.startsWith('persist_failed');
-      }),
+    () => (screenMeta?.degradation || []).map((value) => String(value || '').trim()).filter(Boolean),
     [screenMeta],
   );
   const llmDegraded = !isBuiltinRun && screenMeta?.llmRanked === false;
@@ -507,7 +504,8 @@ const StockScreeningPage: React.FC = () => {
         : ['LLM 重排未完成或未返回判断，当前候选来自 AlphaSift 本地因子评分。']
       : screenMessages;
   const isScreeningEnabled = enabled && available;
-  const statusText = isScreeningEnabled ? '选股已开启' : '选股未开启';
+  const canRunScreening = isBuiltinRun ? builtinEnabled : isScreeningEnabled;
+  const statusText = isScreeningEnabled || builtinEnabled ? '选股已开启' : '选股未开启';
 
   const applyScreenResult = useCallback((result: AlphaSiftScreenResponse) => {
     const nextCandidates = result.candidates || [];
@@ -1301,7 +1299,7 @@ const StockScreeningPage: React.FC = () => {
             className="h-11 min-w-40"
             isLoading={loading}
             loadingText="筛选中..."
-            disabled={!isScreeningEnabled || loading}
+            disabled={!canRunScreening || loading}
             onClick={() => void handleSubmit()}
           >
             <Play className="h-4 w-4" />
@@ -1315,14 +1313,14 @@ const StockScreeningPage: React.FC = () => {
           <div className="flex items-center gap-3">
             <span
               className={`grid h-7 w-7 place-items-center rounded-full ${
-                candidates.length > 0 ? 'text-success' : isScreeningEnabled ? 'text-cyan' : 'text-warning'
+                candidates.length > 0 ? 'text-success' : canRunScreening ? 'text-cyan' : 'text-warning'
               }`}
             >
               {candidates.length > 0 ? <CheckCircle2 className="h-5 w-5" /> : <CircleAlert className="h-5 w-5" />}
             </span>
             <div>
               <h2 className="text-sm font-semibold text-foreground">
-                {loading ? '选股运行中' : candidates.length > 0 ? '选股完成' : isScreeningEnabled ? '等待运行' : '等待开启'}
+                {loading ? '选股运行中' : candidates.length > 0 ? '选股完成' : canRunScreening ? '等待运行' : '等待开启'}
               </h2>
               <p className="mt-1 text-xs text-secondary-text">
                 {loading
@@ -1343,7 +1341,7 @@ const StockScreeningPage: React.FC = () => {
                   准入 {screenMeta.eligibleCount ?? '-'} · 过滤后 {screenMeta.afterFilterCount ?? '-'} · 候选 {screenMeta.candidateCount ?? candidates.length}
                 </span>
                 <span>
-                  快照：{screenMeta.snapshotSource || '-'} · {screenMeta.snapshotAsOf || '-'}（{screenMeta.snapshotPhase || '-'} 会话 · 交易日 {screenMeta.sessionDate || '-'}）
+                  快照：{screenMeta.snapshotSource || '-'} · 供应商观测 {screenMeta.snapshotObservedAt || '-'}（{screenMeta.snapshotPhase || '-'} 会话 · 交易日 {screenMeta.sessionDate || '-'}）· 抓取 {screenMeta.snapshotFetchedAt || '-'}
                 </span>
               </>
             ) : (
@@ -1363,6 +1361,11 @@ const StockScreeningPage: React.FC = () => {
           </div>
         </div>
 
+        {isBuiltinRun && screenMeta && screenMeta.persisted === false ? (
+          <p className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-5 text-destructive">
+            存储失败：本次结果未能落库，不可回读、不可晋升；失败原因见降级披露。
+          </p>
+        ) : null}
         {isBuiltinRun && screenMeta?.dataScope ? (
           <p className="mt-3 rounded-xl border border-border/70 bg-surface/70 px-3 py-2 text-xs leading-5 text-secondary-text">
             {screenMeta.dataScope}
@@ -1406,8 +1409,16 @@ const StockScreeningPage: React.FC = () => {
 
         {candidates.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-surface/70 px-5 py-10 text-center">
-            <p className="text-sm font-medium text-foreground">暂无结果</p>
-            <p className="mt-2 text-sm text-secondary-text">开启 AlphaSift 后点击“运行选股”生成候选列表。</p>
+            <p className="text-sm font-medium text-foreground">
+              {screenMeta ? '本次运行无合格候选' : '暂无结果'}
+            </p>
+            <p className="mt-2 text-sm text-secondary-text">
+              {screenMeta
+                ? `硬过滤后 ${screenMeta.afterFilterCount ?? 0} 条候选；漏斗与降级披露见上方。`
+                : isBuiltinRun
+                  ? '内置引擎已就绪，点击“运行选股”生成候选列表。'
+                  : '开启 AlphaSift 后点击“运行选股”生成候选列表。'}
+            </p>
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-border">
@@ -1430,6 +1441,7 @@ const StockScreeningPage: React.FC = () => {
                 {candidates.map((item) => {
                   const expanded = expandedCode === item.code;
                   const factors = getFactorEntries(item);
+                  const missingFactors = (item.missingFactors || []).filter(Boolean);
                   const llmInsightAvailable = hasLlmInsight(item);
                   const llmFallbackText =
                     llmDegraded && !llmInsightAvailable
@@ -1446,8 +1458,8 @@ const StockScreeningPage: React.FC = () => {
                         <td className="px-4 py-3 text-secondary-text">{item.industry || '-'}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.price)}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.changePct)}%</td>
-                        <td className="px-4 py-3 font-bold text-cyan">{formatScore(item.score)}</td>
-                        <td className="px-4 py-3 text-secondary-text">{llmDegraded ? '未重排' : formatScore(item.llmScore)}</td>
+                        <td className="px-4 py-3 font-bold text-cyan">{formatScore(item.score ?? item.finalScore ?? item.screenScore)}</td>
+                        <td className="px-4 py-3 text-secondary-text">{isBuiltinRun ? '—' : llmDegraded ? '未重排' : formatScore(item.llmScore)}</td>
                         <td className="px-4 py-3">
                           <span className="rounded-lg bg-success/10 px-2.5 py-1 text-xs font-semibold text-success">
                             {item.riskLevel || 'unknown'}
@@ -1471,6 +1483,11 @@ const StockScreeningPage: React.FC = () => {
                                 <div>
                                   <p className="text-xs font-semibold text-secondary-text">摘要</p>
                                   <p className="mt-1 text-sm leading-6 text-foreground">{getCandidateReason(item)}</p>
+                                  {missingFactors.length > 0 ? (
+                                    <p className="mt-1 text-xs text-warning">
+                                      软因子缺失（按策略降级取中性分）：{missingFactors.join('、')}
+                                    </p>
+                                  ) : null}
                                 </div>
                                 <div>
                                   <p className="text-xs font-semibold text-secondary-text">操作信号</p>

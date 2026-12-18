@@ -1120,7 +1120,8 @@ describe('StockScreeningPage', () => {
       eligibleCount: 4800,
       afterFilterCount: 42,
       snapshotSource: 'akshare_em',
-      snapshotAsOf: '2026-12-18T10:30:00+08:00',
+      snapshotObservedAt: '2026-12-18T10:30:00+08:00',
+      snapshotFetchedAt: '2026-12-18T10:31:00+08:00',
       snapshotPhase: 'intraday',
       sessionDate: '2026-12-18',
       dataScope: '因子数据全部来自快照时点字段；pe_ratio 为东方财富动态市盈率（f9）口径，非 PE(TTM)',
@@ -1148,9 +1149,124 @@ describe('StockScreeningPage', () => {
       )
     );
     expect(await screen.findByText(/引擎：内置规则 v1\.2 · 规则排序（零生成调用）/)).toBeInTheDocument();
-    expect(screen.getByText(/快照：akshare_em · 2026-12-18T10:30:00\+08:00/)).toBeInTheDocument();
+    expect(screen.getByText(/供应商观测 2026-12-18T10:30:00\+08:00/)).toBeInTheDocument();
+    expect(screen.getByText(/抓取 2026-12-18T10:31:00\+08:00/)).toBeInTheDocument();
     expect(screen.getByText(/hard_filter：4800 → 42/)).toBeInTheDocument();
     expect(screen.getByText(/pe_ratio 为东方财富动态市盈率（f9）口径，非 PE\(TTM\)/)).toBeInTheDocument();
     expect(screen.getByText('内置引擎提示')).toBeInTheDocument();
+  });
+
+  const _builtinUiStatus = (builtinEnabled: boolean) => ({
+    enabled: false,
+    available: false,
+    installSpecIsDefault: true,
+    builtin: {
+      enabled: builtinEnabled,
+      engine: 'builtin',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      market: 'cn',
+    },
+  });
+
+  it('runs the builtin engine while external AlphaSift is disabled or unavailable', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun02',
+      strategyVersion: '1.2',
+      candidateCount: 1,
+      persisted: true,
+      requestedMaxResults: 3,
+      returnedCount: 1,
+      candidates: [
+        {
+          rank: 1,
+          code: '600000',
+          name: '真实内置候选',
+          screenScore: 72.1,
+          finalScore: 70.1,
+          peTtm: 6.2,
+          factorScores: { value: 80, stability: 70 },
+          missingFactors: ['activity'],
+          reason: '因子拆解（快照时点字段）：value 80.0',
+          riskFlags: [],
+          portfolioFlags: [],
+        },
+      ],
+      afterFilterCount: 1,
+      qualificationCounts: {},
+      factorDataCoverage: { value: 1, activity: 0 },
+      degradation: [],
+      llmRanked: false,
+      funnel: [{ stage: 'returned', countIn: 1, countOut: 1 }],
+    });
+
+    render(<StockScreeningPage />);
+
+    // 外部 AlphaSift disabled/unavailable：内置按钮仍可点
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    const builtinButton = screen.getByRole('button', { name: /内置引擎/ });
+    expect(builtinButton).toBeEnabled();
+    fireEvent.click(builtinButton);
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    // 真实内置形状渲染：无 raw、无 score 字段，展开不崩溃，显示 finalScore
+    expect(await screen.findByText('真实内置候选')).toBeInTheDocument();
+    expect(screen.getByText('70.10')).toBeInTheDocument();
+    // 第一候选默认自动展开：软缺失披露与规则排序列直接可见
+    expect(
+      await screen.findByText('软因子缺失（按策略降级取中性分）：activity')
+    ).toBeInTheDocument();
+    expect(screen.getByText('—')).toBeInTheDocument(); // LLM 列规则排序
+  });
+
+  it('shows storage failure warning when builtin run is not persisted', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun03',
+      candidateCount: 0,
+      persisted: false,
+      candidates: [],
+      afterFilterCount: 0,
+      degradation: ['persist_failed: 运行结果未能落库（RuntimeError），本次结果不可回读、不可晋升'],
+      llmRanked: false,
+      funnel: [],
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    expect(await screen.findByText('本次运行无合格候选')).toBeInTheDocument();
+    expect(screen.getByText(/存储失败：本次结果未能落库/)).toBeInTheDocument();
+    expect(screen.getByText(/persist_failed/)).toBeInTheDocument();
+  });
+
+  it('renders completed empty result without AlphaSift call-to-action', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun04',
+      candidateCount: 0,
+      persisted: true,
+      candidates: [],
+      afterFilterCount: 0,
+      degradation: [],
+      llmRanked: false,
+      funnel: [],
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    expect(await screen.findByText('本次运行无合格候选')).toBeInTheDocument();
+    expect(
+      screen.queryByText('开启 AlphaSift 后点击“运行选股”生成候选列表。')
+    ).not.toBeInTheDocument();
   });
 });

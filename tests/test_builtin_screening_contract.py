@@ -24,38 +24,35 @@ def _snapshot_frame() -> pd.DataFrame:
                 "change_pct": 0.5,
                 "amount": 200_000_000.0,
                 "total_mv": 20_000_000_000.0,
-                "pe_ratio": 10.0,
+                "pe_ttm": 10.0,
                 "pb_ratio": 1.0,
                 "volume_ratio": 1.2,
                 "turnover_rate": 2.0,
                 "industry": "银行",
+                "observed_at": pd.Timestamp("2026-12-18 10:30:00 +08:00"),
             }
         ]
+    )
+
+
+def _run(snapshot: pd.DataFrame, *, max_results: int) -> dict:
+    return builtin_engine.run_screen(
+        snapshot,
+        max_results=max_results,
+        snapshot_source="eastmoney_clist",
+        snapshot_fetched_at="2026-12-18T10:31:00+08:00",
+        now=pd.Timestamp("2026-12-18 10:30:00 +08:00"),
     )
 
 
 class BuiltinScreeningEngineContractTest(unittest.TestCase):
     def test_require_max_results_must_be_positive(self) -> None:
         with self.assertRaises(ViolationError):
-            builtin_engine.run_screen(
-                _snapshot_frame(),
-                max_results=0,
-                snapshot_source="akshare_em",
-                snapshot_as_of="2026-12-18T10:30:00+08:00",
-                snapshot_phase="intraday",
-                session_date="2026-12-18",
-            )
+            _run(_snapshot_frame(), max_results=0)
 
     def test_require_snapshot_must_not_be_none(self) -> None:
         with self.assertRaises(ViolationError):
-            builtin_engine.run_screen(
-                None,
-                max_results=5,
-                snapshot_source="akshare_em",
-                snapshot_as_of="2026-12-18T10:30:00+08:00",
-                snapshot_phase="intraday",
-                session_date="2026-12-18",
-            )
+            _run(None, max_results=5)
 
     def test_ensure_scores_within_bounds_and_candidates_capped(self) -> None:
         rows = []
@@ -68,21 +65,15 @@ class BuiltinScreeningEngineContractTest(unittest.TestCase):
                     "change_pct": 0.5,
                     "amount": 200_000_000.0 + index * 1_000_000,
                     "total_mv": 20_000_000_000.0,
-                    "pe_ratio": 9.0 + index * 0.1,
+                    "pe_ttm": 9.0 + index * 0.1,
                     "pb_ratio": 1.0,
                     "volume_ratio": 1.2,
                     "turnover_rate": 2.0,
                     "industry": "银行",
+                    "observed_at": pd.Timestamp("2026-12-18 10:30:00 +08:00"),
                 }
             )
-        result = builtin_engine.run_screen(
-            pd.DataFrame(rows),
-            max_results=3,
-            snapshot_source="akshare_em",
-            snapshot_as_of="2026-12-18T10:30:00+08:00",
-            snapshot_phase="intraday",
-            session_date="2026-12-18",
-        )
+        result = _run(pd.DataFrame(rows), max_results=3)
         self.assertEqual(3, len(result["candidates"]))
         for candidate in result["candidates"]:
             self.assertTrue(0.0 <= candidate["screen_score"] <= 100.0)

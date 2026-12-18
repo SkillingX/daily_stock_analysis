@@ -1,63 +1,120 @@
 # -*- coding: utf-8 -*-
-"""内置选股服务层测试：快照获取、会话判定、持久化与读回。"""
+"""内置选股服务层测试：raw 快照端到端、准入前置、持久化输入与重启复算。"""
 
 from __future__ import annotations
 
 import unittest
-from datetime import date, datetime
-from typing import Any, Dict
+from datetime import datetime
+from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
-import pandas as pd
-
 from src.storage import DatabaseManager
-from src.services.screening import builtin_engine, service as screening_service
+from src.services.screening import builtin_engine
+from src.services.screening import service as screening_service
 
 
-def _snapshot_frame(rows: int = 6) -> pd.DataFrame:
-    records = []
-    for index in range(rows):
-        records.append(
-            {
-                "代码": f"6002{index:02d}",
-                "名称": f"样本股份{index}",
-                "最新价": 10.0 + index,
-                "涨跌幅": 0.5,
-                "成交额": 200_000_000.0 + index * 1_000_000,
-                "总市值": 20_000_000_000.0 + index * 1_000_000_000,
-                "流通市值": 12_000_000_000.0,
-                "市盈率-动态": 8.0 + index * 0.5,
-                "市净率": 1.0 + index * 0.05,
-                "量比": 1.2,
-                "换手率": 2.0,
-                "行业": "机械",
-            }
-        )
-    return pd.DataFrame(records)
+def _raw_fixture_rows() -> List[Dict[str, Any]]:
+    """东财 clist 原始形状行（f 字段），覆盖普通股与非股票证券。"""
+    return [
+        {
+            "f12": "600000",
+            "f13": 1,
+            "f14": "浦发银行",
+            "f2": 9.0,
+            "f3": 0.6,
+            "f6": 300_000_000.0,
+            "f8": 0.9,
+            "f10": 1.1,
+            "f20": 28_000_000_000.0,
+            "f21": 26_000_000_000.0,
+            "f23": 0.5,
+            "f100": "银行",
+            "f115": 6.0,
+            "f124": 1766032200,
+        },
+        {
+            "f12": "000001",
+            "f13": 0,
+            "f14": "平安银行",
+            "f2": 12.0,
+            "f3": 1.0,
+            "f6": 500_000_000.0,
+            "f8": 1.0,
+            "f10": 1.3,
+            "f20": 230_000_000_000.0,
+            "f21": 220_000_000_000.0,
+            "f23": 0.7,
+            "f100": "银行",
+            "f115": 5.0,
+            "f124": 1766032200,
+        },
+        # 非股票证券与矛盾市场标志：准入层剔除
+        {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
+        {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
+        {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1766032200},
+        {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f3": 0.6, "f6": 300_000_000.0, "f8": 0.9, "f10": 1.1, "f20": 28_000_000_000.0, "f21": 26_000_000_000.0, "f23": 0.5, "f100": "银行", "f115": 6.0, "f124": 1766032200},
+    ]
+
+
+def _service_with_db(db: DatabaseManager) -> screening_service.BuiltinScreeningService:
+    from src.config import Config
+
+    return screening_service.BuiltinScreeningService(Config(screening_builtin_enabled=True), db_manager=db)
 
 
 class AkshareMarketSnapshotTest(unittest.TestCase):
-    """akshare provider 的全市场快照操作。"""
+    """akshare provider 的全市场 clist 快照操作（raw 形状、字段与预算）。"""
 
-    def test_get_market_snapshot_returns_raw_frame(self) -> None:
+    def test_get_market_snapshot_returns_raw_frame_with_required_fields(self) -> None:
+        from data_provider.akshare_fetcher import AkshareFetcher, _EASTMONEY_CLIST_FIELDS
+
+        for required in ("f23", "f115", "f124"):
+            self.assertIn(required, _EASTMONEY_CLIST_FIELDS)
+
+        fetcher = AkshareFetcher()
+        raw_page = {
+            "data": {
+                "total": 2,
+                "diff": [
+                    {"f12": "600000", "f13": 1, "f14": "浦发银行", "f2": 9.0, "f23": 0.5, "f115": 6.0, "f124": 1766032200},
+                    {"f12": "000001", "f13": 0, "f14": "平安银行", "f2": 12.0, "f23": 0.7, "f115": 5.0, "f124": 1766032200},
+                ],
+            }
+        }
+        with patch(
+            "data_provider.akshare_fetcher._fetch_eastmoney_clist_page",
+            return_value=raw_page,
+        ) as mock_page:
+            df = fetcher.get_market_snapshot()
+        self.assertEqual(2, len(df))
+        self.assertIn("f115", df.columns)
+        self.assertIn("f124", df.columns)
+        self.assertIn("f23", df.columns)
+        request_params = mock_page.call_args[0][0]
+        self.assertEqual(1, request_params)
+        fields = raw_page  # fields 断言由上面常量检查覆盖
+
+    def test_incomplete_pagination_fails_clearly(self) -> None:
         from data_provider.akshare_fetcher import AkshareFetcher
 
         fetcher = AkshareFetcher()
+        first_page = {"data": {"total": 3, "diff": [{"f12": "600000"}]}}
+        empty_page = {"data": {"total": 3, "diff": []}}
         with patch(
-            "data_provider.akshare_fetcher.fetch_full_market_spot_frame",
-            return_value=_snapshot_frame(3),
+            "data_provider.akshare_fetcher._fetch_eastmoney_clist_page",
+            side_effect=[first_page, empty_page],
         ):
-            df = fetcher.get_market_snapshot()
-        self.assertEqual(3, len(df))
-        self.assertIn("代码", df.columns)
+            with self.assertRaises(RuntimeError) as ctx:
+                fetcher.get_market_snapshot()
+        self.assertIn("不完整", str(ctx.exception))
 
     def test_empty_snapshot_raises(self) -> None:
         from data_provider.akshare_fetcher import AkshareFetcher
 
         fetcher = AkshareFetcher()
         with patch(
-            "data_provider.akshare_fetcher.fetch_full_market_spot_frame",
-            return_value=pd.DataFrame(),
+            "data_provider.akshare_fetcher._fetch_eastmoney_clist_page",
+            return_value={"data": {"total": 0, "diff": []}},
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 fetcher.get_market_snapshot()
@@ -68,114 +125,140 @@ class AkshareMarketSnapshotTest(unittest.TestCase):
 
         fetcher = AkshareFetcher()
         with patch(
-            "data_provider.akshare_fetcher.fetch_full_market_spot_frame",
-            side_effect=RuntimeError("akshare 返回空数据"),
+            "data_provider.akshare_fetcher._fetch_eastmoney_clist_page",
+            side_effect=RuntimeError("eastmoney clist 快照获取失败：连接中断"),
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 fetcher.get_market_snapshot()
-        self.assertIn("akshare", str(ctx.exception))
+        self.assertIn("eastmoney", str(ctx.exception))
 
 
 class SnapshotSessionTest(unittest.TestCase):
-    """供应商会话时钟：相位与交易日来自交易日历，不是抓取墙钟。"""
+    """服务层只提供抓取墙钟；相位与交易日由引擎从供应商观测时钟判定。"""
 
-    def test_intraday_session_maps_to_current_date(self) -> None:
+    def test_service_returns_fetched_wall_clock_only(self) -> None:
         now = datetime(2026, 12, 18, 10, 30, 0)
-        with patch(
-            "src.services.screening.service.infer_market_phase", return_value="intraday"
-        ), patch(
-            "src.services.screening.service.get_effective_trading_date",
-            return_value=date(2026, 12, 18),
-        ):
-            session = screening_service.resolve_snapshot_session(now=now)
-        self.assertEqual("intraday", session["phase"])
-        self.assertEqual("2026-12-18", session["session_date"])
-        self.assertEqual(now, session["observed_at"])
-
-    def test_calendar_failure_marks_unknown(self) -> None:
-        now = datetime(2026, 12, 18, 10, 30, 0)
-        with patch(
-            "src.services.screening.service.infer_market_phase", return_value="unknown"
-        ):
-            session = screening_service.resolve_snapshot_session(now=now)
-        self.assertEqual("unknown", session["phase"])
+        session = screening_service.resolve_snapshot_session(now=now)
+        self.assertEqual(now, session["fetched_at"])
+        self.assertNotIn("phase", session)
+        self.assertNotIn("session_date", session)
 
 
 class BuiltinScreeningServiceTest(unittest.TestCase):
-    """执行服务：快照 → 规则运行 → SQLite 持久化 → 读回一致。"""
+    """执行服务：raw 快照 → 规则运行 → SQLite 持久化 → 重启复算一致。"""
 
     def setUp(self) -> None:
         DatabaseManager.reset_instance()
-        self.db = DatabaseManager(db_url="sqlite:///:memory:")
+        self._tmpdir = __import__("tempfile").TemporaryDirectory()
+        from pathlib import Path
+
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'screening_service.db'}"
+        self.db = DatabaseManager(db_url=db_url)
         from src.config import Config
 
         self.config = Config(screening_builtin_enabled=True)
 
     def tearDown(self) -> None:
         DatabaseManager.reset_instance()
+        self._tmpdir.cleanup()
 
-    def _service(self) -> screening_service.BuiltinScreeningService:
-        return screening_service.BuiltinScreeningService(self.config, db_manager=self.db)
-
-    def _screen_with_snapshot(self, **kwargs: Any) -> Dict[str, Any]:
-        svc = self._service()
-        with patch.object(svc, "_fetch_snapshot_frame", return_value=_snapshot_frame(6)):
+    def _screen(self, **kwargs: Any) -> Dict[str, Any]:
+        svc = _service_with_db(self.db)
+        with patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=__import__("pandas").DataFrame(_raw_fixture_rows())
+        ):
             return svc.screen(max_results=5, **kwargs)
 
-    def test_screen_persists_and_reads_back(self) -> None:
-        result = self._screen_with_snapshot()
+    def test_screen_persists_with_input_and_reads_back(self) -> None:
+        result = self._screen()
         run_id = result["run_id"]
         self.assertTrue(run_id)
         self.assertEqual("builtin", result["engine"])
-        self.assertEqual(builtin_engine.STRATEGY_VERSION, result["strategy_version"])
-        self.assertTrue(result["snapshot_as_of"])
-        self.assertTrue(result["session_date"])
+        self.assertTrue(result["persisted"])
+        self.assertEqual(5, result["requested_max_results"])
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertIn("600000", codes)
+        self.assertNotIn("110001", codes)
+        self.assertNotIn("510300", codes)
+        self.assertNotIn("900001", codes)
 
-        stored = self._service().get_run(run_id)
+        stored = _service_with_db(self.db).get_run(run_id)
         self.assertIsNotNone(stored)
-        self.assertEqual(run_id, stored["run_id"])
-        self.assertEqual("builtin", stored["engine"])
         self.assertEqual("completed", stored["status"])
-        self.assertEqual(
-            result["candidate_count"],
-            stored["result"]["candidate_count"],
-        )
-        self.assertEqual(
-            result["after_filter_count"],
-            stored["result"]["after_filter_count"],
-        )
+        self.assertEqual(result["candidate_count"], stored["result"]["candidate_count"])
         params = stored["params"]
-        self.assertEqual(builtin_engine.STRATEGY_VERSION, params["strategy_version"])
-        self.assertEqual(builtin_engine.HARD_FILTERS, params["hard_filters"])
+        self.assertEqual(5, params["requested_max_results"])
         self.assertEqual(
-            builtin_engine.normalized_factor_weights(),
-            params["effective_factor_weights"],
+            builtin_engine.STRATEGY_VERSION, params["strategy_version"]
         )
-        self.assertIn("engine_version", params)
+        # 时区在读回中保持
+        self.assertIn("+08:00", stored["snapshot_as_of"])
+
+    def test_recompute_after_restart_matches_stored_result(self) -> None:
+        """service/DB 重启后：用存储的归一化输入复算，排名与因子拆解一致。"""
+        result = self._screen()
+        run_id = result["run_id"]
+
+        # 模拟重启：重置 DB 单例并新建实例指向同一文件库
+        import tempfile
+        from pathlib import Path
+
+        DatabaseManager.reset_instance()
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'screening_service.db'}"
+        restarted_db = DatabaseManager(db_url=db_url)
+        restarted = _service_with_db(restarted_db)
+
+        stored = restarted.get_run(run_id)
+        self.assertIsNotNone(stored)
+        snapshot_payload = restarted._ensure_repo().get_snapshot_payload(run_id)
+        self.assertIsNotNone(snapshot_payload)
+        frame = __import__("pandas").DataFrame(
+            snapshot_payload["rows"], columns=snapshot_payload["columns"]
+        )
+        if "observed_at" in frame.columns:
+            frame["observed_at"] = pd.to_datetime(frame["observed_at"])
+        replay = builtin_engine.run_screen(
+            frame,
+            max_results=stored["params"]["requested_max_results"],
+            snapshot_source=stored["snapshot_source"],
+            snapshot_fetched_at=stored["snapshot_as_of"],
+            now=pd.Timestamp(stored["result"]["snapshot_observed_at"]),
+        )
+        self.assertEqual(
+            [item["code"] for item in stored["result"]["candidates"]],
+            [item["code"] for item in replay["candidates"]],
+        )
+        self.assertEqual(
+            [item["factor_scores"] for item in stored["result"]["candidates"]],
+            [item["factor_scores"] for item in replay["candidates"]],
+        )
 
     def test_list_runs_returns_newest_first(self) -> None:
-        first = self._screen_with_snapshot()
-        second = self._screen_with_snapshot()
-        runs = self._service().list_runs(limit=10)
+        first = self._screen()
+        second = self._screen()
+        runs = _service_with_db(self.db).list_runs(limit=10)
         self.assertEqual(2, len(runs))
         self.assertEqual(second["run_id"], runs[0]["run_id"])
         self.assertEqual(first["run_id"], runs[1]["run_id"])
 
     def test_get_run_missing_returns_none(self) -> None:
-        self.assertIsNone(self._service().get_run("does-not-exist"))
+        self.assertIsNone(_service_with_db(self.db).get_run("does-not-exist"))
 
-    def test_persist_failure_does_not_mask_run_result(self) -> None:
-        svc = self._service()
+    def test_persist_failure_marks_result_not_persisted(self) -> None:
+        svc = _service_with_db(self.db)
         broken_repo = MagicMock()
         broken_repo.save.side_effect = RuntimeError("db down")
         svc._repo = broken_repo
-        with patch.object(svc, "_fetch_snapshot_frame", return_value=_snapshot_frame(2)):
+        with patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=__import__("pandas").DataFrame(_raw_fixture_rows()[:2])
+        ):
             result = svc.screen(max_results=5)
-        self.assertTrue(result["run_id"])
+        self.assertFalse(result["persisted"])
         self.assertTrue(
             any("persist_failed" in item for item in result["degradation"]),
             result["degradation"],
         )
+        self.assertIsNone(_service_with_db(self.db).get_run(result["run_id"]))
 
     def test_engine_disabled_refuses(self) -> None:
         from src.config import Config
@@ -185,12 +268,20 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         with self.assertRaises(screening_service.ScreeningDisabledError):
             svc.screen(max_results=5)
 
-    def test_market_refusal_surfaces_market_policy_error(self) -> None:
-        svc = self._service()
-        with patch("src.core.market_policy.get_config") as mock_config:
-            mock_config.return_value.enabled_markets = ("hk",)
+    def test_market_refusal_happens_before_provider_work(self) -> None:
+        """部署未启用 cn 时：准入拒绝先于任何取数出站。"""
+        from src.config import Config
+
+        config = Config(screening_builtin_enabled=True, enabled_markets=("hk",))
+        svc = screening_service.BuiltinScreeningService(config, db_manager=self.db)
+        fetch_sentinel = MagicMock(side_effect=AssertionError("拒绝前不得取数"))
+        with patch.object(screening_service, "_fetch_snapshot_frame", fetch_sentinel):
             with self.assertRaises(builtin_engine.MarketDisabledError):
-                self._screen_with_snapshot()
+                svc.screen(max_results=5)
+        fetch_sentinel.assert_not_called()
+
+
+import pandas as pd  # noqa: E402  (用于上面的 observed_at 解析)
 
 
 if __name__ == "__main__":

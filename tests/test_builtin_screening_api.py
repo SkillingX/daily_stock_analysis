@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""内置选股 API 测试：引擎分流、启用门槛、严格读回契约与零生成验证。"""
+"""内置选股 API 测试：引擎分流、启用与市场前置、严格契约、零生成与持久化读回。"""
 
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -24,17 +26,22 @@ _BUILTIN_RESULT: Dict[str, Any] = {
     "strategy": "dual_low",
     "strategy_version": "1.2",
     "market": "cn",
+    "requested_max_results": 5,
+    "persisted": True,
     "snapshot_count": 5000,
     "eligible_count": 4800,
     "after_filter_count": 42,
+    "returned_count": 1,
     "funnel": [
         {"stage": "snapshot_rows", "count_in": 5000, "count_out": 5000},
         {"stage": "a_share_admission", "count_in": 5000, "count_out": 4800},
         {"stage": "hard_filter", "count_in": 4800, "count_out": 42},
+        {"stage": "returned", "count_in": 42, "count_out": 1},
     ],
     "filter_waterfall": [
         {"filter": "exclude_st", "before": 4800, "after": 4600, "removed": 200}
     ],
+    "qualification_counts": {"duplicates_removed_rows": 3},
     "candidates": [
         {
             "rank": 1,
@@ -46,10 +53,11 @@ _BUILTIN_RESULT: Dict[str, Any] = {
             "change_pct": 0.5,
             "amount": 200_000_000.0,
             "total_mv": 20_000_000_000.0,
-            "pe_ratio": 9.0,
+            "pe_ttm": 9.0,
             "pb_ratio": 1.0,
             "industry": "机械",
             "factor_scores": {"value": 80.0, "stability": 70.0},
+            "missing_factors": [],
             "reason": "因子拆解（快照时点字段）：value 80.0、stability 70.0",
             "risk_level": "low",
             "risk_score": 0.0,
@@ -61,8 +69,10 @@ _BUILTIN_RESULT: Dict[str, Any] = {
         }
     ],
     "candidate_count": 1,
-    "snapshot_source": "akshare_em",
-    "snapshot_as_of": "2026-12-18T10:30:00+08:00",
+    "factor_data_coverage": {"value": 42, "activity": 40},
+    "snapshot_source": "eastmoney_clist",
+    "snapshot_observed_at": "2026-12-18T10:30:00+08:00",
+    "snapshot_fetched_at": "2026-12-18T10:31:00+08:00",
     "snapshot_phase": "intraday",
     "session_date": "2026-12-18",
     "data_scope": "因子数据全部来自快照时点字段",
@@ -79,10 +89,13 @@ _BUILTIN_RESULT: Dict[str, Any] = {
 def _stored_run_payload() -> Dict[str, Any]:
     stored = dict(_BUILTIN_RESULT)
     stored["status"] = "completed"
+    stored["snapshot_as_of"] = _BUILTIN_RESULT["snapshot_fetched_at"]
+    stored["snapshot_observed_at"] = _BUILTIN_RESULT["snapshot_observed_at"]
     stored["params"] = {
         "strategy_version": "1.2",
         "hard_filters": {},
         "effective_factor_weights": {"value": 0.34},
+        "requested_max_results": 5,
     }
     stored["result"] = dict(_BUILTIN_RESULT)
     stored["created_at"] = "2026-12-18T10:31:00"
@@ -107,14 +120,11 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
     def _config(self, *, builtin_enabled: bool = True) -> Config:
         return Config(screening_builtin_enabled=builtin_enabled)
 
-    def _app(self, config: Config) -> FastAPI:
+    def _client(self, config: Config) -> TestClient:
         app = FastAPI()
         app.include_router(alphasift_endpoint.router, prefix="/api/v1/alphasift")
         app.dependency_overrides[alphasift_endpoint.get_config_dep] = lambda: config
-        return app
-
-    def _client(self, config: Config) -> TestClient:
-        return TestClient(self._app(config))
+        return TestClient(app)
 
     # --- 同步端点 ---
 
@@ -128,11 +138,17 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         payload = response.json()
         self.assertEqual("builtin", payload["engine"])
         self.assertEqual("1.2", payload["strategy_version"])
+        self.assertTrue(payload["persisted"])
+        self.assertEqual(5, payload["requested_max_results"])
         self.assertFalse(payload["llm_ranked"])
         self.assertEqual(1, payload["candidate_count"])
-        self.assertIn("funnel", payload)
-        self.assertIn("snapshot_as_of", payload)
-        self.assertIn("data_scope", payload)
+        candidate = payload["candidates"][0]
+        self.assertEqual("600000", candidate["code"])
+        self.assertIn("pe_ttm", candidate)
+        self.assertIn("missing_factors", candidate)
+        self.assertIn("factor_data_coverage", payload)
+        self.assertIn("snapshot_observed_at", payload)
+        self.assertIn("snapshot_fetched_at", payload)
         self.mock_service.screen.assert_called_once_with(max_results=5)
 
     def test_builtin_screen_refuses_when_disabled(self) -> None:
@@ -143,6 +159,17 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual("screening_builtin_disabled", response.json()["detail"]["error"])
 
+    def test_builtin_strict_numbers_rejected(self) -> None:
+        """max_results 的 true/字符串在严格模式下 422，不被 lax 转换接受。"""
+        client = self._client(self._config())
+        for bad_value in (True, "5"):
+            response = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": bad_value, "engine": "builtin"},
+            )
+            self.assertEqual(response.status_code, 422, bad_value)
+        self.mock_service.screen.assert_not_called()
+
     def test_engine_default_stays_external(self) -> None:
         """默认（未传 engine）仍走外部 AlphaSift，不触碰内置服务。"""
         config = self._config(builtin_enabled=True)
@@ -150,7 +177,7 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         with patch.object(
             alphasift_endpoint,
             "_service",
-            side_effect=lambda cfg: _external_service_stub(cfg),
+            side_effect=lambda _cfg: _external_service_stub(_cfg),
         ):
             response = client.post(
                 "/api/v1/alphasift/screen",
@@ -184,29 +211,46 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
             json={"market": "cn", "strategy": "bogus", "max_results": 5, "engine": "builtin"},
         )
         self.assertEqual(response.status_code, 422)
-        detail = response.json()["detail"]
-        self.assertEqual("screening_builtin_invalid_target", detail["error"])
-        self.assertIn("bogus", detail["message"])
-
-    def test_builtin_rejects_unsupported_market_on_enqueue(self) -> None:
-        accepted = self._client(self._config()).post(
-            "/api/v1/alphasift/screen/tasks",
-            json={"market": "us", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
-        )
-        self.assertEqual(accepted.status_code, 422)
         self.assertEqual(
-            "screening_builtin_invalid_target", accepted.json()["detail"]["error"]
+            "screening_builtin_invalid_target", response.json()["detail"]["error"]
         )
 
-    def test_builtin_rejects_unsupported_strategy_on_enqueue(self) -> None:
-        accepted = self._client(self._config()).post(
-            "/api/v1/alphasift/screen/tasks",
-            json={"market": "cn", "strategy": "bogus", "max_results": 5, "engine": "builtin"},
-        )
-        self.assertEqual(accepted.status_code, 422)
+    def test_builtin_rejects_unsupported_target_on_enqueue(self) -> None:
+        client = self._client(self._config())
+        for body in (
+            {"market": "us", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+            {"market": "cn", "strategy": "bogus", "max_results": 5, "engine": "builtin"},
+        ):
+            accepted = client.post("/api/v1/alphasift/screen/tasks", json=body)
+            self.assertEqual(accepted.status_code, 422)
+            self.assertEqual(
+                "screening_builtin_invalid_target", accepted.json()["detail"]["error"]
+            )
+        self.mock_service.screen.assert_not_called()
+
+    def test_builtin_cn_disabled_rejects_before_provider_or_enqueue(self) -> None:
+        """部署未启用 cn：同步与入队都在 provider 工作/任务提交前 403。"""
+        config = self._config()
+        config.enabled_markets = ("hk",)
+        client = self._client(config)
+        with patch.object(
+            alphasift_endpoint,
+            "BuiltinScreeningService",
+            side_effect=AssertionError("拒绝前不得构造服务"),
+        ):
+            sync_response = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+            )
+            enqueue_response = client.post(
+                "/api/v1/alphasift/screen/tasks",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+            )
+        self.assertEqual(sync_response.status_code, 403)
         self.assertEqual(
-            "screening_builtin_invalid_target", accepted.json()["detail"]["error"]
+            "screening_market_disabled", sync_response.json()["detail"]["error"]
         )
+        self.assertEqual(enqueue_response.status_code, 403)
 
     def test_external_path_keeps_legacy_market_strategy_behavior(self) -> None:
         """engine=external 不做 builtin 目标校验，保持旧行为。"""
@@ -299,7 +343,7 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         with patch.object(
             alphasift_endpoint,
             "_service",
-            side_effect=lambda cfg: _external_status_stub(cfg),
+            side_effect=_external_status_stub,
         ):
             response = self._client(self._config(builtin_enabled=True)).get(
                 "/api/v1/alphasift/status"
@@ -311,60 +355,88 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertEqual("dual_low", builtin["strategy"])
         self.assertEqual("1.2", builtin["strategy_version"])
 
-    # --- 零生成验证 ---
+    # --- 零生成验证：已配置真实 loopback 模型，两个实际端点零出站 ---
 
-    def test_builtin_sync_path_makes_zero_generation_calls(self) -> None:
-        """已配置有效模型时，内置同步路径零模型生成调用。"""
-        import litellm
+    def test_builtin_paths_make_zero_true_outbounds_with_configured_model(self) -> None:
+        """配置指向本机 loopback OpenAI 兼容模型后，同步与后台路径零真实出站。"""
+        requests_received: List[Any] = []
 
-        config = self._config()
-        config.litellm_model = "gpt-4o-mini"
-        config.llm_api_key = "sk-sentinel"
-        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
-        completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
-        with patch.object(litellm, "completion", completion_sentinel), patch(
-            "src.services.alphasift_service._enrich_candidates_with_dsa",
-            side_effect=AssertionError("内置路径不得走外部 AlphaSift 增强"),
+        class _LoopbackHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                requests_received.append(self.path)
+                body = b'{"choices":[{"message":{"content":"{}"}}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/v1"
+            config = self._config()
+            config.litellm_model = "loopback-test-model"
+            config.llm_api_key = "sk-loopback"
+            config.openai_base_url = base_url
+            self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+            client = self._client(config)
+            with patch(
+                "src.services.screening.service._fetch_snapshot_frame",
+                return_value=pd.DataFrame(),
+            ):
+                sync_response = client.post(
+                    "/api/v1/alphasift/screen",
+                    json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+                )
+                self.assertEqual(sync_response.status_code, 200, sync_response.text)
+                accepted = client.post(
+                    "/api/v1/alphasift/screen/tasks",
+                    json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+                )
+                self.assertEqual(accepted.status_code, 202)
+                task_id = accepted.json()["task_id"]
+                from src.services.task_queue import get_task_queue
+
+                waited = 0.0
+                while waited < 5.0:
+                    task = get_task_queue().get_task(task_id)
+                    if task is not None and task.status in (
+                        QueueTaskStatus.COMPLETED,
+                        QueueTaskStatus.FAILED,
+                    ):
+                        break
+                    time.sleep(0.05)
+                    waited += 0.05
+                status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
+            self.assertEqual(status.json()["status"], "completed", status.json())
+            self.assertEqual([], requests_received, "规则模式不得发起任何模型出站请求")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_external_compatibility_test_still_passes_shape(self) -> None:
+        """外部路径返回保持旧形状（engine=external 标识，含旧字段）。"""
+        config = self._config(builtin_enabled=True)
+        with patch.object(
+            alphasift_endpoint,
+            "_service",
+            side_effect=_external_service_stub,
         ):
             response = self._client(config).post(
                 "/api/v1/alphasift/screen",
-                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+                json={"market": "cn", "strategy": "dual_low", "max_results": 3},
             )
-        self.assertEqual(response.status_code, 200)
-        completion_sentinel.assert_not_called()
-
-    def test_builtin_background_path_makes_zero_generation_calls(self) -> None:
-        """已配置有效模型时，内置后台任务路径零模型生成调用。"""
-        import litellm
-
-        config = self._config()
-        config.litellm_model = "gpt-4o-mini"
-        config.llm_api_key = "sk-sentinel"
-        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
-        completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
-        with patch.object(litellm, "completion", completion_sentinel):
-            client = self._client(config)
-            accepted = client.post(
-                "/api/v1/alphasift/screen/tasks",
-                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
-            )
-            self.assertEqual(accepted.status_code, 202)
-            task_id = accepted.json()["task_id"]
-            from src.services.task_queue import get_task_queue
-
-            deadline = 5.0
-            waited = 0.0
-            while waited < deadline:
-                task = get_task_queue().get_task(task_id)
-                if task is not None and task.status in (
-                    QueueTaskStatus.COMPLETED,
-                    QueueTaskStatus.FAILED,
-                ):
-                    break
-                waited += 0.05
-            status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
-        self.assertEqual(status.json()["status"], "completed", status.json())
-        completion_sentinel.assert_not_called()
+        payload = response.json()
+        self.assertEqual("external", payload["engine"])
+        self.assertIn("candidates", payload)
+        self.assertIn("candidate_count", payload)
 
 
 def _external_service_stub(_cfg: Any) -> Any:
@@ -387,44 +459,47 @@ def _external_status_stub(_cfg: Any) -> Any:
     return stub
 
 
-_EASTMONEY_FIXTURE_ROWS = [
+_EASTMONEY_FIXTURE_ROWS: List[Dict[str, Any]] = [
     {
-        "代码": "600000",
-        "名称": "浦发银行",
-        "最新价": 9.0,
-        "涨跌幅": 0.6,
-        "成交额": 300_000_000.0,
-        "总市值": 28_000_000_000.0,
-        "流通市值": 26_000_000_000.0,
-        "市盈率-动态": 6.0,
-        "市净率": 0.5,
-        "量比": 1.1,
-        "换手率": 0.9,
-        "行业": "银行",
+        "f12": "600000",
+        "f13": 1,
+        "f14": "浦发银行",
+        "f2": 9.0,
+        "f3": 0.6,
+        "f6": 300_000_000.0,
+        "f8": 0.9,
+        "f10": 1.1,
+        "f20": 28_000_000_000.0,
+        "f21": 26_000_000_000.0,
+        "f23": 0.5,
+        "f100": "银行",
+        "f115": 6.0,
+        "f124": 1766032200,
     },
     {
-        "代码": "000001",
-        "名称": "平安银行",
-        "最新价": 12.0,
-        "涨跌幅": 1.0,
-        "成交额": 500_000_000.0,
-        "总市值": 230_000_000_000.0,
-        "流通市值": 220_000_000_000.0,
-        "市盈率-动态": 5.0,
-        "市净率": 0.7,
-        "量比": 1.3,
-        "换手率": 1.0,
-        "行业": "银行",
+        "f12": "000001",
+        "f13": 0,
+        "f14": "平安银行",
+        "f2": 12.0,
+        "f3": 1.0,
+        "f6": 500_000_000.0,
+        "f8": 1.0,
+        "f10": 1.3,
+        "f20": 230_000_000_000.0,
+        "f21": 220_000_000_000.0,
+        "f23": 0.7,
+        "f100": "银行",
+        "f115": 5.0,
+        "f124": 1766032200,
     },
-    # 非股票证券：准入层必须剔除
-    {"代码": "110001", "名称": "某可转债", "最新价": 105.0, "涨跌幅": 0.1, "成交额": 90_000_000.0, "总市值": 0, "市盈率-动态": 0, "市净率": 0},
-    {"代码": "510300", "名称": "沪深300ETF", "最新价": 4.0, "涨跌幅": 0.2, "成交额": 800_000_000.0, "总市值": 0, "市盈率-动态": 0, "市净率": 0},
-    {"代码": "900001", "名称": "某B股", "最新价": 0.5, "涨跌幅": 1.0, "成交额": 60_000_000.0, "总市值": 0, "市盈率-动态": 8.0, "市净率": 1.0},
+    {"f12": "110001", "f13": 0, "f14": "可转债", "f2": 105.0, "f3": 0.1, "f6": 90_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
+    {"f12": "510300", "f13": 1, "f14": "沪深300ETF", "f2": 4.0, "f3": 0.2, "f6": 800_000_000.0, "f115": "-", "f23": "-", "f124": 1766032200},
+    {"f12": "900001", "f13": 1, "f14": "沪B股", "f2": 0.5, "f3": 1.0, "f6": 60_000_000.0, "f115": 8.0, "f23": 1.0, "f124": 1766032200},
 ]
 
 
 class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
-    """真实服务 + fixture 快照经实际 ASGI 端点的端到端验证。"""
+    """真实服务 + 东财 raw 形状 fixture 经实际 ASGI 端点的端到端验证。"""
 
     def setUp(self) -> None:
         Config.reset_instance()
@@ -442,28 +517,28 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         Config.reset_instance()
         self._tmpdir.cleanup()
 
-    def test_sync_endpoint_excludes_non_equity_instruments_and_makes_zero_model_calls(
-        self,
-    ) -> None:
-        import litellm
-
+    def _client(self) -> TestClient:
         app = FastAPI()
         app.include_router(alphasift_endpoint.router, prefix="/api/v1/alphasift")
         app.dependency_overrides[alphasift_endpoint.get_config_dep] = lambda: self.config
-        completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
+        return TestClient(app)
 
+    def test_sync_raw_fixture_excludes_non_equity_and_persists(self) -> None:
+        import litellm
+
+        completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
         with patch(
-            "src.services.screening.service._build_snapshot_fetcher",
-            return_value=lambda: pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
         ), patch.object(litellm, "completion", completion_sentinel):
-            response = TestClient(app).post(
+            response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
             )
-
         self.assertEqual(response.status_code, 200, response.text)
         payload = response.json()
         self.assertEqual("builtin", payload["engine"])
+        self.assertTrue(payload["persisted"])
         codes = {item["code"] for item in payload["candidates"]}
         self.assertNotIn("110001", codes)
         self.assertNotIn("510300", codes)
@@ -481,20 +556,18 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         )
         self.assertIsNotNone(stored)
         self.assertEqual(payload["candidate_count"], stored["result"]["candidate_count"])
+        self.assertIn("+08:00", stored["snapshot_as_of"])
+        self.assertTrue(stored["result"].get("persisted"))
 
-    def test_queued_endpoint_completes_with_zero_model_calls(self) -> None:
+    def test_queued_raw_fixture_completes_zero_outbound(self) -> None:
         import litellm
 
-        app = FastAPI()
-        app.include_router(alphasift_endpoint.router, prefix="/api/v1/alphasift")
-        app.dependency_overrides[alphasift_endpoint.get_config_dep] = lambda: self.config
         completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
-
         with patch(
-            "src.services.screening.service._build_snapshot_fetcher",
-            return_value=lambda: pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
         ), patch.object(litellm, "completion", completion_sentinel):
-            client = TestClient(app)
+            client = self._client()
             accepted = client.post(
                 "/api/v1/alphasift/screen/tasks",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
@@ -506,7 +579,10 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
             waited = 0.0
             while waited < 5.0:
                 task = get_task_queue().get_task(task_id)
-                if task is not None and task.status in (QueueTaskStatus.COMPLETED, QueueTaskStatus.FAILED):
+                if task is not None and task.status in (
+                    QueueTaskStatus.COMPLETED,
+                    QueueTaskStatus.FAILED,
+                ):
                     break
                 time.sleep(0.05)
                 waited += 0.05
@@ -521,6 +597,67 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         self.assertNotIn("510300", codes)
         self.assertNotIn("900001", codes)
         completion_sentinel.assert_not_called()
+
+
+    def test_all_valuations_missing_is_disclosed_as_insufficient_data(self) -> None:
+        """必需估值字段全部缺失：明确 insufficient_data 披露，不与越界空结果混淆。"""
+        import litellm
+
+        rows = [
+            {"f12": "600000", "f13": 1, "f14": "缺失估值", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": "-", "f124": 1766032200},
+            {"f12": "000001", "f13": 0, "f14": "越界价格", "f2": 100.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": 9.0, "f124": 1766032200},
+        ]
+        with patch(
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(rows),
+        ), patch.object(litellm, "completion", MagicMock()):
+            response = self._client().post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(0, payload["candidate_count"])
+        degradation = " ".join(payload["degradation"])
+        self.assertIn("insufficient_data", degradation)
+        self.assertNotIn("数据齐备但均不满足阈值", degradation)
+        pe_step = next(
+            step for step in payload["filter_waterfall"] if step["filter"] == "pe_ttm_min"
+        )
+        self.assertEqual(1, pe_step["removed_missing"])
+        self.assertEqual(0, pe_step["removed_out_of_range"])
+
+    def test_all_future_clocks_surface_unavailable_not_generic_error(self) -> None:
+        """全部 f124 在未来：返回文档化的上游数据不可用（424），非 500 或空成功。"""
+        import litellm
+
+        rows = [
+            {
+                "f12": "600000",
+                "f13": 1,
+                "f14": "未来时钟",
+                "f2": 10.0,
+                "f3": 0.5,
+                "f6": 200_000_000.0,
+                "f20": 20_000_000_000.0,
+                "f23": 1.0,
+                "f115": 9.0,
+                "f124": 9999999999,
+            }
+        ]
+        with patch(
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(rows),
+        ), patch.object(litellm, "completion", MagicMock()):
+            response = self._client().post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
+            )
+        self.assertEqual(response.status_code, 424)
+        detail = response.json()["detail"]
+        self.assertEqual("snapshot_clock_unqualified", detail["error"])
+        self.assertIn("snapshot_clock_unavailable", detail["message"])
+
 
 
 if __name__ == "__main__":

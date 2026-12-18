@@ -38,6 +38,8 @@ export type AlphaSiftCandidate = {
   name: string;
   score?: number | null;
   screenScore?: number | null;
+  finalScore?: number | null;
+  missingFactors?: string[];
   reason: string;
   riskLevel?: string;
   riskFlags?: string[];
@@ -80,7 +82,7 @@ export type AlphaSiftCandidate = {
     publishedDate?: string | null;
   }>;
   dsaAnalysisSummary?: string;
-  raw: Record<string, unknown>;
+  raw?: Record<string, unknown>;
 };
 
 export type AlphaSiftStrategy = {
@@ -204,8 +206,13 @@ export type AlphaSiftScreenResponse = {
   afterFilterCount?: number;
   funnel?: Array<{ stage: string; countIn: number; countOut: number }>;
   filterWaterfall?: Array<{ filter: string; before: number; after: number; removed: number }>;
+  persisted?: boolean;
+  requestedMaxResults?: number;
+  returnedCount?: number;
+  qualificationCounts?: Record<string, number>;
   snapshotSource?: string;
-  snapshotAsOf?: string;
+  snapshotObservedAt?: string;
+  snapshotFetchedAt?: string;
   snapshotPhase?: string;
   sessionDate?: string;
   dataScope?: string;

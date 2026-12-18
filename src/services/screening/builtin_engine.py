@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import re
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -22,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from src.core.market_policy import MarketDisabledError, require_market
+from src.core.trading_calendar import MarketPhase
 
 logger = logging.getLogger(__name__)
 
@@ -135,42 +137,49 @@ _SNAPSHOT_NUMERIC_COLUMNS = (
     "amount",
     "total_mv",
     "circ_mv",
-    "pe_ratio",
+    "pe_ttm",
     "pb_ratio",
     "volume_ratio",
     "turnover_rate",
 )
 
-# akshare（东方财富）全市场快照的中文列 → 标准列。
-# 财务口径说明：东财 spot 接口 f9 列「市盈率-动态」是动态市盈率口径，
-# 不是 PE(TTM)（f115 未随该接口返回）。本引擎沿用上游 pinned 的
-# akshare_em 快照源，pe_ratio 保留该源的动态口径，并在 data_scope 与
-# 文档中披露；未把动态口径改标为 TTM（已知上游 normalize 存在同一缺口）。
-_AKSHARE_EM_COLUMN_MAP: Dict[str, Tuple[str, ...]] = {
-    "code": ("代码",),
-    "name": ("名称",),
-    "price": ("最新价",),
-    "change_pct": ("涨跌幅",),
-    "amount": ("成交额",),
-    "total_mv": ("总市值",),
-    "circ_mv": ("流通市值",),
-    "pe_ratio": ("市盈率-动态", "市盈率(动)"),
-    "pb_ratio": ("市净率",),
-    "volume_ratio": ("量比",),
-    "turnover_rate": ("换手率",),
-    "industry": ("行业", "所属行业", "行业板块"),
+# 东财 clist 全市场快照（fetch_full_market_spot_frame 的 raw f 字段）→ 标准列。
+# 财务口径：f115 为市盈率 TTM，与 dual_low v1.2 阈值 pe_ttm 名实一致；
+# 不使用 f9（动态市盈率），也不做动态口径到 TTM 语义的替换。
+# f124 是供应商行情观测时间戳（Unix 秒），用于行级时钟资格与披露。
+_EASTMONEY_CLIST_COLUMN_MAP: Dict[str, Tuple[str, ...]] = {
+    "code": ("f12",),
+    "name": ("f14",),
+    "price": ("f2",),
+    "change_pct": ("f3",),
+    "amount": ("f6",),
+    "total_mv": ("f20",),
+    "circ_mv": ("f21",),
+    "pe_ttm": ("f115",),
+    "pb_ratio": ("f23",),
+    "volume_ratio": ("f10",),
+    "turnover_rate": ("f8",),
+    "industry": ("f100",),
+    "market_flag": ("f13",),
+    "observed_at": ("f124",),
 }
 
-PE_RATIO_CALIBER = "eastmoney_dynamic_pe_f9"
-PE_RATIO_CALIBER_NOTE = "pe_ratio 为东方财富动态市盈率（f9）口径，非 PE(TTM)"
+PE_TTM_CALIBER = "eastmoney_clist_f115_pe_ttm"
+PE_TTM_CALIBER_NOTE = "pe_ttm 为东方财富 clist f115 市盈率 TTM 口径"
 
 
-def normalize_snapshot(raw: pd.DataFrame, *, source: str = "akshare_em") -> pd.DataFrame:
-    """把供应商快照列归一化为引擎标准列（对齐上游 _normalize 语义）。"""
-    if source != "akshare_em":
+def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") -> pd.DataFrame:
+    """把供应商快照原始列归一化为引擎标准列。
+
+    - 东财 clist 源：f 字段按 ``_EASTMONEY_CLIST_COLUMN_MAP`` 绑定解析，
+      pe_ttm 取 f115（TTM 口径），observed_at 取 f124（Unix 秒）。
+    - 代码只接受整体为 6 位数字的值（拒绝内嵌/混合标识符）；
+      f13 市场标志与代码前缀矛盾时该行判为不匹配。
+    """
+    if source != "eastmoney_clist":
         raise ValueError(f"unsupported snapshot source: {source}")
     df = pd.DataFrame(raw).copy()
-    for target, candidates in _AKSHARE_EM_COLUMN_MAP.items():
+    for target, candidates in _EASTMONEY_CLIST_COLUMN_MAP.items():
         if target in df.columns:
             continue
         found = next((c for c in candidates if c in df.columns), None)
@@ -183,13 +192,47 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "akshare_em") -> pd.D
         df["code"] = df["code"].map(_normalize_a_share_code)
     if "name" in df.columns:
         df["name"] = df["name"].map(_safe_name)
+    if "observed_at" in df.columns:
+        df["observed_at"] = df["observed_at"].map(_parse_vendor_timestamp)
     if "industry" not in df.columns:
         df["industry"] = ""
     return df.reset_index(drop=True)
 
 
+def _parse_vendor_timestamp(value: Any) -> Optional[pd.Timestamp]:
+    """东财 f124 Unix 秒 → 带时区（Asia/Shanghai）时间戳；无效返回 None。"""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    try:
+        seconds = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not seconds.is_finite() or seconds <= 0:
+        return None
+    try:
+        return pd.Timestamp.fromtimestamp(float(seconds), tz=ZoneInfo("Asia/Shanghai"))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _market_flag_matches_code(market_flag: Any, code: str) -> bool:
+    """f13 市场标志（1=沪，0=深/北）与 6 位代码前缀一致性。"""
+    if market_flag is None or (isinstance(market_flag, float) and math.isnan(market_flag)):
+        return True
+    flag = str(market_flag).strip()
+    if flag not in {"0", "1"}:
+        return True
+    if flag == "1":
+        return code.startswith("6")
+    return not code.startswith("6")
+
+
 def _normalize_a_share_code(value: Any) -> str:
-    """A 股 6 位代码归一化；无法安全归一化时返回空串。"""
+    """A 股 6 位代码归一化：只接受整体为 6 位数字（或等价整数）的值。
+
+    含前后缀、内嵌或混合的标识符（如 ``sh600000``、``600000.SH``、
+    ``ABC600000``）一律返回空串，不得从自由文本中抠取代码。
+    """
     if value is None:
         return ""
     if isinstance(value, float):
@@ -202,10 +245,9 @@ def _normalize_a_share_code(value: Any) -> str:
         return ""
     if text.endswith(".0") and text[:-2].isdigit():
         text = text[:-2]
-    if text.isdigit() and len(text) <= 6:
-        return text.zfill(6)
-    match = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
-    return match.group(1) if match else ""
+    if len(text) == 6 and text.isdigit():
+        return text
+    return ""
 
 
 def _safe_name(value: Any) -> str:
@@ -317,8 +359,8 @@ def _passes_st_filter(row: pd.Series) -> bool:
 # 过滤器名 → (列, min 键, max 键)；exclude_st 单独处理。
 _NUMERIC_FILTER_SPECS: Tuple[Tuple[str, str, Optional[str], Optional[str]], ...] = (
     ("amount_min", "amount", "amount_min", None),
-    ("pe_ttm_min", "pe_ratio", "pe_ttm_min", None),
-    ("pe_ttm_max", "pe_ratio", None, "pe_ttm_max"),
+    ("pe_ttm_min", "pe_ttm", "pe_ttm_min", None),
+    ("pe_ttm_max", "pe_ttm", None, "pe_ttm_max"),
     ("pb_min", "pb_ratio", "pb_min", None),
     ("pb_max", "pb_ratio", None, "pb_max"),
     ("market_cap_min", "total_mv", "market_cap_min", None),
@@ -344,14 +386,23 @@ def apply_hard_filters(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, A
     for name, column, min_key, max_key in _NUMERIC_FILTER_SPECS:
         min_value = HARD_FILTERS.get(min_key) if min_key else None
         max_value = HARD_FILTERS.get(max_key) if max_key else None
+        missing_count = int(current.apply(lambda row, col=column: _is_missing(_field(row, col)), axis=1).sum())
         mask = current.apply(
             lambda row, col=column, lo=min_value, hi=max_value: _passes_numeric_filter(
                 row, col, min_value=lo, max_value=hi
             ),
             axis=1,
         )
+        removed = int((~mask).sum())
         waterfall.append(
-            {"filter": name, "before": len(current), "after": int(mask.sum()), "removed": int((~mask).sum())}
+            {
+                "filter": name,
+                "before": len(current),
+                "after": int(mask.sum()),
+                "removed": removed,
+                "removed_missing": missing_count,
+                "removed_out_of_range": removed - missing_count,
+            }
         )
         current = cast(pd.DataFrame, current[mask])
     return current, waterfall
@@ -379,7 +430,7 @@ def effective_params() -> Dict[str, Any]:
         "hard_filters": dict(HARD_FILTERS),
         "factor_weights": dict(FACTOR_WEIGHTS),
         "effective_factor_weights": normalized_factor_weights(),
-        "pe_ratio_caliber": PE_RATIO_CALIBER,
+        "pe_ttm_caliber": PE_TTM_CALIBER,
         "scoring_profile": _scoring_profile(),
         "risk_profile": _risk_profile(),
         "risk_max_penalty": RISK_MAX_PENALTY,
@@ -398,8 +449,24 @@ def _scoring_profile() -> Dict[str, float]:
     return profile
 
 
+def _numeric_column(df: pd.DataFrame, column: str) -> pd.Series:
+    """类型化边界：把快照列收窄为数值 Series（缺失 coerce 为 NaN）。
+
+    pandas-stubs 对 ``pd.to_numeric`` 的返回推断过宽；在边界处收窄一次，
+    评分表达式内部保持 ``pd.Series`` 类型，无需行级忽略。
+    """
+    if column not in df.columns:
+        return pd.Series(float("nan"), index=df.index)
+    return cast(pd.Series, pd.to_numeric(df[column], errors="coerce"))
+
+
+def _log10_series(values: pd.Series) -> pd.Series:
+    """类型化边界：np.log10 的返回按 Series 收窄（输入已是正数 clip 后的 Series）。"""
+    return cast(pd.Series, np.log10(values))
+
+
 def _rank_score(series: pd.Series, *, lower_is_better: bool, na_score: float = 50.0) -> pd.Series:
-    numeric = pd.to_numeric(series, errors="coerce")
+    numeric = cast(pd.Series, pd.to_numeric(series, errors="coerce"))
     if int(numeric.notna().sum()) == 0:
         return pd.Series(float(na_score), index=series.index)
     ranks = numeric.rank(ascending=not lower_is_better, na_option="keep", pct=True) * 100
@@ -408,36 +475,36 @@ def _rank_score(series: pd.Series, *, lower_is_better: bool, na_score: float = 5
 
 def _compute_value_score(df: pd.DataFrame) -> pd.Series:
     score = pd.Series(50.0, index=df.index)
-    if "pe_ratio" in df.columns:
-        pe = pd.to_numeric(df["pe_ratio"], errors="coerce")
-        pe_score = _rank_score(pe.where((pe > 0) & (pe < 500)), lower_is_better=True, na_score=25)  # type: ignore[operator]
+    if "pe_ttm" in df.columns:
+        pe = _numeric_column(df, "pe_ttm")
+        pe_score = _rank_score(pe.where((pe > 0) & (pe < 500)), lower_is_better=True, na_score=25)
         score = score * 0.35 + pe_score * 0.65
-    if "pb_ratio" in df.columns:  # type: ignore[operator]
-        pb = pd.to_numeric(df["pb_ratio"], errors="coerce")
-        pb_score = _rank_score(pb.where((pb > 0) & (pb < 50)), lower_is_better=True, na_score=25)  # type: ignore[operator]
+    if "pb_ratio" in df.columns:
+        pb = _numeric_column(df, "pb_ratio")
+        pb_score = _rank_score(pb.where((pb > 0) & (pb < 50)), lower_is_better=True, na_score=25)
         score = score * 0.55 + pb_score * 0.45
-    return score.clip(0, 100)  # type: ignore[operator]
+    return score.clip(0, 100)
 
 
 def _compute_liquidity_score(df: pd.DataFrame) -> pd.Series:
     if "amount" not in df.columns:
         return pd.Series(50.0, index=df.index)
-    amount = pd.to_numeric(df["amount"], errors="coerce")
-    log_amount = np.log10(amount.clip(lower=1))
-    return _rank_score(log_amount.where(amount > 0), lower_is_better=False, na_score=20)  # type: ignore[operator]
+    amount = _numeric_column(df, "amount")
+    log_amount = _log10_series(amount.clip(lower=1))
+    return _rank_score(log_amount.where(amount > 0), lower_is_better=False, na_score=20)
 
-  # type: ignore[operator]
+
 def _compute_momentum_score(df: pd.DataFrame, profile: Dict[str, float]) -> pd.Series:
     score = pd.Series(50.0, index=df.index)
     if "change_pct" in df.columns:
-        change = pd.to_numeric(df["change_pct"], errors="coerce").fillna(0)
-        intraday = profile["momentum_base"] + change * profile["momentum_intraday_slope"]  # type: ignore[operator]
-        intraday = intraday - (change - profile["momentum_chase_start_pct"]).clip(lower=0) * profile[  # type: ignore[operator]
-            "momentum_chase_penalty_slope"  # type: ignore[operator]
-        ]  # type: ignore[operator]
-        intraday = intraday - (-change + profile["momentum_downside_start_pct"]).clip(lower=0) * profile[  # type: ignore[operator]
+        change = _numeric_column(df, "change_pct").fillna(0)
+        intraday = profile["momentum_base"] + change * profile["momentum_intraday_slope"]
+        intraday = intraday - (change - profile["momentum_chase_start_pct"]).clip(lower=0) * profile[
+            "momentum_chase_penalty_slope"
+        ]
+        intraday = intraday - (-change + profile["momentum_downside_start_pct"]).clip(lower=0) * profile[
             "momentum_downside_penalty_slope"
-        ]  # type: ignore[operator]
+        ]
         score = score * 0.35 + intraday.clip(5, 100) * 0.65
     return score.clip(5, 100)
 
@@ -445,75 +512,75 @@ def _compute_momentum_score(df: pd.DataFrame, profile: Dict[str, float]) -> pd.S
 def _compute_reversal_score(df: pd.DataFrame, profile: Dict[str, float]) -> pd.Series:
     if "change_pct" not in df.columns:
         return pd.Series(50.0, index=df.index)
-    change = pd.to_numeric(df["change_pct"], errors="coerce").fillna(0)
-    score = 100 - (change - profile["reversal_ideal_change_pct"]).abs() * profile[  # type: ignore[operator]
+    change = _numeric_column(df, "change_pct").fillna(0)
+    score = 100 - (change - profile["reversal_ideal_change_pct"]).abs() * profile[
         "reversal_distance_penalty_slope"
-    ]  # type: ignore[operator]
-    score = score - (-change + profile["reversal_collapse_start_pct"]).clip(lower=0) * profile[  # type: ignore[operator]
+    ]
+    score = score - (-change + profile["reversal_collapse_start_pct"]).clip(lower=0) * profile[
         "reversal_collapse_penalty_slope"
-    ]  # type: ignore[operator]
-    score = score - (change - profile["reversal_chase_start_pct"]).clip(lower=0) * profile[  # type: ignore[operator]
+    ]
+    score = score - (change - profile["reversal_chase_start_pct"]).clip(lower=0) * profile[
         "reversal_chase_penalty_slope"
-    ]  # type: ignore[operator]
+    ]
     return score.clip(5, 100)
 
 
 def _compute_activity_score(df: pd.DataFrame, profile: Dict[str, float]) -> pd.Series:
     score = pd.Series(50.0, index=df.index)
     if "volume_ratio" in df.columns:
-        volume_ratio = pd.to_numeric(df["volume_ratio"], errors="coerce").fillna(1.0)
-        vr_score = 100 - (volume_ratio - profile["activity_ideal_volume_ratio"]).abs() * profile[  # type: ignore[operator]
+        volume_ratio = _numeric_column(df, "volume_ratio").fillna(1.0)
+        vr_score = 100 - (volume_ratio - profile["activity_ideal_volume_ratio"]).abs() * profile[
             "activity_volume_ratio_distance_slope"
-        ]  # type: ignore[operator]
-        vr_score = vr_score - (volume_ratio - profile["activity_high_volume_ratio"]).clip(lower=0) * profile[  # type: ignore[operator]
+        ]
+        vr_score = vr_score - (volume_ratio - profile["activity_high_volume_ratio"]).clip(lower=0) * profile[
             "activity_high_volume_ratio_penalty_slope"
-        ]  # type: ignore[operator]
+        ]
         score = score * 0.45 + vr_score.clip(5, 100) * 0.55
     if "turnover_rate" in df.columns:
-        turnover = pd.to_numeric(df["turnover_rate"], errors="coerce").fillna(0)
-        turnover_score = 100 - (turnover - profile["activity_ideal_turnover_rate"]).abs() * profile[  # type: ignore[operator]
+        turnover = _numeric_column(df, "turnover_rate").fillna(0)
+        turnover_score = 100 - (turnover - profile["activity_ideal_turnover_rate"]).abs() * profile[
             "activity_turnover_distance_slope"
-        ]  # type: ignore[operator]
-        turnover_score = turnover_score - (turnover - profile["activity_high_turnover_rate"]).clip(lower=0) * profile[  # type: ignore[operator]
+        ]
+        turnover_score = turnover_score - (turnover - profile["activity_high_turnover_rate"]).clip(lower=0) * profile[
             "activity_high_turnover_penalty_slope"
-        ]  # type: ignore[operator]
-        turnover_score = turnover_score.where(turnover > 0, 40)  # type: ignore[operator]
+        ]
+        turnover_score = turnover_score.where(turnover > 0, 40)
         score = score * 0.55 + turnover_score.clip(5, 100) * 0.45
-    return score.clip(0, 100)  # type: ignore[operator]
+    return score.clip(0, 100)
 
 
 def _compute_stability_score(df: pd.DataFrame, profile: Dict[str, float]) -> pd.Series:
     score = pd.Series(profile["stability_base"], index=df.index)
     if "change_pct" in df.columns:
-        change = pd.to_numeric(df["change_pct"], errors="coerce").fillna(0)
+        change = _numeric_column(df, "change_pct").fillna(0)
         score -= change.abs().clip(upper=10) * profile["stability_change_abs_penalty_slope"]
-        score -= (change - SCORING_PROFILE_OVERRIDES["stability_hot_change_pct"]).clip(lower=0) * profile[  # type: ignore[operator]
+        score -= (change - SCORING_PROFILE_OVERRIDES["stability_hot_change_pct"]).clip(lower=0) * profile[
             "stability_hot_change_penalty_slope"
-        ]  # type: ignore[operator]
+        ]
     if "turnover_rate" in df.columns:
-        turnover = pd.to_numeric(df["turnover_rate"], errors="coerce").fillna(0)
-        score -= (turnover - SCORING_PROFILE_OVERRIDES["stability_high_turnover_rate"]).clip(lower=0) * profile[  # type: ignore[operator]
+        turnover = _numeric_column(df, "turnover_rate").fillna(0)
+        score -= (turnover - SCORING_PROFILE_OVERRIDES["stability_high_turnover_rate"]).clip(lower=0) * profile[
             "stability_high_turnover_penalty_slope"
-        ]  # type: ignore[operator]
+        ]
     if "volume_ratio" in df.columns:
-        volume_ratio = pd.to_numeric(df["volume_ratio"], errors="coerce").fillna(1)
-        score -= (volume_ratio - SCORING_PROFILE_OVERRIDES["stability_high_volume_ratio"]).clip(lower=0) * profile[  # type: ignore[operator]
+        volume_ratio = _numeric_column(df, "volume_ratio").fillna(1)
+        score -= (volume_ratio - SCORING_PROFILE_OVERRIDES["stability_high_volume_ratio"]).clip(lower=0) * profile[
             "stability_high_volume_ratio_penalty_slope"
-        ]  # type: ignore[operator]
-    if "pe_ratio" in df.columns:
-        pe = pd.to_numeric(df["pe_ratio"], errors="coerce")
-        score = score.where((pe.isna()) | (pe > 0), score - profile["stability_invalid_pe_penalty"])  # type: ignore[operator]
+        ]
+    if "pe_ttm" in df.columns:
+        pe = _numeric_column(df, "pe_ttm")
+        score = score.where((pe.isna()) | (pe > 0), score - profile["stability_invalid_pe_penalty"])
     return score.clip(0, 100)
-  # type: ignore[operator]
+
 
 def _compute_size_score(df: pd.DataFrame) -> pd.Series:
     if "total_mv" not in df.columns:
         return pd.Series(50.0, index=df.index)
-    mv = pd.to_numeric(df["total_mv"], errors="coerce")
-    log_mv = np.log10(mv.clip(lower=1))
-    return _rank_score(log_mv.where(mv > 0), lower_is_better=False, na_score=35)  # type: ignore[operator]
+    mv = _numeric_column(df, "total_mv")
+    log_mv = _log10_series(mv.clip(lower=1))
+    return _rank_score(log_mv.where(mv > 0), lower_is_better=False, na_score=35)
 
-  # type: ignore[operator]
+
 _FACTOR_COMPUTERS = {
     "value": _compute_value_score,
     "liquidity": _compute_liquidity_score,
@@ -586,7 +653,7 @@ def assess_pick_risk(row: pd.Series) -> Tuple[float, List[str]]:
     if turnover is not None and pd.notna(turnover) and float(turnover) >= profile["high_turnover_rate"]:
         points += profile["high_turnover_points"]
         flags.append("high_turnover")
-    pe = row.get("pe_ratio")
+    pe = row.get("pe_ttm")
     if pe is not None and pd.notna(pe) and float(pe) <= 0:
         points += profile["invalid_pe_points"]
         flags.append("negative_or_invalid_pe")
@@ -694,6 +761,145 @@ def _finite_or_none(value: Any) -> Optional[float]:
 # --- 运行入口 ---------------------------------------------------------------
 
 
+SNAPSHOT_CLOCK_TOLERANCE_SECONDS = 300.0
+_MIXED_SESSION_WINDOW_HOURS = 4.0
+
+
+class SnapshotClockUnqualifiedError(RuntimeError):
+    """快照供应商时钟整体不可确认（不得表现为空候选或成功）。"""
+
+
+def _qualification_counts() -> Dict[str, int]:
+    return {
+        "clock_unknown_rows": 0,
+        "clock_future_rows": 0,
+        "admission_rejected_rows": 0,
+        "market_mismatch_rows": 0,
+        "duplicates_removed_rows": 0,
+        "duplicate_conflict_rows": 0,
+    }
+
+
+def _qualify_snapshot_clock(
+    df: pd.DataFrame, *, now: pd.Timestamp
+) -> Tuple[pd.DataFrame, Dict[str, int], List[str]]:
+    """行级供应商时钟资格：未知或来自未来的观测不可作为合格输入。"""
+    counts = _qualification_counts()
+    degradation: List[str] = []
+    if "observed_at" not in df.columns or len(df) == 0:
+        counts["clock_unknown_rows"] = len(df)
+        raise SnapshotClockUnqualifiedError(
+            "snapshot_clock_unknown: 快照缺少可确认的供应商观测时间戳（f124）"
+        )
+    observed = cast(pd.Series, df["observed_at"])
+    known_mask = cast(pd.Series, observed.notna())
+    counts["clock_unknown_rows"] = int((~known_mask).sum())
+    if not known_mask.any():
+        raise SnapshotClockUnqualifiedError(
+            "snapshot_clock_unknown: 快照全部行缺少有效的供应商观测时间戳"
+        )
+    tolerance = pd.Timedelta(seconds=SNAPSHOT_CLOCK_TOLERANCE_SECONDS)
+    future_mask = known_mask & (observed > now + tolerance)
+    counts["clock_future_rows"] = int(future_mask.sum())
+    if counts["clock_unknown_rows"]:
+        degradation.append(
+            f"snapshot_clock_unknown_rows={counts['clock_unknown_rows']}: 该部分行缺少供应商观测时间戳，已按不合格剔除"
+        )
+    if counts["clock_future_rows"]:
+        degradation.append(
+            f"snapshot_clock_future_rows={counts['clock_future_rows']}: 观测时间晚于抓取时刻的行已剔除，不得当作有效数据"
+        )
+    qualified = cast(pd.DataFrame, df[known_mask & ~future_mask]).reset_index(drop=True)
+    if len(qualified) == 0:
+        raise SnapshotClockUnqualifiedError(
+            "snapshot_clock_unavailable: 快照无可确认的供应商观测时点"
+            + (
+                f"（全部 {counts['clock_future_rows']} 行观测时间晚于抓取时刻，疑似供应商数据异常）"
+                if counts["clock_future_rows"]
+                else "（全部行缺少有效观测时间戳）"
+            )
+            + "，上游数据当前不可用"
+        )
+    return qualified, counts, degradation
+
+
+def _deduplicate_rows(df: pd.DataFrame, counts: Dict[str, int]) -> pd.DataFrame:
+    """按规范代码确定性去重：关键值矛盾的重复整组排除，一致重复保留一行。"""
+    if len(df) == 0:
+        return df
+    key_columns = [
+        column
+        for column in (
+            "name",
+            "price",
+            "change_pct",
+            "amount",
+            "total_mv",
+            "pe_ttm",
+            "pb_ratio",
+            "volume_ratio",
+            "turnover_rate",
+            "observed_at",
+        )
+        if column in df.columns
+    ]
+
+    def _row_signature(row: pd.Series) -> Tuple[Any, ...]:
+        return tuple(
+            (_finite_or_none(row.get(column)) if column != "observed_at" else row.get(column))
+            for column in key_columns
+        )
+
+    group_indexes: Dict[str, List[int]] = {}
+    group_signatures: Dict[str, set] = {}
+    for index, row in df.iterrows():
+        code = str(row.get("code") or "")
+        signature = _row_signature(row)
+        group_indexes.setdefault(code, []).append(index)
+        group_signatures.setdefault(code, set()).add(signature)
+    kept_indexes: List[int] = []
+    for code, indexes in group_indexes.items():
+        if len(group_signatures[code]) > 1:
+            counts["duplicate_conflict_rows"] += len(indexes)
+            continue
+        kept_indexes.extend(indexes[:1])
+        counts["duplicates_removed_rows"] += len(indexes) - 1
+    kept_indexes.sort()
+    return df.loc[kept_indexes].reset_index(drop=True)
+
+
+_SOFT_FACTOR_INPUTS: Dict[str, Tuple[str, ...]] = {
+    "value": ("pe_ttm", "pb_ratio"),
+    "liquidity": ("amount",),
+    "momentum": ("change_pct",),
+    "reversal": ("change_pct",),
+    "activity": ("volume_ratio", "turnover_rate"),
+    "stability": ("change_pct", "turnover_rate", "volume_ratio"),
+    "size": ("total_mv",),
+}
+
+
+def _factor_data_coverage(df: pd.DataFrame) -> Dict[str, int]:
+    """软因子输入列在合格队列上的非缺失计数（可见披露，替代沉默中性兜底）。"""
+    coverage: Dict[str, int] = {}
+    for factor, columns in _SOFT_FACTOR_INPUTS.items():
+        non_missing = [
+            int(pd.notna(df[column]).sum())
+            for column in columns
+            if column in df.columns
+        ]
+        coverage[factor] = min(non_missing) if non_missing else 0
+    return coverage
+
+
+def _candidate_missing_factors(row: pd.Series) -> List[str]:
+    missing: List[str] = []
+    for factor, columns in _SOFT_FACTOR_INPUTS.items():
+        if any(pd.isna(row.get(column)) for column in columns if column in row.index):
+            missing.append(factor)
+    return missing
+
+
 @icontract_mod.require(lambda snapshot: snapshot is not None, "快照不得为空引用")
 @icontract_mod.require(lambda max_results: max_results >= 1, "输出数量必须为正")
 @icontract_mod.ensure(lambda result, max_results: len(result["candidates"]) <= max_results, "候选数不得超过请求上限")
@@ -706,40 +912,95 @@ def run_screen(
     *,
     max_results: int,
     snapshot_source: str,
-    snapshot_as_of: str,
-    snapshot_phase: str,
-    session_date: str,
+    snapshot_fetched_at: str,
     enabled_markets: Optional[Tuple[str, ...]] = None,
+    now: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
-    """对一份合格快照运行双低规则引擎（纯函数，无 IO、无模型调用）。"""
+    """对一份合格快照运行双低规则引擎（纯函数，无 IO、无模型调用）。
+
+    时钟资格：仅接受可确认且不晚于抓取时刻的供应商观测（f124）；整体
+    时钟不可确认时抛出 :class:`SnapshotClockUnqualifiedError`，而不是
+    表现为空候选或成功。观测时点（供应商时钟）与会话日（交易日历）分开
+    披露。风险与组合约束应用于全部合格队列后再截取返回 N，使封顶运行
+    保持完整最终排序的前缀。
+    """
     require_market(STRATEGY_MARKET, enabled_markets)
 
+    effective_now = now or pd.Timestamp.now(tz=ZoneInfo("Asia/Shanghai"))
     degradation: List[str] = []
-    if snapshot_phase in ("", "unknown"):
-        degradation.append("snapshot_session_unknown: 快照会话状态未知，时点披露以观测时间为准")
+    snapshot_phase = ""
+    session_date = ""
 
     df = snapshot if isinstance(snapshot, pd.DataFrame) else pd.DataFrame(snapshot)
     snapshot_count = len(df)
 
-    # 1. A 股准入（沿用统一市场准入；行级按普通 A 股代码段判定）
-    if "code" not in df.columns:
-        df["code"] = ""
-    code_mask = df["code"].map(lambda code: is_ordinary_a_share_code(str(code)))
-    eligible = df[code_mask].reset_index(drop=True)
-    eligible_count = len(eligible)
+    # 1. 供应商时钟资格（未来/未知时钟行不得进入筛选）
+    clocked, counts, clock_degradation = _qualify_snapshot_clock(df, now=effective_now)
+    degradation.extend(clock_degradation)
+    clocked_count = len(clocked)
+    observed_max = clocked["observed_at"].max()
+    observed_min = clocked["observed_at"].min()
+    if observed_max is not pd.NaT and observed_min is not pd.NaT:
+        span_hours = (observed_max - observed_min).total_seconds() / 3600.0
+        if span_hours > _MIXED_SESSION_WINDOW_HOURS:
+            degradation.append(
+                f"snapshot_mixed_session: 行间观测时点跨度 {span_hours:.1f} 小时，跨会话混测已披露"
+            )
+    snapshot_observed_at = (
+        observed_max.isoformat() if observed_max is not pd.NaT else ""
+    )
+    if observed_max is not pd.NaT:
+        snapshot_phase = _infer_phase_at(observed_max)
+        session_date = _session_date_for_observation(observed_max, degradation)
+    vendor_age_hours = (effective_now - observed_max).total_seconds() / 3600.0
+    if observed_max is not pd.NaT and vendor_age_hours >= 1.0:
+        degradation.append(
+            f"snapshot_vendor_clock_age_hours={vendor_age_hours:.1f}: 供应商观测时点早于抓取墙钟"
+        )
 
-    # 2. 硬过滤（缺失即不通过；瀑布逐步披露）
-    filtered, waterfall = apply_hard_filters(eligible)
+    # 2. A 股准入：普通股票代码段白名单 + 市场标志一致性
+    if "code" not in df.columns:
+        clocked["code"] = ""
+    code_mask = clocked["code"].map(lambda code: is_ordinary_a_share_code(str(code)))
+    admitted = clocked[code_mask].reset_index(drop=True)
+    counts["admission_rejected_rows"] = clocked_count - len(admitted)
+    if "market_flag" in admitted.columns:
+        mismatch_mask = admitted.apply(
+            lambda row: not _market_flag_matches_code(row.get("market_flag"), str(row.get("code") or "")),
+            axis=1,
+        )
+        counts["market_mismatch_rows"] = int(mismatch_mask.sum())
+        admitted = admitted[~mismatch_mask].reset_index(drop=True)
+    admitted_count = len(admitted)
+
+    # 3. 规范代码去重（矛盾重复排除，一致重复合并）
+    deduped = _deduplicate_rows(admitted, counts)
+    deduped_count = len(deduped)
+
+    # 4. 硬过滤（缺失即不通过；瀑布逐步披露）
+    filtered, waterfall = apply_hard_filters(deduped)
     after_filter_count = len(filtered)
 
     funnel = [
         {"stage": "snapshot_rows", "count_in": snapshot_count, "count_out": snapshot_count},
-        {"stage": "a_share_admission", "count_in": snapshot_count, "count_out": eligible_count},
-        {"stage": "hard_filter", "count_in": eligible_count, "count_out": after_filter_count},
+        {"stage": "clock_qualified", "count_in": snapshot_count, "count_out": clocked_count},
+        {"stage": "a_share_admission", "count_in": clocked_count, "count_out": admitted_count},
+        {"stage": "dedup", "count_in": admitted_count, "count_out": deduped_count},
+        {"stage": "hard_filter", "count_in": deduped_count, "count_out": after_filter_count},
     ]
+    qualification_counts = {key: value for key, value in counts.items() if value}
 
     if after_filter_count == 0:
-        degradation.append("hard_filter_empty: 硬过滤后无合格候选")
+        missing_removed_total = sum(
+            int(step.get("removed_missing") or 0) for step in waterfall
+        )
+        if missing_removed_total > 0:
+            degradation.append(
+                f"insufficient_data: {missing_removed_total} 行因必需字段缺失被剔除，"
+                "当前数据不足以支撑有效筛选；越界剔除另有计数"
+            )
+        else:
+            degradation.append("hard_filter_empty: 硬过滤后无合格候选（数据齐备但均不满足阈值）")
         return {
             "engine": ENGINE_ID,
             "strategy": STRATEGY_ID,
@@ -747,19 +1008,23 @@ def run_screen(
             "market": STRATEGY_MARKET,
             "run_id": "",
             "snapshot_count": snapshot_count,
-            "eligible_count": eligible_count,
+            "eligible_count": deduped_count,
             "after_filter_count": 0,
+            "returned_count": 0,
             "funnel": funnel,
             "filter_waterfall": waterfall,
+            "qualification_counts": qualification_counts,
             "candidates": [],
             "candidate_count": 0,
+            "factor_data_coverage": {},
             "snapshot_source": snapshot_source,
-            "snapshot_as_of": snapshot_as_of,
+            "snapshot_observed_at": snapshot_observed_at,
+            "snapshot_fetched_at": snapshot_fetched_at,
             "snapshot_phase": snapshot_phase,
             "session_date": session_date,
             "data_scope": _data_scope_note(
                 snapshot_source=snapshot_source,
-                snapshot_as_of=snapshot_as_of,
+                snapshot_observed_at=snapshot_observed_at,
                 snapshot_phase=snapshot_phase,
                 session_date=session_date,
             ),
@@ -772,13 +1037,12 @@ def run_screen(
             "portfolio_concentration_notes": [],
         }
 
-    # 3. 规则评分与确定性排序
+    # 5. 全队列评分 → 排序 → 风险软扣分 → 组合约束 → 重排（封顶保持前缀）
     scored = _sort_screened_candidates(compute_screen_scores(filtered))
-    top = scored.head(max_results)
-
-    # 4. 候选投影（因子拆解 + 风险软扣分 + 组合约束）
+    coverage = _factor_data_coverage(filtered)
+    ranked = list(scored.iterrows())
     picks: List[Dict[str, Any]] = []
-    for position, (_, row) in enumerate(top.iterrows(), start=1):
+    for _, row in ranked:
         factor_scores = {
             factor: float(row.get(f"factor_{factor}_score"))
             for factor in FACTOR_WEIGHTS
@@ -787,7 +1051,7 @@ def run_screen(
         risk_points, risk_flags = assess_pick_risk(row)
         screen_score = round(float(row.get("screen_score") or 0.0), 4)
         pick: Dict[str, Any] = {
-            "rank": position,
+            "rank": 0,
             "code": str(row.get("code") or ""),
             "name": _safe_name(row.get("name")),
             "screen_score": screen_score,
@@ -798,10 +1062,11 @@ def run_screen(
             "total_mv": _finite_or_none(row.get("total_mv")),
             "turnover_rate": _finite_or_none(row.get("turnover_rate")),
             "volume_ratio": _finite_or_none(row.get("volume_ratio")),
-            "pe_ratio": _finite_or_none(row.get("pe_ratio")),
+            "pe_ttm": _finite_or_none(row.get("pe_ttm")),
             "pb_ratio": _finite_or_none(row.get("pb_ratio")),
             "industry": _safe_name(row.get("industry")),
             "factor_scores": factor_scores,
+            "missing_factors": _candidate_missing_factors(row),
             "reason": _format_reason(factor_scores),
             "risk_level": "",
             "risk_score": 0.0,
@@ -817,6 +1082,11 @@ def run_screen(
 
     picks = _apply_risk_overlay(picks)
     picks, portfolio_notes = apply_portfolio_overlay(picks)
+    returned = picks[:max_results]
+    for index, pick in enumerate(returned, start=1):
+        pick["rank"] = index
+
+    funnel.append({"stage": "returned", "count_in": after_filter_count, "count_out": len(returned)})
 
     return {
         "engine": ENGINE_ID,
@@ -825,19 +1095,23 @@ def run_screen(
         "market": STRATEGY_MARKET,
         "run_id": "",
         "snapshot_count": snapshot_count,
-        "eligible_count": eligible_count,
+        "eligible_count": deduped_count,
         "after_filter_count": after_filter_count,
+        "returned_count": len(returned),
         "funnel": funnel,
         "filter_waterfall": waterfall,
-        "candidates": picks,
-        "candidate_count": len(picks),
+        "qualification_counts": qualification_counts,
+        "candidates": returned,
+        "candidate_count": len(returned),
+        "factor_data_coverage": coverage,
         "snapshot_source": snapshot_source,
-        "snapshot_as_of": snapshot_as_of,
+        "snapshot_observed_at": snapshot_observed_at,
+        "snapshot_fetched_at": snapshot_fetched_at,
         "snapshot_phase": snapshot_phase,
         "session_date": session_date,
         "data_scope": _data_scope_note(
             snapshot_source=snapshot_source,
-            snapshot_as_of=snapshot_as_of,
+            snapshot_observed_at=snapshot_observed_at,
             snapshot_phase=snapshot_phase,
             session_date=session_date,
         ),
@@ -851,19 +1125,54 @@ def run_screen(
     }
 
 
+def _infer_phase_at(observed_at: pd.Timestamp) -> str:
+    """供应商观测时刻的权威市场相位（真实日历，fail-closed）。"""
+    from src.core.trading_calendar import infer_market_phase
+
+    phase_value = infer_market_phase(STRATEGY_MARKET, current_time=observed_at.to_pydatetime())
+    phase = phase_value.value if isinstance(phase_value, MarketPhase) else str(phase_value)
+    return cast(str, phase)
+
+
+def _session_date_for_observation(observed_at: pd.Timestamp, degradation: List[str]) -> str:
+    """供应商观测时刻所在交易日：当日为 session 用当日，否则最近 session。
+
+    日历不可用时 fail-open 到观测本地日期并披露，不静默。
+    """
+    try:
+        import exchange_calendars as xcals
+
+        from src.core.trading_calendar import MARKET_EXCHANGE
+
+        calendar = xcals.get_calendar(MARKET_EXCHANGE[STRATEGY_MARKET])
+        local_date = observed_at.date()
+        if calendar.is_session(local_date):
+            return cast(str, local_date.isoformat())
+        return cast(str, calendar.date_to_session(local_date, direction="previous").date().isoformat())
+    except Exception as exc:
+        logger.warning("快照会话日判定回退到观测本地日期: %s", exc)
+        degradation.append(
+            "snapshot_session_calendar_unavailable: 交易日历不可用，会话日按观测本地日期披露"
+        )
+        return cast(str, observed_at.date().isoformat())
+
+
 def _data_scope_note(
-    *, snapshot_source: str, snapshot_as_of: str, snapshot_phase: str, session_date: str
+    *, snapshot_source: str, snapshot_observed_at: str, snapshot_phase: str, session_date: str
 ) -> str:
-    """因子数据来源、时点与财务口径的用户可读披露。"""
+    """因子数据来源、时点与财务口径的用户可读披露。
+
+    观测时点为供应商行级时钟（f124）派生，会话日来自交易所日历，两者分开表示。
+    """
     return (
-        "因子数据全部来自快照时点字段（来源 {source}，观测时点 {as_of}，会话 {phase}，交易日 {session}）；"
+        "因子数据全部来自快照时点字段（来源 {source}，供应商观测时点 {observed_at}，会话 {phase}，交易日 {session}）；"
         "{caliber}；引擎不消费日线，不存在晚于快照或未完成的日线输入"
     ).format(
         source=snapshot_source,
-        as_of=snapshot_as_of,
+        observed_at=snapshot_observed_at or "未知",
         phase=snapshot_phase,
         session=session_date,
-        caliber=PE_RATIO_CALIBER_NOTE,
+        caliber=PE_TTM_CALIBER_NOTE,
     )
 
 
@@ -884,6 +1193,8 @@ def _json_safe(value: Any) -> Any:
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, (np.integer,)):

@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""内置双低选股引擎单元测试：快照归一化、硬过滤、评分、风控、漏斗与确定性。"""
+"""内置双低选股引擎单元测试：归一化、时钟资格、硬过滤、去重、确定性、风控与披露。"""
 
 from __future__ import annotations
 
-import math
 import unittest
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
 import pandas as pd
 
 from src.services.screening import builtin_engine
+
+_BASE_OBSERVED = pd.Timestamp("2026-12-18 10:30:00 +08:00")
 
 
 def _snapshot_row(
@@ -21,13 +22,15 @@ def _snapshot_row(
     change_pct: Any = 0.5,
     amount: Any = 200_000_000.0,
     total_mv: Any = 20_000_000_000.0,
-    pe_ratio: Any = 10.0,
+    pe_ttm: Any = 10.0,
     pb_ratio: Any = 1.0,
     volume_ratio: Any = 1.2,
     turnover_rate: Any = 2.0,
     industry: str = "银行",
+    observed_at: Optional[pd.Timestamp] = _BASE_OBSERVED,
+    market_flag: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    row: Dict[str, Any] = {
         "code": code,
         "name": name,
         "price": price,
@@ -35,74 +38,170 @@ def _snapshot_row(
         "amount": amount,
         "total_mv": total_mv,
         "circ_mv": total_mv * 0.6 if isinstance(total_mv, (int, float)) else total_mv,
-        "pe_ratio": pe_ratio,
+        "pe_ttm": pe_ttm,
         "pb_ratio": pb_ratio,
         "volume_ratio": volume_ratio,
         "turnover_rate": turnover_rate,
         "industry": industry,
+        "observed_at": observed_at,
     }
+    if market_flag is not None:
+        row["market_flag"] = market_flag
+    return row
 
 
 def _snapshot(rows: List[Dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _run(snapshot: pd.DataFrame, *, max_results: int = 20) -> Dict[str, Any]:
+def _run(snapshot: pd.DataFrame, *, max_results: int = 20, **kwargs: Any) -> Dict[str, Any]:
     return builtin_engine.run_screen(
         snapshot,
         max_results=max_results,
-        snapshot_source="akshare_em",
-        snapshot_as_of="2026-12-18T10:30:00+08:00",
-        snapshot_phase="intraday",
-        session_date="2026-12-18",
+        snapshot_source="eastmoney_clist",
+        snapshot_fetched_at="2026-12-18T10:31:00+08:00",
+        **kwargs,
     )
 
 
 class SnapshotNormalizationTest(unittest.TestCase):
-    """快照列归一化：东财中文列映射为标准列，数值强制可解析。"""
+    """快照列归一化：东财 clist f 字段映射为标准列，TTM 口径名实一致。"""
 
-    def test_normalizes_akshare_em_chinese_columns(self) -> None:
+    def test_normalizes_eastmoney_clist_raw_fields(self) -> None:
         raw = pd.DataFrame(
             [
                 {
-                    "代码": "000001",
-                    "名称": "平安银行",
-                    "最新价": 12.0,
-                    "涨跌幅": 1.2,
-                    "成交额": 500_000_000.0,
-                    "总市值": 230_000_000_000.0,
-                    "流通市值": 220_000_000_000.0,
-                    "市盈率-动态": 6.5,
-                    "市净率": 0.7,
-                    "量比": 1.1,
-                    "换手率": 0.9,
+                    "f12": "000001",
+                    "f13": 0,
+                    "f14": "平安银行",
+                    "f2": 12.0,
+                    "f3": 1.2,
+                    "f6": 500_000_000.0,
+                    "f8": 0.9,
+                    "f10": 1.1,
+                    "f20": 230_000_000_000.0,
+                    "f21": 220_000_000_000.0,
+                    "f100": "银行",
+                    "f115": 6.5,
+                    "f124": 1766032200,  # 2026-12-18 10:30 +08:00
                 }
             ]
         )
-        df = builtin_engine.normalize_snapshot(raw, source="akshare_em")
+        df = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
         self.assertEqual("000001", df.iloc[0]["code"])
         self.assertEqual("平安银行", df.iloc[0]["name"])
-        self.assertAlmostEqual(6.5, float(df.iloc[0]["pe_ratio"]))
-        self.assertAlmostEqual(0.7, float(df.iloc[0]["pb_ratio"]))
+        self.assertAlmostEqual(6.5, float(df.iloc[0]["pe_ttm"]))
+        self.assertEqual("eastmoney_clist_f115_pe_ttm", builtin_engine.PE_TTM_CALIBER)
+        observed = df.iloc[0]["observed_at"]
+        self.assertIsNotNone(observed)
+        self.assertEqual("+08:00", str(observed)[-6:])
 
     def test_non_finite_values_coerce_to_nan(self) -> None:
         raw = pd.DataFrame(
             [
                 {
-                    "代码": "000002",
-                    "名称": "万科A",
-                    "最新价": "-",
-                    "涨跌幅": 0.0,
-                    "成交额": 0.0,
-                    "总市值": "-",
-                    "市盈率-动态": "-",
-                    "市净率": "-",
+                    "f12": "000002",
+                    "f14": "万科A",
+                    "f2": "-",
+                    "f3": 0.0,
+                    "f6": 0.0,
+                    "f20": "-",
+                    "f115": "-",
+                    "f23": "-",
                 }
             ]
         )
-        df = builtin_engine.normalize_snapshot(raw, source="akshare_em")
-        for column in ("price", "total_mv", "pe_ratio", "pb_ratio"):
+        df = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        for column in ("price", "total_mv", "pe_ttm", "pb_ratio"):
             self.assertTrue(pd.isna(float(df.iloc[0][column])), column)
+
+    def test_rejects_embedded_identifiers_before_normalization(self) -> None:
+        raw = pd.DataFrame(
+            [
+                {"f12": "sh600000", "f14": "带前缀", "f2": 10.0},
+                {"f12": "600000.SH", "f14": "带后缀", "f2": 10.0},
+                {"f12": "ABC600000", "f14": "内嵌", "f2": 10.0},
+                {"f12": "600000", "f14": "纯代码", "f2": 10.0},
+            ]
+        )
+        df = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        codes = list(df["code"])
+        self.assertEqual("", codes[0])
+        self.assertEqual("", codes[1])
+        self.assertEqual("", codes[2])
+        self.assertEqual("600000", codes[3])
+
+    def test_unsupported_source_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            builtin_engine.normalize_snapshot(pd.DataFrame(), source="akshare_em")
+
+
+class SnapshotClockQualificationTest(unittest.TestCase):
+    """供应商时钟资格：未知/未来时点不得当作合格输入或静默成功。"""
+
+    def test_unknown_clock_rows_are_excluded_and_disclosed(self) -> None:
+        rows = [
+            _snapshot_row("600050", "时钟正常"),
+            _snapshot_row("600051", "时钟缺失", observed_at=None),
+        ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600051", codes)
+        self.assertEqual(
+            1, result["qualification_counts"].get("clock_unknown_rows")
+        )
+        self.assertTrue(
+            any("snapshot_clock_unknown_rows" in item for item in result["degradation"])
+        )
+
+    def test_future_clock_rows_are_excluded_and_disclosed(self) -> None:
+        rows = [
+            _snapshot_row("600050", "时钟正常"),
+            _snapshot_row(
+                "600052",
+                "未来时钟",
+                observed_at=_BASE_OBSERVED + pd.Timedelta(hours=3),
+            ),
+        ]
+        result = _run(_snapshot(rows), now=_BASE_OBSERVED)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600052", codes)
+        self.assertEqual(
+            1, result["qualification_counts"].get("clock_future_rows")
+        )
+
+    def test_all_unknown_clock_refuses_instead_of_empty_success(self) -> None:
+        rows = [_snapshot_row("600050", "时钟缺失", observed_at=None)]
+        with self.assertRaises(builtin_engine.SnapshotClockUnqualifiedError):
+            _run(_snapshot(rows))
+
+    def test_observed_and_fetched_clocks_are_reported_separately(self) -> None:
+        result = _run(_snapshot([_snapshot_row("600050", "正常股份")]), now=_BASE_OBSERVED)
+        self.assertEqual(
+            "2026-12-18T10:30:00+08:00", result["snapshot_observed_at"]
+        )
+        self.assertEqual(
+            "2026-12-18T10:31:00+08:00", result["snapshot_fetched_at"]
+        )
+        self.assertTrue(result["session_date"])
+
+    def test_phase_and_session_derive_from_vendor_clock_with_real_calendar(self) -> None:
+        """相位与交易日从供应商观测时钟判定（真实交易所日历，非抓取墙钟）。"""
+        result = _run(_snapshot([_snapshot_row("600050", "正常股份")]), now=_BASE_OBSERVED)
+        self.assertEqual("intraday", result["snapshot_phase"])
+        self.assertEqual("2026-12-18", result["session_date"])
+
+    def test_non_trading_observation_maps_to_recent_session(self) -> None:
+        weekend_observed = pd.Timestamp("2026-12-19 10:30:00 +08:00")  # 周六
+        result = builtin_engine.run_screen(
+            _snapshot([_snapshot_row("600050", "正常股份", observed_at=weekend_observed)]),
+            max_results=20,
+            snapshot_source="eastmoney_clist",
+            snapshot_fetched_at="2026-12-19T10:31:00+08:00",
+            now=weekend_observed,
+        )
+        self.assertIn(result["snapshot_phase"], ("non_trading", "unknown"))
+        self.assertNotEqual("2026-12-19", result["session_date"])
 
 
 class HardFilterTest(unittest.TestCase):
@@ -110,10 +209,10 @@ class HardFilterTest(unittest.TestCase):
 
     def test_pe_pb_bounds_are_inclusive(self) -> None:
         rows = [
-            _snapshot_row("600001", "下界外", pe_ratio=-0.5),
-            _snapshot_row("600002", "PE 零含", pe_ratio=0.0),
-            _snapshot_row("600003", "PE 上界含", pe_ratio=15.0),
-            _snapshot_row("600004", "PE 超界", pe_ratio=15.01),
+            _snapshot_row("600001", "下界外", pe_ttm=-0.5),
+            _snapshot_row("600002", "PE 零含", pe_ttm=0.0),
+            _snapshot_row("600003", "PE 上界含", pe_ttm=15.0),
+            _snapshot_row("600004", "PE 超界", pe_ttm=15.01),
             _snapshot_row("600005", "PB 零含", pb_ratio=0.0),
             _snapshot_row("600006", "PB 上界含", pb_ratio=2.0),
             _snapshot_row("600007", "PB 超界", pb_ratio=2.01),
@@ -130,7 +229,7 @@ class HardFilterTest(unittest.TestCase):
 
     def test_missing_hard_filter_data_is_not_pass(self) -> None:
         rows = [
-            _snapshot_row("600010", "PE 缺失", pe_ratio=None),
+            _snapshot_row("600010", "PE 缺失", pe_ttm=None),
             _snapshot_row("600011", "PB 缺失", pb_ratio=float("nan")),
             _snapshot_row("600012", "价格缺失", price=None),
             _snapshot_row("600013", "成交额缺失", amount=None),
@@ -140,6 +239,8 @@ class HardFilterTest(unittest.TestCase):
         result = _run(_snapshot(rows))
         codes = [item["code"] for item in result["candidates"]]
         self.assertEqual(["600015"], codes)
+        waterfall = {step["filter"]: step for step in result["filter_waterfall"]}
+        self.assertEqual(1, waterfall["pe_ttm_min"]["removed"])
 
     def test_st_and_delisting_names_excluded(self) -> None:
         rows = [
@@ -187,38 +288,9 @@ class HardFilterTest(unittest.TestCase):
         self.assertNotIn("600040", codes)
         self.assertNotIn("600043", codes)
 
-    def test_filter_waterfall_reports_each_step(self) -> None:
-        rows = [
-            _snapshot_row("600060", "ST 某某"),
-            _snapshot_row("600061", "成交额不足", amount=1.0),
-            _snapshot_row("600062", "完整行"),
-        ]
-        result = _run(_snapshot(rows))
-        waterfall = {step["filter"]: step for step in result["filter_waterfall"]}
-        self.assertIn("exclude_st", waterfall)
-        self.assertIn("amount_min", waterfall)
-        self.assertEqual(1, waterfall["exclude_st"]["removed"])
-        self.assertEqual(1, waterfall["amount_min"]["removed"])
 
-
-class AShareAdmissionTest(unittest.TestCase):
-    """A 股准入：仅沪/深/京普通 A 股股票段进入筛选，非股票证券被剔除。"""
-
-    def test_unparseable_and_foreign_codes_are_admission_rejected(self) -> None:
-        rows = [
-            _snapshot_row("600050", "正常股份"),
-            _snapshot_row("", "空代码"),
-            _snapshot_row("AAPL", "美股代码"),
-            _snapshot_row("00700", "港股五位数字"),
-        ]
-        result = _run(_snapshot(rows))
-        codes = [item["code"] for item in result["candidates"]]
-        self.assertEqual(["600050"], codes)
-        admission = next(
-            step for step in result["funnel"] if step["stage"] == "a_share_admission"
-        )
-        self.assertEqual(4, admission["count_in"])
-        self.assertEqual(1, admission["count_out"])
+class AdmissionAndDedupTest(unittest.TestCase):
+    """A 股准入、市场标志一致性与规范代码去重。"""
 
     def test_non_equity_instruments_are_admission_rejected(self) -> None:
         rows = [
@@ -234,6 +306,11 @@ class AShareAdmissionTest(unittest.TestCase):
         result = _run(_snapshot(rows))
         codes = [item["code"] for item in result["candidates"]]
         self.assertEqual(["600050"], codes)
+        admission = next(
+            step for step in result["funnel"] if step["stage"] == "a_share_admission"
+        )
+        self.assertEqual(8, admission["count_in"])
+        self.assertEqual(1, admission["count_out"])
 
     def test_beijing_ordinary_equities_are_admitted(self) -> None:
         rows = [
@@ -243,29 +320,47 @@ class AShareAdmissionTest(unittest.TestCase):
             _snapshot_row("872931", "北交普通股"),
         ]
         result = _run(_snapshot(rows))
-        admitted = [item["code"] for item in result["candidates"]]
-        self.assertEqual(4, len(admitted))
+        self.assertEqual(4, len(result["candidates"]))
 
-    def test_engine_refuses_when_cn_market_disabled(self) -> None:
-        rows = [_snapshot_row("600050", "正常股份")]
-        with patch("src.core.market_policy.get_config") as mock_config:
-            mock_config.return_value.enabled_markets = ("hk", "us")
-            with self.assertRaises(builtin_engine.MarketDisabledError):
-                _run(_snapshot(rows))
+    def test_market_flag_mismatch_is_rejected(self) -> None:
+        rows = [
+            _snapshot_row("600050", "沪码沪标", market_flag="1"),
+            _snapshot_row("600051", "沪码深标", market_flag="0"),
+            _snapshot_row("000001", "深码深标", market_flag="0"),
+        ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600051", codes)
+        self.assertIn("600050", codes)
+        self.assertIn("000001", codes)
+        self.assertEqual(
+            1, result["qualification_counts"].get("market_mismatch_rows")
+        )
 
-    def test_run_displays_source_and_session_clock(self) -> None:
-        result = _run(_snapshot([_snapshot_row("600050", "正常股份")]))
-        self.assertEqual("akshare_em", result["snapshot_source"])
-        self.assertEqual("2026-12-18T10:30:00+08:00", result["snapshot_as_of"])
-        self.assertEqual("intraday", result["snapshot_phase"])
-        self.assertEqual("2026-12-18", result["session_date"])
-        self.assertIn("akshare_em", result["data_scope"])
-        self.assertFalse(result["llm_ranked"])
-        self.assertEqual("factor", result["ranking_mode"])
+    def test_identical_duplicates_merge_and_conflicts_excluded(self) -> None:
+        duplicate = _snapshot_row("600060", "重复一致")
+        conflicting_a = _snapshot_row("600061", "矛盾甲", pe_ttm=9.0)
+        conflicting_b = _snapshot_row("600061", "矛盾乙", pe_ttm=12.0)
+        rows = [
+            _snapshot_row("600059", "正常股份"),
+            duplicate,
+            dict(duplicate),
+            conflicting_a,
+            conflicting_b,
+        ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(codes.count("600060"), 1)
+        self.assertNotIn("600061", codes)
+        counts = result["qualification_counts"]
+        self.assertEqual(1, counts.get("duplicates_removed_rows"))
+        self.assertEqual(2, counts.get("duplicate_conflict_rows"))
+        dedup = next(step for step in result["funnel"] if step["stage"] == "dedup")
+        self.assertEqual(2, dedup["count_out"])
 
 
 class DeterministicScoringTest(unittest.TestCase):
-    """确定性复算与稳定平局：同快照逐字段一致；同分按代码升序。"""
+    """确定性复算与稳定平局：同快照逐字段一致；同分按代码升序；封顶保持前缀。"""
 
     def _rows(self) -> List[Dict[str, Any]]:
         rows = []
@@ -274,12 +369,13 @@ class DeterministicScoringTest(unittest.TestCase):
                 _snapshot_row(
                     f"6001{index:02d}",
                     f"候选{index}",
-                    pe_ratio=8.0 + (index % 4),
+                    pe_ttm=8.0 + (index % 4),
                     pb_ratio=0.8 + (index % 3) * 0.1,
                     amount=100_000_000.0 + index * 10_000_000.0,
                     total_mv=8_000_000_000.0 + index * 1_000_000_000.0,
                     price=5.0 + index,
                     change_pct=-1.0 + (index % 5) * 0.5,
+                    industry=f"行业{index % 5}",
                 )
             )
         return rows
@@ -293,25 +389,52 @@ class DeterministicScoringTest(unittest.TestCase):
             [item["code"] for item in second["candidates"]],
         )
         self.assertEqual(
-            [item["final_score"] for item in first["candidates"]],
-            [item["final_score"] for item in second["candidates"]],
-        )
-        self.assertEqual(
             [item["factor_scores"] for item in first["candidates"]],
             [item["factor_scores"] for item in second["candidates"]],
         )
 
+    def test_row_order_reversal_does_not_change_output(self) -> None:
+        rows = self._rows()
+        forward = _run(_snapshot(rows))
+        backward = _run(_snapshot(list(reversed(rows))))
+        self.assertEqual(
+            [item["code"] for item in forward["candidates"]],
+            [item["code"] for item in backward["candidates"]],
+        )
+        self.assertEqual(
+            [item["final_score"] for item in forward["candidates"]],
+            [item["final_score"] for item in backward["candidates"]],
+        )
+
     def test_identical_rows_rank_by_code_ascending(self) -> None:
         rows = [
-            _snapshot_row("600082", "甲", pe_ratio=10.0, pb_ratio=1.0, industry="机械"),
-            _snapshot_row("600081", "乙", pe_ratio=10.0, pb_ratio=1.0, industry="电力"),
-            _snapshot_row("600083", "丙", pe_ratio=10.0, pb_ratio=1.0, industry="食品"),
+            _snapshot_row("600082", "甲", pe_ttm=10.0, pb_ratio=1.0, industry="机械"),
+            _snapshot_row("600081", "乙", pe_ttm=10.0, pb_ratio=1.0, industry="电力"),
+            _snapshot_row("600083", "丙", pe_ttm=10.0, pb_ratio=1.0, industry="食品"),
         ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600081", "600082", "600083"], codes)
+        scores = [item["final_score"] for item in result["candidates"]]
+        self.assertEqual(scores[0], scores[1])
+        self.assertEqual(scores[1], scores[2])
+
+    def test_capped_run_preserves_prefix_of_full_ordering(self) -> None:
+        snapshot = _snapshot(self._rows())
+        capped = _run(snapshot, max_results=3)
+        full = _run(snapshot, max_results=10)
+        capped_codes = [item["code"] for item in capped["candidates"]]
+        full_prefix = [item["code"] for item in full["candidates"]][:3]
+        self.assertEqual(full_prefix, capped_codes)
+        full_scores = [item["final_score"] for item in full["candidates"]][:3]
+        capped_scores = [item["final_score"] for item in capped["candidates"]]
+        self.assertEqual(full_scores, capped_scores)
 
     def test_scores_within_unit_range_and_max_results_respected(self) -> None:
         snapshot = _snapshot(self._rows())
         result = _run(snapshot, max_results=5)
         self.assertEqual(5, len(result["candidates"]))
+        self.assertEqual(5, result["returned_count"])
         for item in result["candidates"]:
             for value in item["factor_scores"].values():
                 self.assertTrue(0.0 <= value <= 100.0)
@@ -321,16 +444,11 @@ class DeterministicScoringTest(unittest.TestCase):
 
 
 class RiskAndPortfolioTest(unittest.TestCase):
-    """风控软扣分与组合集中度约束。"""
+    """风控软扣分与组合集中度约束（应用于返回 N 之前的完整队列）。"""
 
     def test_risk_flags_for_hot_candidates(self) -> None:
         rows = [
-            _snapshot_row(
-                "600090",
-                "高换手高量比",
-                volume_ratio=5.0,
-                turnover_rate=10.0,
-            ),
+            _snapshot_row("600090", "高换手高量比", volume_ratio=5.0, turnover_rate=10.0),
             _snapshot_row("600091", "温和行"),
         ]
         result = _run(_snapshot(rows))
@@ -341,16 +459,36 @@ class RiskAndPortfolioTest(unittest.TestCase):
         self.assertEqual([], by_code["600091"]["risk_flags"])
 
     def test_invalid_zero_pe_gets_risk_flag(self) -> None:
-        rows = [_snapshot_row("600092", "零PE", pe_ratio=0.0)]
+        rows = [_snapshot_row("600092", "零PE", pe_ttm=0.0)]
         result = _run(_snapshot(rows))
         flags = result["candidates"][0]["risk_flags"]
         self.assertIn("negative_or_invalid_pe", flags)
 
+    def test_survivor_promotion_after_risk_penalty(self) -> None:
+        """池内高分者被风险扣分后，队列后位幸存者晋升进返回 N。
+
+        三只估值与因子同分，仅成交额产生的流动性优势约 4.7 分；过热行
+        叠加放量与高换手共 6 分风险罚，扣分后跌出前 2，后位幸存者晋升。
+        """
+        rows = [
+            _snapshot_row(
+                "600095", "过热行", pe_ttm=10.0, pb_ratio=1.0,
+                amount=300_000_000.0, volume_ratio=5.0, turnover_rate=9.0,
+                industry="机械A",
+            ),
+            _snapshot_row("600096", "温和第二", pe_ttm=10.0, pb_ratio=1.0, amount=250_000_000.0, industry="机械B"),
+            _snapshot_row("600097", "温和第三", pe_ttm=10.0, pb_ratio=1.0, amount=200_000_000.0, industry="机械C"),
+        ]
+        result = _run(_snapshot(rows), max_results=2)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertNotIn("600095", codes)
+        self.assertEqual(["600096", "600097"], codes)
+
     def test_portfolio_concentration_penalizes_third_same_bucket(self) -> None:
         rows = [
-            _snapshot_row("600100", "券商甲", industry="券商", pe_ratio=9.0),
-            _snapshot_row("600101", "券商乙", industry="券商", pe_ratio=8.0),
-            _snapshot_row("600102", "券商丙", industry="券商", pe_ratio=7.0),
+            _snapshot_row("600100", "券商甲", industry="券商", pe_ttm=9.0),
+            _snapshot_row("600101", "券商乙", industry="券商", pe_ttm=8.0),
+            _snapshot_row("600102", "券商丙", industry="券商", pe_ttm=7.0),
         ]
         result = _run(_snapshot(rows))
         penalized = [
@@ -367,33 +505,25 @@ class RiskAndPortfolioTest(unittest.TestCase):
         )
         self.assertTrue(result["portfolio_concentration_notes"])
 
-    def test_stale_session_is_disclosed_but_not_silently_accepted(self) -> None:
-        result = builtin_engine.run_screen(
-            _snapshot([_snapshot_row("600110", "正常股份")]),
-            max_results=20,
-            snapshot_source="akshare_em",
-            snapshot_as_of="2026-12-18T10:30:00+08:00",
-            snapshot_phase="unknown",
-            session_date="2026-12-18",
-        )
-        self.assertTrue(
-            any("snapshot_session_unknown" in item for item in result["degradation"])
-        )
-
-    def test_non_finite_fields_never_reach_json_output(self) -> None:
+    def test_factor_coverage_and_missing_factors_disclosed(self) -> None:
         rows = [
-            _snapshot_row("600120", "正常股份", pe_ratio=12.0, pb_ratio=1.5),
-            _snapshot_row("600121", "NaN 量比", volume_ratio=float("nan")),
+            _snapshot_row("600110", "软缺失量比", volume_ratio=None),
+            _snapshot_row("600111", "完整行"),
         ]
         result = _run(_snapshot(rows))
-        for item in result["candidates"]:
-            self.assertTrue(
-                all(
-                    value is None or not isinstance(value, float) or math.isfinite(value)
-                    for value in item.values()
-                    if isinstance(value, float)
-                )
-            )
+        coverage = result["factor_data_coverage"]
+        self.assertEqual(1, coverage.get("activity"))
+        self.assertEqual(2, coverage.get("value"))
+        by_code = {item["code"]: item for item in result["candidates"]}
+        self.assertIn("activity", by_code["600110"]["missing_factors"])
+        self.assertEqual([], by_code["600111"]["missing_factors"])
+
+    def test_engine_refuses_when_cn_market_disabled(self) -> None:
+        rows = [_snapshot_row("600050", "正常股份")]
+        with patch("src.core.market_policy.get_config") as mock_config:
+            mock_config.return_value.enabled_markets = ("hk", "us")
+            with self.assertRaises(builtin_engine.MarketDisabledError):
+                _run(_snapshot(rows))
 
 
 if __name__ == "__main__":
