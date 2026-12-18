@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -161,15 +162,14 @@ class ConfigWriteRaceTestCase(unittest.TestCase):
         setattr(ConfigManager, "read_snapshot", staged_read_snapshot)
 
     def _wait_ready(self, timeout: float = 20.0) -> None:
-        end = time.monotonic() + timeout
-        health = f"http://127.0.0.1:{self.port}/api/health"
-        while time.monotonic() < end:
-            try:
-                if requests.get(health, timeout=1).status_code == 200:
-                    return
-            except requests.ConnectionError:
-                time.sleep(0.05)
-        raise AssertionError("uvicorn 服务未在超时内就绪")
+        # 就绪语义与 tests/test_screening_promotion_flow.py 一致：uvicorn
+        # startup 信号驱动，不做 HTTP 轮询——hosted CI 实锤的单次 1s 读
+        # 超时无从在就绪阶段逃逸 setup。
+        deadline = time.monotonic() + timeout
+        while not self._server.started:
+            if time.monotonic() >= deadline:
+                raise AssertionError("uvicorn 服务未在超时内就绪")
+            time.sleep(0.01)
 
     # --- 客户端 ---
 
@@ -288,6 +288,19 @@ class ConfigWriteRaceTestCase(unittest.TestCase):
             409, put_result[0].status_code, f"settings 应为 stale writer: {put_result[0].text}"
         )
         self.assertEqual(["600519", "600036", "600001"], self._get_watchlist())
+
+    def test_wait_ready_survives_read_timeout_environment(self) -> None:
+        """hosted CI 实锤回归：旧就绪等待以 HTTP 轮询探测 /api/health，
+        单次 1s 读超时（requests.ReadTimeout）不是 ConnectionError，直接
+        从 setup 逃逸炸掉整组用例（shard 2 六个 setup ERROR）。
+
+        修复后就绪等待由 uvicorn startup 信号驱动、不发任何 HTTP：即使
+        环境中 requests.get 一被调用就抛读超时，就绪也必须成功。"""
+        def read_timeout_get(*args: Any, **kwargs: Any) -> Any:
+            raise requests.ReadTimeout("read timed out (timeout=1)")
+
+        with patch("requests.get", side_effect=read_timeout_get):
+            self._wait_ready()
 
 
 if __name__ == "__main__":

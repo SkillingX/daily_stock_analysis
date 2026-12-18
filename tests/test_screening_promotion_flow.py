@@ -413,18 +413,19 @@ class PromotionFlowTestCase(unittest.TestCase):
             target=cls.server.run, kwargs={"sockets": [listener]}, daemon=True
         )
         cls.server_thread.start()
-        # 停止清理在启动后立即注册（先于就绪等待）：健康检查超时抛出时
+        # 停止清理在启动后立即注册（先于就绪等待）：就绪等待超时抛出时
         # uvicorn 也必须被停掉，不得泄漏服务线程。
         cls.addClassCleanup(cls._stop_server)
         cls.base = f"http://127.0.0.1:{cls.port}"
+        # 就绪等待复用仓库既有 uvicorn startup 信号模式（同
+        # tests/test_report_usage_attribution.py）：lifespan startup 完成
+        # 即完全可服务，不做 HTTP 轮询——hosted CI 实锤的单次 1s 读超时
+        # 无从在就绪阶段逃逸 setup。
         deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                if requests.get(f"{cls.base}/api/health", timeout=1).status_code == 200:
-                    return
-            except requests.ConnectionError:
-                time.sleep(0.05)
-        raise AssertionError("uvicorn 服务未在超时内就绪")
+        while not cls.server.started:
+            if time.monotonic() >= deadline:
+                raise AssertionError("uvicorn 服务未在超时内就绪")
+            time.sleep(0.01)
 
     @classmethod
     def _stop_server(cls) -> None:
