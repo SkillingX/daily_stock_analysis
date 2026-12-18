@@ -170,14 +170,14 @@ class NativePartialDeliveryError(NativeProviderError):
 class NativeDeployment:
     """一个原生可接管的物理部署。
 
-    凭据与可能携带凭据头的映射字段（``api_key``/``extra_headers``/
-    ``entry_params``）一律 ``repr=False``：诊断、日志或崩溃转储里的
-    dataclass 表示不暴露供应商密钥材料。
+    凭据与可能携带凭据的字段（``api_base`` 的 query/userinfo、``api_key``/
+    ``extra_headers``/``entry_params``）一律 ``repr=False``：诊断、日志或
+    崩溃转储里的 dataclass 表示不暴露供应商密钥材料。
     """
 
     alias: str
     wire_model: str
-    api_base: str
+    api_base: str = field(repr=False)
     api_key: str = field(repr=False)
     extra_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     entry_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -303,14 +303,16 @@ def build_chat_completions_url(api_base: str) -> str:
 
     网关把凭据放在 query（``https://gw/v1?key=...``）是已验证形态：请求
     URL 必须保持 path 与 query 各自的语义——路径接在 path 尾部，query
-    原样保留，而不是把 ``/chat/completions`` 拼进 query 字符串。
+    原样保留，而不是把 ``/chat/completions`` 拼进 query 字符串。已显式
+    含 completion 路径的 base（含尾部斜杠形态 ``/v1/chat/completions/``）
+    判定前先归一尾部斜杠，不重复追加后缀。
     """
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(api_base.strip())
-    path = parts.path or ""
+    path = (parts.path or "").rstrip("/")
     if not path.endswith("/chat/completions"):
-        path = path.rstrip("/") + "/chat/completions"
+        path += "/chat/completions"
     if not path.startswith("/"):
         path = "/" + path
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
@@ -413,28 +415,17 @@ def _safe_url_for_log(url: str) -> str:
 #
 # httpx 在 ``client.send`` 内同步记录 INFO 请求行（含完整 URL）——网关把
 # 凭据放 query/userinfo 时会落进服务日志。request-local ContextVar 在
-# send 期间持有敏感标记，logger filter 只重写命中标记的记录：无全局
-# 注册表、无引用计数、同 query 并发互不干扰，send 返回即失效。
+# send 期间持有脱敏开关，logger filter 对该作用域内的 URL 类型参数
+# 无条件去掉 query/userinfo：不依赖原文子串比对（normalized URL 会把
+# 空格等编码成 %20，原文比对必漏）、不在请求前改写编码、无全局注册表，
+# send 返回即失效；作用域外的 httpx 日志行为保持不变。
 # ---------------------------------------------------------------------------
 
 _REDACTED_QUERY_MARK = "<redacted-query>"
-_native_send_redact: ContextVar[str] = ContextVar(
-    "native_transport_send_redact", default=""
+_native_send_redact: ContextVar[bool] = ContextVar(
+    "native_transport_send_redact", default=False
 )
 _redact_filter_installed = False
-
-
-def _sensitive_url_marker(url: str) -> str:
-    """返回该请求 URL 中需要在日志里隐去的敏感子串；无则空串。"""
-    parsed = urlparse(url)
-    if parsed.query:
-        return parsed.query
-    if parsed.username:
-        userinfo = parsed.username
-        if parsed.password:
-            userinfo = f"{userinfo}:{parsed.password}"
-        return f"{userinfo}@{parsed.hostname or ''}"
-    return ""
 
 
 def _redact_url_text(text: str) -> str:
@@ -446,31 +437,32 @@ def _redact_url_text(text: str) -> str:
     return f"{base}?{_REDACTED_QUERY_MARK}" if parsed.query else base
 
 
+def _is_http_url_text(text: str) -> bool:
+    """字符串本身是否为 http(s) 绝对 URL（脱敏仅作用于 URL 形态的参数）。"""
+    parsed = urlparse(text)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
 class _SensitiveUrlLogFilter(logging.Filter):
-    """重写 httpx INFO 请求行里本模块在途 send 的敏感 URL 段。
+    """重写 httpx 记录里本模块在途 send 的 URL 参数：无条件去 query/userinfo。
 
     只影响 native send 作用域内的记录；进程内其他 httpx 用途的日志行为
-    保持不变（ContextVar 缺省为空，filter 直接放行）。
+    保持不变（ContextVar 缺省 False，filter 直接放行）。httpx.URL 与
+    http(s) 形态的字符串参数均无条件脱敏，不依赖原文子串比对。
     """
 
     def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
-        sensitive = _native_send_redact.get()
-        if not sensitive:
+        if not _native_send_redact.get():
             return True
         args = record.args
         if not args:
             return True
         new_args = list(args)
         for index, arg in enumerate(args):
-            if isinstance(arg, str):
-                text = arg
-            else:
-                try:
-                    text = str(arg)  # httpx.URL 等请求行参数
-                except Exception:  # noqa: BLE001 - 无法字符串化的参数不处理
-                    continue
-            if sensitive in text:
-                new_args[index] = _redact_url_text(text)
+            if isinstance(arg, httpx.URL):
+                new_args[index] = _redact_url_text(str(arg))
+            elif isinstance(arg, str) and _is_http_url_text(arg):
+                new_args[index] = _redact_url_text(arg)
         record.args = tuple(new_args)
         return True
 
@@ -481,7 +473,11 @@ def _install_sensitive_url_filter() -> None:
         return
     httpx_logger = logging.getLogger("httpx")
     if not any(isinstance(f, _SensitiveUrlLogFilter) for f in httpx_logger.filters):
-        httpx_logger.addFilter(_SensitiveUrlLogFilter())
+        # 插到 filter 列表最前：litellm 在 import 时给 httpx logger 装了
+        # SecretRedactionFilter，它会把 record.args 塌缩进 msg 并清空 args
+        # ——排在其后时本模块在途 send 的 URL 已塌缩成整行字符串，脱敏
+        # 失效。logger 级 filter 按列表顺序执行，必须先于它重写 URL 参数。
+        httpx_logger.filters.insert(0, _SensitiveUrlLogFilter())
     _redact_filter_installed = True
 
 
@@ -504,7 +500,6 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         attempt.wire_model = deployment.wire_model
     url, headers, body = build_chat_completions_request(deployment, call_kwargs)
     _install_sensitive_url_filter()
-    redact_marker = _sensitive_url_marker(url)
     logger.debug(
         "[NativeTransport] POST %s model=%s stream=%s",
         _safe_url_for_log(url),
@@ -514,8 +509,8 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
     client = httpx.Client(timeout=_httpx_timeout(remaining))
     request = client.build_request("POST", url, json=body, headers=headers)
     try:
-        # 请求行日志在 send 内同步记录：脱敏标记只需覆盖 send 作用域。
-        redact_token = _native_send_redact.set(redact_marker)
+        # 请求行日志在 send 内同步记录：脱敏开关只需覆盖 send 作用域。
+        redact_token = _native_send_redact.set(True)
         try:
             response = client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:

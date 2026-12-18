@@ -1565,10 +1565,45 @@ with run.bind():
     assert request["auth_values"] == ["Bearer override-key"], request["auth_values"]
 
 
+def test_build_chat_completions_url_trailing_slash_and_query() -> None:
+    """显式 completion 路径（含尾部斜杠形态）不重复追加后缀；query 原样保留。"""
+    from src.llm.native_transport import build_chat_completions_url
+
+    assert (
+        build_chat_completions_url("https://gw/v1?key=k")
+        == "https://gw/v1/chat/completions?key=k"
+    )
+    assert (
+        build_chat_completions_url("https://gw/v1/chat/completions?key=k")
+        == "https://gw/v1/chat/completions?key=k"
+    )
+    assert (
+        build_chat_completions_url("https://gw/v1/chat/completions/?key=k")
+        == "https://gw/v1/chat/completions?key=k"
+    )
+    assert (
+        build_chat_completions_url("https://gw/v1/")
+        == "https://gw/v1/chat/completions"
+    )
+    assert build_chat_completions_url("https://gw") == "https://gw/chat/completions"
+    assert (
+        build_chat_completions_url("https://gw/v1/chat/completions/")
+        == "https://gw/v1/chat/completions"
+    )
+
+
 def test_httpx_info_log_redacts_configured_query(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
-    """httpx INFO 请求行的配置网关 query 被脱敏，sentinel 不落服务日志。"""
+    """httpx INFO 请求行的配置网关 query 被脱敏，sentinel 不落服务日志。
+
+    参数名取中性形态（litellm 的全局 secret regex 不识别），query 值带
+    空格：normalized URL 会把它编码成 ``%20``。真实应用里 litellm import
+    时给 httpx logger 装了 ``SecretRedactionFilter``，它会把 record.args
+    塌缩进 msg——本模块脱敏 filter 必须排在它之前执行。正证明两端都读
+    实物——回环 wire 收到编码后的原始 query（语义保留），HTTPX INFO
+    记录里既无原文也无编码形态的 sentinel，且本模块 filter 位于最前。
+    """
     base, observed = provider
     observed["script"] = [{}]
     result = run_native(
@@ -1585,6 +1620,7 @@ class _Capture(logging.Handler):
         except Exception:
             pass
 
+from src.llm.native_transport import _SensitiveUrlLogFilter
 httpx_logger = logging.getLogger("httpx")
 httpx_logger.setLevel(logging.INFO)
 httpx_logger.addHandler(_Capture(level=logging.INFO))
@@ -1592,17 +1628,18 @@ run = ResearchRun(60)
 with run.bind():
     text = GeminiAnalyzer().generate_text("hello")
     assert text == \'{"status":"ok"}\', text
+assert isinstance(
+    httpx_logger.filters[0], _SensitiveUrlLogFilter
+), httpx_logger.filters  # 排在 litellm SecretRedactionFilter 之前
 body = "\\n".join(records)
 assert "HTTP Request" in body, body[:400]  # 真实请求行确实被记录
-assert "sentinel-cred" not in body, body[:400]  # 凭据 query 不落日志
-assert (
-    "<redacted-query>" in body or "REDACTED" in body
-), body[:400]  # 脱敏标记可见（自身标记或 httpx 内置脱敏）
+assert "sentinel-value" not in body, body[:400]  # 原文/编码形态都不落日志
+assert "<redacted-query>" in body, body[:400]  # 本模块脱敏确实发生
 ''',
         deployments=[
             {
                 "model_name": "openai/fixture",
-                "api_base": f"{base}?key=sentinel-cred",
+                "api_base": f"{base}?ref=sentinel-value token",
                 "api_key": "fixture-key",
             }
         ],
@@ -1610,6 +1647,64 @@ assert (
     assert result.returncode == 0, result.stdout + result.stderr
     assert_native_active(result)
     assert observed["count"] == 1
+    # 正证明：网关 query 语义原样保留在真实 wire 上（空格编码为 %20）。
+    assert (
+        observed["requests"][0]["path"]
+        == "/v1/chat/completions?ref=sentinel-value%20token"
+    ), observed["requests"][0]["path"]
+
+
+def test_sensitive_url_log_filter_redacts_url_args_without_substring_match() -> None:
+    """send 作用域内 URL 参数无条件脱敏；不依赖原文子串匹配。
+
+    httpx 以 ``httpx.URL`` 对象作为请求行日志参数，normalized 文本会把
+    空格编码成 ``%20``——原文 marker 比对必漏（本次修复的缺陷）。过滤
+    器必须对 URL 类型参数直接去 query/userinfo；作用域外的记录不受影响。
+    """
+    import logging
+
+    import httpx
+
+    from src.llm.native_transport import (
+        _native_send_redact,
+        _SensitiveUrlLogFilter,
+    )
+
+    url_filter = _SensitiveUrlLogFilter()
+    template = 'HTTP Request: %s %s "%s %d %s"'
+
+    def _record(u: Any) -> logging.LogRecord:
+        return logging.LogRecord(
+            "httpx",
+            logging.INFO,
+            "p",
+            1,
+            template,
+            ("POST", u, "HTTP/1.1", 200, "OK"),
+            None,
+        )
+
+    # 编码形态的 query（%20）：修复前子串匹配漏掉的形态。
+    encoded = httpx.URL("https://gw.example/v1/chat/completions?key=QUERY%20SENTINEL")
+    token = _native_send_redact.set(True)
+    try:
+        in_scope = encoded
+        record = _record(in_scope)
+        assert url_filter.filter(record) is True
+        message = record.getMessage()
+        assert "QUERY%20SENTINEL" not in message and "QUERY SENTINEL" not in message, message
+        assert "<redacted-query>" in message, message
+        assert "https://gw.example/v1/chat/completions" in message, message
+        # userinfo 形态同样无条件脱敏。
+        userinfo_record = _record(httpx.URL("https://user:pw@gw.example/v1/chat/completions"))
+        assert url_filter.filter(userinfo_record) is True
+        assert "user:pw@" not in userinfo_record.getMessage()
+    finally:
+        _native_send_redact.reset(token)
+    # 作用域外：无关 httpx 活动的日志行为保持不变。
+    outside = _record(encoded)
+    assert url_filter.filter(outside) is True
+    assert "QUERY%20SENTINEL" in outside.getMessage()
 
 
 # ---------------------------------------------------------------------------
@@ -1711,6 +1806,94 @@ print("USAGE-ROWS:" + json.dumps(rows))
     assert backup_row[6]
 
 
+def test_ordinary_report_entry_audits_outbound_without_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """普通 analyze 入口：503 缺报主 + 已知备用 = 每物理出站一行审计。
+
+    修复前供应商未报用量的失败主不写审计行（2 物理出站仅 1 行）；现在
+    出站 attempt 终态补一行未知事实：numeric 兼容列保持既有表示（0），
+    normalized 列 NULL 且 cache_observation=no_usage，与显式已知零可区分；
+    stock 归属与消息指纹保留。备用 api_base 用尾斜杠显式 completion 路径，
+    wire 上不出现重复后缀（URL 归一回归的真实 wire 断言）。
+    """
+    base, observed = provider
+    no_usage_rejection = {"error": {"message": "Controlled 503 without usage"}}
+    report_text = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
+    half = len(report_text) // 2
+    observed["script"] = [
+        {"mode": "status", "code": 503, "payload": no_usage_rejection},
+        {
+            "mode": "sse",
+            "frames": [
+                _content_frame(report_text[:half]),
+                _content_frame(report_text[half:]),
+                _finish_frame(),
+                _usage_frame(),
+            ],
+        },
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+run = ResearchRun(60)
+with run.bind():
+    result = GeminiAnalyzer().analyze(
+        {"code": "600002", "stock_name": "候选验收样本"},
+        news_context=None,
+    )
+    assert result.success, result.error_message
+import sqlite3, os
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+rows = conn.execute(
+    "SELECT call_type, model, stock_code, prompt_tokens, completion_tokens,"
+    " total_tokens, normalized_total_tokens, cache_observation, messages_hmac"
+    " FROM llm_usage ORDER BY id"
+).fetchall()
+print("USAGE-ROWS:" + json.dumps(rows))
+''',
+        deployments=[
+            {"model_name": "openai/primary", "api_base": base, "api_key": "k1"},
+            {
+                "model_name": "openai/backup",
+                "api_base": f"{base}/chat/completions/",
+                "api_key": "k2",
+            },
+        ],
+        extra_env={
+            "LITELLM_MODEL": "openai/primary",
+            "LITELLM_FALLBACK_MODELS": "openai/backup",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    assert observed["count"] == 2  # 两个物理出站：503 缺报主 + SSE 备
+    # 尾斜杠显式路径归一：path 恰好一个 /chat/completions，无重复后缀。
+    assert observed["requests"][0]["path"] == "/v1/chat/completions"
+    assert observed["requests"][1]["path"] == "/v1/chat/completions", (
+        observed["requests"][1]["path"]
+    )
+    lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
+    assert lines, result.stdout[-2000:]
+    usage_rows = json.loads(lines[-1][len("USAGE-ROWS:"):])
+    assert len(usage_rows) == 2, usage_rows  # 每物理出站一行，缺报也有一行
+    primary_row, backup_row = usage_rows
+    # 缺报主：未知审计行——兼容列 0、normalized NULL、no_usage 与已知零区分。
+    assert primary_row[0] == "analysis" and primary_row[1] == "openai/primary"
+    assert primary_row[2] == "600002"
+    assert primary_row[3:6] == [0, 0, 0]
+    assert primary_row[6] is None
+    assert primary_row[7] == "no_usage"
+    assert primary_row[8]  # 消息指纹保留
+    # 已知备用：known 行不受影响。
+    assert backup_row[0] == "analysis" and backup_row[1] == "openai/backup"
+    assert backup_row[2] == "600002"
+    assert backup_row[3:6] == [5, 3, 8]
+    assert backup_row[6] == 8
+    assert backup_row[8]
+
+
 def test_queued_explicit_cancel_zero_outbound(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1789,19 +1972,29 @@ assert "deepseek/" in details.get("compatibility_reason", ""), details
 
 
 def test_explicit_native_transport_native_deployment_repr_safe() -> None:
-    """凭据与可能携带凭据头的字段不在 dataclass repr 中暴露。"""
-    from src.llm.native_transport import NativeDeployment
+    """凭据与可能携带凭据头的字段不在 dataclass repr 中暴露。
+
+    api_base 本身可能携带网关凭据（query 或 userinfo）：Deployment 与
+    Plan 两级 repr 都不得暴露。
+    """
+    from src.llm.native_transport import NativeDeployment, NativePlan
 
     deployment = NativeDeployment(
         alias="openai/fixture",
         wire_model="fixture",
-        api_base="https://gw.example/v1",
+        api_base="https://gw.example/v1?key=query-secret&x=y",
         api_key="secret-value",
         extra_headers={"Authorization": "Bearer secret-value"},
-        entry_params={"api_key": "secret-value"},
+        entry_params={
+            "api_key": "secret-value",
+            "api_base": "https://userinfo-secret@gw.example/v1",
+        },
     )
-    rendered = repr(deployment)
+    plan = NativePlan(alias="openai/fixture", deployments=(deployment,))
+    rendered = repr(deployment) + repr(plan)
     assert "secret-value" not in rendered, rendered
+    assert "query-secret" not in rendered, rendered
+    assert "userinfo-secret" not in rendered, rendered
 
 
 def test_default_mode_ordinary_entry_keeps_single_winner_row(

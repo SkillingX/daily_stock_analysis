@@ -75,18 +75,25 @@
   流式用量选择：供应商已报用量（含显式零值）不被估算覆盖；既有估算器
   只在真缺席时运行。
 - **请求构造与凭据安全**：`api_base` 携带网关 query（如 `?key=...`）时
-  请求 URL 在 path 上拼接 `/chat/completions`、query 原样保留；
-  `Authorization` 与 `extra_headers` 大小写不敏感合并，同名配置头覆盖
-  规范头，每端点恰好一个有效值；`api_key` 仅进入 `Authorization` 头；
-  错误与日志不回显凭据，部署 dataclass 的凭据字段（`api_key`/
-  `extra_headers`/`entry_params`）不进 repr；httpx INFO 请求行中的配置
-  query/userinfo 仅在原生 send 作用域内被脱敏（request-local 作用域，
-  不改全局日志行为）。
+  请求 URL 在 path 上拼接 `/chat/completions`、query 原样保留；已显式
+  含 completion 路径的 base（含尾部斜杠形态）先归一尾部斜杠再判定，
+  不重复追加后缀；`Authorization` 与 `extra_headers` 大小写不敏感合并，
+  同名配置头覆盖规范头，每端点恰好一个有效值；`api_key` 仅进入
+  `Authorization` 头；错误与日志不回显凭据，部署 dataclass 的凭据字段
+  （`api_base` 的 query/userinfo、`api_key`/`extra_headers`/
+  `entry_params`）不进 repr；httpx 记录中的 URL 参数仅在原生 send
+  作用域内无条件去 query/userinfo（request-local 作用域，不依赖原文
+  子串比对，filter 排在 litellm 全局脱敏 filter 之前，不改全局日志
+  行为）。
 - **普通入口记账（opt-in）**：`LLM_NATIVE_TRANSPORT=native` 时普通个股
-  分析入口（`GeminiAnalyzer.analyze`）的每次物理尝试经既有 attempt/usage
-  机制各写一行审计事实（含失败但供应商已报用量的尝试），行带 stock_code
-  与消息指纹，winner 不重复写第二行；默认/legacy 模式保持既有单 winner
-  持久化，回滚行为不变。
+  分析入口（`GeminiAnalyzer.analyze`）的每个物理出站经既有 attempt/usage
+  机制各写一行审计事实：供应商已报用量的尝试写已知行（含失败但已报
+  用量的尝试），供应商未报用量的出站在终态补一行未知事实（numeric
+  兼容列保持既有 0 表示，normalized 列 NULL 且
+  `cache_observation=no_usage`，与显式已知零可区分）；行带 stock_code
+  与消息指纹，winner 不重复写第二行；预出站终结（排队超时/取消）与
+  在途取消不插行。默认/legacy 模式保持既有单 winner 持久化，回滚行为
+  不变。
 
 ## 已知边界（本批显式限制）
 
