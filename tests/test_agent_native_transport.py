@@ -878,3 +878,200 @@ def test_native_dribbled_headers_do_not_extend_first_window(
     finally:
         primary.shutdown()
         primary.server_close()
+
+
+def test_native_stopped_call_with_late_connect_sends_zero_outbound(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop 后迟到的连接不得产生任何物理出站（spec185 lateconnect 序列）。
+
+    真实回环序列：getaddrinfo 阻塞使连接无法完成 → 请求级停止在 header
+    等待期收尾（零出站、名额归还）→ 解析器放行后连接才迟到完成——按
+    httpx 官方 trace 契约（完成事件的流对象在 ``info["return_value"]``）
+    立即 shutdown，写前栅栏在 header 字节写出前中止 send：供应商零请求、
+    无悬挂泵线程。"""
+    env, state = native_env
+    entered = threading.Event()
+    release = threading.Event()
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def held_resolver(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "127.0.0.1" and not release.is_set():
+            entered.set()
+            release.wait(4)
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    class GuardProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+
+    primary = ThreadingHTTPServer(("127.0.0.1", 0), GuardProvider)
+    primary.daemon_threads = True
+    threading.Thread(target=primary.serve_forever, daemon=True).start()
+    try:
+        from src.agent.llm_adapter import LLMToolAdapter
+        from src.llm import concurrency
+
+        config = env["config"]
+        config.llm_model_list[0]["litellm_params"]["api_base"] = (
+            f"http://127.0.0.1:{primary.server_port}/v1"
+        )
+        config.litellm_fallback_models = []
+        monkeypatch.setattr(socket, "getaddrinfo", held_resolver)
+        stopped = threading.Event()
+        adapter = LLMToolAdapter(config)
+        adapter.bind_stream_stop_check(stopped.is_set)
+        orig_threads = set(threading.enumerate())
+        result: list[Any] = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                adapter.call_text([{"role": "user", "content": "迟到连接"}], timeout=6)
+            )
+        )
+        worker.start()
+        # 连接阻塞在解析器上：请求在途、供应商零请求。
+        assert entered.wait(3)
+        stopped.set()
+        worker.join(timeout=4)
+        # 停止在 header 等待期收尾：worker 失败终局、名额归还、零出站。
+        assert result and result[0].provider == "error"
+        assert concurrency._in_flight == 0
+        assert state["count"] == 0
+        # 解析器放行：迟到的连接完成即被 shutdown，写前栅栏拦截字节。
+        release.set()
+        end = time.monotonic() + 2
+        while time.monotonic() < end and any(
+            thread.name == "native-transport-pump"
+            for thread in threading.enumerate()
+            if thread not in orig_threads
+        ):
+            time.sleep(0.02)
+        live_pumps = [
+            thread.name
+            for thread in threading.enumerate()
+            if thread.name == "native-transport-pump" and thread not in orig_threads
+        ]
+        assert not live_pumps, live_pumps
+        assert state["count"] == 0, state["requests"]
+    finally:
+        release.set()
+        primary.shutdown()
+        primary.server_close()
+
+
+@pytest.mark.parametrize("header_sent", [False, True])
+def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+    header_sent: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """请求级停止（无 run 上下文）且物理出站已成：账本落 cancelled_in_flight。
+
+    同一静默 header 夹具参数化两种真实形态：响应 header 未到（header 等
+    待期停止，负分支用供应商 latch 定相位）与 header 已到但无任何 SSE 块
+    （流消费期停止，相位由真实 ``NativeStreamIterator.__next__`` 入口的
+    spy Event 确定——委托原实现，不替换传输/响应，两相位与调度无关）。
+    两处的分类（send 失败路径 ``_fail_attempt`` 与流消费 ``_LimitedStream``）
+    必须一致：outbound 事实成立即取消在途，不得误标 provider_error；泵
+    线程及时退出、名额归还。"""
+    import socket as socket_module
+
+    env, state = native_env
+    seen = threading.Event()
+    stopped = threading.Event()
+    drained = threading.Event()
+    latch = threading.Event()
+    answers: list[Any] = []
+    attempts: list[Any] = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if header_sent:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+            self.connection.settimeout(0.04)
+            seen.set()
+            while not latch.is_set():
+                try:
+                    if self.connection.recv(1, socket_module.MSG_PEEK) == b"":
+                        drained.set()
+                        return
+                except TimeoutError:
+                    continue
+                except OSError:
+                    drained.set()
+                    return
+
+    primary = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    primary.daemon_threads = True
+    threading.Thread(target=primary.serve_forever, daemon=True).start()
+    try:
+        from src.agent.llm_adapter import LLMToolAdapter
+        from src.llm import concurrency
+        from src.llm.attempt import last_attempt
+
+        config = env["config"]
+        config.llm_model_list[0]["litellm_params"]["api_base"] = (
+            f"http://127.0.0.1:{primary.server_port}/v1"
+        )
+        config.llm_stream_first_chunk_timeout = 4
+        config.litellm_fallback_models = []
+        next_entered = threading.Event()
+        if header_sent:
+            from src.llm.native_transport import NativeStreamIterator
+
+            original_next = NativeStreamIterator.__next__
+
+            def spying_next(iterator: NativeStreamIterator) -> dict[str, Any]:
+                # spy：只观测真实 __next__ 的进入时刻并委托原实现。
+                next_entered.set()
+                return original_next(iterator)
+
+            monkeypatch.setattr(NativeStreamIterator, "__next__", spying_next)
+        orig_threads = set(threading.enumerate())
+        adapter = LLMToolAdapter(config)
+        adapter.bind_stream_stop_check(stopped.is_set)
+
+        def call() -> None:
+            answers.append(
+                adapter.call_text([{"role": "user", "content": "静默 header"}], timeout=6)
+            )
+            attempts.append(last_attempt.get())
+
+        worker = threading.Thread(target=call)
+        worker.start()
+        assert seen.wait(3)
+        if header_sent:
+            # 确定性握手：流消费已真实进入 __next__ 后再置停止。
+            assert next_entered.wait(3)
+        stopped.set()
+        worker.join(timeout=2)
+        live_pumps = [
+            thread
+            for thread in threading.enumerate()
+            if thread not in orig_threads and thread.name == "native-transport-pump"
+        ]
+        assert answers and answers[0].provider == "error"
+        assert concurrency._in_flight == 0
+        assert len(attempts) == 1 and attempts[0] is not None
+        assert attempts[0].outbound is True
+        assert attempts[0].status == "cancelled_in_flight"
+        assert not live_pumps and drained.wait(0.12), (
+            [thread.name for thread in live_pumps],
+            drained.is_set(),
+        )
+    finally:
+        latch.set()
+        primary.shutdown()
+        primary.server_close()

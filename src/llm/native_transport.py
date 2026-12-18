@@ -29,12 +29,13 @@ import json
 import logging
 import socket
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
 from collections.abc import Callable
-from typing import Any, Iterator, Mapping, NoReturn
+from typing import Any, Iterator, Mapping, NoReturn, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -182,6 +183,16 @@ class NativeStreamStopRequested(Exception):
     stream_stop = True
 
 
+class _SendFencedAfterStop(Exception):
+    """写前栅栏：owning 泵停止后拦截迟到的请求字节写出。
+
+    仅由泵线程 send 路径的 trace 回调（``send_request_headers.started``）
+    在停止态抛出，用于在 header 字节写出前中止 send 并退出泵线程；
+    停止后的错误不再被消费（``_offer`` 在停止态直接丢弃），异常类型本身
+    不参与任何归类。
+    """
+
+
 # 请求级在途流停止探针：绑定方（问股 SSE 端点经适配器）在客户端断开时
 # 置位共享标志；泵的取块轮询每片核对。ContextVar 只在绑定线程的调用上下文
 # 内可见——普通报告/深研路径不绑定，行为不变。
@@ -190,9 +201,22 @@ _stream_stop_probe: ContextVar[Any] = ContextVar(
 )
 
 
-def set_stream_stop_probe(check: Any) -> Any:
-    """为调用方上下文绑定请求级在途流停止探针；返回 reset token。"""
-    return _stream_stop_probe.set(check)
+@contextmanager
+def stream_stop_probe_scope(check: Callable[[], bool] | None) -> Iterator[None]:
+    """把请求级停止探针绑定到本调用上下文，退出时恢复（typed、scoped）。
+
+    原生与 LiteLLM 派发共用此绑定边界：准入排队的轮询切片与传输收尾的
+    停止核对读同一探针——排队等待期间断开的请求同样零出站及时终局。
+    未绑定探针（普通报告/渠道测试）行为完全不变。
+    """
+    if check is None:
+        yield
+        return
+    token = _stream_stop_probe.set(check)
+    try:
+        yield
+    finally:
+        _stream_stop_probe.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -688,21 +712,11 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         except BaseException:
             client.close()
             raise
+        # 非 Agent 窗口路径（#183 分析/渠道测试）：send 返回后泵只搬运
+        # body 字节；Agent 窗口形态只存在于 owned_send 分支。
+        pump = _PumpedByteStream(response)
 
     _mark_attempt_outbound(attempt)
-    if not owned_send:
-        if call_kwargs.get("stream") and first_timeout is not None:
-            # header 已到达：httpcore 在 body 读生成器首次迭代时读取
-            # request.extensions['timeout']['read']（httpx 0.27.0/
-            # httpcore 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证均按此采
-            # 纳），此后泵的每次读采用新上限；send 模式已在泵线程内、
-            # 首次 body 读之前放宽；未来版本若改为拷贝/快照该 dict，
-            # 本行退化为无效——body 读沿用发送期上限（更紧、阶段归属
-            # 仍由消费者窗口如实标注），不会变成无界流。
-            timeout_extension = request.extensions.get("timeout")
-            if isinstance(timeout_extension, dict):
-                timeout_extension["read"] = body_cap
-        pump = _PumpedByteStream(response)
     if response.status_code != 200:
         try:
             error_body_text = _read_body_bounded(pump, deadline, attempt)
@@ -901,12 +915,24 @@ class _PumpedByteStream:
 
     def _trace_send_milestone(self, name: str, info: Any) -> None:
         """记录 send 里程碑事实（不落日志）：header 已写出 / 连接已完成。"""
-        if name.endswith(".send_request_headers.complete"):
+        if name.endswith(".send_request_headers.started"):
+            # 写前栅栏（httpx 官方 trace 契约的 header 写开始事件）：
+            # owning 泵已停止后，迟到完成的连接不得再写出任何请求字节；
+            # 连接已建立则先 shutdown，随后异常中止 send、退出泵线程。
+            if self._stop.is_set():
+                self._shutdown_wire_stream()
+                raise _SendFencedAfterStop()
+        elif name.endswith(".send_request_headers.complete"):
             self._headers_sent = True
         elif name.endswith(".connect_tcp.complete") or name.endswith(
             ".start_tls.complete"
         ):
-            self._wire_stream = info.get("stream")
+            # 官方 trace 契约：完成事件的流对象在 info["return_value"]。
+            self._wire_stream = info.get("return_value")
+            if self._stop.is_set():
+                # stop 之后才完成的连接：立即 shutdown，不留悬挂传输；
+                # 后续写请求也会被写前栅栏拦截。
+                self._shutdown_wire_stream()
 
     @property
     def headers_sent(self) -> bool:
@@ -1019,7 +1045,9 @@ class _PumpedByteStream:
         """
         for kind, payload in self._events(deadline, window=window):
             if kind == "headers":
-                return payload
+                # 泵线程只以 ("headers", httpx.Response) 入队；队列载荷是宽
+                # Any，显式收窄到声明返回类型。
+                return cast(httpx.Response, payload)
             if kind == "eof":
                 raise NativeProviderError(
                     "native transport closed before response headers"

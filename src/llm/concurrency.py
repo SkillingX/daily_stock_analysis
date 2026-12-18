@@ -25,6 +25,7 @@ from src.llm.attempt import (
     STATUS_PROVIDER_ERROR,
     STATUS_QUEUE_TIMEOUT,
     STATUS_STOPPED_PRE_OUTBOUND,
+    STATUS_TIMEOUT,
     STATUS_TRUNCATED,
     ModelAttempt,
     attempt_entry,
@@ -166,7 +167,19 @@ class _LimitedStream(Iterator[Any]):
             # Classify before close(): close() itself finalizes an untouched
             # in_flight attempt as truncated, which would mask the read error.
             if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
-                self._attempt.status = STATUS_CANCELLED_IN_FLIGHT if self._run is not None and self._run.stop_reason else classify_call_error(exc, stopped=False)
+                # A request-scoped stop (stream_stop) is the same cancellation
+                # fact as a run stop: both classify cancelled_in_flight so the
+                # send-failure path (_fail_attempt) and stream consumption
+                # agree. Partial-delivery errors carry no stream_stop flag and
+                # keep their truncation semantics.
+                stopped = bool(getattr(exc, "stream_stop", False)) or (
+                    self._run is not None and bool(self._run.stop_reason)
+                )
+                self._attempt.status = (
+                    STATUS_CANCELLED_IN_FLIGHT
+                    if stopped
+                    else classify_call_error(exc, stopped=False)
+                )
                 # The timeout window (e.g. response_total on a shared native
                 # budget) rides on the structured transport error; keep it on
                 # the attempt even when the status came out truncated.
@@ -526,13 +539,19 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
         _extract_error_response_usage(attempt, error)
     if isinstance(error, ModelQueueTimeout):
         status = STATUS_QUEUE_TIMEOUT
-    elif isinstance(error, ResearchStopped):
-        status = STATUS_STOPPED_PRE_OUTBOUND
-    elif getattr(error, "stream_stop", False) and not attempt.outbound:
-        # Request-level stop before any transport evidence: nothing left the
-        # process; the owning request, not the provider, ended this attempt.
-        status = STATUS_STOPPED_PRE_OUTBOUND
+    elif isinstance(error, ResearchStopped) or getattr(error, "stream_stop", False):
+        # One stop classification for run-scoped and request-scoped stops:
+        # pre-outbound leaves nothing on the wire; after the outbound fact
+        # the owning party ended this attempt — cancelled_in_flight
+        # regardless of whether a research run backs the stop.
+        status = (
+            STATUS_STOPPED_PRE_OUTBOUND
+            if not attempt.outbound
+            else classify_call_error(error, stopped=True)
+        )
     elif attempt.outbound:
+        # Physical bytes already left the process: a run stop arriving after
+        # the outbound fact is an in-flight cancellation, never pre-outbound.
         status = STATUS_CANCELLED_IN_FLIGHT if run is not None and run.stop_reason else classify_call_error(error, stopped=False)
     elif attempt.status == STATUS_IN_FLIGHT:
         # Admitted but no transport evidence ever arrived (local preflight
@@ -540,6 +559,11 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
         status = STATUS_PROVIDER_ERROR
     else:
         status = STATUS_STOPPED_PRE_OUTBOUND
+    if status == STATUS_TIMEOUT and not attempt.timeout_phase:
+        # Preserve the structured phase carried by the error (header wait,
+        # idle window, ...): the attempt ledger keeps the same attribution
+        # the consumer-side paths already write directly.
+        attempt.timeout_phase = str(getattr(error, "timeout_phase", "") or "")
     attempt.fail(status=status, queue_started=queued_at, run=run)
     # Expose the failed attempt too: post-transport layers (failure usage
     # persistence) need the attempt that just ended. Parse refinement is

@@ -81,16 +81,23 @@
   捕获的已完成连接流，连接未完成则先关 client/连接池再 join——收敛顺序
   保证先物理关闭再释放名额/进入回退，晚到的 send 线程不与后续模型竞争
   （有界 join 是最后防线）。自然耗尽路径不触碰低层 socket。
-  `http11.send_request_headers.complete` 里程碑（httpx 文档化的 trace
-  扩展，回调只记录事实、不落任何日志——请求可能携带凭据）是 header 等待
-  期截止/停止时的出站记账依据：请求字节已完整写出才算出站，连接未完成
-  或未写出不计。
+  `http11.send_request_headers.complete` 里程碑（httpx 官方 trace 契约，
+  回调只记录事实、不落任何日志——请求可能携带凭据）是 header 等待期截止
+  /停止时的出站记账依据：请求字节已完整写出才算出站，连接未完成或未写出
+  不计。`connection.connect_tcp.complete`/`connection.start_tls.complete`
+  的已完成连接流按官方契约取自 `info["return_value"]`；owning 泵停止后
+  迟到完成的连接立即 shutdown、不留悬挂传输，`send_request_headers.started`
+  事件同时作为写前栅栏——停止态不再写出任何请求字节（复刻
+  spec185-lateconnect 序列：解析器放行后的迟到连接零物理出站）。
 - **排队取消零出站**：名额等待超时/取消发生在请求出站前，审计行
   `outbound=false`，零物理请求。请求级停止探针同样在准入边界核对——已关
   闭的请求不在共享名额上空等（同步与异步准入共用同一有界轮询核对），
   获准后、任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对
-  一次，零新出站；审计终态保持 `stopped_pre_outbound`（区别于在途取消
-  `cancelled_in_flight`），名额仅在传输关闭/所有权结束后归还。
+  一次，零新出站；出站前的停止审计终态保持 `stopped_pre_outbound`，出站
+  事实成立后的停止（run 级与请求级同一分类）落 `cancelled_in_flight`——
+  经既有 `classify_call_error` 单点归类，send 失败路径（`_fail_attempt`）
+  与流消费（`_LimitedStream`）两处一致，结构化 `timeout_phase` 随超时
+  错误保留；名额仅在传输关闭/所有权结束后归还。
 - **终结裁定收敛一处**：流迭代器只做观测（usage/finish_reason/交付
   事实），终结状态由 `_LimitedStream` 单点裁定，优先级为 owning-run
   取消 > 供应商截断（`finish_reason` 为 `length`/`content_filter`）>
@@ -154,14 +161,16 @@
 - **有界回退**：纯元数据帧后断流（零交付）按剩余共享预算走既有模型
   回退（`call_completion` 的跨别名次序）；预算耗尽零出站快速失败。
 - **取消与断连**：流在途时 owning run 取消保持既有 `ResearchStopped`
-  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点仅在
-  显式启用原生传输时绑定，默认/回滚配置的请求行为不变）由共享泵的有界
-  取块轮询核对——物理连接及时关闭、名额归还、零回退出站。探针同时覆盖
-  流在途之前与之后：排队等待中的关闭经准入边界的有界轮询及时退出，获准
-  后任何物理派发前最后核对；模型回退循环的每个别名派发前也核对——请求
-  已关闭时，即使下一配置是 LiteLLM 协议的备用别名（原生不可接管的渠道）
-  也不得再出站。已关闭的请求零新出站、零重试、零回退（审计保持
-  `stopped_pre_outbound`）。二者共用 `_LimitedStream` 既有收尾（终态
+  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点绑定，
+  默认未绑定的请求行为不变）经派发边界 scoped 绑定对原生与 LiteLLM
+  路径同等生效：原生流由共享泵的有界取块轮询核对——物理连接及时关闭、
+  名额归还、零回退出站；LiteLLM 路径的准入排队轮询读同一探针——排队
+  等待期间断开的请求同样零出站及时终局。探针同时覆盖流在途之前与之后：
+  获准后任何物理派发前最后核对；模型回退循环的每个别名派发前也核对——
+  请求已关闭时，即使下一配置是 LiteLLM 协议的备用别名（原生不可接管的
+  渠道）也不得再出站。已关闭的请求零新出站、零重试、零回退（出站前审计
+  保持 `stopped_pre_outbound`，出站事实成立后的停止落
+  `cancelled_in_flight`）。二者共用 `_LimitedStream` 既有收尾（终态
   落账、名额归还），无第二条监视线程。非流式响应体读取不在途中中断
   （#183 语义：已出站的完整响应返回后按取消事实记账）。
 - **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的

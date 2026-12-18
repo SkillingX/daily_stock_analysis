@@ -59,7 +59,7 @@ from src.llm.native_transport import (
     NativeStreamStopRequested,
     dispatch_native_plan,
     resolve_opted_in_native_plan,
-    set_stream_stop_probe,
+    stream_stop_probe_scope,
 )
 from src.llm.usage import (
     attach_message_hmacs,
@@ -719,14 +719,16 @@ class LLMToolAdapter:
         self._init_litellm()
 
     def bind_stream_stop_check(self, check: Any) -> None:
-        """Bind a request-scoped stop probe for in-flight native streams.
+        """Bind a request-scoped stop probe for in-flight streams.
 
         问股 SSE 端点在生成器关闭（客户端断开）时置位共享标志并绑定到此
-        适配器实例；绑定后该请求的原生流在共享泵的有界取块轮询上及时收尾
-        ——物理连接关闭、名额归还、不产生任何回退出站。探针同时在模型
-        回退循环的每个别名派发前核对：请求已关闭时，即使下一个配置的是
-        LiteLLM 协议别名也不得再出站。只作用于本次请求新建的适配器实例，
-        不进入全局状态，也不影响 legacy 传输路径。
+        适配器实例；探针经 :func:`stream_stop_probe_scope` 绑定到派发边界
+        （原生与 LiteLLM 路径共用）：原生流在共享泵的有界取块轮询上及时
+        收尾——物理连接关闭、名额归还、不产生任何回退出站；两条路径的
+        准入排队轮询读同一停止事实——排队等待期间断开的请求同样零出站
+        及时终局。探针同时在模型回退循环的每个别名派发前核对：请求已关闭
+        时，即使下一个配置的是 LiteLLM 协议别名也不得再出站。只作用于本次
+        请求新建的适配器实例，不进入全局状态。
         """
         self._stream_stop_check = check
 
@@ -1123,41 +1125,48 @@ class LLMToolAdapter:
         native_plan = resolve_opted_in_native_plan(
             model, self._config, labels_seen=self._native_plan_labels_seen
         )
-        if native_plan is not None:
-            try:
-                return self._native_call_round(
-                    native_plan,
-                    call_kwargs,
-                    openai_messages,
-                    model=model,
-                    model_list=recovery_model_list,
-                )
-            except Exception as e:
-                # 传输已终结（attempt 由边界收尾）；解析失败是其终态。
-                _refine_parse_error(e)
-                raise
-        if use_channel_router and self._router and model in _router_model_names:
-            # Channel / YAML path: Router manages all models in its model_list
-            acompletion_fn = cast(Router, self._router).acompletion
-        elif self._router and model == agent_primary_model and not use_channel_router:
-            # Legacy path: Router for primary model multi-key
-            acompletion_fn = cast(Router, self._router).acompletion
-        else:
-            # Legacy/direct-env path: direct call (also handles direct-env
-            # providers like groq/ or bedrock/ that are not in the Router
-            # model_list even when channel mode is active)
-            acompletion_fn = litellm.acompletion
+        # 请求级停止探针绑定到派发边界（原生与 LiteLLM 共用同一绑定，typed
+        # 且 scoped）：准入排队的轮询切片与传输收尾读同一停止事实——排队等
+        # 待期间断开的请求零出站及时终局；未绑定探针（普通报告/渠道测试）
+        # 行为不变。
+        with stream_stop_probe_scope(
+            self._stream_stop_check if callable(self._stream_stop_check) else None
+        ):
+            if native_plan is not None:
+                try:
+                    return self._native_call_round(
+                        native_plan,
+                        call_kwargs,
+                        openai_messages,
+                        model=model,
+                        model_list=recovery_model_list,
+                    )
+                except Exception as e:
+                    # 传输已终结（attempt 由边界收尾）；解析失败是其终态。
+                    _refine_parse_error(e)
+                    raise
+            if use_channel_router and self._router and model in _router_model_names:
+                # Channel / YAML path: Router manages all models in its model_list
+                acompletion_fn = cast(Router, self._router).acompletion
+            elif self._router and model == agent_primary_model and not use_channel_router:
+                # Legacy path: Router for primary model multi-key
+                acompletion_fn = cast(Router, self._router).acompletion
+            else:
+                # Legacy/direct-env path: direct call (also handles direct-env
+                # providers like groq/ or bedrock/ that are not in the Router
+                # model_list even when channel mode is active)
+                acompletion_fn = litellm.acompletion
 
-        # One async admission opens, fully consumes and aggregates the stream
-        # so the original parser below sees one complete response.
-        response, stream_raw_usage = self._streamed_completion(
-            acompletion_fn,
-            call_kwargs,
-            openai_messages,
-            model=model,
-            model_list=recovery_model_list,
-            timeout=timeout,
-        )
+            # One async admission opens, fully consumes and aggregates the stream
+            # so the original parser below sees one complete response.
+            response, stream_raw_usage = self._streamed_completion(
+                acompletion_fn,
+                call_kwargs,
+                openai_messages,
+                model=model,
+                model_list=recovery_model_list,
+                timeout=timeout,
+            )
 
         try:
             return self._parse_litellm_response(
@@ -1210,27 +1219,15 @@ class LLMToolAdapter:
             )
             return dispatch_native_plan(native_plan, kwargs, stream_windows=windows)
 
-        # 请求级停止探针绑定到本线程调用上下文：泵的取块轮询据此及时收尾。
-        probe_token = (
-            set_stream_stop_probe(self._stream_stop_check)
-            if self._stream_stop_check is not None
-            else None
+        stream = call_litellm_with_param_recovery(
+            _dispatch,
+            model=model,
+            call_kwargs=call_kwargs,
+            model_list=model_list,
+            logger=logger,
+            log_label="[NativeTransport]",
         )
-        try:
-            stream = call_litellm_with_param_recovery(
-                _dispatch,
-                model=model,
-                call_kwargs=call_kwargs,
-                model_list=model_list,
-                logger=logger,
-                log_label="[NativeTransport]",
-            )
-            chunks, finish, raw_usage = _collect_native_stream(stream, run)
-        finally:
-            if probe_token is not None:
-                from src.llm.native_transport import _stream_stop_probe
-
-                _stream_stop_probe.reset(probe_token)
+        chunks, finish, raw_usage = _collect_native_stream(stream, run)
         try:
             if finish is None:
                 # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
