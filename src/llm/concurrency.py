@@ -297,6 +297,17 @@ class _LimitedStream(Iterator[Any]):
                 # has run. Already-persisted attempts and other entries are
                 # no-ops.
                 if self._attempt is not None:
+                    # A raw SDK observation may already hold a known usage
+                    # tail that the outer chunk adoption never reached (the
+                    # reader lost the race to a concurrent close): adopt the
+                    # captured payload before the unknown decision, or a
+                    # captured total is persisted as an unknown row the
+                    # ledger can no longer correct. An empty snapshot means
+                    # nothing was observed on this transport — no absent
+                    # claim, so error-body usage adoption stays available.
+                    snapshot = self._raw_usage
+                    if snapshot and self._attempt.usage_presence == "unset":
+                        adopt_raw_stream_usage(self._attempt, snapshot, observed=True)
                     _persist_attempt_audit(self._attempt)
 
     def __getattr__(self, name: str) -> Any:
