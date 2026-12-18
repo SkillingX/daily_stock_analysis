@@ -20,14 +20,16 @@
   （`LLMToolAdapter` 的 `call_with_tools`/`call_text` 共享 completion 路径）
   与图像识股（`/api/v1/stocks/extract-from-image`），以及 #186 迁移的
   报告直调点：产业链数据 C 链路（`SupplyChainDataService._fetch_from_llm`，
-  普通报告与异步 Serenity 共用）、研究评分两处提取
+  普通报告与异步 Serenity 共用）与研究评分两处提取
   （`ResearchScoringService.extract_supply_chain_from_llm` 与
-  `.extract_supply_chain_from_annual_report`，内嵌五段式/深研框架共用）与
-  主观评分（`LLMSubjectiveScoringService._call_llm`）。以上入口共用同一
-  opt-in 解析入口（`resolve_opted_in_native_plan`，一次性保持标签）；
-  深研执行器、六维评分与大盘复盘分别经 #185 的共享 completion 路径与
-  #183 的分析入口随批生效。AlphaSift 热点摘要与 `litellm.token_counter`
-  不在本批范围（分别属 #182 / #188）。
+  `.extract_supply_chain_from_annual_report`，内嵌五段式/深研框架共用）。
+  以上入口共用同一 opt-in 解析入口（`resolve_opted_in_native_plan`，
+  一次性保持标签）；深研执行器、六维评分与大盘复盘分别经 #185 的共享
+  completion 路径与 #183 的分析入口随批生效。
+  `LLMSubjectiveScoringService` 保持其取消安全的既有 LiteLLM 路径
+  （deferred，另票再议）：六维评分的生产 Agent 路径（`LLMToolAdapter`）
+  不受影响、保持原生。AlphaSift 热点摘要属 #182 另票交付；
+  `litellm.token_counter` 属 #188 拆除项。
 - **LiteLLM 依赖保留**：本批不移除依赖；默认（未配置或 `litellm`）行为与
   回滚方式完全不变。
 
@@ -199,7 +201,7 @@
 ## 报告直调点与 Scheduler 热身执行器（issue #186 复用语义）
 
 - **共享非流式 shim**：既有 `limited_completion(litellm.completion)` 直调
-  点（产业链 C 链路、研究评分提取、主观评分）在原生 opt-in 下经
+  点（产业链 C 链路、研究评分提取）在原生 opt-in 下经
   `native_completion_text`（`src.llm.native_transport`）出站：admission、
   逐请求审计、共享单调预算与 #183 完全一致；生成参数被网关拒绝时按共享
   恢复机制重试一次。返回空字符串表示响应无文本（与既有
@@ -209,11 +211,17 @@
   `LLM_STREAM_RESPONSE_TIMEOUT` 每调用硬上限并经共享预算传导到参数恢复
   重试与备用部署——无界物理请求不得占住并发名额（legacy LiteLLM 路径
   自带默认请求超时）；显式正预算原样保留。超时保持未知用量语义。
+- **共享生成准备**：shim 接收调用方解析别名/计划所用的同一份 Config
+  快照（贯穿预算、effort 与恢复缓存键）；按计划部署的 wire 模型（自带
+  provider 限定——别名直传会漏掉匹配）共享既有 MiniMax thinking/effort
+  整形，生成参数（温度指令 + 已学习的参数恢复缓存）由
+  `apply_litellm_generation_params` 统一套用，重复提取经缓存读取跳过
+  已知被拒参数（缓存键与成功写入同源，按 `config.llm_model_list` 记忆）。
 - **生效别名**：直调点的原生分支取生效配置角色别名
   （`config.litellm_model`，渠道 profile 可不经 `LITELLM_MODEL` env 推断，
-  Scheduler 以 YAML 部署别名为准），未配置时落回各调用文档化默认模型；
-  `LLMSubjectiveScoringService` 保持入口显式 `self.model` 优先于配置推断
-  别名。legacy（非 opt-in）分支保持既有 env 默认模型行为不变。
+  Scheduler 以 YAML 部署别名为准），未配置时落回各调用文档化默认模型。
+  legacy（非 opt-in）分支保持既有请求形状与 env 默认模型行为不变
+  （annual 提取保持 pre-#186 无整形原样）。
 - **用量归属（仅 opt-in）**：原生 opt-in 下，直调在无归属 scope 时经
   `attempt_scope_if_unbound` 以普通报告入口（`analysis`）逐物理请求写
   审计行——供应商已报用量写已知行，出站未报用量的终态补未知行，行带

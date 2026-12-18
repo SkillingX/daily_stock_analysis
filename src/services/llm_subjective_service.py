@@ -8,26 +8,16 @@ Uses LLM to perform subjective analysis and scoring for:
 3. Sentiment analysis
 """
 
-import asyncio
 import json
 import logging
-from contextlib import nullcontext
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 
-from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.llm.concurrency import limited_acompletion
 from src.config import get_config
 from src.llm.generation_params import apply_minimax_reasoning_params
-from src.llm.native_transport import (
-    native_completion_text,
-    resolve_opted_in_native_plan,
-)
 
 logger = logging.getLogger(__name__)
-
-# 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
-_NATIVE_LABELS: set[str] = set()
 
 
 class LLMSubjectiveScoringService:
@@ -95,7 +85,7 @@ class LLMSubjectiveScoringService:
         )
 
         try:
-            response = await self._call_llm(prompt, stock_code=stock_code)
+            response = await self._call_llm(prompt)
             return self._parse_supply_chain_response(response)
         except Exception as e:
             logger.error(f"[LLMSubjectiveScoring] Supply chain analysis failed: {e}")
@@ -137,7 +127,7 @@ class LLMSubjectiveScoringService:
         )
 
         try:
-            response = await self._call_llm(prompt, stock_code=stock_code)
+            response = await self._call_llm(prompt)
             return self._parse_value_response(response)
         except Exception as e:
             logger.error(f"[LLMSubjectiveScoring] Value analysis failed: {e}")
@@ -148,7 +138,6 @@ class LLMSubjectiveScoringService:
         news_summary: str = "",
         analyst_report: str = "",
         social_sentiment: str = "",
-        stock_code: str = "",
     ) -> Dict[str, Any]:
         """
         Infer sentiment using LLM.
@@ -157,7 +146,6 @@ class LLMSubjectiveScoringService:
             news_summary: News summary text
             analyst_report: Analyst report summary
             social_sentiment: Social media sentiment
-            stock_code: Optional business attribution for usage audit rows
 
         Returns:
             Dict with sentiment inference
@@ -167,84 +155,36 @@ class LLMSubjectiveScoringService:
         )
 
         try:
-            response = await self._call_llm(prompt, stock_code=stock_code)
+            response = await self._call_llm(prompt)
             return self._parse_sentiment_response(response)
         except Exception as e:
             logger.error(f"[LLMSubjectiveScoring] Sentiment inference failed: {e}")
             return {"sentiment": "neutral", "confidence": 0.5}
 
-    async def _call_llm(self, prompt: str, *, stock_code: str = "") -> str:
+    async def _call_llm(self, prompt: str) -> str:
         """Call LLM API"""
-        config = get_config()
-        model = self.model or "gpt-3.5-turbo"
-        # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据
-        # 解析：model_list 中可接管的部署经共享原生边界直连（同步物理请求
-        # 在线程内执行，不阻塞事件循环；无显式调用预算时由共享 shim 套用
-        # 配置的每调用硬上限）；其余渠道保持既有 LiteLLM 路径（一次性标签）。
-        # 原生分支保持入口显式模型语义：调用方构造时传入的有效 self.model
-        # 优先于配置推断别名；两者皆缺时落回本调用文档化默认模型。
-        native_model = (
-            (self.model or "").strip()
-            or (getattr(config, "litellm_model", "") or "").strip()
-            or "gpt-3.5-turbo"
-        )
-        native_plan = resolve_opted_in_native_plan(
-            native_model, config, labels_seen=_NATIVE_LABELS
-        )
-        # 原生 opt-in 下，普通报告下游直调在无归属 scope 时以普通报告入口
-        # 逐物理请求记账（issue #186 用量归属，已有业务 scope 时保持原归
-        # 属）；legacy 默认保持既有无逐笔审计行为不变。
-        ledger_scope = (
-            attempt_scope_if_unbound(
-                ENTRY_ANALYSIS, "subjective_scoring", stock_code=stock_code
+        client = self._get_client()
+        if client is None:
+            raise RuntimeError("LLM client not available")
+
+        try:
+            model = self.model or "gpt-3.5-turbo"
+            call_kwargs = apply_minimax_reasoning_params(
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                },
+                [model],
+                get_config().minimax_reasoning_effort,
             )
-            if getattr(config, "llm_native_transport", "") == "native"
-            else nullcontext()
-        )
-        with ledger_scope:
-            if native_plan is not None:
-                call_kwargs = apply_minimax_reasoning_params(
-                    {
-                        "model": native_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.3,
-                    },
-                    [native_model],
-                    config.minimax_reasoning_effort,
-                )
-                try:
-                    return await asyncio.to_thread(
-                        native_completion_text,
-                        native_plan,
-                        call_kwargs,
-                        model_list=config.llm_model_list,
-                        logger=logger,
-                    )
-                except Exception as e:
-                    logger.error(f"[LLMSubjectiveScoring] LLM call failed: {e}")
-                    raise
-
-            client = self._get_client()
-            if client is None:
-                raise RuntimeError("LLM client not available")
-
-            try:
-                call_kwargs = apply_minimax_reasoning_params(
-                    {
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.3,
-                    },
-                    [model],
-                    config.minimax_reasoning_effort,
-                )
-                response = await limited_acompletion(client, **call_kwargs)
-                response_obj: Any = response
-                content_raw: Any = response_obj.choices[0].message.content
-                return content_raw if content_raw is not None else ""
-            except Exception as e:
-                logger.error(f"[LLMSubjectiveScoring] LLM call failed: {e}")
-                raise
+            response = await limited_acompletion(client, **call_kwargs)
+            response_obj: Any = response
+            content_raw: Any = response_obj.choices[0].message.content
+            return content_raw if content_raw is not None else ""
+        except Exception as e:
+            logger.error(f"[LLMSubjectiveScoring] LLM call failed: {e}")
+            raise
 
     def _parse_supply_chain_response(self, response: str) -> Dict[str, Any]:
         """Parse LLM supply chain response"""

@@ -786,7 +786,7 @@ class ResearchScoringService:
                 native_model, config, labels_seen=_NATIVE_LABELS
             )
             model = native_model if native_plan is not None else extraction_model
-            call_kwargs: Dict[str, Any] = {
+            base_kwargs: Dict[str, Any] = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
@@ -806,16 +806,19 @@ class ResearchScoringService:
             )
             with ledger_scope:
                 if native_plan is not None:
+                    # 共享 shim 完成原生请求准备（wire 模型解析、thinking/
+                    # MiniMax 整形、生成参数与已学习的恢复缓存）。
                     content: str = native_completion_text(
                         native_plan,
-                        call_kwargs,
-                        model_list=config.llm_model_list,
+                        base_kwargs,
+                        config=config,
                         logger=logger,
                     )
                 else:
+                    # legacy 保持 pre-#186 请求原样（该直调本无生成整形）。
                     from litellm import completion
 
-                    response = limited_completion(completion, **call_kwargs)
+                    response = limited_completion(completion, **base_kwargs)
                     content_raw: Any = response.choices[0].message.content
                     content = content_raw if content_raw is not None else ""
             import json
@@ -904,16 +907,12 @@ class ResearchScoringService:
                 native_model, config, labels_seen=_NATIVE_LABELS
             )
             model = native_model if native_plan is not None else model
-            call_kwargs = apply_minimax_reasoning_params(
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 500,
-                },
-                [model],
-                config.minimax_reasoning_effort,
-            )
+            base_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 500,
+            }
             # 原生 opt-in 下，普通报告下游直调在无归属 scope 时以普通报告
             # 入口逐物理请求记账（issue #186 用量归属，已有业务 scope 时
             # 保持原归属）；legacy 默认保持既有无逐笔审计行为不变。
@@ -928,13 +927,21 @@ class ResearchScoringService:
             )
             with ledger_scope:
                 if native_plan is not None:
+                    # 共享 shim 完成原生请求准备（wire 模型解析、thinking/
+                    # MiniMax 整形、生成参数与已学习的恢复缓存）。
                     content_raw: Any = native_completion_text(
                         native_plan,
-                        call_kwargs,
-                        model_list=config.llm_model_list,
+                        base_kwargs,
+                        config=config,
                         logger=logger,
                     )
                 else:
+                    # legacy 保持既有请求形状：按本调用模型做 MiniMax 整形。
+                    call_kwargs = apply_minimax_reasoning_params(
+                        dict(base_kwargs),
+                        [model],
+                        config.minimax_reasoning_effort,
+                    )
                     from litellm import completion
 
                     response = limited_completion(completion, **call_kwargs)

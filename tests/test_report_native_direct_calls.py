@@ -2,14 +2,16 @@
 """issue #186 报告直调点迁移原生传输。
 
 覆盖既有 ``limited_completion(litellm.completion)`` 直调点（产业链数据 C
-链路、ResearchScoringService 两处提取、LLMSubjectiveScoringService）：
-原生 opt-in 下请求必须真实到达回环网关（路径/wire model/凭据可见），
-legacy 关闭时走既有 LiteLLM 路径行为不变；无调用预算的原生直调受配置
-每调用硬上限约束——停滞供应商不得无限占用并发名额。全部用回环
-ThreadingHTTPServer 供应商，不 mock 传输/账本/名额层，无真实计费。
+链路、ResearchScoringService 两处提取）：原生 opt-in 下请求必须真实到达
+回环网关（路径/wire model/凭据可见），legacy 关闭时走既有 LiteLLM 路径
+行为不变；无调用预算的原生直调受配置每调用硬上限约束——停滞供应商不得
+无限占用并发名额；原生请求与 Agent/分析路径共享同一份生成/MiniMax 准备
+（wire 模型解析、thinking/effort、已学习的参数恢复缓存）。
+LLMSubjectiveScoringService 为无生产调用方的休眠异步服务，保持既有
+LiteLLM 路径不变（排队取消桥接 deferred，见 docs/llm-native-transport.md）。
+全部用回环 ThreadingHTTPServer 供应商，不 mock 传输/账本/名额层，无真实计费。
 """
 
-import asyncio
 import json
 import os
 import threading
@@ -136,6 +138,7 @@ def _install_config(
     native: bool,
     extra_env: dict[str, str] | None = None,
     alias: str = "openai/local-probe",
+    wire_model: str | None = None,
 ) -> Config:
     """按回环网关装载真实 Config 单例（单部署 YAML，可指定别名）。"""
     config_yaml = tmp_path / "models.yaml"
@@ -143,7 +146,7 @@ def _install_config(
         "model_list:\n"
         f"  - model_name: {alias}\n"
         "    litellm_params:\n"
-        f"      model: {alias}\n"
+        f"      model: {wire_model or alias}\n"
         f"      api_base: {base}\n"
         "      api_key: fixture-direct-key\n",
         encoding="utf-8",
@@ -281,6 +284,128 @@ def test_supply_chain_fetch_native_stalled_head_bounded_and_permit_released(
     assert len(gateway["requests"]) == 2
 
 
+def test_native_direct_shaping_wire_models_and_cached_retry(
+    tmp_path: Path, config_guard: None
+) -> None:
+    """逻辑别名 ≠ wire 模型时的共享准备与已学习的参数恢复缓存（issue #186）。
+
+    别名 report-primary 解析到 openai/MiniMax-M3.1-Flash：线上必须带
+    thinking adaptive 与配置的 reasoning_effort（直传别名会丢）；首次
+    温度被拒经既有恢复重试成功并记忆后，重复提取单请求直达（不再重发
+    已知被拒参数），严格网关下同样成立。永久线路回归。
+    """
+    from src.llm.generation_params import clear_litellm_generation_param_recovery_cache
+
+    clear_litellm_generation_param_recovery_cache()
+    requests: list[dict[str, Any]] = []
+    strict = {"enabled": False}
+    lock = threading.Lock()
+
+    class Gateway(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            with lock:
+                requests.append(body)
+                is_strict = strict["enabled"]
+            content = json.dumps({"company_position": "验收 wire 定位"})
+            if "temperature" in body or (
+                is_strict
+                and not (
+                    body.get("thinking") == {"type": "adaptive"}
+                    and body.get("reasoning_effort") == "low"
+                )
+            ):
+                status = 400
+                payload = json.dumps(
+                    {"error": {"message": "Unsupported parameter: temperature",
+                               "param": "temperature"}}
+                ).encode()
+            else:
+                status = 200
+                payload = json.dumps(
+                    {
+                        "id": "wire-fixture",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": content},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 3,
+                            "completion_tokens": 7,
+                            "total_tokens": 10,
+                        },
+                    }
+                ).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config = _install_config(
+            tmp_path,
+            f"http://127.0.0.1:{server.server_port}/v1",
+            native=True,
+            alias="report-primary",
+            wire_model="openai/MiniMax-M3.1-Flash",
+            extra_env={"MINIMAX_REASONING_EFFORT": "low"},
+        )
+        assert config.litellm_model == "report-primary"
+        assert config.minimax_reasoning_effort == "low"
+
+        from src.services.supply_chain_data_service import SupplyChainDataService
+
+        service = SupplyChainDataService()
+        # 首次：温度被拒 → 既有恢复重试成功并记忆。
+        assert service._fetch_from_llm(
+            "600002", "本机验收样本", "基本面文本" * 10
+        )["company_position"] == "验收 wire 定位"
+        assert len(requests) == 2
+        assert requests[0].get("temperature") == 0.3
+        assert "temperature" not in requests[1]
+        # wire 模型是部署的限定名，不是逻辑别名。
+        assert requests[0]["model"] == "MiniMax-M3.1-Flash"
+        assert requests[0]["thinking"] == {"type": "adaptive"}
+        assert requests[0]["reasoning_effort"] == "low"
+
+        # 已学习恢复读取：重复提取单请求直达，不再重发被拒参数。
+        assert service._fetch_from_llm(
+            "600003", "本机验收样本", "基本面文本" * 10
+        )["company_position"] == "验收 wire 定位"
+        assert len(requests) == 3
+        assert "temperature" not in requests[2]
+
+        # 严格网关（同时要求 thinking/effort，无温度）下同样单请求成立。
+        strict["enabled"] = True
+        assert service._fetch_from_llm(
+            "600004", "本机验收样本", "基本面文本" * 10
+        )["company_position"] == "验收 wire 定位"
+        assert len(requests) == 4
+        assert requests[3]["thinking"] == {"type": "adaptive"}
+        assert requests[3]["reasoning_effort"] == "low"
+        assert "temperature" not in requests[3]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        clear_litellm_generation_param_recovery_cache()
+
+
 def test_supply_chain_fetch_disabled_keeps_litellm_legacy_path(
     tmp_path: Path, gateway: dict[str, Any], config_guard: None
 ) -> None:
@@ -416,6 +541,7 @@ def test_research_scoring_extract_channel_alias_without_env_model(
             litellm_model="openai/local-probe",
             llm_model_list=Config.get_instance().llm_model_list,
             minimax_reasoning_effort=Config.get_instance().minimax_reasoning_effort,
+            llm_stream_response_timeout=Config.get_instance().llm_stream_response_timeout,
             llm_native_transport="native",
         ),
     )
@@ -433,39 +559,6 @@ def test_research_scoring_extract_channel_alias_without_env_model(
 # ---------------------------------------------------------------------------
 # LLMSubjectiveScoringService（异步入口）。
 # ---------------------------------------------------------------------------
-
-
-def test_subjective_scoring_native_and_explicit_model_precedence(
-    tmp_path: Path, gateway: dict[str, Any], config_guard: None
-) -> None:
-    gateway["content"] = json.dumps(
-        {"chain_position": "验收主观链定位", "overall_supply_chain_score": 66},
-        ensure_ascii=False,
-    )
-    _install_config(tmp_path, gateway["base"], native=True)
-
-    from src.services.llm_subjective_service import LLMSubjectiveScoringService
-
-    # 入口显式有效 self.model 优先于配置推断别名。
-    explicit = asyncio.run(
-        LLMSubjectiveScoringService(model="openai/local-probe").analyze_supply_chain(
-            "300260", "主观评分验收样本"
-        )
-    )
-    assert explicit["chain_position"] == "验收主观链定位"
-    assert gateway["requests"][0]["body"]["model"] == "local-probe"
-
-    # self.model 缺省时用配置角色别名。
-    inferred = asyncio.run(
-        LLMSubjectiveScoringService().analyze_supply_chain(
-            "300260", "主观评分验收样本"
-        )
-    )
-    assert inferred["chain_position"] == "验收主观链定位"
-    assert len(gateway["requests"]) == 2
-    assert gateway["requests"][1]["body"]["model"] == "local-probe"
-    # 原生路径不依赖 legacy client 凭据解析。
-    assert gateway["requests"][1]["authorization"] == "Bearer fixture-direct-key"
 
 
 # ---------------------------------------------------------------------------
