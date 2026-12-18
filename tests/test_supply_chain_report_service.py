@@ -421,8 +421,12 @@ class TestMisc:
     def test_get_executor_caches(self, monkeypatch):
         import src.agent.factory as fac
 
+        # 模块级缓存全局一并复原（含按 Config 对象同一性判定的缓存键）。
         monkeypatch.setattr(svc_mod, "_executor_instance", None)
-        monkeypatch.setattr(svc_mod, "get_config", lambda: SimpleNamespace())
+        monkeypatch.setattr(svc_mod, "_executor_config", None)
+        # 两次调用必须读到同一份 Config 快照：缓存键是构建时的 Config 对象。
+        fixture_config = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: fixture_config)
         monkeypatch.setattr(
             fac, "build_supply_chain_executor", lambda _cfg: "FAKE_EXEC", raising=False
         )
@@ -437,6 +441,28 @@ class TestMisc:
             raising=False,
         )
         assert _get_executor() == "FAKE_EXEC"
+
+    def test_get_executor_rebuilds_on_config_reload(self, monkeypatch):
+        """配置重载（新 Config 对象，含同端点参数变化）后必须重建缓存执行器。"""
+        import src.agent.factory as fac
+
+        monkeypatch.setattr(svc_mod, "_executor_instance", None)
+        monkeypatch.setattr(svc_mod, "_executor_config", None)
+        config_a = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: config_a)
+        monkeypatch.setattr(
+            fac, "build_supply_chain_executor", lambda _cfg: "EXEC_A", raising=False
+        )
+        from src.services.supply_chain_report_service import _get_executor
+
+        assert _get_executor() == "EXEC_A"
+        # 模拟调度重载/设置保存：单例换成新 Config 对象 → 不再命中旧缓存。
+        config_b = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: config_b)
+        monkeypatch.setattr(
+            fac, "build_supply_chain_executor", lambda _cfg: "EXEC_B", raising=False
+        )
+        assert _get_executor() == "EXEC_B"
 
 
 class TestValidateDeepDivePayload:
