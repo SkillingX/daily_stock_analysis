@@ -2,6 +2,8 @@
 
 AlphaSift 作为独立仓库维护的选股引擎接入 DSA。DSA 默认不启用它，也不把 AlphaSift 的策略逻辑复制进主仓库；后端依赖会随 `requirements.txt` 安装，启用后只通过 `alphasift.dsa_adapter` 稳定适配层调用 AlphaSift。
 
+> 另有随应用发布的内置规则选股引擎（A 股双低，确定性规则、零模型生成调用），默认关闭、与本页的外部 AlphaSift 开关相互独立，显式启用方式与契约见 [内置选股说明](builtin-screening.md)。本页其余内容仅描述外部 AlphaSift 路径。
+
 ## 当前方案
 
 - 默认关闭：`ALPHASIFT_ENABLED=false`。

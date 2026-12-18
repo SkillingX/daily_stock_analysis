@@ -747,6 +747,87 @@ class ScheduledTaskLog(Base):
         }
 
 
+class ScreeningRun(Base):
+    """内置规则选股的一次可回读运行（engine=builtin，见 src/services/screening/）。
+
+    snapshot_as_of / snapshot_observed_at 以 ISO 字符串保存，读回保持
+    原始时区；snapshot_json 是实际使用的归一化输入（紧凑列式 JSON），
+    供服务重启后无出站复算。
+    """
+
+    __tablename__ = "screening_runs"
+
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    engine: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    market: Mapped[str] = mapped_column(String(8), nullable=False)
+    strategy: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    strategy_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    snapshot_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    snapshot_as_of: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot_observed_at: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    snapshot_phase: Mapped[str] = mapped_column(String(16), nullable=False)
+    session_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    snapshot_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    eligible_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    after_filter_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    params_json: Mapped[str] = mapped_column(Text, nullable=False)
+    result_json: Mapped[str] = mapped_column(Text, nullable=False)
+    snapshot_json: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now, index=True
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "engine": self.engine,
+            "market": self.market,
+            "strategy": self.strategy,
+            "strategy_version": self.strategy_version,
+            "status": self.status,
+            "snapshot_source": self.snapshot_source,
+            "snapshot_as_of": self.snapshot_as_of,
+            "snapshot_observed_at": self.snapshot_observed_at,
+            "snapshot_phase": self.snapshot_phase,
+            "session_date": self.session_date,
+            "snapshot_count": self.snapshot_count,
+            "eligible_count": self.eligible_count,
+            "after_filter_count": self.after_filter_count,
+            "candidate_count": self.candidate_count,
+            "params": json.loads(self.params_json) if self.params_json else None,
+            "result": json.loads(self.result_json) if self.result_json else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class ScreeningPromotion(Base):
+    """内置选股候选的显式晋升账本（#181）。
+
+    (run_id, action, code) 唯一，code 为规范形态。analysis 动作记录提交
+    的分析任务 ID（即报告 query_id）：同一晋升操作在任务完成或服务重启
+    后重试时指向同一份报告，不创建第二份；任务失败/取消且无历史报告时
+    同操作重放更新本行 task_id。watchlist 动作不记账（自选本身是幂等
+    集合，已存在即重复）。
+    """
+
+    __tablename__ = "screening_promotions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    code: Mapped[str] = mapped_column(String(16), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", "action", "code", name="uq_screening_promotion_key"
+        ),
+    )
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 

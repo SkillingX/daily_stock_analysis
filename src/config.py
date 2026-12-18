@@ -1060,6 +1060,8 @@ class Config:
     # === AlphaSift optional stock screening integration ===
     alphasift_enabled: bool = False
     alphasift_install_spec: str = DEFAULT_ALPHASIFT_INSTALL_SPEC
+    # === 内置规则选股引擎（A 股双低，默认关闭，见 src/services/screening/） ===
+    screening_builtin_enabled: bool = False
 
     # === AI 分析配置 ===
     # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
@@ -2818,6 +2820,9 @@ class Config:
             == "true",
             alphasift_enabled=parse_env_bool(
                 os.getenv("ALPHASIFT_ENABLED"), default=False
+            ),
+            screening_builtin_enabled=parse_env_bool(
+                os.getenv("SCREENING_BUILTIN_ENABLED"), default=False
             ),
             alphasift_install_spec=(
                 DEFAULT_ALPHASIFT_INSTALL_SPEC

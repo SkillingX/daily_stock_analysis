@@ -36,11 +36,26 @@ import {
   type AlphaSiftScreenResponse,
   type AlphaSiftScreenTaskStatus,
   type AlphaSiftStrategy,
+  type BuiltinScreeningStatusBlock,
+  type PromotionAction,
+  type AlphaSiftPromotionResponse,
+  type ScreeningEngine,
 } from '../api/alphasift';
 import { formatParsedApiError, getParsedApiError, toApiErrorMessage, type ParsedApiError } from '../api/error';
 import { AppPage, Button, InlineAlert } from '../components/common';
 
 const MARKETS = [{ id: 'cn', label: 'A 股' }];
+// 晋升单请求上限与后端分析准入一致（50 distinct 规范码）。
+const PROMOTION_MAX_CODES = 50;
+
+const BUILTIN_STRATEGY: AlphaSiftStrategy = {
+  id: 'dual_low',
+  name: '双低选股（内置）',
+  description: '低 PE + 低 PB 估值筛选，叠加当日活跃度与形态确认；确定性规则评分，零模型调用。',
+  category: 'value',
+  version: '1.2',
+  market: 'cn',
+};
 const SCREEN_TASK_STORAGE_KEY = 'dsa.alphasift.activeScreenTask.v1';
 const SCREEN_TASK_POLL_INTERVAL_MS = 2000;
 
@@ -49,6 +64,7 @@ type PersistedScreenTask = {
   market: string;
   strategy: string;
   maxResults: number;
+  engine?: ScreeningEngine;
 };
 
 const readPersistedScreenTask = (): PersistedScreenTask | null => {
@@ -70,6 +86,7 @@ const readPersistedScreenTask = (): PersistedScreenTask | null => {
       market: typeof parsed.market === 'string' && parsed.market.trim() ? parsed.market : 'cn',
       strategy: typeof parsed.strategy === 'string' && parsed.strategy.trim() ? parsed.strategy : 'dual_low',
       maxResults: Number.isFinite(restoredMaxResults) ? Math.min(100, Math.max(1, restoredMaxResults)) : 3,
+      engine: parsed.engine === 'builtin' ? 'builtin' : 'external',
     };
   } catch {
     return null;
@@ -139,11 +156,12 @@ const getCandidateReason = (item: AlphaSiftCandidate) => {
   if (typeof summary === 'string') {
     return summary;
   }
-  return 'AlphaSift 返回候选，但没有给出文字摘要。请查看下方因子、风险和原始字段。';
+  return '候选未附文字摘要，请查看下方因子与风险披露。';
 };
 
 const getSignal = (item: AlphaSiftCandidate) => {
-  const rawSignal = item.raw.action ?? item.raw.signal ?? item.raw.recommendation;
+  const raw = item.raw || {};
+  const rawSignal = raw.action ?? raw.signal ?? raw.recommendation;
   return typeof rawSignal === 'string' && rawSignal.trim() ? rawSignal : '观察';
 };
 
@@ -156,7 +174,7 @@ const getFactorEntries = (item: AlphaSiftCandidate) =>
 const toMessageList = (values: string[] | undefined) =>
   Array.isArray(values) ? values.map((value) => String(value).trim()).filter(Boolean) : [];
 
-const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'efinance', 'akshare_em', 'em_datacenter', 'baostock']);
+const KNOWN_SNAPSHOT_SOURCES = new Set(['tushare', 'efinance', 'akshare_em', 'em_datacenter', 'baostock', 'eastmoney_clist']);
 const MAX_MESSAGE_DETAIL_LENGTH = 96;
 
 const truncateMessageDetail = (value: string, maxLength = MAX_MESSAGE_DETAIL_LENGTH) => {
@@ -441,6 +459,8 @@ const StockScreeningPage: React.FC = () => {
   const [market, setMarket] = useState(restoredTask?.market || 'cn');
   const [strategy, setStrategy] = useState(restoredTask?.strategy || 'dual_low');
   const [strategies, setStrategies] = useState<AlphaSiftStrategy[]>([]);
+  const [screeningEngine, setScreeningEngine] = useState<ScreeningEngine>(restoredTask?.engine || 'external');
+  const [builtinStatus, setBuiltinStatus] = useState<BuiltinScreeningStatusBlock | null>(null);
   const [maxResults, setMaxResults] = useState(restoredTask?.maxResults || 3);
   const [candidates, setCandidates] = useState<AlphaSiftCandidate[]>([]);
   const [hotspots, setHotspots] = useState<AlphaSiftHotspot[]>([]);
@@ -457,6 +477,10 @@ const StockScreeningPage: React.FC = () => {
   const [hotspotError, setHotspotError] = useState('');
   const [screenMeta, setScreenMeta] = useState<AlphaSiftScreenResponse | null>(null);
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
+  const [selectedCandidateCodes, setSelectedCandidateCodes] = useState<string[]>([]);
+  const [promotionBusy, setPromotionBusy] = useState(false);
+  const [promotionNotice, setPromotionNotice] = useState<AlphaSiftPromotionResponse | null>(null);
+  const [promotionError, setPromotionError] = useState('');
   const [loading, setLoading] = useState(Boolean(restoredTask?.taskId));
   const [enabling, setEnabling] = useState(false);
   const [loadingStrategies, setLoadingStrategies] = useState(false);
@@ -466,31 +490,113 @@ const StockScreeningPage: React.FC = () => {
   const [taskProgress, setTaskProgress] = useState(restoredTask?.taskId ? 10 : 0);
   const [taskMessage, setTaskMessage] = useState(restoredTask?.taskId ? '正在恢复选股任务状态...' : '');
 
-  const selectedStrategy = useMemo(() => strategies.find((item) => item.id === strategy), [strategies, strategy]);
+  const selectedStrategy = useMemo(
+    () => (screeningEngine === 'builtin' ? BUILTIN_STRATEGY : strategies.find((item) => item.id === strategy)),
+    [screeningEngine, strategies, strategy],
+  );
   const selectedStrategyTitle = selectedStrategy?.name || selectedStrategy?.title || '自定义策略';
   const selectedStrategyTag = selectedStrategy?.category || selectedStrategy?.tag || selectedStrategy?.tags?.[0] || '自定义';
   const displayedStrategy = selectedStrategy ? selectedStrategyTitle : `自定义策略 (${strategy})`;
+  const builtinEnabled = Boolean(builtinStatus?.enabled);
+  const isBuiltinRun = screeningEngine === 'builtin';
   const screenMessages = useMemo(() => getScreenMessages(screenMeta), [screenMeta]);
-  const llmDegraded = screenMeta?.llmRanked === false;
-  const alertMessages = llmDegraded
-    ? screenMessages.length > 0
-      ? screenMessages
-      : ['LLM 重排未完成或未返回判断，当前候选来自 AlphaSift 本地因子评分。']
-    : screenMessages;
+  const builtinDegradations = useMemo(
+    () => (screenMeta?.degradation || []).map((value) => String(value || '').trim()).filter(Boolean),
+    [screenMeta],
+  );
+  const llmDegraded = !isBuiltinRun && screenMeta?.llmRanked === false;
+  const alertMessages = isBuiltinRun
+    ? [...screenMessages, ...builtinDegradations]
+    : llmDegraded
+      ? screenMessages.length > 0
+        ? screenMessages
+        : ['LLM 重排未完成或未返回判断，当前候选来自 AlphaSift 本地因子评分。']
+      : screenMessages;
   const isScreeningEnabled = enabled && available;
-  const statusText = isScreeningEnabled ? '选股已开启' : '选股未开启';
+  const canRunScreening = isBuiltinRun ? builtinEnabled : isScreeningEnabled;
+  const statusText = isScreeningEnabled || builtinEnabled ? '选股已开启' : '选股未开启';
 
   const applyScreenResult = useCallback((result: AlphaSiftScreenResponse) => {
     const nextCandidates = result.candidates || [];
     setScreenMeta(result);
     setCandidates(nextCandidates);
     setExpandedCode(nextCandidates[0]?.code ?? null);
+    setSelectedCandidateCodes([]);
+    setPromotionNotice(null);
+    setPromotionError('');
   }, []);
 
   const clearScreeningResults = () => {
     setCandidates([]);
     setScreenMeta(null);
     setExpandedCode(null);
+    setSelectedCandidateCodes([]);
+    setPromotionNotice(null);
+    setPromotionError('');
+  };
+
+  // 晋升只对「已持久化的内置 run」有意义：外部引擎候选没有服务端 run
+  // 身份，不显示选择列与晋升操作（资格由服务端按存储的 run 候选校验）。
+  const promotableRunId = isBuiltinRun && screenMeta?.persisted && screenMeta.runId
+    ? screenMeta.runId
+    : null;
+  const latestRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    latestRunIdRef.current = screenMeta?.runId ?? null;
+  }, [screenMeta?.runId]);
+  const selectedCandidateSet = useMemo(
+    () => new Set(selectedCandidateCodes),
+    [selectedCandidateCodes],
+  );
+  // 晋升单请求上限与后端准入一致（50）；全选在超过时截断，避免不透明 422。
+  const allSelectableSelected =
+    selectedCandidateCodes.length > 0 &&
+    candidates.slice(0, PROMOTION_MAX_CODES).every((item) => selectedCandidateSet.has(item.code));
+  const selectionTruncated = candidates.length > PROMOTION_MAX_CODES;
+
+  const toggleCandidateSelection = (code: string) => {
+    setSelectedCandidateCodes((previous) => {
+      if (previous.includes(code)) {
+        return previous.filter((value) => value !== code);
+      }
+      return candidates
+        .filter((item) => previous.includes(item.code) || item.code === code)
+        .map((item) => item.code);
+    });
+  };
+
+  const toggleAllCandidateSelection = () => {
+    setSelectedCandidateCodes(
+      allSelectableSelected ? [] : candidates.slice(0, PROMOTION_MAX_CODES).map((item) => item.code),
+    );
+  };
+
+  const handlePromote = async (action: PromotionAction) => {
+    if (!promotableRunId || selectedCandidateCodes.length === 0) {
+      return;
+    }
+    const requestRunId = promotableRunId;
+    setPromotionBusy(true);
+    setPromotionError('');
+    try {
+      const outcome = await alphasiftApi.promoteCandidates({
+        runId: requestRunId,
+        action,
+        codes: selectedCandidateCodes,
+      });
+      // 新的筛选运行已替换当前结果时丢弃过期晋升反馈，避免旧操作的
+      // 响应覆盖新 run 的状态。
+      if (latestRunIdRef.current === requestRunId) {
+        setPromotionNotice(outcome);
+        setSelectedCandidateCodes([]);
+      }
+    } catch (promotionFailure: unknown) {
+      if (latestRunIdRef.current === requestRunId) {
+        setPromotionError(formatParsedApiError(getParsedApiError(promotionFailure)));
+      }
+    } finally {
+      setPromotionBusy(false);
+    }
   };
 
   const loadHotspotDetail = useCallback(async (topic: string, options: { refresh?: boolean } = {}) => {
@@ -654,6 +760,7 @@ const StockScreeningPage: React.FC = () => {
         }
         setEnabled(status.enabled);
         setAvailable(status.available);
+        setBuiltinStatus(status.builtin || null);
         if (status.enabled && status.available) {
           void loadStrategies();
           void loadHotspots(false);
@@ -807,20 +914,33 @@ const StockScreeningPage: React.FC = () => {
     setTaskProgress(0);
     setTaskMessage('正在提交选股任务...');
     try {
-      const task = await alphasiftApi.startScreen({ market, strategy, maxResults });
+      const task = await alphasiftApi.startScreen({ market, strategy, maxResults, engine: screeningEngine });
       persistScreenTask({
         taskId: task.taskId,
         market,
         strategy,
         maxResults,
+        engine: screeningEngine,
       });
       setActiveTaskId(task.taskId);
       setTaskProgress(0);
-      setTaskMessage(task.message || 'AlphaSift 选股任务已提交');
+      setTaskMessage(
+        task.message || (screeningEngine === 'builtin' ? '内置选股任务已提交' : 'AlphaSift 选股任务已提交'),
+      );
     } catch (err) {
       setCandidates([]);
       setLoading(false);
       setError(toApiErrorMessage(err, '选股任务提交失败，请稍后重试。'));
+    }
+  };
+
+  const handleEngineChange = (nextEngine: ScreeningEngine) => {
+    if (nextEngine !== screeningEngine) {
+      clearScreeningResults();
+      setScreeningEngine(nextEngine);
+      if (nextEngine === 'builtin') {
+        setStrategy(BUILTIN_STRATEGY.id);
+      }
     }
   };
 
@@ -1122,15 +1242,58 @@ const StockScreeningPage: React.FC = () => {
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-foreground">选择策略</h2>
-            <p className="mt-1 text-xs text-secondary-text">策略来自 AlphaSift；DSA 会对候选补充行情、基本面和新闻上下文。</p>
+            <p className="mt-1 text-xs text-secondary-text">
+              {isBuiltinRun
+                ? '内置规则引擎：确定性评分、零模型调用；候选来自固定双低策略。'
+                : '策略来自 AlphaSift；DSA 会对候选补充行情、基本面和新闻上下文。'}
+            </p>
           </div>
           <span className="rounded-full border border-cyan/30 bg-cyan/10 px-3 py-1 text-xs font-semibold text-cyan">
             {selectedStrategyTag}
           </span>
         </div>
 
+        <div className="mb-4 inline-flex rounded-xl border border-border bg-surface/80 p-1 text-xs font-medium">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => handleEngineChange('external')}
+            className={`rounded-lg px-3 py-1.5 transition-colors ${
+              !isBuiltinRun ? 'bg-cyan/15 text-cyan' : 'text-secondary-text hover:text-foreground'
+            }`}
+          >
+            AlphaSift 引擎
+          </button>
+          <button
+            type="button"
+            disabled={loading || !builtinEnabled}
+            onClick={() => handleEngineChange('builtin')}
+            className={`rounded-lg px-3 py-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              isBuiltinRun ? 'bg-cyan/15 text-cyan' : 'text-secondary-text hover:text-foreground'
+            }`}
+          >
+            内置引擎{builtinStatus?.strategyVersion ? ` v${builtinStatus.strategyVersion}` : ''}
+          </button>
+        </div>
+        {!builtinEnabled ? (
+          <p className="mb-4 text-xs text-secondary-text">
+            内置选股未启用（SCREENING_BUILTIN_ENABLED=false）：可在设置页开启后使用确定性双低规则引擎。
+          </p>
+        ) : null}
+
         <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
-          {loadingStrategies ? (
+          {isBuiltinRun ? (
+            <button
+              key={BUILTIN_STRATEGY.id}
+              className="min-h-28 rounded-xl border border-cyan bg-cyan/10 p-4 text-left shadow-[0_0_0_1px_hsl(var(--primary)/0.15),0_16px_36px_hsl(var(--primary)/0.12)]"
+              type="button"
+              disabled
+            >
+              <span className="text-base font-semibold text-foreground">{BUILTIN_STRATEGY.name}</span>
+              <span className="mt-2 block text-sm leading-6 text-secondary-text">{BUILTIN_STRATEGY.description}</span>
+              <span className="mt-3 inline-flex text-xs font-semibold text-cyan">双低 · 零生成调用</span>
+            </button>
+          ) : loadingStrategies ? (
             <div className="rounded-xl border border-dashed border-border bg-surface/70 p-4 text-sm text-secondary-text">
               正在读取可用策略...
             </div>
@@ -1193,7 +1356,7 @@ const StockScreeningPage: React.FC = () => {
             <input
               className="h-11 w-full rounded-xl border border-border bg-surface px-3 text-sm text-foreground outline-none transition-colors focus:border-cyan"
               value={strategy}
-              disabled={loading}
+              disabled={loading || isBuiltinRun}
               onChange={(event) => handleStrategyChange(event.target.value)}
             />
           </label>
@@ -1215,7 +1378,7 @@ const StockScreeningPage: React.FC = () => {
             className="h-11 min-w-40"
             isLoading={loading}
             loadingText="筛选中..."
-            disabled={!isScreeningEnabled || loading}
+            disabled={!canRunScreening || loading}
             onClick={() => void handleSubmit()}
           >
             <Play className="h-4 w-4" />
@@ -1229,14 +1392,14 @@ const StockScreeningPage: React.FC = () => {
           <div className="flex items-center gap-3">
             <span
               className={`grid h-7 w-7 place-items-center rounded-full ${
-                candidates.length > 0 ? 'text-success' : isScreeningEnabled ? 'text-cyan' : 'text-warning'
+                candidates.length > 0 ? 'text-success' : canRunScreening ? 'text-cyan' : 'text-warning'
               }`}
             >
               {candidates.length > 0 ? <CheckCircle2 className="h-5 w-5" /> : <CircleAlert className="h-5 w-5" />}
             </span>
             <div>
               <h2 className="text-sm font-semibold text-foreground">
-                {loading ? '选股运行中' : candidates.length > 0 ? '选股完成' : isScreeningEnabled ? '等待运行' : '等待开启'}
+                {loading ? '选股运行中' : candidates.length > 0 ? '选股完成' : canRunScreening ? '等待运行' : '等待开启'}
               </h2>
               <p className="mt-1 text-xs text-secondary-text">
                 {loading
@@ -1248,24 +1411,63 @@ const StockScreeningPage: React.FC = () => {
           <div className="grid gap-1 text-xs text-secondary-text sm:text-right">
             <span>任务：{activeTaskId ? activeTaskId.slice(0, 12) : '-'}</span>
             <span>Run ID：{screenMeta?.runId || '-'}</span>
-            <span>
-              快照 {screenMeta?.snapshotCount ?? '-'} · 过滤后 {screenMeta?.afterFilterCount ?? '-'} · 候选 {screenMeta?.candidateCount ?? candidates.length}
-            </span>
-            <span>
-              LLM：{screenMeta?.llmRanked ? '已重排' : screenMeta ? '未重排' : '-'}
-              {screenMeta?.llmCoverage != null ? ` · 覆盖 ${formatPercent(screenMeta.llmCoverage)}` : ''}
-            </span>
-            <span>
-              DSA增强：{screenMeta?.dsaEnrichment?.enrichedCount ?? '-'} / {screenMeta?.dsaEnrichment?.requestedCount ?? '-'}
-            </span>
+            {isBuiltinRun && screenMeta ? (
+              <>
+                <span>
+                  引擎：内置规则 v{screenMeta.strategyVersion || '-'} · 规则排序（零生成调用）
+                </span>
+                <span>
+                  准入 {screenMeta.eligibleCount ?? '-'} · 过滤后 {screenMeta.afterFilterCount ?? '-'} · 候选 {screenMeta.candidateCount ?? candidates.length}
+                </span>
+                <span>
+                  快照：{screenMeta.snapshotSource || '-'} · 供应商观测 {screenMeta.snapshotObservedAt || '-'}（{screenMeta.snapshotPhase || '-'} 会话 · 交易日 {screenMeta.sessionDate || '-'}）· 抓取 {screenMeta.snapshotFetchedAt || '-'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span>
+                  快照 {screenMeta?.snapshotCount ?? '-'} · 过滤后 {screenMeta?.afterFilterCount ?? '-'} · 候选 {screenMeta?.candidateCount ?? candidates.length}
+                </span>
+                <span>
+                  LLM：{screenMeta?.llmRanked ? '已重排' : screenMeta ? '未重排' : '-'}
+                  {screenMeta?.llmCoverage != null ? ` · 覆盖 ${formatPercent(screenMeta.llmCoverage)}` : ''}
+                </span>
+                <span>
+                  DSA增强：{screenMeta?.dsaEnrichment?.enrichedCount ?? '-'} / {screenMeta?.dsaEnrichment?.requestedCount ?? '-'}
+                </span>
+              </>
+            )}
           </div>
         </div>
+
+        {isBuiltinRun && screenMeta && screenMeta.persisted === false ? (
+          <p className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-5 text-destructive">
+            存储失败：本次结果未能落库，不可回读、不可晋升；失败原因见降级披露。
+          </p>
+        ) : null}
+        {isBuiltinRun && screenMeta?.dataScope ? (
+          <p className="mt-3 rounded-xl border border-border/70 bg-surface/70 px-3 py-2 text-xs leading-5 text-secondary-text">
+            {screenMeta.dataScope}
+          </p>
+        ) : null}
+        {isBuiltinRun && (screenMeta?.funnel?.length || 0) > 0 ? (
+          <div className="mt-3 flex flex-wrap gap-2 text-xs">
+            {(screenMeta?.funnel || []).map((step) => (
+              <span
+                key={step.stage}
+                className="rounded-lg border border-border/70 bg-surface/70 px-2.5 py-1 text-secondary-text"
+              >
+                {step.stage}：{step.countIn} → {step.countOut}
+              </span>
+            ))}
+          </div>
+        ) : null}
       </section>
 
       {screenMeta && alertMessages.length > 0 ? (
         <InlineAlert
           variant={llmDegraded ? 'warning' : 'info'}
-          title={llmDegraded ? 'LLM 已降级' : 'AlphaSift 提示'}
+          title={llmDegraded ? 'LLM 已降级' : isBuiltinRun ? '内置引擎提示' : 'AlphaSift 提示'}
           message={<ScreenAlertMessage messages={alertMessages} />}
         />
       ) : null}
@@ -1275,7 +1477,9 @@ const StockScreeningPage: React.FC = () => {
           <div>
             <h2 className="text-base font-semibold text-foreground">选股结果</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary-text">
-              AlphaSift 返回候选后，DSA 会对前几名补充行情、基本面、新闻和辅助摘要。
+              {isBuiltinRun
+                ? '内置引擎按固定规则评分排序；候选不追加新闻或基本面增强，因子披露见展开详情。'
+                : 'AlphaSift 返回候选后，DSA 会对前几名补充行情、基本面、新闻和辅助摘要。'}
             </p>
           </div>
           <div className="flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-2 text-xs text-secondary-text">
@@ -1284,16 +1488,116 @@ const StockScreeningPage: React.FC = () => {
           </div>
         </div>
 
+        {promotableRunId && candidates.length > 0 ? (
+          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-border bg-surface/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3 text-sm text-secondary-text">
+              <label className="flex items-center gap-2 font-medium text-foreground">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-cyan"
+                  checked={allSelectableSelected}
+                  disabled={promotionBusy}
+                  onChange={toggleAllCandidateSelection}
+                  aria-label="全选候选"
+                />
+                全选
+              </label>
+              <span>
+                已选 {selectedCandidateCodes.length} / {candidates.length} 条
+                {selectionTruncated ? '（晋升单次最多 50 条，全选取前 50）' : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="rounded-lg border border-border bg-surface px-4 py-2 text-sm font-semibold text-foreground transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={promotionBusy || selectedCandidateCodes.length === 0}
+                onClick={() => void handlePromote('watchlist')}
+              >
+                加入自选
+              </button>
+              <button
+                type="button"
+                className="rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-white transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={promotionBusy || selectedCandidateCodes.length === 0}
+                onClick={() => void handlePromote('analysis')}
+              >
+                提交分析
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {promotionError ? (
+          <p className="mb-4 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning">
+            {promotionError}
+          </p>
+        ) : null}
+
+        {promotionNotice ? (
+          <div className="mb-4 rounded-xl border border-border bg-surface/80 px-4 py-3 text-sm">
+            <p className="font-semibold text-foreground">
+              {promotionNotice.action === 'watchlist' ? '加入自选结果' : '提交分析结果'}
+              ：
+              {promotionNotice.action === 'watchlist'
+                ? `新增 ${promotionNotice.addedCount} 条`
+                : `新提交 ${promotionNotice.submittedCount} 个任务`}
+              {promotionNotice.duplicateCount > 0 ? ` · 重复跳过 ${promotionNotice.duplicateCount}` : ''}
+              {promotionNotice.alreadyPromotedCount > 0 ? ` · 已晋升 ${promotionNotice.alreadyPromotedCount}` : ''}
+              {promotionNotice.rejectedCount > 0 ? ` · 拒绝 ${promotionNotice.rejectedCount}` : ''}
+            </p>
+            {promotionNotice.action === 'analysis' &&
+            promotionNotice.items.some((item) => item.status === 'submitted') ? (
+              <p className="mt-1 text-secondary-text">
+                任务{' '}
+                {promotionNotice.items
+                  .filter((item) => item.status === 'submitted')
+                  .map((item) => item.taskId)
+                  .join('、')}{' '}
+                已加入队列，
+                <button
+                  type="button"
+                  className="font-semibold text-cyan hover:underline"
+                  onClick={() => navigate('/')}
+                >
+                  到首页查看进度与报告
+                </button>
+                ；同一晋升操作重试不会创建第二份报告。
+              </p>
+            ) : null}
+            {promotionNotice.items.some((item) => item.status === 'rejected') ? (
+              <p className="mt-1 text-warning">
+                未晋升：
+                {promotionNotice.items
+                  .filter((item) => item.status === 'rejected')
+                  .map((item) => `${item.requestedCode}（${item.reason || 'rejected'}）`)
+                  .join('，')}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
         {candidates.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-surface/70 px-5 py-10 text-center">
-            <p className="text-sm font-medium text-foreground">暂无结果</p>
-            <p className="mt-2 text-sm text-secondary-text">开启 AlphaSift 后点击“运行选股”生成候选列表。</p>
+            <p className="text-sm font-medium text-foreground">
+              {screenMeta ? '本次运行无合格候选' : '暂无结果'}
+            </p>
+            <p className="mt-2 text-sm text-secondary-text">
+              {screenMeta
+                ? `硬过滤后 ${screenMeta.afterFilterCount ?? 0} 条候选；漏斗与降级披露见上方。`
+                : isBuiltinRun
+                  ? '内置引擎已就绪，点击“运行选股”生成候选列表。'
+                  : '开启 AlphaSift 后点击“运行选股”生成候选列表。'}
+            </p>
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-border">
             <table className="w-full min-w-[860px] border-collapse text-sm">
               <thead className="bg-surface text-left text-xs text-secondary-text">
                 <tr>
+                  {promotableRunId ? (
+                    <th className="w-10 px-3 py-3" aria-label="选择列" />
+                  ) : null}
                   <th className="w-14 px-4 py-3 font-semibold">#</th>
                   <th className="px-4 py-3 font-semibold">代码</th>
                   <th className="px-4 py-3 font-semibold">名称</th>
@@ -1310,6 +1614,7 @@ const StockScreeningPage: React.FC = () => {
                 {candidates.map((item) => {
                   const expanded = expandedCode === item.code;
                   const factors = getFactorEntries(item);
+                  const missingFactors = (item.missingFactors || []).filter(Boolean);
                   const llmInsightAvailable = hasLlmInsight(item);
                   const llmFallbackText =
                     llmDegraded && !llmInsightAvailable
@@ -1320,14 +1625,32 @@ const StockScreeningPage: React.FC = () => {
                   return (
                     <Fragment key={`${item.rank}-${item.code}`}>
                       <tr className="border-t border-border align-top transition-colors hover:bg-hover/50">
+                        {promotableRunId ? (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 accent-cyan"
+                              checked={selectedCandidateSet.has(item.code)}
+                              disabled={
+                                promotionBusy ||
+                                // 单请求上限与后端准入一致：满员时未勾选行
+                                // 禁用（取消勾选仍可用），避免必败 422。
+                                (!selectedCandidateSet.has(item.code) &&
+                                  selectedCandidateCodes.length >= PROMOTION_MAX_CODES)
+                              }
+                              onChange={() => toggleCandidateSelection(item.code)}
+                              aria-label={`选择 ${item.code}`}
+                            />
+                          </td>
+                        ) : null}
                         <td className="px-4 py-3 text-secondary-text">{item.rank}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-foreground">{item.code}</td>
                         <td className="px-4 py-3 font-semibold text-foreground">{item.name || '-'}</td>
                         <td className="px-4 py-3 text-secondary-text">{item.industry || '-'}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.price)}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.changePct)}%</td>
-                        <td className="px-4 py-3 font-bold text-cyan">{formatScore(item.score)}</td>
-                        <td className="px-4 py-3 text-secondary-text">{llmDegraded ? '未重排' : formatScore(item.llmScore)}</td>
+                        <td className="px-4 py-3 font-bold text-cyan">{formatScore(item.score ?? item.finalScore ?? item.screenScore)}</td>
+                        <td className="px-4 py-3 text-secondary-text">{isBuiltinRun ? '—' : llmDegraded ? '未重排' : formatScore(item.llmScore)}</td>
                         <td className="px-4 py-3">
                           <span className="rounded-lg bg-success/10 px-2.5 py-1 text-xs font-semibold text-success">
                             {item.riskLevel || 'unknown'}
@@ -1345,12 +1668,17 @@ const StockScreeningPage: React.FC = () => {
                       </tr>
                       {expanded ? (
                         <tr className="border-t border-border bg-surface/45">
-                          <td colSpan={10} className="px-4 py-4">
+                          <td colSpan={promotableRunId ? 11 : 10} className="px-4 py-4">
                             <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
                               <div className="space-y-3">
                                 <div>
                                   <p className="text-xs font-semibold text-secondary-text">摘要</p>
                                   <p className="mt-1 text-sm leading-6 text-foreground">{getCandidateReason(item)}</p>
+                                  {missingFactors.length > 0 ? (
+                                    <p className="mt-1 text-xs text-warning">
+                                      软因子缺失（按策略降级取中性分）：{missingFactors.join('、')}
+                                    </p>
+                                  ) : null}
                                 </div>
                                 <div>
                                   <p className="text-xs font-semibold text-secondary-text">操作信号</p>

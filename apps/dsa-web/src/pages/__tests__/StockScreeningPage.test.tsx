@@ -10,6 +10,7 @@ const {
   getStrategies,
   getScreenTask,
   navigate,
+  promoteCandidates,
   resetLastScreenResult,
   screenStocks,
   startScreenTask,
@@ -47,6 +48,7 @@ const {
     getStrategies: vi.fn(),
     getScreenTask,
     navigate: vi.fn(),
+    promoteCandidates: vi.fn(),
     resetLastScreenResult: () => {
       lastScreenResult = null;
     },
@@ -71,6 +73,7 @@ vi.mock('../../api/alphasift', () => ({
     getHotspots: (payload: unknown) => getHotspots(payload),
     getStrategies: () => getStrategies(),
     getScreenTask: (taskId: string) => getScreenTask(taskId),
+    promoteCandidates: (payload: unknown) => promoteCandidates(payload),
     screen: (payload: unknown) => screenStocks(payload),
     startScreen: (payload: unknown) => startScreenTask(payload),
   },
@@ -112,6 +115,7 @@ describe('StockScreeningPage', () => {
     getStrategies.mockReset();
     getScreenTask.mockClear();
     navigate.mockReset();
+    promoteCandidates.mockReset();
     resetLastScreenResult();
     screenStocks.mockReset();
     startScreenTask.mockClear();
@@ -771,6 +775,7 @@ describe('StockScreeningPage', () => {
       market: 'cn',
       strategy: 'shrink_pullback',
       maxResults: 3,
+      engine: 'external',
     });
   });
 
@@ -1074,5 +1079,422 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText('贵州茅台最新公告')).toBeInTheDocument();
     expect(screen.getByText('DSA 增强提示')).toBeInTheDocument();
     expect(screen.getByText('stock_news_unavailable')).toBeInTheDocument();
+  });
+
+  it('disables the builtin engine option while SCREENING_BUILTIN_ENABLED is off', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: false, strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /内置引擎/ })).toBeDisabled();
+    expect(screen.getByText(/内置选股未启用/)).toBeInTheDocument();
+  });
+
+  it('switches to the builtin engine and submits engine=builtin with snapshot disclosure', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun01',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      candidateCount: 1,
+      candidates: [
+        {
+          rank: 1,
+          code: '600000',
+          name: '样本股份',
+          score: 70.1,
+          reason: '因子拆解（快照时点字段）：value 80.0',
+          riskFlags: [],
+          factorScores: { value: 80, stability: 70 },
+          raw: {},
+        },
+      ],
+      eligibleCount: 4800,
+      afterFilterCount: 42,
+      snapshotSource: 'akshare_em',
+      snapshotObservedAt: '2026-12-18T10:30:00+08:00',
+      snapshotFetchedAt: '2026-12-18T10:31:00+08:00',
+      snapshotPhase: 'intraday',
+      sessionDate: '2026-12-18',
+      dataScope: '因子数据全部来自快照时点字段；pe_ttm 为东方财富 clist f115 市盈率 TTM 口径',
+      funnel: [
+        { stage: 'snapshot_rows', countIn: 5000, countOut: 5000 },
+        { stage: 'hard_filter', countIn: 4800, countOut: 42 },
+      ],
+      degradation: ['snapshot_session_unknown: 快照会话状态未知，时点披露以观测时间为准'],
+      llmRanked: false,
+      rankingMode: 'factor',
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+
+    expect(screen.getByText('双低选股（内置）')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith(
+        expect.objectContaining({ engine: 'builtin', strategy: 'dual_low' })
+      )
+    );
+    expect(await screen.findByText(/引擎：内置规则 v1\.2 · 规则排序（零生成调用）/)).toBeInTheDocument();
+    expect(screen.getByText(/供应商观测 2026-12-18T10:30:00\+08:00/)).toBeInTheDocument();
+    expect(screen.getByText(/抓取 2026-12-18T10:31:00\+08:00/)).toBeInTheDocument();
+    expect(screen.getByText(/hard_filter：4800 → 42/)).toBeInTheDocument();
+    expect(screen.getByText(/pe_ttm 为东方财富 clist f115 市盈率 TTM 口径/)).toBeInTheDocument();
+    expect(screen.getByText('内置引擎提示')).toBeInTheDocument();
+  });
+
+  const _builtinUiStatus = (builtinEnabled: boolean) => ({
+    enabled: false,
+    available: false,
+    installSpecIsDefault: true,
+    builtin: {
+      enabled: builtinEnabled,
+      engine: 'builtin',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      market: 'cn',
+    },
+  });
+
+  it('runs the builtin engine while external AlphaSift is disabled or unavailable', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun02',
+      strategyVersion: '1.2',
+      candidateCount: 1,
+      persisted: true,
+      requestedMaxResults: 3,
+      returnedCount: 1,
+      candidates: [
+        {
+          rank: 1,
+          code: '600000',
+          name: '真实内置候选',
+          screenScore: 72.1,
+          finalScore: 70.1,
+          peTtm: 6.2,
+          factorScores: { value: 80, stability: 70 },
+          missingFactors: ['activity'],
+          reason: '因子拆解（快照时点字段）：value 80.0',
+          riskFlags: [],
+          portfolioFlags: [],
+        },
+      ],
+      afterFilterCount: 1,
+      qualificationCounts: {},
+      factorDataCoverage: { value: 1, activity: 0 },
+      degradation: [],
+      llmRanked: false,
+      funnel: [{ stage: 'returned', countIn: 1, countOut: 1 }],
+    });
+
+    render(<StockScreeningPage />);
+
+    // 外部 AlphaSift disabled/unavailable：内置按钮仍可点
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    const builtinButton = screen.getByRole('button', { name: /内置引擎/ });
+    expect(builtinButton).toBeEnabled();
+    fireEvent.click(builtinButton);
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    // 真实内置形状渲染：无 raw、无 score 字段，展开不崩溃，显示 finalScore
+    expect(await screen.findByText('真实内置候选')).toBeInTheDocument();
+    expect(screen.getByText('70.10')).toBeInTheDocument();
+    // 第一候选默认自动展开：软缺失披露与规则排序列直接可见
+    expect(
+      await screen.findByText('软因子缺失（按策略降级取中性分）：activity')
+    ).toBeInTheDocument();
+    expect(screen.getByText('—')).toBeInTheDocument(); // LLM 列规则排序
+  });
+
+  it('shows storage failure warning when builtin run is not persisted', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun03',
+      candidateCount: 0,
+      persisted: false,
+      candidates: [],
+      afterFilterCount: 0,
+      degradation: ['persist_failed: 运行结果未能落库（RuntimeError），本次结果不可回读、不可晋升'],
+      llmRanked: false,
+      funnel: [],
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    expect(await screen.findByText('本次运行无合格候选')).toBeInTheDocument();
+    expect(screen.getByText(/存储失败：本次结果未能落库/)).toBeInTheDocument();
+    expect(screen.getByText(/persist_failed/)).toBeInTheDocument();
+  });
+
+  it('renders completed empty result without AlphaSift call-to-action', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(_builtinUiStatus(true));
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun04',
+      candidateCount: 0,
+      persisted: true,
+      candidates: [],
+      afterFilterCount: 0,
+      degradation: [],
+      llmRanked: false,
+      funnel: [],
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+
+    expect(await screen.findByText('本次运行无合格候选')).toBeInTheDocument();
+    expect(
+      screen.queryByText('开启 AlphaSift 后点击“运行选股”生成候选列表。')
+    ).not.toBeInTheDocument();
+  });
+
+  const renderBuiltinCandidates = async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun01',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      candidateCount: 2,
+      persisted: true,
+      candidates: [
+        {
+          rank: 1,
+          code: '600000',
+          name: '样本股份',
+          score: 70.1,
+          reason: '因子拆解',
+          riskFlags: [],
+          factorScores: { value: 80 },
+        },
+        {
+          rank: 2,
+          code: '000001',
+          name: '平安银行',
+          score: 68.5,
+          reason: '因子拆解',
+          riskFlags: [],
+          factorScores: { value: 75 },
+        },
+      ],
+      eligibleCount: 4800,
+      afterFilterCount: 2,
+      sessionDate: '2026-12-18',
+      degradation: [],
+      llmRanked: false,
+      rankingMode: 'factor',
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await screen.findByText('600000');
+  };
+
+  it('promotes selected builtin candidates to the watchlist with per-action feedback', async () => {
+    await renderBuiltinCandidates();
+    promoteCandidates.mockResolvedValueOnce({
+      runId: 'builtinrun01',
+      action: 'watchlist',
+      sessionDate: '2026-12-18',
+      items: [
+        { code: '600000', requestedCode: '600000', status: 'added' },
+        { code: '000001', requestedCode: '000001', status: 'duplicate' },
+      ],
+      addedCount: 1,
+      submittedCount: 0,
+      duplicateCount: 1,
+      alreadyPromotedCount: 0,
+      rejectedCount: 0,
+    });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 600000' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 000001' }));
+    fireEvent.click(screen.getByRole('button', { name: '加入自选' }));
+
+    await waitFor(() =>
+      expect(promoteCandidates).toHaveBeenCalledWith({
+        runId: 'builtinrun01',
+        action: 'watchlist',
+        codes: ['600000', '000001'],
+      })
+    );
+    expect(await screen.findByText(/新增 1 条 · 重复跳过 1/)).toBeInTheDocument();
+  });
+
+  it('submits selected builtin candidates for analysis and links to task progress', async () => {
+    await renderBuiltinCandidates();
+    promoteCandidates.mockResolvedValueOnce({
+      runId: 'builtinrun01',
+      action: 'analysis',
+      sessionDate: '2026-12-18',
+      items: [
+        { code: '600000', requestedCode: '600000', status: 'submitted', taskId: 'task-abc' },
+        { code: '999999', requestedCode: '999999', status: 'rejected', reason: 'not_in_run' },
+      ],
+      addedCount: 0,
+      submittedCount: 1,
+      duplicateCount: 0,
+      alreadyPromotedCount: 0,
+      rejectedCount: 1,
+    });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 600000' }));
+    fireEvent.click(screen.getByRole('button', { name: '提交分析' }));
+
+    await waitFor(() =>
+      expect(promoteCandidates).toHaveBeenCalledWith({
+        runId: 'builtinrun01',
+        action: 'analysis',
+        codes: ['600000'],
+      })
+    );
+    expect(await screen.findByText(/新提交 1 个任务/)).toBeInTheDocument();
+    expect(screen.getByText(/task-abc/)).toBeInTheDocument();
+    expect(screen.getByText(/到首页查看进度与报告/)).toBeInTheDocument();
+    expect(screen.getByText(/999999（not_in_run）/)).toBeInTheDocument();
+    expect(screen.getByText(/未晋升：/)).toBeInTheDocument();
+  });
+
+  it('caps selection at the promotion limit: select-all truncates, extra rows lock until deselection', async () => {
+    const manyCandidates = Array.from({ length: 51 }, (_, index) => ({
+      rank: index + 1,
+      code: String(index + 1).padStart(6, '0'),
+      name: `候选${index + 1}`,
+      score: 60 + index * 0.1,
+      reason: '因子拆解',
+      riskFlags: [],
+      factorScores: {},
+    }));
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun01',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      candidateCount: 51,
+      persisted: true,
+      candidates: manyCandidates,
+      eligibleCount: 60,
+      afterFilterCount: 51,
+      sessionDate: '2026-12-18',
+      degradation: [],
+      llmRanked: false,
+      rankingMode: 'factor',
+    });
+
+    render(<StockScreeningPage />);
+    await screen.findByText('选股已开启');
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await screen.findByText('000001');
+
+    // 全选截断到 50 并给出可读提示；第 51 行（排序最末的 000051）被锁定。
+    fireEvent.click(screen.getByRole('checkbox', { name: '全选候选' }));
+    expect(
+      await screen.findByText(/晋升单次最多 50 条，全选取前 50/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '选择 000051' })).toBeDisabled();
+    expect(screen.getByText(/已选 50 \/ 51 条/)).toBeInTheDocument();
+
+    // 取消勾选一行后，锁定行恢复可选。
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 000001' }));
+    expect(screen.getByRole('checkbox', { name: '选择 000051' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 000051' }));
+    expect(screen.getByText(/已选 50 \/ 51 条/)).toBeInTheDocument();
+  });
+
+  it('clears stale promotion feedback and selection when a new run replaces results', async () => {
+    await renderBuiltinCandidates();
+    let releaseSecondRun: () => void = () => {};
+    const secondRunGate = new Promise<void>((resolve) => {
+      releaseSecondRun = resolve;
+    });
+    promoteCandidates.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          void secondRunGate.then(() =>
+            resolve({
+              runId: 'builtinrun01',
+              action: 'watchlist',
+              sessionDate: '2026-12-18',
+              items: [{ code: '600000', requestedCode: '600000', status: 'added' }],
+              addedCount: 1,
+              submittedCount: 0,
+              duplicateCount: 0,
+              alreadyPromotedCount: 0,
+              rejectedCount: 0,
+            })
+          );
+        })
+    );
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 600000' }));
+    fireEvent.click(screen.getByRole('button', { name: '加入自选' }));
+
+    // 晋升请求飞行中启动一次新筛选：新结果替换当前 run，旧响应必须被丢弃。
+    screenStocks.mockResolvedValueOnce({
+      engine: 'builtin',
+      runId: 'builtinrun02',
+      strategy: 'dual_low',
+      strategyVersion: '1.2',
+      candidateCount: 1,
+      persisted: true,
+      candidates: [
+        { rank: 1, code: '000001', name: '平安银行', score: 68.5, reason: '因子拆解', riskFlags: [], factorScores: {} },
+      ],
+      eligibleCount: 10,
+      afterFilterCount: 1,
+      sessionDate: '2026-12-18',
+      degradation: [],
+      llmRanked: false,
+      rankingMode: 'factor',
+    });
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    expect(await screen.findByText(/builtinrun02/)).toBeInTheDocument();
+    releaseSecondRun();
+
+    await waitFor(() => expect(promoteCandidates).toHaveBeenCalledTimes(1));
+    // 过期反馈不得覆盖新 run 的状态。
+    expect(screen.queryByText(/新增 1 条/)).not.toBeInTheDocument();
+    // 新 run 的选择已重置。
+    expect(screen.getByRole('checkbox', { name: '选择 000001' })).not.toBeChecked();
   });
 });

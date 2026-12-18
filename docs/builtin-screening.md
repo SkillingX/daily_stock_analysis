@@ -1,0 +1,129 @@
+# 内置规则选股引擎（A 股双低）
+
+内置规则选股是随应用发布的确定性选股路径，作为外部 AlphaSift 选股的**显式可选补充**，默认关闭。首版交付 A 股双低策略（`dual_low` v1.2）：从全市场快照按固定硬过滤与因子权重评分，产出可解释、可复算的候选列表与运行详情。规则模式**不发起任何模型生成调用**——同步接口与后台任务路径在已配置真实可用模型的环境下均保持零出站。
+
+策略语义 pinned 自上游 `ZhuLinsen/daily_stock_analysis` `src/services/screening/strategies/dual_low.yaml`（version 1.2，派生自 AlphaSift revision `9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf`，Apache-2.0 许可，归因保留在 `src/services/screening/builtin_engine.py` 头部）。过滤、评分与风控公式按该 pinned 版本移植；本模块不复制外部 AlphaSift 包代码。许可证与归因：`src/services/screening/LICENSE`（上游同目录 Apache-2.0 副本）与根 `THIRD_PARTY_NOTICES.md`（AlphaSift 派生范围说明；仓库根 `LICENSE` 保持 MIT，仅覆盖本仓库原创代码）。快照源的 A 股市场过滤（fs 组合）与字段编号参考 akshare（MIT License）`stock_zh_a_spot_em` 的公开实现，归因见 `data_provider/akshare_fetcher.py` 注释。
+
+## 启用与回滚
+
+- 启用：`.env` 设 `SCREENING_BUILTIN_ENABLED=true`（或设置页开关「内置规则选股」），重启服务。与外部 AlphaSift 的 `ALPHASIFT_ENABLED` 相互独立，互不依赖。
+- 使用：选股页切换到「内置引擎」，或 API 请求显式传 `engine: "builtin"`。未传 `engine` 的请求保持外部 AlphaSift 行为，旧客户端无感知。
+- 未启用时内置路径返回 `403 screening_builtin_disabled`；部署 `ENABLED_MARKETS` 未含 `cn` 时在**任何取数或入队前**返回 `403 screening_market_disabled`。
+- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响外部选股、分析、报告与通知链路。
+
+## 策略语义（pinned：dual_low v1.2）
+
+硬过滤（全部闭区间，缺失/不可解析数据**不通过**而非当作满足）：
+
+| 过滤器 | 阈值 | 单位 |
+| --- | --- | --- |
+| 排除 ST/退市 | 名称含 `ST` 或 `退` | 名称缺失按缺失处理（不通过，`removed_missing` 计数披露） |
+| 成交额下限 | ≥ 50,000,000 | 元（当日） |
+| PE(TTM) 区间 | 0 ≤ pe_ttm ≤ 15 | 倍（f115，TTM 口径） |
+| PB 区间 | 0 ≤ pb ≤ 2.0 | 倍 |
+| 总市值区间 | 50 亿 ≤ total_mv ≤ 3000 亿 | 元 |
+| 价格区间 | 3 ≤ price ≤ 80 | 元 |
+| 当日涨跌幅区间 | -4.5% ≤ change_pct ≤ 4.5% | % |
+
+因子权重：value 0.34 / stability 0.20 / liquidity 0.14 / momentum 0.10 / activity 0.10 / reversal 0.06 / size 0.06（归一化后生效）。评分公式（含 `scoring_profile` 覆盖项与池内排名分）按上游 scorer 语义移植，综合分 0-100；类型化数值边界见 `builtin_engine._numeric_column`。
+
+风控：软扣分 overlay（单日追高风险、放量异常、高换手、PE(TTM) ≤ 0、高 PB 等，按点数累计并受 12 分上限约束），不启用高风险硬否决。组合集中度：金融/地产链/周期三个桶内超过 2 只时对后续候选按 3.0 分/只软扣分（封顶 3 倍步长）。**风险与组合约束应用于全部合格队列后再截取返回 N**——封顶运行的输出是完整最终排序的前缀。
+
+排序确定性：综合分降序 → 因子分（按权重降序）→ 证券代码升序（规范 ID 稳定打破同分），稳定归并排序；输入行顺序反转不改变输出。
+
+结果 payload 单一结构：空结果与非空结果共用同一构造（同一漏斗形状），漏斗恒含 `returned` 阶段——空结果该阶段 `count_in=count_out=0`，不省略尾部阶段。空结果按空因区分披露，不把"无合格输入"误报为"数据齐备但均不满足阈值"：`a_share_admission_empty`（全部行在 A 股准入/市场标志判定被剔除，含全部行标志畸形）、`dedup_conflict_empty`（全部行同码矛盾重复整组排除）、`insufficient_data`（进入硬过滤但必需字段缺失）、`hard_filter_empty`（数据齐备但均不满足阈值）。
+
+## 数据源、快照资格与时钟语义
+
+- 快照来源：现有 `AkshareFetcher` 下的东财 clist 直连（`push2.eastmoney.com/api/qt/clist/get`，`fltt=2` 实值、短退避重试、每页超时与重试均绑定到**剩余总预算**）。分页完整性契约：首页与后续页都声明**正数且一致**的 total；跨页行以 f12 稳定标识校验唯一性——**重复/重叠页不能补足 total**；总预算在每页响应处理完成后（含最后一页）检查，超预算的部分数据明确失败；total 缺失/非正/跨页不一致、行数不符（含超出）与预算耗尽均明确报错。单源；获取失败明确报错，不静默降级。字段映射的 parser 与单位绑定在 `builtin_engine.normalize_snapshot`，端到端测试使用 raw f 字段形状 fixture。**字段映射未经真实网络探测验证**（本地直连被代理拦截）；功能保持默认关闭，live 证据待补。
+- 财务口径：`pe_ttm` 取东财 clist **f115（市盈率 TTM）**，与策略阈值 `pe_ttm` 名实一致；不使用 f9（动态市盈率），不做动态口径到 TTM 语义的替换。`effective_params.pe_ttm_caliber` 与 `data_scope` 披露口径。
+- A 股准入：部署级沿用统一市场准入；行级按**普通 A 股代码段白名单**判定（沪主板 600/601/603/605、科创板 688 与存托凭证 689、深主板 000/001/002/003、创业板 300/301、北交所普通股 430/920/830-839/870-879；排除 81/82/88 债券申购段）。代码归一化**只接受整体 6 位数字**，拒绝内嵌/前后缀标识符；f13 市场标志与代码前缀矛盾的行显式剔除。市场标志（f13）按三态分类：**真缺失**（null/缺键/pandas 缺失填充 NaN/空串/"nan" 占位）跳过一致性判定不计数；**数值等价**（int/float/Decimal 与 "0"/"1"/"0.0"/"1.0" 数值文本，直接与 Decimal 0/1 精确比较）正常校验；**显式畸形**（2、"2"、略大于 1 的超精度字面量、false/true 布尔、±Inf 等无法解释或超出 0/1 域的显式值）与域矛盾一并剔除并计入 `market_mismatch_rows` 披露——畸形标志不得当作缺失混过一致性检查，重放判定与原始运行一致（存储保留精确十进制文本，不做 float 舍入）。
+- 去重：同规范代码关键值一致的重复合并保留一行（计数披露）；矛盾的重复（同码不同关键值）**整组排除**并计数。
+- 时钟资格：行级供应商观测时间戳（f124，Unix 秒）——缺失或来自未来的行**不得进入筛选**并逐项披露；全部行时钟不可确认（含全部观测晚于抓取时刻的上游异常）时运行抛出 `snapshot_clock_unqualified`（424），**不得表现为空候选、通用 500 或成功**。
+- 会话窗口资格：以抓取时钟经**真实交易所日历**派生当前有效会话（盘中与收盘后用当日 session；开盘前与周末/假日合法使用上一已完成 session）。行级观测必须**不早于该会话开盘且观测本地日期等于会话日**——仅比较"不早于开盘"会让周六观测或盘前观测冒充上一会话数据；交易所日盘后发布（晚于收盘）仍属于当日会话，不受影响。不属于当前有效会话的行在应用规则与排名**之前**剔除（stale_session_rows 披露），全部行过期时按上游数据过期不可用拒绝。重放（复算）使用存储的固定评估时钟，窗口与排名可复现。观测时点（供应商时钟）、抓取墙钟与实际评估时钟分开披露；观测跨度超过 4 小时披露 mixed-session。
+- 相位与会话日：相位从供应商观测时钟经真实交易所日历判定（fail-closed）；会话日取自同一会话窗口（同一日历派生，无第二条会话判定路径）。引擎不消费日线，无日线相关调用。
+- 数值精度：provider 边界即保精度——clist 响应以 `response.json(parse_float=Decimal)` 解析，浮点字面量（如 `f115=15.000000000000000001`）在进入 DataFrame 前不被 float64 舍入；硬过滤阈值判定使用供应商**原始十进制文本**（float64 转换会把超精度字面量舍入到边界值上改变资格）；float 转换发生在资格判定之后（评分与展示）。精确文本同时进入**去重签名**——仅精确文本不同的同码重复行按矛盾重复整组排除，行序反转不影响结果；精确文本伴随列随规范化输入**持久化**（含 f13 的精确文本，未数值化列中的 Decimal 落库为精确字符串）并在重启复算时还原，保证资格判定跨重启一致。非有限数值（±Inf）在归一化边界按缺失处理，评分、风控与覆盖共用同一语义。
+- 供应商文本字段（名称/行业）在归一化边界截断到结果契约长度（80 字符），超长供应商字段不会制造落库后使历史读回崩溃的运行。
+- 软缺失披露：运行级 `factor_data_coverage` 给出各软因子输入在合格队列上**可联合使用**的行数（该因子全部输入齐备的行数，非各列计数取 min）；候选级 `missing_factors` 列出该候选按策略降级取中性分的因子——中性兜底不再沉默。
+
+## 零生成保证
+
+- 内置引擎代码路径不导入、不调用任何 LLM/LiteLLM 组件；后台任务与同步接口共用该路径。
+- 回归验证：`tests/test_builtin_screening_api.py` 启动本机 loopback OpenAI 兼容服务器作为已配置模型端点（模型已配置且真实可用），同步与后台两条实际端点断言 loopback **零请求**——零出站在真实配置下成立，而非仅在未配置模型时成立。
+- 内置路径不经过外部 AlphaSift 的 DSA 增强，也不触发新闻抓取。
+
+## API 契约
+
+- `POST /api/v1/alphasift/screen`：请求增加 `engine: "external" | "builtin"`（默认 `external`）。`max_results` 分引擎收紧：`engine=builtin` 要求严格 JSON 整数（字符串/`true` 直接 422）；`engine` 省略的外部路径保留旧 lax 收敛行为（`"1"`→1、`true`→1，不可转换值 422），旧客户端无感知。`engine=builtin` 目标校验先行：`market` 必须为 `cn`、`strategy` 必须为 `dual_low`，其他值在同步执行与后台入队前均返回 `422 screening_builtin_invalid_target`。`builtin` 响应为严格 Pydantic 模型 `BuiltinScreeningRunResultPayload`（候选模型 `BuiltinScreeningCandidate`），字段含 `persisted/requested_max_results/returned_count/funnel/filter_waterfall/qualification_counts/factor_data_coverage/snapshot_observed_at/snapshot_fetched_at/snapshot_as_of/snapshot_phase/session_date/data_scope/degradation`（三个时点字段均为带偏移 ISO，`snapshot_as_of` 为实际评估时钟）；候选含 `screen_score/final_score/pe_ttm/factor_scores/missing_factors/risk_flags/portfolio_penalty` 与规则解释 `reason`。同步、后台任务 `result` 与持久化读回三处候选形状一致，契约模型统一定义在 `src/services/screening/contract.py`，服务在**存储与返回成功之前**先经验证——结构不合格的运行不落库、不表现为成功。
+- `POST /api/v1/alphasift/screen/tasks` + `GET /api/v1/alphasift/screen/tasks/{task_id}`：同一请求模型与前置校验；内置任务 `report_type=builtin_screening`，任务状态带 `engine`。外部任务查询行为不变。
+- `GET /api/v1/alphasift/screen/runs[/{run_id}]`：持久化运行读回（严格模型），含当时生效参数与完整结果。
+- `GET /api/v1/alphasift/status`：新增 `builtin` 块（enabled/engine/strategy/strategy_version/market）。
+
+## 持久化与复算
+
+运行保存在现有 SQLite（`screening_runs` 表）：按 `run_id` 幂等，保存状态、快照来源、**供应商观测时点（`snapshot_observed_at`，引擎 ISO）**与**实际评估时钟（`snapshot_as_of`，带偏移 ISO）**——两个字段各存其义，读回保持时区；另保存会话相位、交易日、漏斗与资格计数、当时生效参数（含 `requested_max_results`）、完整结果 JSON（`persisted` 状态先写入再序列化，读回含 `persisted=true`），以及**实际使用的归一化输入**（紧凑列式 JSON，`snapshot_json` 列，列清单即引擎规范快照定义 `builtin_engine.SNAPSHOT_STORE_COLUMNS`：身份、硬过滤数值列及其**精确十进制文本伴随列**、`market_flag`、行业/名称、软因子可用性与行级观测时钟）。落库失败不吞结果：响应 `persisted=false` + `persist_failed` 降级披露，日志告警；未落库的运行不可读回、不可晋升。重启复算：`BuiltinScreeningService.recompute_run(run_id)` 是唯一清晰入口——用存储的归一化输入（`builtin_engine.restore_snapshot_frame` 按同一规范定义还原，含精确文本与时区）与存储的 `snapshot_as_of` 时钟调用同一纯函数，得到相同的候选、排除码、排名与资格计数（测试覆盖超精度 PE、错误/缺失市场标志行跨重启一致），零数据/模型出站；复算不回写存储、不在 Web 暴露原始重放载荷；无独立回放端点、无平行缓存。
+
+## Web 行为
+
+- 选股页提供「AlphaSift 引擎 / 内置引擎」切换；**提交门槛按所选引擎**——内置模式只要求内置开关启用，外部 AlphaSift 的开关/可用性仅 gate 外部操作（热点等）。
+- 内置模式下策略卡片固定展示双低策略（版本随 status 显示），提交走后台任务并轮询现有任务状态接口。
+- 结果区展示引擎/版本、准入与漏斗计数、供应商观测时点与抓取墙钟（分开）、会话相位/交易日、`data_scope` 口径披露、降级与**存储失败警告**；候选表格评分列显示 `final_score`，展开详情含因子拆解、`missing_factors` 软缺失披露；规则排序的 LLM 列显示 `—`；完成的空结果渲染「本次运行无合格候选」空态，不显示外部引擎引导文案。
+
+## 验证记录
+
+- `python -m pytest tests/test_builtin_screening_engine.py tests/test_builtin_screening_service.py tests/test_builtin_screening_api.py tests/test_builtin_screening_contract.py tests/test_alphasift_api.py -q`（181 passed, 1 xpassed）
+- `ICONTRACT_SLOW=true python -m pytest tests/test_builtin_screening_contract.py -q`
+- `mypy src data_provider api bot`（0 errors）；pyright `src data_provider api bot`（0 errors）
+- `cd apps/dsa-web && npx vitest run`、`npm run lint`、`npm run build`
+
+## 范围边界与未决证据
+
+- 不含模型重排（#187）、自选/分析写入（#181）、旧 AlphaSift 入口接管（#182）、ETF/可转债轮动。
+- **待 live 验证**：东财 clist 字段映射（f115/f124/f23 等）与分页行为基于公开接口惯例、akshare 同源实现与仓库内同端点 provider 证据，本地与协调者的直连探测均被代理拦截；真实网络证据待有可达环境补充，在此之前功能保持默认关闭。
+
+## 候选晋升（#181：自选与分析写入）
+
+已持久化的内置运行（engine=builtin、`persisted=true`）的合格候选可显式晋升——加入自选或提交**现有**分析任务。筛选与复算路径不经过晋升，不产生任何写入；promotion 本身不做行情/新闻/模型请求（分析动作产出的报告走现有分析任务全链路）。
+
+### API 契约
+
+- `POST /api/v1/alphasift/screen/runs/{run_id}/promote`：请求 `{action: "watchlist" | "analysis", codes: [原始码, ...]}`（1–50 个，元素 1–32 字符，strict JSON）。响应为逐码稳定结果 `{run_id, action, session_date, items: [{code（canonical 形态，畸形输入允许空串）, requested_code, status, task_id?, existing_task_id?, reason?}], added/submitted/duplicate/already_promoted/rejected 各计数}`。
+- 逐码 `status`：`added`（新加入自选）/ `submitted`（新分析任务）/ `duplicate`（已在自选，或同码任务在跑含其他入口提交的 in-flight）/ `already_promoted`（该操作已产出过报告，带原任务 ID 即报告 query_id）/ `rejected`（`reason`：`not_in_run`/`market_disabled`/`invalid_code`）。等价码变体（`600519`、`SH600519`、`600519.SH`）收敛为同一条结果。
+- 运行级错误码：`403 screening_builtin_disabled`（与读回一致）、`404 screening_run_not_found`、`410 screening_run_expired`、`409 config_version_conflict`（自选合并重试耗尽，与 settings 同形含 `current_config_version`）、`503 promotion_ledger_unavailable`（账本判定/写入失败，未提交任何请求）、`422`（请求形状：空 codes、>50、非法 action、非字符串元素）。认证沿用全局中间件：未认证 401 且零副作用。
+
+### 服务端资格：页面数据不作依据
+
+- run 必须存在且为内置引擎持久化运行；`run.session_date` 必须等于当前有效会话日（`builtin_engine.effective_session_date`，真实交易日历：盘中/收盘后为当日 session，盘前与非交易日为上一已完成 session——周五的 run 周六仍可晋升）。会话滚动后旧 run 的快照不再代表当前会话，晋升拒绝（410）。
+- 请求码经 canonical 归一（去交易所前后缀、统一大写）后必须命中该 run 存储结果中的候选；页面提供的行情、风险标记、评分或元数据一律不作权限或资格依据。候选码在自选已存在也不构成晋升资格（`not_in_run`）。
+- 单请求 distinct 规范码上限 50，与现有 `/analyze` 批量准入一致；不新增全局自选规模上限。
+
+### analysis 幂等（pinned）
+
+- 同一晋升操作 =（run_id, action, 规范码）。操作级幂等由 SQLite 账本 `screening_promotions`（`UNIQUE(run_id, action, code)`）承载，**不依赖**队列的 in-flight 去重：
+  - 任务在队列且处于 pending/processing → `duplicate`（带 existing_task_id）；
+  - 任务完成、或队列内存清空（服务重启）后账本行经分析历史确认有报告 → `already_promoted`，不创建第二份报告；
+  - 任务失败/取消且历史确认无报告 → 同操作重放提交并覆盖账本 task_id；
+  - 队列已有其他入口（如普通 `/analyze`）提交的同码 in-flight 任务 → `duplicate` 并记账，该任务完成后同操作重试指向它，不产生第二份报告；
+  - 不同 run 是新的显式操作，不受账本约束，按既有队列准入语义正常提交。普通分析入口行为不变（终态后可重新分析）。
+- **凭据原子性**：`AnalysisTaskQueue.submit_tasks_batch` 新增可选 `admission_callback`——在本批任务 ID 与重复项全部确定之后、任何作业开始执行之前、`_data_lock` 临界区内被调用一次（含仅重复的批次）；晋升在该回调内以**单事务**写入全部 accepted+duplicate 凭据（`ScreeningPromotionRepository.record_many`）。写失败走既有整批回滚：零作业运行、零模型请求，请求以 503 结束，可安全重试。标准调用方不传该参数，行为不变。
+- **并发同操作**：账本读 → 凭据写 → 入队整个 handoff 在晋升服务进程级临界区内串行；快速完成的任务不会在账本行可见前被并发请求重复入队。多实例部署本就有单进程约束（见大盘复盘接口同款说明）。
+
+### 与 settings / 自选编辑的并发契约
+
+- `ConfigManager.apply_updates` 支持 `expected_version`：在 mutation lock 内做版本 CAS，过期提交抛 `ConfigConflictError`（定义在契约层 `src.core.config_manager`，服务层单类 re-export——API 捕获的类与 lock 时冲突实际抛出的类一致）。
+- `ConfigManager.read_snapshot` 一次锁内捕获（config map, config_version, updated_at）：设置页读回（GET）与 STOCK_LIST 突变共用同一一致快照，杜绝「旧列表 + 新版本」配对绕过 CAS。
+- STOCK_LIST 突变收敛为 `SystemConfigService.mutate_stock_list`：自选 add/remove 与晋升共用——单快照读 + 幂等合并（HK 5 位/US 大小写等价匹配同现有 watchlist 语义，新码保留原始输入形态）+ 版本冲突时以最新快照重读合并重试。基准列表取与设置 GET 相同的 effective 值解析：显式保存值优先（显式保存的空列表覆盖运行时注入），`STOCK_LIST` 未持久化时回退 Docker 进程环境注入的运行时值——突变不会把运行时注入的列表整体替换成只含新码的列表。与 settings 编辑并发时**两个被接受的编辑都保留**；重试上限（4 次）内仍冲突返回 409，成功写幸存。
+- 晋升端点注入 app 生命周期的共享 `SystemConfigService`（`api.deps.get_system_config_service`），与 settings/watchlist 共享同一 ConfigManager 的锁与 CAS 边界。
+
+### Web 行为
+
+- 选股页内置结果区：已持久化运行显示候选选择列（行选择 + 晋升工具栏全选，与「加入自选」「提交分析」按钮同区）与「加入自选」「提交分析」按钮；外部引擎候选无服务端 run 身份，不显示晋升控件。
+- 晋升请求进行中锁定选择控件（含全选）；全选在候选超过 50 时截断到前 50 并提示（与单请求上限一致，避免不透明 422）。
+- 新筛选运行替换结果时清空过期选择并丢弃飞行中旧请求的响应反馈（按 run ID 判定）；晋升反馈逐码展示计数、拒绝原因（含原始码）、analysis 的任务 ID 与「到首页查看进度与报告」链接。
+
+### 验证记录
+
+- `python -m pytest tests/test_config_manager_cas.py tests/test_stock_list_mutation.py tests/test_config_write_race.py tests/test_stock_watchlist_api.py tests/test_system_config_api.py tests/test_screening_promotion_service.py tests/test_screening_promotion_api.py -q`（全绿）
+- `python -m pytest tests/test_screening_promotion_flow.py -q`（真实 uvicorn + 已配置 loopback 模型 + 合成行情回放：401 无副作用、真实报告入历史、完成/重启后重试零第二份、promote 与 settings 真实交错，全绿）
+- `cd apps/dsa-web && npx vitest run src/pages/__tests__/StockScreeningPage.test.tsx`（28 passed）、`npm run lint`、`npm run build`
+- 类型检查见交付说明（mypy/pyright 改动模块）。

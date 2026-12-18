@@ -21,6 +21,19 @@ _FALLBACK_REWRITE_ERRNOS = {errno.EBUSY, errno.EXDEV}
 logger = logging.getLogger(__name__)
 
 
+class ConfigConflictError(Exception):
+    """Raised when submitted config_version is stale at write time.
+
+    属于共享写契约的一部分：`ConfigManager.apply_updates` 在 mutation
+    lock 内做版本 CAS，任何在检查与写入之间被并发修改过的提交都会以本
+    异常拒绝，幸存的并发写入不被覆盖。
+    """
+
+    def __init__(self, current_version: str):
+        super().__init__("Configuration version conflict")
+        self.current_version = current_version
+
+
 @dataclass
 class ConfigLineEntry:
     """Structured representation of a single `.env` line."""
@@ -100,6 +113,18 @@ class ConfigManager:
         content_hash = hashlib.sha256(content).hexdigest()
         return f"{file_stat.st_mtime_ns}:{content_hash}"
 
+    def read_snapshot(
+        self, *, interpolate: bool = True
+    ) -> Tuple[Dict[str, str], str, Optional[str]]:
+        """Coherent read of (config map, config_version, updated_at) under one lock.
+
+        设置页读回与 STOCK_LIST 突变共用：内容与版本在同一次锁内捕获，
+        任何并发写入都不会让调用方配对「旧列表 + 新版本」绕过 CAS。
+        """
+        with self._lock:
+            values = self.read_config_map(interpolate=interpolate)
+            return values, self.get_config_version(), self.get_updated_at()
+
     def get_updated_at(self) -> Optional[str]:
         """Return `.env` last update time in ISO8601 format."""
         if not self._env_path.exists():
@@ -114,9 +139,20 @@ class ConfigManager:
         updates: Iterable[Tuple[str, str]],
         sensitive_keys: Set[str],
         mask_token: str,
+        expected_version: Optional[str] = None,
     ) -> Tuple[List[str], List[str], str]:
-        """Apply updates into `.env` file using atomic replace when possible."""
+        """Apply updates into `.env` file using atomic replace when possible.
+
+        ``expected_version`` 提供时在锁内做版本 CAS：当前文件版本与之不
+        一致即抛 :class:`ConfigConflictError`，不执行任何写入。这是
+        settings 与 watchlist 类突变共享的写契约终点——调用方在锁外的
+        预检查只做快速失败，本方法才是原子性边界。
+        """
         with self._lock:
+            if expected_version is not None:
+                current_version = self.get_config_version()
+                if current_version != expected_version:
+                    raise ConfigConflictError(current_version=current_version)
             current_values = self.read_config_map()
             mutable_updates: Dict[str, str] = {}
             skipped_masked: List[str] = []
