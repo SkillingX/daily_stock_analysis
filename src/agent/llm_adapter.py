@@ -56,6 +56,7 @@ from src.llm.generation_params import (
     resolve_litellm_wire_model,
 )
 from src.llm.native_transport import (
+    NativePartialDeliveryError,
     dispatch_native_plan,
     resolve_opted_in_native_plan,
     set_stream_stop_probe,
@@ -684,6 +685,18 @@ def _collect_native_stream(
     return chunks, finish, raw_usage
 
 
+def _meaningful_stream_delivery(stream: Any) -> bool:
+    """已交付文本字符或工具 delta（与传输边界 ``_finalize_stop`` 同一规则）。
+
+    ``stream`` 是共享边界返回的流包装；交付事实经 ``__getattr__`` 委托到
+    原生迭代器，非原生包装一律按零交付处理（保持可回退）。
+    """
+    return (
+        int(getattr(stream, "delivered_chars", 0) or 0) > 0
+        or bool(getattr(stream, "delivered_tool_calls", False))
+    )
+
+
 class LLMToolAdapter:
     """Unified adapter for tool-calling via LiteLLM.
 
@@ -1152,19 +1165,30 @@ class LLMToolAdapter:
         """Run one agent round over the shared native transport boundary.
 
         准入与逐请求审计在边界内部完成（每个物理请求恰好一条事实；排队
-        等待受剩余预算约束，取消零出站）。流在调用方线程内联消费：
-        ``_PumpedByteStream.chunks`` 的取块轮询自带停止核对与共享单调预算，
-        不另起监视线程。运行取消保持既有 ResearchStopped 语义；已交付内容
-        后中断抛结构化 :class:`NativePartialDeliveryError`（调用方不得回退
-        重放，由 :meth:`call_completion` 终局）；纯元数据帧后的失败按剩余
-        预算走既有部署/模型回退。参数恢复沿用共享的单次恢复机制。
+        等待受剩余预算约束，请求级停止与运行取消零出站）。流在调用方线程
+        内联消费：``_PumpedByteStream.chunks`` 的取块轮询自带停止核对、
+        阶段窗口与共享单调预算，不另起监视线程。运行取消保持既有
+        ResearchStopped 语义；已交付内容后中断抛结构化
+        :class:`NativePartialDeliveryError`（调用方不得回退重放，由
+        :meth:`call_completion` 终局）；纯元数据帧后的失败按剩余预算走
+        既有部署/模型回退。参数恢复沿用共享的单次恢复机制。
+
+        与 legacy ``_streamed_completion`` 同一阶段窗口语义：header+首帧
+        共享 ``llm_stream_first_chunk_timeout`` 一个窗口，其后逐读受
+        ``llm_stream_idle_chunk_timeout`` 约束，均随调用注入共享原生边界。
 
         返回值与 litellm 聚合路径同一解析契约（:meth:`_parse_litellm_response`）。
         """
         run = current_research.get()
 
         def _dispatch(kwargs: Dict[str, Any]) -> Any:
-            return dispatch_native_plan(native_plan, kwargs)
+            from src.config import get_config
+
+            windows = (
+                float(get_config().llm_stream_first_chunk_timeout),
+                float(get_config().llm_stream_idle_chunk_timeout),
+            )
+            return dispatch_native_plan(native_plan, kwargs, stream_windows=windows)
 
         # 请求级停止探针绑定到本线程调用上下文：泵的取块轮询据此及时收尾。
         probe_token = (
@@ -1187,26 +1211,63 @@ class LLMToolAdapter:
                 from src.llm.native_transport import _stream_stop_probe
 
                 _stream_stop_probe.reset(probe_token)
-        if finish is None:
-            # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
-            # 成功响应（attempt 终态由边界裁定为截断/取消）。
-            error = ValueError("model stream ended without finish evidence")
-            _refine_parse_error(error)
-            raise error
-        # 与 legacy 路径同一聚合器：块原样进入既有 builder（工具片段按
-        # index 合并、reasoning_content 原样拼接、usage 由供应商尾帧决定）。
-        aggregated = litellm.stream_chunk_builder(chunks, messages=messages)
-        if aggregated is None or not getattr(aggregated, "choices", None):
-            error = ValueError("model stream produced no aggregated response")
-            _refine_parse_error(error)
-            raise error
-        return self._parse_litellm_response(
-            aggregated,
-            model,
-            messages,
-            model_list=model_list,
-            stream_raw_usage=raw_usage,
-        )
+        try:
+            if finish is None:
+                # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
+                # 成功响应（attempt 终态由边界裁定为截断/取消）。
+                error = ValueError("model stream ended without finish evidence")
+                _refine_parse_error(error)
+                raise error
+            # 与 legacy 路径同一聚合器：块原样进入既有 builder（工具片段按
+            # index 合并、reasoning_content 原样拼接、usage 由供应商尾帧决定）。
+            aggregated = litellm.stream_chunk_builder(chunks, messages=messages)
+            if aggregated is None or not getattr(aggregated, "choices", None):
+                error = ValueError("model stream produced no aggregated response")
+                _refine_parse_error(error)
+                raise error
+            return self._parse_litellm_response(
+                aggregated,
+                model,
+                messages,
+                model_list=model_list,
+                stream_raw_usage=raw_usage,
+            )
+        except Exception as exc:
+            if getattr(exc, "partial_delivery", False):
+                raise
+            if not _meaningful_stream_delivery(stream):
+                # 纯元数据流（零内容、零工具 delta）：照旧允许按剩余预算
+                # 回退，已交付事实不构成重放风险。
+                raise
+            # 已交付有意义内容（文本或工具 delta）而终态不可重放（[DONE] 无
+            # 供应商 finish、或终结后聚合/解析失败）：跨部署/跨模型回退会把
+            # 已交付回合当可重放——转成结构化部分交付终局，调用方零回退、
+            # 零执行已交付 delta。
+            _refine_parse_error(exc)
+            delivered_chars = int(getattr(stream, "delivered_chars", 0) or 0)
+            delivered_tool_calls = bool(
+                getattr(stream, "delivered_tool_calls", False)
+            )
+            if finish is None:
+                cause = (
+                    "done_without_finish"
+                    if getattr(stream, "terminal_seen", False)
+                    else "eof_without_terminal"
+                )
+                detail = "provider finish evidence missing"
+            else:
+                cause = "invalid_payload"
+                detail = "aggregated payload failed validation"
+            raise NativePartialDeliveryError(
+                "native stream delivered "
+                f"{delivered_chars} chars"
+                + (" with tool deltas" if delivered_tool_calls else "")
+                + f" but reached no replayable terminal state ({detail}); "
+                "ending without fallback",
+                delivered_chars=delivered_chars,
+                delivered_tool_calls=delivered_tool_calls,
+                cause=cause,
+            ) from exc
 
     def _get_temperature(self) -> float:
         """Return the raw configured temperature before per-model normalization."""

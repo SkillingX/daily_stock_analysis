@@ -57,8 +57,31 @@
   流式读取）共享一个单调截止时间。背景泵线程搬运字节，消费侧在每次取块
   时执行绝对预算——持续滴合法元数据帧、未完成 SSE 行的字节滴流、近截止
   帧后的间隔都同样受限。
+- **Agent 阶段窗口（#185）**：Agent 调用（含工具回合与纯文本）经共享边
+  界注入与 legacy `_streamed_completion` 同源的两个阶段窗口：header 等待
+  与首个 SSE 帧共享 `LLM_STREAM_FIRST_CHUNK_TIMEOUT` 一个窗口（从该次物理
+  出站的单调时钟起算，慢头部无法用只到 header 的响应重置窗口），其后每次
+  读间隔受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算仍由调用
+  方预算派生——到期按实际受限窗口归属 `first_response`/`idle_chunk`/
+  `response_total`（attempt 账本 `timeout_phase` 保留）。未注入窗口的
+  普通分析/渠道测试路径行为不变。传输层 read 上限在 header 期取首帧窗口、
+  header 后放宽到两窗之上（httpcore 经 `network_stream` 扩展按次读取
+  `request.extensions['timeout']['read']`，httpx 0.27.0/httpcore 1.0.2 与
+  0.29.0/httpcore 1.0.9 环回实证），消费者窗口恒先到期，传输上限只在消费
+  侧停摆时兜底；未来版本若不再按引用读取该扩展，退化方向是更紧的 body
+  读上限，不是无界流。
+- **早关与超时收尾**：泵线程 `stop()` 幂等（终结出口与既有 close 收尾
+  先后到达只 join 一次）；仅当泵线程仍阻塞在读上时，经 httpx 公开扩展
+  `network_stream` 取原始 socket 先 `shutdown(SHUT_RDWR)` 再关 fd——
+  `close()` 只关 fd 不会打断另一线程已阻塞的 `recv`（macOS/BSD 实测停到
+  读超时），shutdown 后毫秒级退出；自然耗尽路径（读已到 EOF、线程已退
+  出）不触碰低层 socket。
 - **排队取消零出站**：名额等待超时/取消发生在请求出站前，审计行
-  `outbound=false`，零物理请求。
+  `outbound=false`，零物理请求。请求级停止探针同样在准入边界核对——已关
+  闭的请求不在共享名额上空等（既有有界轮询切片上及时退出），获准后、
+  任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对一次，零
+  新出站；审计终态保持 `stopped_pre_outbound`（区别于在途取消
+  `cancelled_in_flight`），名额仅在传输关闭/所有权结束后归还。
 - **终结裁定收敛一处**：流迭代器只做观测（usage/finish_reason/交付
   事实），终结状态由 `_LimitedStream` 单点裁定，优先级为 owning-run
   取消 > 供应商截断（`finish_reason` 为 `length`/`content_filter`）>
@@ -70,7 +93,12 @@
   `timeout_phase`），独立于 attempt 捕获（无审计 attempt 的直通消费同样
   上报）。异常 `failoverable=False`：已有意义交付后不存在跨部署安全
   重试的默认语义，工具 delta 绝不可被下游重放；边界自身从不重试已交付
-  调用——重试决策属于调用方适配层（#185 复用该信号）。
+  调用——重试决策属于调用方适配层（#185 复用该信号）。流已终结
+  （[DONE] 或 finish 帧已见）但终态不可重放时，Agent 适配层把同一异常
+  结构用于两类事实：`cause=done_without_finish`（[DONE] 到达但无供应商
+  finish 帧）与 `cause=invalid_payload`（终结后聚合/校验失败，如分片拼
+  出的最终工具参数非法 JSON）——已交付回合以失败终局、零回退，元数据
+  only（零交付）仍按剩余预算回退。
 - **重试语义**：预流显式传输失败直接进入部署/模型回退（按剩余预算），
   不对同一模型再发一次仅切换流模式的请求；纯元数据帧后断流允许按剩余
   预算回退非流式（预算耗尽则零出站快速失败）；已交付文本后的非流式
@@ -108,17 +136,23 @@
   路径保留的一个 LiteLLM 进程内依赖，列为 #188 最终移除工单的拆除项**
   （传输本身为原生：`tests/test_agent_native_transport.py` 在原生模式对
   legacy litellm 请求方法打桩断言零调用）。
-- **部分交付即终局**：已交付文本或工具 delta 后中断，边界抛结构化
-  `NativePartialDeliveryError`，适配层以失败终局整个调用——不跨部署/
-  跨模型回退（已交付回合不可重放），分片参数不会被解析执行。
+- **部分交付即终局**：已交付文本或工具 delta 后中断（abrupt EOF、预算
+  超时、传输错误），或流终结但终态不可重放（[DONE] 无供应商 finish、
+  终结后聚合载荷非法），边界/适配层以结构化
+  `NativePartialDeliveryError` 失败终局整个调用——不跨部署/跨模型回退
+  （已交付回合不可重放），分片参数不会被解析执行；元数据 only（零交付）
+  仍走既有有界回退。
 - **有界回退**：纯元数据帧后断流（零交付）按剩余共享预算走既有模型
   回退（`call_completion` 的跨别名次序）；预算耗尽零出站快速失败。
 - **取消与断连**：流在途时 owning run 取消保持既有 `ResearchStopped`
   回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点在
   生成器关闭时置位）由共享泵的有界取块轮询核对——物理连接及时关闭、
-  名额归还、零回退出站。二者共用 `_LimitedStream` 既有收尾（终态落账、
-  名额归还），无第二条监视线程。非流式响应体读取不在途中中断（#183
-  语义：已出站的完整响应返回后按取消事实记账）。
+  名额归还、零回退出站。探针同时覆盖流在途之前：排队等待中的关闭经
+  准入边界的有界轮询及时退出，获准后任何物理派发前最后核对，已关闭的
+  请求零新出站、零重试、零回退（审计保持 `stopped_pre_outbound`）。
+  二者共用 `_LimitedStream` 既有收尾（终态落账、名额归还），无第二条
+  监视线程。非流式响应体读取不在途中中断（#183 语义：已出站的完整响应
+  返回后按取消事实记账）。
 - **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的
   调用（Agent/深研等）保持既有调用形状（`persist_llm_usage` 不带
   `stock_code` 关键字），普通报告 attempt 仍显式带 stock_code。

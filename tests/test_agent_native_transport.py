@@ -39,6 +39,8 @@ def native_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tupl
         # 首块后挂住不终结（断连/取消用例）；客户端断开即收尾。
         "stall_after_first": False,
         "first_chunk_event": threading.Event(),
+        # 帧间延迟（秒；首帧前不延迟）——闲时窗口内真实间隔用。
+        "frame_delay": 0.0,
     }
     lock = threading.Lock()
 
@@ -84,7 +86,10 @@ def native_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tupl
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for frame in frames:
+                for index, frame in enumerate(frames):
+                    frame_gap = float(state.get("frame_delay") or 0)
+                    if index > 0 and frame_gap > 0:
+                        time.sleep(frame_gap)
                     payload = {
                         "id": "fixture", "object": "chat.completion.chunk",
                         "created": 0, "model": "fixture",
@@ -568,3 +573,186 @@ def test_default_transport_keeps_litellm_agent_path(
     response = adapter.call_text([{"role": "user", "content": "hello"}])
     assert response.provider == "error"
     assert "legacy path observed" in (response.content or "")
+
+
+def test_native_pre_stopped_request_sends_zero_outbound(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """请求级停止先于调用：零物理出站，调用以失败收尾（不重试不回退）。"""
+    env, state = native_env
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    stopped = threading.Event()
+    stopped.set()
+    adapter.bind_stream_stop_check(stopped.is_set)
+    response = adapter.call_text([{"role": "user", "content": "本地重放"}], timeout=4)
+    assert response.provider == "error"
+    assert state["count"] == 0
+
+
+def test_native_queued_stop_exits_promptly_without_dispatch(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """排队等待中请求关闭：及时退出排队（名额仍被占用），获准后零出站。"""
+    env, state = native_env
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm import concurrency
+
+    adapter = LLMToolAdapter(env["config"])
+    stopped = threading.Event()
+    adapter.bind_stream_stop_check(stopped.is_set)
+    permit = concurrency._get_slots()
+    result: list[Any] = []
+    assert permit.acquire(blocking=False)
+    worker = threading.Thread(
+        target=lambda: result.append(
+            adapter.call_text([{"role": "user", "content": "排队重放"}], timeout=4)
+        )
+    )
+    worker.start()
+    try:
+        time.sleep(0.25)
+        # 名额被占：worker 仍在排队，零出站。
+        assert state["count"] == 0 and worker.is_alive()
+        stopped.set()
+        time.sleep(0.25)
+        # 排队中的 worker 必须在名额释放前就以失败终局。
+        finished_while_queued = not worker.is_alive()
+    finally:
+        permit.release()
+        worker.join(timeout=5)
+    assert result and result[0].provider == "error"
+    assert finished_while_queued and state["count"] == 0, (
+        finished_while_queued,
+        state["count"],
+    )
+
+
+def test_native_first_response_window_bounds_stalled_stream(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """header+首帧共享首帧窗口：header 已到、首帧不来的流按首帧窗口及时
+    终局（而不是耗尽 overall 共享预算）。"""
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_first_chunk_timeout = 0.1
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(config)
+    begin = time.monotonic()
+    reply = adapter.call_text([{"role": "user", "content": "首帧挂住"}], timeout=1.7)
+    elapsed = time.monotonic() - begin
+    assert reply.provider == "error"
+    assert state["count"] == 1
+    assert elapsed < 0.9, round(elapsed, 3)
+
+
+def test_native_idle_window_bounds_gap_after_first_frame(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """首帧之后的读间隔按闲时窗口终局：首帧窗口宽、闲时窗口紧的配置下，
+    挂住的流不会等满首帧窗口。"""
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_first_chunk_timeout = 2.0
+    config.llm_stream_idle_chunk_timeout = 0.3
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "帧后挂住"}, "finish_reason": None}]},
+    ]}]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(config)
+    begin = time.monotonic()
+    reply = adapter.call_text([{"role": "user", "content": "闲时挂住"}])
+    elapsed = time.monotonic() - begin
+    assert reply.provider == "error"
+    assert state["count"] == 1
+    assert elapsed < 1.5, round(elapsed, 3)
+
+
+def test_native_caller_budget_bounds_stream_overall(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """调用方预算是硬上界：窗口（首帧/闲时）都比预算宽时，overall 按调用
+    方预算及时终局。"""
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_first_chunk_timeout = 10.0
+    config.llm_stream_idle_chunk_timeout = 30.0
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(config)
+    begin = time.monotonic()
+    reply = adapter.call_text([{"role": "user", "content": "预算上界"}], timeout=0.4)
+    elapsed = time.monotonic() - begin
+    assert reply.provider == "error"
+    assert state["count"] == 1
+    assert elapsed < 1.0, round(elapsed, 3)
+
+
+def test_native_post_first_delay_inside_idle_completes(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """首帧窗口紧于闲时窗口时，首帧之后的真实间隔（< 闲时窗口）必须成功：
+    body 逐读不被发送期首帧上限卡死（post-header 读上限放宽被采纳）。"""
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_first_chunk_timeout = 0.3
+    config.llm_stream_idle_chunk_timeout = 5.0
+    config.litellm_fallback_models = []
+    state["frame_delay"] = 1.0
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "前半"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": "后半"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]}]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(config)
+    begin = time.monotonic()
+    reply = adapter.call_text([{"role": "user", "content": "帧间真实间隔"}])
+    elapsed = time.monotonic() - begin
+    assert reply.provider != "error", reply.content
+    assert reply.content == "前半后半"
+    assert state["count"] == 1
+    assert elapsed >= 0.9, round(elapsed, 3)
+
+
+def test_native_done_without_finish_does_not_replay_meaningful_tool_delta(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """[DONE] 无供应商 finish（或终结后聚合载荷非法）而已交付工具 delta：
+    结构化部分交付终局——零回退、零执行，元数据-only 才允许回退。"""
+    env, state = native_env
+    state["script_queue"] = [
+        {"frames": [{
+            "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "unfinished_tool", "type": "function",
+                 "function": {"name": "get_stock_backtest_summary", "arguments": "{"}},
+            ]}, "finish_reason": None}],
+        }]},
+        {"frames": [{
+            "choices": [{"index": 0, "delta": {"content": "不该出现的备份"}, "finish_reason": "stop"}],
+        }]},
+    ]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(env["config"])
+    tools = [{
+        "type": "function",
+        "function": {"name": "get_stock_backtest_summary",
+                     "parameters": {"type": "object"}},
+    }]
+    response = adapter.call_with_tools(
+        [{"role": "user", "content": "query"}], tools, timeout=5,
+    )
+    assert state["count"] == 1, (state["count"], response.provider, response.content)
+    assert response.provider == "error"
+    assert not response.tool_calls

@@ -96,6 +96,22 @@ def _parent_cancel() -> None:
         check()
 
 
+def _request_stop() -> BaseException | None:
+    """Request-level stop fact at the admission boundary (owning client gone).
+
+    Reuses the native transport's stop probe: run-scoped cancellation is
+    already enforced by ``_remaining`` (``run.check``); this adds the
+    request-scoped probe so a closed request neither waits out the queue nor
+    produces a fresh outbound once admitted. Checked on the bounded queue
+    poll slice and again after the permit is granted, before any physical
+    dispatch — no watcher thread is involved, and callers that never bind a
+    probe (ordinary reports, channel tests) are unaffected.
+    """
+    from src.llm.native_transport import _current_run_stop
+
+    return _current_run_stop()
+
+
 class _LimitedStream(Iterator[Any]):
     """Own a permit until the underlying stream ends or is explicitly closed.
 
@@ -512,6 +528,10 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
         status = STATUS_QUEUE_TIMEOUT
     elif isinstance(error, ResearchStopped):
         status = STATUS_STOPPED_PRE_OUTBOUND
+    elif getattr(error, "stream_stop", False) and not attempt.outbound:
+        # Request-level stop before any transport evidence: nothing left the
+        # process; the owning request, not the provider, ended this attempt.
+        status = STATUS_STOPPED_PRE_OUTBOUND
     elif attempt.outbound:
         status = STATUS_CANCELLED_IN_FLIGHT if run is not None and run.stop_reason else classify_call_error(error, stopped=False)
     elif attempt.status == STATUS_IN_FLIGHT:
@@ -726,6 +746,10 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         run.emit({"type": "model_queued"})
     while True:
         remaining = _remaining(deadline)
+        stop = _request_stop()
+        if stop is not None:
+            # 请求已关闭：立即退出排队，绝不为已关闭的请求产生出站。
+            raise stop
         if slots.acquire(timeout=min(0.05, remaining) if remaining is not None else 0.05):
             break
     stream_owned = False
@@ -733,6 +757,10 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
     token = _admitted.set(True)
     try:
         remaining = _remaining(deadline)
+        stop = _request_stop()
+        if stop is not None:
+            # 准入后、物理派发前的最后一次核对：排队期间关闭的请求零出站。
+            raise stop
         if remaining is not None:
             kwargs["timeout"] = remaining
         if current_research.get() is not None:

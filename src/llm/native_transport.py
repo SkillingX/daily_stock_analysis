@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
+from collections.abc import Callable
 from typing import Any, Iterator, Mapping
 from urllib.parse import urlparse
 
@@ -62,6 +64,10 @@ _NO_FAILOVER_STATUSES = frozenset({400, 404, 413, 422})
 
 _CONNECT_READ_CAP_SECONDS = 10.0
 _WRITE_CAP_SECONDS = 30.0
+# body 逐读传输上限相对消费者窗口的有界松弛：传输层 socket 读无法被中途
+# 打断，松弛保证消费者精确窗口（首帧/闲时/overall）恒先到期，传输上限
+# 只在消费侧停摆时兜底。
+_BODY_READ_SLACK_SECONDS = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +137,10 @@ class NativePartialDeliveryError(NativeProviderError):
     - ``delivered_chars``：已交付给调用方的内容字符数；
     - ``delivered_tool_calls``：是否已交付过工具调用 delta（调用方不得重放）；
     - ``cause``：``"eof_without_terminal"``（干净 EOF 无终结帧）、
-      ``"timeout"``（共享预算耗尽）或 ``"transport_error"``（底层传输异常）；
+      ``"timeout"``（共享预算耗尽）、``"transport_error"``（底层传输异常）、
+      ``"done_without_finish"``（[DONE] 到达但无供应商 finish 帧）或
+      ``"invalid_payload"``（流终结后聚合/校验失败）——后两者由 Agent
+      适配层在已交付有意义内容而终态不可重放时构造；
     - ``timeout_phase``：cause 为 timeout 时的预算窗口。
 
     信号独立于 attempt 捕获：即使本次调用没有关联审计 attempt（嵌套
@@ -446,11 +455,17 @@ def build_chat_completions_request(
     return url, final_headers, body
 
 
-def _httpx_timeout(remaining: float | None) -> httpx.Timeout | None:
-    """read 保留全部剩余预算；connect/pool 快速失败上限，write 30s 上限。"""
-    if remaining is None:
+def _httpx_timeout(
+    remaining: float | None, *, read_cap: float | None = None
+) -> httpx.Timeout | None:
+    """read 保留全部剩余预算（可被更紧的阶段窗口覆盖）；connect/pool 快速
+    失败上限，write 30s 上限。"""
+    effective = remaining
+    if read_cap is not None and (effective is None or read_cap < effective):
+        effective = read_cap
+    if effective is None:
         return None
-    capped = max(remaining, 0.05)
+    capped = max(effective, 0.05)
     return httpx.Timeout(
         connect=min(_CONNECT_READ_CAP_SECONDS, capped),
         read=capped,
@@ -578,7 +593,22 @@ def _install_sensitive_url_filter() -> None:
 
 
 def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
-    """发送一次物理 HTTP 请求；流式返回可迭代 SSE 块（dict 形状）。"""
+    """发送一次物理 HTTP 请求；流式返回可迭代 SSE 块（dict 形状）。
+
+    ``_native_stream_windows``（私有注入，随 ``dispatch_native_plan`` 的
+    ``stream_windows`` 进入，不落出站请求体）：Agent 语义的两个阶段窗口
+    ``(首帧窗口, 闲时窗口)``。header 等待与首个 SSE 帧共享首帧窗口（与
+    legacy ``_streamed_completion`` 的 header+首帧同窗一致），其后每次读
+    间隔受闲时窗口约束；两窗都从本次物理出站的单调时钟派生，overall 共享
+    预算仍由调用方 ``timeout`` 派生。未注入时（普通 #183 分析/渠道测试）
+    行为完全不变。
+    """
+    windows = call_kwargs.pop("_native_stream_windows", None)
+    first_timeout: float | None = None
+    idle_timeout: float | None = None
+    if windows is not None:
+        first_timeout = max(float(windows[0]), 0.001)
+        idle_timeout = max(float(windows[1]), 0.001)
     timeout = call_kwargs.get("timeout")
     remaining = (
         float(timeout)
@@ -597,7 +627,15 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         deployment.wire_model,
         bool(call_kwargs.get("stream")),
     )
-    client = httpx.Client(timeout=_httpx_timeout(remaining))
+    send_started = monotonic()
+    read_cap: float | None = None
+    header_phase = "first_response"
+    if first_timeout is not None:
+        read_cap = first_timeout
+        if remaining is not None and remaining <= first_timeout:
+            read_cap = remaining
+            header_phase = "response_total"
+    client = httpx.Client(timeout=_httpx_timeout(remaining, read_cap=read_cap))
     request = client.build_request("POST", url, json=body, headers=headers)
     try:
         # 请求行日志在 send 内同步记录：脱敏开关只需覆盖 send 作用域。
@@ -609,11 +647,11 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             if attempt is not None:
                 attempt.transport_observed = True
             if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
-                _note_attempt_timeout_phase(attempt, "first_response")
+                _note_attempt_timeout_phase(attempt, header_phase)
                 raise NativeTimeoutError(
                     f"native transport connect failed: {type(exc).__name__}",
                     failoverable=True,
-                    timeout_phase="first_response",
+                    timeout_phase=header_phase,
                 ) from exc
             raise NativeProviderError(
                 f"native transport connection failed: {type(exc).__name__}"
@@ -622,11 +660,11 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             # 请求已写出（读等待/写中失败）：记出站事实。
             _mark_attempt_outbound(attempt)
             if isinstance(exc, httpx.TimeoutException):
-                _note_attempt_timeout_phase(attempt, "first_response")
+                _note_attempt_timeout_phase(attempt, header_phase)
                 raise NativeTimeoutError(
                     f"native transport read timeout: {type(exc).__name__}",
                     failoverable=True,
-                    timeout_phase="first_response",
+                    timeout_phase=header_phase,
                 ) from exc
             raise NativeProviderError(
                 f"native transport request failed: {type(exc).__name__}"
@@ -638,6 +676,21 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
         raise
 
     _mark_attempt_outbound(attempt)
+    if call_kwargs.get("stream") and first_timeout is not None:
+        # header 已到达：把 body 逐读的传输上限放宽到两个消费者窗口之上
+        # （精确窗口由 NativeStreamIterator 的绝对截止执行，永不早于消费
+        # 者窗口触发）。httpcore 在 body 读生成器首次迭代时读取
+        # request.extensions['timeout']['read']（httpx 0.27.0/httpcore
+        # 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证均按此采纳），此后泵的
+        # 每次读采用新上限；未来版本若改为拷贝/快照该 dict，本行退化为
+        # 无效——body 读沿用发送期上限（更紧、阶段归属仍由消费者窗口如
+        # 实标注），不会变成无界流。
+        body_cap = max(first_timeout, idle_timeout or 0.0) + _BODY_READ_SLACK_SECONDS
+        if remaining is not None:
+            body_cap = min(body_cap, remaining)
+        timeout_extension = request.extensions.get("timeout")
+        if isinstance(timeout_extension, dict):
+            timeout_extension["read"] = body_cap
     pump = _PumpedByteStream(response)
     if response.status_code != 200:
         try:
@@ -667,6 +720,10 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             attempt=attempt,
             deadline=deadline,
             wire_model=deployment.wire_model,
+            first_frame_deadline=(
+                send_started + first_timeout if first_timeout is not None else None
+            ),
+            idle_chunk_timeout=idle_timeout,
         )
 
     try:
@@ -689,6 +746,53 @@ def _note_attempt_timeout_phase(attempt: Any, phase: str) -> None:
         attempt.timeout_phase = phase
 
 
+def _effective_window_phase(
+    deadline: float | None, window: Callable[[], tuple[float | None, str]]
+) -> str:
+    """传输层超时归属当前生效阶段；overall 先到期时归 ``response_total``。
+
+    泵的 socket 读不可中途打断，可能晚于消费者窗口触发：按触发时刻与
+    ``chunks`` 相同的更紧者规则取阶段，不凭窗口切换历史猜。
+    """
+    phase = "response_total"
+    if deadline is not None and deadline - monotonic() <= 0:
+        return phase
+    window_deadline, window_phase = window()
+    if window_deadline is not None and (
+        deadline is None or window_deadline < deadline
+    ):
+        phase = window_phase
+    return phase
+
+
+def _unblock_response_reader(response: httpx.Response) -> None:
+    """先 shutdown 原始 socket 再关 fd：唤醒阻塞在读取上的泵线程。
+
+    ``Response.close()`` 只关 fd，不会打断另一线程里已阻塞的 ``recv``
+    （macOS/BSD 下读会一直停到 socket 读超时）：泵线程随后在
+    ``stop()`` 的 ``join`` 上白等，早关/超时收尾变慢甚至在线程池外滞留。
+    经 httpcore 响应扩展 ``network_stream`` 取原始 socket 先
+    ``shutdown(SHUT_RDWR)`` 立即唤醒阻塞读（httpx 0.27.0/httpcore 1.0.2
+    与 0.29.0/httpcore 1.0.9 环回实证均为毫秒级退出）；流已自然结束或
+    socket 已关闭时 shutdown 幂等失败，静默放过。随后 ``close()`` 照常
+    释放连接与池引用。
+    """
+    stream = response.extensions.get("network_stream")
+    get_extra = getattr(stream, "get_extra_info", None)
+    if get_extra is None:
+        return
+    try:
+        sock = get_extra("socket")
+    except Exception:  # noqa: BLE001 - 扩展信息缺失不阻塞收尾
+        return
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class _PumpedByteStream:
     """后台线程泵响应字节，消费侧按共享单调预算限时取块。
 
@@ -703,6 +807,7 @@ class _PumpedByteStream:
         self._response = response
         self._queue: Queue[Any] = Queue(maxsize=512)
         self._stop = threading.Event()
+        self._joined = False
         self._thread = threading.Thread(
             target=self._pump, daemon=True, name="native-transport-pump"
         )
@@ -732,7 +837,11 @@ class _PumpedByteStream:
                 pass
 
     def chunks(
-        self, deadline: float | None, *, check_stop: bool = True
+        self,
+        deadline: float | None,
+        *,
+        check_stop: bool = True,
+        window: Callable[[], tuple[float | None, str]] | None = None,
     ) -> Iterator[bytes]:
         """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。
 
@@ -742,36 +851,69 @@ class _PumpedByteStream:
         ``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。非流式
         响应体读取（``check_stop=False``）不在途中中断：#183 语义是已出站
         的完整响应返回后按取消事实记账，取消只阻止新工作。
+
+        ``window``：可选的阶段窗口供应器，每次轮询返回
+        ``(绝对截止, 阶段名)``；与 overall 预算取更紧者执行，到期按该阶段
+        归属抛 :class:`NativeTimeoutError`（``first_response`` /
+        ``idle_chunk``，overall 绑定时 ``response_total``）。泵的传输层
+        ReadTimeout 也在同一供应器上如实归属，不会越过消费者窗口先触发。
         """
         while True:
             if check_stop:
                 run_stop = _current_run_stop()
                 if run_stop is not None:
                     raise run_stop
+            effective = deadline
+            phase = "response_total"
+            if window is not None:
+                window_deadline, window_phase = window()
+                if window_deadline is not None and (
+                    effective is None or window_deadline < effective
+                ):
+                    effective = window_deadline
+                    phase = window_phase
             wait: float | None
-            if deadline is not None:
-                wait = deadline - monotonic()
+            if effective is not None:
+                wait = effective - monotonic()
                 if wait <= 0:
                     raise NativeTimeoutError(
                         "native transport budget exhausted while bytes were "
                         "still arriving",
                         failoverable=True,
-                        timeout_phase="response_total",
+                        timeout_phase=phase,
                     )
             else:
                 wait = 0.25
             try:
-                kind, payload = self._queue.get(timeout=min(wait, 0.5) if deadline is not None else wait)
+                kind, payload = self._queue.get(
+                    timeout=min(wait, 0.5) if effective is not None else wait
+                )
             except Empty:
                 continue
             if kind == "eof":
                 return
             if kind == "error":
+                if window is not None and isinstance(payload, httpx.TimeoutException):
+                    raise NativeTimeoutError(
+                        "native transport read timeout while bytes were "
+                        "still arriving",
+                        failoverable=True,
+                        timeout_phase=_effective_window_phase(deadline, window),
+                    ) from payload
                 raise payload
             yield payload
 
     def stop(self) -> None:
+        # 幂等：终结出口（_finalize_stop 与既有 close 收尾）会先后到达，
+        # 第二次直接返回，不重复 join。
+        if self._joined:
+            return
+        self._joined = True
         self._stop.set()
+        # 仅在泵线程仍活（可能阻塞在 socket 读）时唤醒底层 socket：
+        # 自然耗尽路径（读已到 EOF、线程已退出）不触碰低层 socket。
+        if self._thread.is_alive():
+            _unblock_response_reader(self._response)
         try:
             self._response.close()
         except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
@@ -868,12 +1010,19 @@ class NativeStreamIterator:
         attempt: Any,
         deadline: float | None,
         wire_model: str,
+        first_frame_deadline: float | None = None,
+        idle_chunk_timeout: float | None = None,
     ) -> None:
         self._pump = pump
         self._client = client
         self._attempt = attempt
         self._deadline = deadline
         self._wire_model = wire_model
+        self._first_frame_deadline = first_frame_deadline
+        self._idle_chunk_timeout = idle_chunk_timeout
+        self._phase_windows = first_frame_deadline is not None
+        self._window_deadline = first_frame_deadline
+        self._window_phase = "first_response"
         self._delivered_chars = 0
         self._delivered_tool_calls = False
         self._usage: dict[str, Any] | None = None
@@ -902,6 +1051,26 @@ class NativeStreamIterator:
         """
         return self._terminal_seen
 
+    @property
+    def delivered_chars(self) -> int:
+        """已向调用方交付的内容字符数（无重放决策的结构化事实）。"""
+        return self._delivered_chars
+
+    @property
+    def delivered_tool_calls(self) -> bool:
+        """是否已交付过工具调用 delta（调用方不得重放）。"""
+        return self._delivered_tool_calls
+
+    def _window(self) -> tuple[float | None, str]:
+        """当前阶段窗口 ``(绝对截止, 阶段名)``；无窗口注入时恒 None。
+
+        首帧窗口从物理出站起算（header+首帧同窗）；首帧产出后切换为
+        ``产出时刻 + 闲时窗口`` 的绝对截止，轮询切片不会延展它。
+        """
+        if not self._phase_windows:
+            return None, "response_total"
+        return self._window_deadline, self._window_phase
+
     def __next__(self) -> dict[str, Any]:
         if self._exhausted:
             raise StopIteration
@@ -920,7 +1089,10 @@ class NativeStreamIterator:
     # -- 内部 ------------------------------------------------------------
 
     def _produce_chunks(self) -> Iterator[dict[str, Any]]:
-        for raw in self._pump.chunks(self._deadline):
+        for raw in self._pump.chunks(
+            self._deadline,
+            window=self._window if self._phase_windows else None,
+        ):
             self._line_buffer += raw
             while True:
                 newline = self._line_buffer.find(b"\n")
@@ -932,6 +1104,12 @@ class NativeStreamIterator:
                 self._line_buffer = self._line_buffer[newline + 1 :]
                 chunk = self._handle_line(line)
                 if chunk is not None:
+                    if self._idle_chunk_timeout is not None:
+                        # 绝对截止在产出时刻定格：轮询切片与消费耗时都不延展。
+                        self._window_deadline = (
+                            monotonic() + self._idle_chunk_timeout
+                        )
+                    self._window_phase = "idle_chunk"
                     yield chunk
                 elif self._exhausted:
                     # _handle_line 遇到 [DONE] 时置位：立即结束。
@@ -1063,8 +1241,19 @@ class NativeStreamIterator:
 # ---------------------------------------------------------------------------
 
 
-def dispatch_native_plan(plan: NativePlan, call_kwargs: dict[str, Any]) -> Any:
-    """按配置次序尝试部署；每个物理请求一个审计事实，预算跨尝试共享。"""
+def dispatch_native_plan(
+    plan: NativePlan,
+    call_kwargs: dict[str, Any],
+    *,
+    stream_windows: tuple[float, float] | None = None,
+) -> Any:
+    """按配置次序尝试部署；每个物理请求一个审计事实，预算跨尝试共享。
+
+    ``stream_windows``：可选 ``(首帧窗口, 闲时窗口)`` 秒。注入后每个物理
+    请求按 Agent 语义携带阶段窗口（header+首帧同窗、其后逐读闲时窗口，
+    均从该次出站的单调时钟派生）；overall 共享预算仍由 ``timeout`` 派生。
+    未注入时各部署行为与 #183 保持一致。
+    """
     timeout = call_kwargs.get("timeout")
     deadline = (
         monotonic() + float(timeout)
@@ -1074,6 +1263,8 @@ def dispatch_native_plan(plan: NativePlan, call_kwargs: dict[str, Any]) -> Any:
     last_error: NativeTransportError | None = None
     for index, deployment in enumerate(plan.deployments):
         attempt_kwargs = dict(call_kwargs)
+        if stream_windows is not None:
+            attempt_kwargs["_native_stream_windows"] = stream_windows
         if deadline is not None:
             remaining = deadline - monotonic()
             if remaining <= 0:
