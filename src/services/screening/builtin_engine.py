@@ -248,12 +248,15 @@ SNAPSHOT_STORE_COLUMNS: Tuple[str, ...] = _snapshot_store_columns()
 def restore_snapshot_frame(payload: Dict[str, Any]) -> pd.DataFrame:
     """存储的列式快照 JSON → 归一化输入帧（与 normalize_snapshot 同一定义）。
 
-    observed_at 统一还原为 Asia/Shanghai 时区时间戳，保证重启复算与原始
-    运行的行级时钟、去重签名、会话窗口判定完全一致。
+    observed_at 统一按 ISO8601 解析并还原为 Asia/Shanghai 时区时间戳，
+    保证重启复算与原始运行的行级时钟、去重签名、会话窗口判定完全一致；
+    不按首行推断格式——整数秒与带小数秒的 ISO 混合不得丢行。
     """
     frame = pd.DataFrame(payload["rows"], columns=payload["columns"])
     if "observed_at" in frame.columns:
-        parsed = pd.to_datetime(frame["observed_at"], utc=True, errors="coerce")
+        parsed = pd.to_datetime(
+            frame["observed_at"], utc=True, format="ISO8601", errors="coerce"
+        )
         assert isinstance(parsed, pd.Series), "Series 输入的 to_datetime 返回 Series"
         frame["observed_at"] = parsed.dt.tz_convert(ZoneInfo("Asia/Shanghai"))
     return frame
@@ -453,10 +456,10 @@ def _passes_numeric_filter(row: pd.Series, column: str, *, min_value: Any, max_v
 
 
 def _passes_st_filter(row: pd.Series) -> bool:
-    """ST/退市名称排除；名称缺失不匹配（对齐上游 na=False 语义）。"""
+    """ST/退市名称排除；名称缺失不通过——未知名称不得当作确认正常。"""
     name = _safe_name(row.get("name"))
     if not name:
-        return True
+        return False
     return _ST_DELIST_PATTERN.search(name) is None
 
 
@@ -484,8 +487,16 @@ def apply_hard_filters(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[Dict[str, A
         mask = current.apply(_passes_st_filter, axis=1)
         assert isinstance(mask, pd.Series), "apply(axis=1) 返回按行 Series"
         removed = int((~mask).sum())
+        missing_count = int(current.apply(lambda row: not _safe_name(row.get("name")), axis=1).sum())
         waterfall.append(
-            {"filter": "exclude_st", "before": len(current), "after": int(mask.sum()), "removed": removed}
+            {
+                "filter": "exclude_st",
+                "before": len(current),
+                "after": int(mask.sum()),
+                "removed": removed,
+                "removed_missing": missing_count,
+                "removed_out_of_range": removed - missing_count,
+            }
         )
         current = current.loc[mask.to_numpy(dtype=bool)]
     for name, column, min_key, max_key in _NUMERIC_FILTER_SPECS:
@@ -870,7 +881,6 @@ def _finite_or_none(value: Any) -> Optional[float]:
 # --- 运行入口 ---------------------------------------------------------------
 
 
-SNAPSHOT_CLOCK_TOLERANCE_SECONDS = 300.0
 _MIXED_SESSION_WINDOW_HOURS = 4.0
 
 
@@ -981,7 +991,7 @@ def _qualify_session_window(
 def _qualify_snapshot_clock(
     df: pd.DataFrame, *, now: pd.Timestamp
 ) -> Tuple[pd.DataFrame, Dict[str, int], List[str]]:
-    """行级供应商时钟资格：未知或来自未来的观测不可作为合格输入。"""
+    """行级供应商时钟资格：未知或严格晚于评估时钟的观测不可作为合格输入。"""
     counts = _qualification_counts()
     degradation: List[str] = []
     if "observed_at" not in df.columns or len(df) == 0:
@@ -996,8 +1006,8 @@ def _qualify_snapshot_clock(
         raise SnapshotClockUnqualifiedError(
             "snapshot_clock_unknown: 快照全部行缺少有效的供应商观测时间戳"
         )
-    tolerance = pd.Timedelta(seconds=SNAPSHOT_CLOCK_TOLERANCE_SECONDS)
-    future_mask = known_mask & (observed > now + tolerance)
+    # 无容差：观测严格晚于评估时钟即不合格（不得当作有效数据）
+    future_mask = known_mask & (observed > now)
     counts["clock_future_rows"] = int(future_mask.sum())
     if counts["clock_unknown_rows"]:
         degradation.append(
@@ -1005,14 +1015,14 @@ def _qualify_snapshot_clock(
         )
     if counts["clock_future_rows"]:
         degradation.append(
-            f"snapshot_clock_future_rows={counts['clock_future_rows']}: 观测时间晚于抓取时刻的行已剔除，不得当作有效数据"
+            f"snapshot_clock_future_rows={counts['clock_future_rows']}: 观测时间晚于评估时钟的行已剔除，不得当作有效数据"
         )
     qualified = df.loc[(known_mask & ~future_mask).to_numpy(dtype=bool)].reset_index(drop=True)
     if len(qualified) == 0:
         raise SnapshotClockUnqualifiedError(
             "snapshot_clock_unavailable: 快照无可确认的供应商观测时点"
             + (
-                f"（全部 {counts['clock_future_rows']} 行观测时间晚于抓取时刻，疑似供应商数据异常）"
+                f"（全部 {counts['clock_future_rows']} 行观测时间晚于评估时钟，疑似供应商数据异常）"
                 if counts["clock_future_rows"]
                 else "（全部行缺少有效观测时间戳）"
             )
@@ -1095,17 +1105,16 @@ _SOFT_FACTOR_INPUTS: Dict[str, Tuple[str, ...]] = {
 def _factor_data_coverage(df: pd.DataFrame) -> Dict[str, int]:
     """软因子在合格队列上可联合使用的行数（该因子全部输入齐备）。
 
-    各输入列非缺失计数取 min 会高估联合可用性（缺失行可能错开）；这里
-    按行联合判定，非有限值视为缺失。
+    按行联合判定，非有限值视为缺失；因子任一输入列整列缺失时该因子
+    没有任何完整观测（计 0），与候选级 missing_factors 一致。
     """
     coverage: Dict[str, int] = {}
     for factor, columns in _SOFT_FACTOR_INPUTS.items():
-        available_columns = [column for column in columns if column in df.columns]
-        if not available_columns:
+        if any(column not in df.columns for column in columns):
             coverage[factor] = 0
             continue
         joint_mask = pd.Series(True, index=df.index)
-        for column in available_columns:
+        for column in columns:
             joint_mask &= _numeric_column(df, column).notna()
         coverage[factor] = int(joint_mask.sum())
     return coverage

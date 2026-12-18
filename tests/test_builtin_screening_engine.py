@@ -170,6 +170,35 @@ class SnapshotClockQualificationTest(unittest.TestCase):
             1, result["qualification_counts"].get("clock_future_rows")
         )
 
+    def test_observations_strictly_after_assessment_clock_rejected(self) -> None:
+        """无容差：严格晚于评估时钟即不合格，旧容差窗内（+200s）同样拒绝。"""
+        rows = [
+            _snapshot_row("600050", "时钟正常"),
+            _snapshot_row(
+                "600053",
+                "旧容差窗内",
+                observed_at=_BASE_OBSERVED + pd.Timedelta(seconds=200),
+            ),
+            _snapshot_row(
+                "600054",
+                "超时一秒",
+                observed_at=_BASE_OBSERVED + pd.Timedelta(seconds=1),
+            ),
+        ]
+        result = _run(_snapshot(rows), now=_BASE_OBSERVED)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+        self.assertEqual(
+            2, result["qualification_counts"].get("clock_future_rows")
+        )
+
+    def test_observation_at_exact_assessment_clock_boundary_qualifies(self) -> None:
+        """边界：观测等于评估时钟时刻仍合格（仅严格晚于者拒绝）。"""
+        rows = [_snapshot_row("600050", "边界等时", observed_at=_BASE_OBSERVED)]
+        result = _run(_snapshot(rows), now=_BASE_OBSERVED)
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+
     def test_all_unknown_clock_refuses_instead_of_empty_success(self) -> None:
         rows = [_snapshot_row("600050", "时钟缺失", observed_at=None)]
         with self.assertRaises(builtin_engine.SnapshotClockUnqualifiedError):
@@ -327,6 +356,34 @@ class HardFilterTest(unittest.TestCase):
         result = _run(_snapshot(rows))
         codes = [item["code"] for item in result["candidates"]]
         self.assertEqual(["600024"], codes)
+
+    def test_missing_or_blank_name_fails_eligibility(self) -> None:
+        """ST/退市是必需资格检查：名称缺失/空白按缺失处理不得入选。"""
+        rows = [
+            _snapshot_row("600040", "正常股份"),
+            _snapshot_row("600041", None),
+            _snapshot_row("600042", "   "),
+        ]
+        result = _run(_snapshot(rows))
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600040"], codes)
+        st_step = next(
+            step for step in result["filter_waterfall"] if step["filter"] == "exclude_st"
+        )
+        self.assertEqual(2, st_step["removed"])
+        self.assertEqual(2, st_step["removed_missing"])
+
+    def test_all_blank_names_disclosed_as_insufficient_data(self) -> None:
+        """全部名称缺失：insufficient_data 披露，不伪装成"数据齐备但越界"。"""
+        rows = [
+            _snapshot_row("600043", None),
+            _snapshot_row("600044", ""),
+        ]
+        result = _run(_snapshot(rows))
+        self.assertEqual([], result["candidates"])
+        degradation = " ".join(result["degradation"])
+        self.assertIn("insufficient_data", degradation)
+        self.assertNotIn("hard_filter_empty", degradation)
 
     def test_amount_market_cap_price_change_bounds(self) -> None:
         rows = [
@@ -765,6 +822,42 @@ class PrecisionAndCanonicalSnapshotTest(unittest.TestCase):
         self.assertEqual("Asia/Shanghai", str(observed.tz))
         self.assertEqual("2026-12-18T10:30:00+08:00", observed.isoformat())
 
+    def test_restore_snapshot_frame_handles_mixed_iso_precision(self) -> None:
+        """整数秒与带小数秒的 ISO 混合不得因首行格式推断在复算时丢行。"""
+        raw = pd.DataFrame(
+            [
+                {"f12": "600001", "f13": 1, "f14": "整秒观测", "f2": 10.0, "f3": 0.5,
+                 "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                 "f115": 6.0, "f124": 1797561000},
+                {"f12": "600002", "f13": 1, "f14": "小数秒观测", "f2": 10.0, "f3": 0.5,
+                 "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                 "f115": 6.0, "f124": 1797561000.5},
+            ]
+        )
+        normalized = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        original = _run(normalized, now=_BASE_OBSERVED)
+        columns = [
+            column for column in builtin_engine.SNAPSHOT_STORE_COLUMNS
+            if column in normalized.columns
+        ]
+        frame = normalized[columns]
+        payload = {
+            "columns": columns,
+            "rows": [
+                [builtin_engine._json_safe(row.get(column)) for column in columns]
+                for _, row in frame.iterrows()
+            ],
+            "source": "eastmoney_clist",
+        }
+        restored = builtin_engine.restore_snapshot_frame(payload)
+        self.assertEqual(2, len(restored))
+        self.assertEqual(0, int(restored["observed_at"].isna().sum()))
+        replay = _run(restored, now=_BASE_OBSERVED)
+        self.assertEqual(
+            [(item["code"], item["rank"]) for item in original["candidates"]],
+            [(item["code"], item["rank"]) for item in replay["candidates"]],
+        )
+
 
 class NonFiniteAndCoverageTest(unittest.TestCase):
     """非有限因子按缺失处理；覆盖按因子输入的联合可用行数计数。"""
@@ -796,6 +889,33 @@ class NonFiniteAndCoverageTest(unittest.TestCase):
         ]
         result = _run(_snapshot(rows))
         self.assertEqual(1, result["factor_data_coverage"].get("value"))
+
+    def test_entirely_missing_input_column_zeroes_factor_coverage(self) -> None:
+        """量比列整列缺失时，activity/stability 无任何完整观测（计 0），
+        与候选级 missing_factors 一致。"""
+        rows = [
+            {
+                "code": "600120",
+                "name": "无量比列",
+                "price": 10.0,
+                "change_pct": 0.5,
+                "amount": 200_000_000.0,
+                "total_mv": 20_000_000_000.0,
+                "pe_ttm": 6.0,
+                "pb_ratio": 1.0,
+                "turnover_rate": 2.0,
+                "industry": "银行",
+                "observed_at": _BASE_OBSERVED,
+            }
+        ]
+        result = _run(_snapshot(rows))
+        coverage = result["factor_data_coverage"]
+        self.assertEqual(0, coverage.get("activity"))
+        self.assertEqual(0, coverage.get("stability"))
+        self.assertEqual(1, coverage.get("value"))
+        for item in result["candidates"]:
+            self.assertIn("activity", item["missing_factors"])
+            self.assertIn("stability", item["missing_factors"])
 
 
 if __name__ == "__main__":
