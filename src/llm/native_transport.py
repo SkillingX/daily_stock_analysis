@@ -174,6 +174,23 @@ class NativePartialDeliveryError(NativeProviderError):
         self.timeout_phase = timeout_phase
 
 
+class NativeStreamIncompleteError(NativeProviderError):
+    """纯元数据流干净结束：零交付（无文本、无工具 delta）且无终结帧。
+
+    与 :class:`NativePartialDeliveryError` 互斥：本类只描述零交付——失败
+    部署的元数据帧不构成任何可重放内容，``failoverable=True``，经
+    :func:`dispatch_native_plan` 的流消费边界交还部署推进（同别名下一
+    部署优先）。部署机会用尽后的回退裁定属于调用方：普通分析保持既有
+    预算内同模型非流式安全回退；Agent 保持既有终结证据失败终局。
+    """
+
+    def __init__(self, message: str, *, failoverable: bool = True) -> None:
+        super().__init__(message, failoverable=failoverable)
+        # 消费阶段事实：该错误由流消费边界产生（区别于预流出站失败），
+        # 调用方据此裁定部署机会用尽后的安全回退路径。
+        self.stream_phase = "consumed"
+
+
 class NativeStreamStopRequested(Exception):
     """请求级停止探针在流在途时触发（Web SSE 客户端断开等）。
 
@@ -1455,6 +1472,7 @@ def dispatch_native_plan(
     call_kwargs: dict[str, Any],
     *,
     stream_windows: tuple[float, float] | None = None,
+    stream_consumer: Callable[[Any], Any] | None = None,
 ) -> Any:
     """按配置次序尝试部署；每个物理请求一个审计事实，预算跨尝试共享。
 
@@ -1462,6 +1480,17 @@ def dispatch_native_plan(
     请求按 Agent 语义携带阶段窗口（header+首帧同窗、其后逐读闲时窗口，
     均从该次出站的单调时钟派生）；overall 共享预算仍由 ``timeout`` 派生。
     未注入时各部署行为与 #183 保持一致。
+
+    ``stream_consumer``：流式调用（``stream=True``）的逐部署消费回调，在
+    派发方调用线程内执行（业务 attempt scope、研究运行归属与停止探针随
+    调用线程环境上下文成立，无跨线程上下文拷贝）。每个部署经
+    :func:`limited_completion` 返回流对象后即交回调完整消费：可回退的流内
+    传输失败（含纯元数据流干净结束无终结帧，由消费方按 ``terminal_seen``
+    与零交付事实归类）在共享预算余量内推进到下一部署并独立重新消费——
+    失败部署的元数据帧与用量不进入下一部署的消费结果；取消与已交付内容
+    后的部分交付终局（``failoverable=False``）原样上抛，跨部署零重放。
+    胜者部署的消费产物原样作为返回值。不提供回调时保持既有非流式语义：
+    部署循环内同步推进。
     """
     timeout = call_kwargs.get("timeout")
     deadline = (
@@ -1469,8 +1498,9 @@ def dispatch_native_plan(
         if isinstance(timeout, (int, float)) and float(timeout) > 0
         else None
     )
-    last_error: NativeTransportError | None = None
-    for index, deployment in enumerate(plan.deployments):
+
+    def _dispatch_deployment(index: int) -> Any:
+        deployment = plan.deployments[index]
         attempt_kwargs = dict(call_kwargs)
         if stream_windows is not None:
             attempt_kwargs["_native_stream_windows"] = stream_windows
@@ -1488,10 +1518,29 @@ def dispatch_native_plan(
 
         from src.llm.concurrency import limited_completion
 
+        return limited_completion(
+            partial(native_completion, deployment), **attempt_kwargs
+        )
+
+    def _consume(stream: Any) -> Any:
+        assert stream_consumer is not None
         try:
-            return limited_completion(
-                partial(native_completion, deployment), **attempt_kwargs
-            )
+            return stream_consumer(stream)
+        finally:
+            # 消费回调异常穿越时幂等收尾传输（名额归还、审计落行）；自然
+            # 耗尽/迭代异常路径已由 ``_LimitedStream`` 自身终结，此处为
+            # 兜底，确保下一部署派发前当前流已定案（无收尾竞争）。
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+
+    last_error: NativeTransportError | None = None
+    for index in range(len(plan.deployments)):
+        try:
+            result = _dispatch_deployment(index)
+            if stream_consumer is not None and call_kwargs.get("stream"):
+                return _consume(result)
+            return result
         except NativeTransportError as exc:
             if not exc.failoverable:
                 raise

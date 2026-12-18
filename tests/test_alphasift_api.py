@@ -828,7 +828,12 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             {"topic": "Copper", "heat_score": 88.0, "change_pct": 6.0},
         ])
 
-        def detail_side_effect(*, topic: str, provider: str = "", refresh: bool = False) -> Dict[str, Any]:
+        def detail_side_effect(
+            *, topic: str, provider: str, refresh: bool, builtin: bool
+        ) -> Dict[str, Any]:
+            # 预取沿用列表入口已判定的生效引擎（#194）：外部生效时 mock 私有
+            # 详情正文，断言引擎标志（external→False）与 provider 原样透传。
+            assert builtin is False
             return {
                 "enabled": True,
                 "provider": provider,
@@ -848,7 +853,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                     "src.services.alphasift_service._import_alphasift_hotspot",
                     return_value=SimpleNamespace(discover_hotspots=MagicMock(return_value=rows)),
                 ),
-                patch.object(alphasift_service.AlphaSiftService, "hotspot_detail", side_effect=detail_side_effect) as detail_mock,
+                patch.object(alphasift_service.AlphaSiftService, "_resolved_hotspot_detail", side_effect=detail_side_effect) as detail_mock,
             ):
                 payload = self._hotspots(config=config, provider="akshare", top=2, refresh=True, include_details=True)
 

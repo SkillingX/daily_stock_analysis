@@ -46,6 +46,10 @@ ENTRY_MANAGER_WRITEUP = "manager_writeup"
 # Ordinary per-stock report entry (no research run): attempts still carry the
 # business entry so per-call audit rows attribute to the report generation.
 ENTRY_ANALYSIS = "analysis"
+# Market review entry (MarketAnalyzer via GeminiAnalyzer.generate_text): the
+# same string is the audit row's call_type, so native per-attempt rows and the
+# legacy winner row share one market_review billing classification.
+ENTRY_MARKET_REVIEW = "market_review"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.

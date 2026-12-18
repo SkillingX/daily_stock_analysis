@@ -726,6 +726,74 @@ class CompatHotspotRefreshFallbackTestCase(unittest.TestCase):
         )
         self.assertTrue(payload.get("stale") or payload.get("cached_at"))
 
+    def test_prefetch_keeps_list_request_engine_when_status_flips(self) -> None:
+        """详情预取沿用列表入口已判定的生效引擎（#194）。
+
+        列表解析时外部确认缺失（builtin 生效），预取期间状态翻转为可用：
+        一次列表请求恰好一次外部探测；详情不得改走外部引擎、不得写入旧
+        外部命名空间——内置榜单不混外部详情。
+        """
+        probes = {"count": 0}
+
+        def _flipping_snapshot() -> Any:
+            probes["count"] += 1
+            return _missing_snapshot() if probes["count"] == 1 else _available_snapshot()
+
+        rows = [
+            {
+                "topic": "Moly",
+                "name": "Moly",
+                "source": "dsa_eastmoney_board_change",
+                "rank": 1,
+                "change_pct": 10.0,
+                "heat_score": 96.0,
+            }
+        ]
+        builtin_detail = {
+            "topic": "Moly",
+            "summary": "Builtin detail",
+            "route": [
+                {"title": "Catalyst", "description": "Substantive event", "source": "checked_news"}
+            ],
+            "stocks": [],
+            "stock_count": 0,
+        }
+        external_detail = MagicMock()
+        hotspot_module = MagicMock()
+        hotspot_module.get_hotspot_detail = external_detail
+        with (
+            patch(
+                "src.services.alphasift_service._get_alphasift_status_snapshot",
+                side_effect=_flipping_snapshot,
+            ),
+            patch(
+                "src.services.alphasift_service._import_alphasift_hotspot",
+                return_value=hotspot_module,
+            ) as import_mock,
+            patch.object(
+                alphasift_service.DsaEastMoneyHotspotProvider,
+                "hotspot_rows",
+                return_value=rows,
+            ),
+            patch.object(
+                alphasift_service.DsaEastMoneyHotspotProvider,
+                "hotspot_detail",
+                return_value=builtin_detail,
+            ),
+        ):
+            payload = self._service().hotspots(
+                provider="akshare", top=1, refresh=True, include_details=True
+            )
+        # 单次探测；内置生效不导入外部热点模块，外部 detail 零调用。
+        self.assertEqual(probes["count"], 1)
+        import_mock.assert_not_called()
+        external_detail.assert_not_called()
+        self.assertEqual(payload["details"]["Moly"]["summary"], "Builtin detail")
+        # 详情写入内置命名空间；旧外部命名空间不产生任何文件。
+        detail_files = list((self._data_dir / "hotspot_details_builtin").glob("*.json"))
+        self.assertTrue(detail_files)
+        self.assertFalse((self._data_dir / "hotspot_details").exists())
+
 
 class StrategiesEngineQueryTestCase(unittest.TestCase):
     """/strategies 可选 engine 查询（#182 review 修复）。

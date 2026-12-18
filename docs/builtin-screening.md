@@ -9,7 +9,7 @@
 - 启用：`.env` 设 `SCREENING_BUILTIN_ENABLED=true`（或设置页开关「内置规则选股」），重启服务。与外部 AlphaSift 的 `ALPHASIFT_ENABLED` 相互独立，互不依赖。
 - 使用：选股页切换到「内置引擎」，或 API 请求显式传 `engine: "builtin"`。#182 起未传 `engine` 的请求按服务端生效引擎执行（`SCREENING_BUILTIN_ENABLED` / 外部适配层可用性 / 旧配置兼容回退，见 `docs/alphasift-compat.md`）；显式 `engine=external` 保持外部路径不变。
 - 未启用任何引擎时内置路径返回 `403 screening_builtin_disabled`；部署 `ENABLED_MARKETS` 未含 `cn` 时在**任何取数或入队前**返回 `403 screening_market_disabled`。
-- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响外部选股、分析、报告与通知链路。运行历史读回在任一 screening 入口启用时保持可用（回切外部仍可读既有内置历史）。
+- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响分析、报告与通知链路。**注意**：仅 `ALPHASIFT_ENABLED=true` 的旧配置部署在外部包**可确认缺失**时，#182 兼容回退仍会让内置引擎生效——此时只关内置开关不足以回切外部，需恢复外部包在位（见 `docs/alphasift-compat.md` 的引擎解析表）。运行历史读回在任一 screening 入口启用时保持可用（回切外部仍可读既有内置历史）。
 
 ## 策略语义（pinned：dual_low v1.2）
 
@@ -54,7 +54,7 @@
 
 ## API 契约
 
-- `POST /api/v1/alphasift/screen`：请求增加 `engine: "external" | "builtin"`（默认 `external`）。`max_results` 分引擎收紧：`engine=builtin` 要求严格 JSON 整数（字符串/`true` 直接 422）；`engine` 省略的外部路径保留旧 lax 收敛行为（`"1"`→1、`true`→1，不可转换值 422），旧客户端无感知。`engine=builtin` 目标校验先行：`market` 必须为 `cn`、`strategy` 必须为 pinned 注册表内的策略（#182 起共八策略，dual_low 仅是其中之一），其他值在同步执行与后台入队前均返回 `422 screening_builtin_invalid_target`。`builtin` 响应为严格 Pydantic 模型 `BuiltinScreeningRunResultPayload`（候选模型 `BuiltinScreeningCandidate`），字段含 `persisted/requested_max_results/returned_count/funnel/filter_waterfall/qualification_counts/factor_data_coverage/snapshot_observed_at/snapshot_fetched_at/snapshot_as_of/snapshot_phase/session_date/data_scope/degradation`（三个时点字段均为带偏移 ISO，`snapshot_as_of` 为实际评估时钟）；候选含 `screen_score/final_score/pe_ttm/factor_scores/missing_factors/risk_flags/portfolio_penalty` 与规则解释 `reason`。同步、后台任务 `result` 与持久化读回三处候选形状一致，契约模型统一定义在 `src/services/screening/contract.py`，服务在**存储与返回成功之前**先经验证——结构不合格的运行不落库、不表现为成功。
+- `POST /api/v1/alphasift/screen`：请求增加 `engine: "external" | "builtin"`。`engine` **省略时按服务端生效引擎执行**（共享解析：显式内置开关 / 外部适配层可用性 / 旧配置兼容回退，见 `docs/alphasift-compat.md`；并非固定默认 external——仅未启用任何引擎时保持旧 403/424 默认外部语义）。`max_results` 分引擎收紧：`engine=builtin` 要求严格 JSON 整数（字符串/`true` 直接 422）；`engine` 省略且外部生效的路径保留旧 lax 收敛行为（`"1"`→1、`true`→1，不可转换值 422），旧客户端无感知。`engine=builtin` 目标校验先行：`market` 必须为 `cn`、`strategy` 必须为 pinned 注册表内的策略（#182 起共八策略，dual_low 仅是其中之一），其他值在同步执行与后台入队前均返回 `422 screening_builtin_invalid_target`。`builtin` 响应为严格 Pydantic 模型 `BuiltinScreeningRunResultPayload`（候选模型 `BuiltinScreeningCandidate`），字段含 `persisted/requested_max_results/returned_count/funnel/filter_waterfall/qualification_counts/factor_data_coverage/snapshot_observed_at/snapshot_fetched_at/snapshot_as_of/snapshot_phase/session_date/data_scope/degradation`（三个时点字段均为带偏移 ISO，`snapshot_as_of` 为实际评估时钟）；候选含 `screen_score/final_score/pe_ttm/factor_scores/missing_factors/risk_flags/portfolio_penalty` 与规则解释 `reason`。兼容内置响应在严格契约之外为旧客户端附加 `score`（= `final_score` 的 REST 别名投影）：**同步响应与后台任务 `result` 携带该投影，持久化历史读回保持严格形状（无 `score` 键）**。契约模型统一定义在 `src/services/screening/contract.py`，服务在**存储与返回成功之前**先经验证——结构不合格的运行不落库、不表现为成功。
 - `POST /api/v1/alphasift/screen/tasks` + `GET /api/v1/alphasift/screen/tasks/{task_id}`：同一请求模型与前置校验；内置任务 `report_type=builtin_screening`，任务状态带 `engine`。显式 `engine=builtin` 与同步路径共用同一执行门（显式开关或实际兼容生效；legacy-only + 已装/异常外部在提交前 403，不产生任务）。外部任务查询行为不变。
 - `GET /api/v1/alphasift/screen/runs[/{run_id}]`：持久化运行读回（严格模型），含当时生效参数与完整结果。
 - `GET /api/v1/alphasift/status`：新增 `builtin` 块（enabled/engine/strategy/strategy_version/market）。
@@ -78,7 +78,7 @@
 
 ## 范围边界与未决证据
 
-- 不含模型重排（#187）、自选/分析写入（#181）、旧 AlphaSift 入口接管（#182）、ETF/可转债轮动。
+- 不含模型重排（#187）、ETF/可转债轮动。自选/分析写入（#181，见下方「候选晋升」）与旧 AlphaSift 入口接管（#182，见 `docs/alphasift-compat.md`）已交付。
 - **待 live 验证**：东财 clist 字段映射（f115/f124/f23 等）与分页行为基于公开接口惯例、akshare 同源实现与仓库内同端点 provider 证据，本地与协调者的直连探测均被代理拦截；真实网络证据待有可达环境补充，在此之前功能保持默认关闭。
 
 ## 候选晋升（#181：自选与分析写入）
@@ -89,7 +89,7 @@
 
 - `POST /api/v1/alphasift/screen/runs/{run_id}/promote`：请求 `{action: "watchlist" | "analysis", codes: [原始码, ...]}`（1–50 个，元素 1–32 字符，strict JSON）。响应为逐码稳定结果 `{run_id, action, session_date, items: [{code（canonical 形态，畸形输入允许空串）, requested_code, status, task_id?, existing_task_id?, reason?}], added/submitted/duplicate/already_promoted/rejected 各计数}`。
 - 逐码 `status`：`added`（新加入自选）/ `submitted`（新分析任务）/ `duplicate`（已在自选，或同码任务在跑含其他入口提交的 in-flight）/ `already_promoted`（该操作已产出过报告，带原任务 ID 即报告 query_id）/ `rejected`（`reason`：`not_in_run`/`market_disabled`/`invalid_code`）。等价码变体（`600519`、`SH600519`、`600519.SH`）收敛为同一条结果。
-- 运行级错误码：`403 screening_builtin_disabled`（与读回一致）、`404 screening_run_not_found`、`410 screening_run_expired`、`409 config_version_conflict`（自选合并重试耗尽，与 settings 同形含 `current_config_version`）、`503 promotion_ledger_unavailable`（账本判定/写入失败，未提交任何请求）、`422`（请求形状：空 codes、>50、非法 action、非字符串元素）。认证沿用全局中间件：未认证 401 且零副作用。
+- 运行级错误码：`403 screening_builtin_disabled`、`404 screening_run_not_found`、`410 screening_run_expired`、`409 config_version_conflict`（自选合并重试耗尽，与 settings 同形含 `current_config_version`）、`503 promotion_ledger_unavailable`（账本判定/写入失败，未提交任何请求）、`422`（请求形状：空 codes、>50、非法 action、非字符串元素）。认证沿用全局中间件：未认证 401 且零副作用。**晋升门与读回门不同宽**：晋升保持严格 `SCREENING_BUILTIN_ENABLED` 显式开关（兼容回退只授权筛选与历史读取，不开放自选/分析写入；legacy-only + 外部缺失的部署读回可用但晋升 403，见 `docs/alphasift-compat.md`）。
 
 ### 服务端资格：页面数据不作依据
 

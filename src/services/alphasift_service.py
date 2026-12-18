@@ -1228,15 +1228,26 @@ class AlphaSiftService:
         }
         if selected and include_details:
             payload = self._prefetch_hotspot_details(
-                payload, provider=provider_name, refresh=False
+                payload, provider=provider_name, refresh=False, builtin=builtin
             )
         if selected:
             _write_alphasift_hotspot_cache(payload)
         return payload
 
     def _prefetch_hotspot_details(
-        self, payload: Dict[str, Any], *, provider: str, refresh: bool
+        self,
+        payload: Dict[str, Any],
+        *,
+        provider: str,
+        refresh: bool,
+        builtin: bool,
     ) -> Dict[str, Any]:
+        """列表请求的详情预取：沿用列表入口已判定的生效引擎。
+
+        调用私有详情正文（不重复入口级引擎解析与可用性门）——一次列表
+        请求恰好一次外部探测，同一请求内详情与列表保持同一引擎与同一
+        缓存命名空间，状态翻转不会把内置榜单混上外部详情。
+        """
         rows = payload.get("hotspots")
         if not isinstance(rows, list) or not rows:
             return payload
@@ -1250,8 +1261,11 @@ class AlphaSiftService:
             if not topic or (topic in details and not refresh):
                 continue
             try:
-                details[topic] = self.hotspot_detail(
-                    topic=topic, provider=provider, refresh=refresh
+                details[topic] = self._resolved_hotspot_detail(
+                    topic=topic,
+                    provider=provider,
+                    refresh=refresh,
+                    builtin=builtin,
                 )
             except HTTPException as exc:
                 source_errors.append(
@@ -1337,7 +1351,7 @@ class AlphaSiftService:
         }
         if rows and include_details:
             payload = self._prefetch_hotspot_details(
-                payload, provider=provider_label, refresh=False
+                payload, provider=provider_label, refresh=False, builtin=True
             )
         if rows:
             _write_alphasift_hotspot_cache(payload, builtin=True)
@@ -1352,6 +1366,19 @@ class AlphaSiftService:
         _ensure_alphasift_available_or_compat(
             resolved=resolved, snapshot=snapshot
         )
+        return self._resolved_hotspot_detail(
+            topic=topic, provider=provider, refresh=refresh, builtin=builtin
+        )
+
+    def _resolved_hotspot_detail(
+        self,
+        *,
+        topic: str,
+        provider: str,
+        refresh: bool,
+        builtin: bool,
+    ) -> Dict[str, Any]:
+        """详情正文：入口级解析与门已由调用方完成，引擎随调用方判定。"""
         topic_text = _env_text(topic)
         if not topic_text:
             raise HTTPException(

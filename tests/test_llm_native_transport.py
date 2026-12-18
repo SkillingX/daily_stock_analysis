@@ -632,13 +632,15 @@ with run.bind():
     assert rows[1]["outbound"] is False
 
 
-def test_buffered_stream_drop_retries_fresh_full_text_within_budget(
+def test_buffered_stream_drop_structured_partial_no_replay(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
-    """分析器私有缓冲的流中断（部分文本从未到达调用方）→ 按剩余预算重试。
+    """分析器私有缓冲的流中断（部分文本从未到达调用方）→ 结构化部分交付终局。
 
-    断言缓冲边界：progress 回调只收到字符计数值，"PARTIAL-" 文本从未作为
-    文本暴露给调用方；最终文本是全新完整响应，无部分拼接。
+    #194 时序契约：已向流消费交付过有意义文本的物理请求不得被同请求
+    重放（同别名部署推进/非流式回退都不再重发）——progress 回调只收到
+    字符计数值，"PARTIAL-" 文本从未作为文本暴露给调用方，调用方拿到
+    结构化部分交付错误（零内部重试、恰好一次物理出站、截断终态）。
     """
     base, observed = provider
     observed["script"] = [
@@ -649,25 +651,29 @@ def test_buffered_stream_drop_retries_fresh_full_text_within_budget(
         tmp_path,
         base,
         f'''
+from src.llm.native_transport import NativePartialDeliveryError
 run = ResearchRun(60)
 with run.bind():
     progress: list[int] = []
-    text = GeminiAnalyzer()._call_litellm(
-        "hello",
-        {{"max_tokens": 64, "temperature": 0.7}},
-        stream=True,
-        stream_progress_callback=progress.append,
-    )
-    assert text[0] == "FRESH-FULL-TEXT", text  # 全新完整文本，无 PARTIAL 拼接
+    try:
+        GeminiAnalyzer()._call_litellm(
+            "hello",
+            {{"max_tokens": 64, "temperature": 0.7}},
+            stream=True,
+            stream_progress_callback=progress.append,
+        )
+        raise SystemExit("expected partial delivery error")
+    except NativePartialDeliveryError as exc:
+        assert exc.delivered_chars == len("PARTIAL-"), vars(exc)
+        assert exc.cause == "eof_without_terminal", exc.cause
     assert all(isinstance(v, int) for v in progress), progress  # 只交付计数，不交付文本
-    assert "PARTIAL" not in json.dumps(text), text
 {print_attempts_expr()}''',
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert observed["count"] == 2
+    # 零内部重试：已交付文本的请求不再开第二次物理尝试（JSON 脚本不得被消费）。
+    assert observed["count"] == 1
     rows = attempt_rows(result)
     assert rows[0]["status"] == "truncated" and rows[0]["outbound"] is True
-    assert rows[1]["status"] == "ok" and rows[1]["outbound"] is True
 
 
 def test_delivered_delta_then_drop_structured_partial_and_no_internal_retry(
@@ -748,6 +754,181 @@ with run.bind():
     rows = attempt_rows(result)
     assert rows[0]["status"] == "truncated" and rows[0]["outbound"] is True
     assert rows[1]["status"] == "ok" and rows[1]["outbound"] is True
+
+
+def test_ordinary_same_alias_metadata_eof_advances_deployment(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """同别名双部署的纯元数据 EOF：普通分析流式推进到同别名下一部署（#194）。
+
+    两个部署同 model_name 不同 api_base：首部署只回角色帧后干净 EOF，
+    第二部署健康——普通分析不得退回首部署重发 JSON（基线缺陷：SSE+JSON
+    两次出站同落首部署），而是同别名推进并取回备用部署完整流。
+    """
+    base, observed = provider
+    backup_text = "BACKUP-FINISH-" + "甲" * 200
+    observed["script"] = [
+        {"mode": "sse_then_drop", "frames": [_metadata_frame()]},
+        {
+            "mode": "sse",
+            "frames": [_content_frame(backup_text), _finish_frame()],
+        },
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    text = GeminiAnalyzer()._call_litellm(
+        "hello", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+    )
+    assert text[0] == {backup_text!r}, text
+{print_attempts_expr()}''',
+        deployments=[
+            {"model_name": "openai/fixture", "api_base": base, "api_key": "k-fail"},
+            {"model_name": "openai/fixture", "api_base": base + "/backup", "api_key": "k-ok"},
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 2
+    assert observed["requests"][0]["path"] == "/v1/chat/completions"
+    assert observed["requests"][1]["path"] == "/v1/backup/chat/completions"
+    rows = attempt_rows(result)
+    assert rows[0]["status"] == "truncated" and rows[0]["outbound"] is True
+    assert rows[1]["status"] == "ok" and rows[1]["outbound"] is True
+
+
+def test_ordinary_idle_after_content_partial_terminal_no_replay(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """已有可见文本后的闲时中断：结构化部分交付终局，零重放（#194）。
+
+    闲时窗口取调用注入的同一 Config 快照（全局环境值不同），中断由原生
+    边界裁定（cause=timeout、phase=idle_chunk、交付字符数如实携带）；
+    已交付文本的物理请求不得再触发同模型 JSON 重发。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "sse_then_drip",
+            "frames": [_content_frame("observable-text")],
+            "interval": 3,
+            "for_seconds": 30,
+        },
+        {"content": "unexpected replay"},
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+from dataclasses import replace
+from src.config import Config
+from src.llm.native_transport import NativePartialDeliveryError
+run = ResearchRun(60)
+config = replace(Config.get_instance(), llm_stream_idle_chunk_timeout=1)
+with run.bind():
+    try:
+        response = GeminiAnalyzer(config=config)._call_litellm(
+            "ordinary",
+            {"max_tokens": 64, "temperature": 0.7, "timeout_seconds": 4},
+            stream=True,
+        )
+    except NativePartialDeliveryError as exc:
+        assert exc.cause == "timeout" and exc.timeout_phase == "idle_chunk", vars(exc)
+        assert exc.delivered_chars == len("observable-text"), vars(exc)
+    else:
+        raise AssertionError(f"published after partial timeout: {response!r}")
+''' + print_attempts_expr(),
+        extra_env={"LLM_STREAM_IDLE_CHUNK_TIMEOUT": "9"},
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1, observed["requests"]
+    assert [row["status"] for row in attempt_rows(result)] == ["truncated"]
+
+
+def test_ordinary_stream_retains_minimax_settings(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """普通分析 SSE 与 JSON 同形：MiniMax thinking/effort 设置保留在流式请求（#194）。"""
+    base, observed = provider
+    model = "openai/MiniMax-M3.1-Flash"
+    answer = "Controlled provider response. " * 12
+    observed["script"] = [
+        {"mode": "sse", "frames": [_content_frame(answer), _finish_frame()]}
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+text, model, usage = GeminiAnalyzer()._call_litellm(
+    "fixture", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+)
+assert text == {answer.strip()!r}, text
+''',
+        deployments=[{"model_name": model, "api_base": base, "api_key": "fixture-key"}],
+        extra_env={"LITELLM_MODEL": model, "MINIMAX_REASONING_EFFORT": "high"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1
+    request = observed["requests"][0]["body"]
+    assert request["stream"] is True, request
+    assert request.get("reasoning_effort") == "high", request
+    assert request.get("thinking") == {"type": "adaptive"}, request
+
+
+def test_market_review_generate_text_reports_known_failed_and_winner_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """大盘复盘原生逐物理请求记账（#194）：失败已报用量与胜者各行一条。
+
+    两个同别名部署（不同网关路径）：首部署 503 且已报 usage 5，第二部署
+    成功报 usage 18——SQLite 恰两行 market_review 审计（含失败已报用量），
+    winner 不重复写第二行；两行都带既有 legacy winner 的消息指纹元数据。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "status",
+            "code": 503,
+            "payload": {
+                "error": {"message": "Controlled primary rejection"},
+                "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+            },
+        },
+        {"content": "market winner", "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}},
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+import os, sqlite3
+from src.storage import DatabaseManager
+DatabaseManager.get_instance()
+assert GeminiAnalyzer().generate_text("market review") == "market winner"
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+print("USAGE-ROWS:" + json.dumps(conn.execute(
+    "SELECT call_type, total_tokens, messages_hmac IS NOT NULL FROM llm_usage ORDER BY id"
+).fetchall()))
+''',
+        deployments=[
+            {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key"},
+            {"model_name": "openai/fixture", "api_base": base + "/backup", "api_key": "backup-key"},
+        ],
+        extra_env={"LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 2, observed["requests"]
+    rows = [
+        json.loads(line.removeprefix("USAGE-ROWS:"))
+        for line in result.stdout.splitlines()
+        if line.startswith("USAGE-ROWS:")
+    ][0]
+    assert rows == [
+        ["market_review", 5, 1],
+        ["market_review", 18, 1],
+    ], rows
 
 
 # ---------------------------------------------------------------------------

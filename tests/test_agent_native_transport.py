@@ -314,6 +314,97 @@ def test_native_metadata_only_drop_falls_back_to_backup_model(
     assert rows and rows[0]["total_tokens"] == 5
 
 
+def test_native_same_alias_metadata_eof_advances_same_alias_deployment(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """同别名部署的纯元数据 EOF：共享预算内推进到同别名下一部署（#194）。
+
+    主别名两个部署（同 model_name 不同 api_base）：首个部署只回角色帧后
+    干净 EOF，第二个部署健康——Agent 不得只停在首部署报终结证据失败，
+    而是逐部署推进并取回备用部署的完整回合。
+    """
+    env, state = native_env
+    config = env["config"]
+    # 备用部署改成与主别名同名：同别名双部署形态。
+    config.llm_model_list[1]["model_name"] = config.agent_litellm_model
+    config.litellm_fallback_models = []
+    state["script_queue"] = [
+        # 首部署：合法角色元数据帧后干净 EOF（无终结帧，零交付）。
+        {"frames": [{"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}], "done": False},
+        # 同别名第二部署：完整文本回合。
+        {"frames": [
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "同别名恢复"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+        ]},
+    ]
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    adapter = LLMToolAdapter(config)
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    with attempt_scope(ENTRY_AGENT, "step1"):
+        response = adapter.call_text([{"role": "user", "content": "hello"}], timeout=10)
+    assert response.provider != "error", response.content
+    assert response.content == "同别名恢复"
+    # 两次物理出站都落在同别名的两个部署上。
+    assert [row["path"] for row in state["requests"]] == [
+        "/v1/chat/completions",
+        "/agent-backup/v1/chat/completions",
+    ]
+    rows = [row for row in _audit_rows() if row["call_type"] == "agent"]
+    assert rows and rows[0]["total_tokens"] == 5
+
+
+def test_native_failed_deployment_usage_stays_isolated_from_winner(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """失败部署的已知用量归属其自身，不并入胜者部署（#194）。
+
+    首部署携带 usage 尾帧后元数据 EOF，备用部署完整成功且无 usage：
+    逐 attempt 账本上失败 attempt 保有 total=5 的已知用量，胜者保持
+    观测缺席——失败部署的用量不混入胜者。
+    """
+    env, state = native_env
+    config = env["config"]
+    config.llm_model_list[1]["model_name"] = config.agent_litellm_model
+    config.litellm_fallback_models = []
+    state["script_queue"] = [
+        {
+            "frames": [
+                {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}},
+            ],
+            "done": False,
+        },
+        {
+            "frames": [
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "备用独立输出"}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ],
+        },
+    ]
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.core.research_run import ResearchRun
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+
+    run = ResearchRun(timeout_seconds=10)
+    with run.bind(), attempt_scope(ENTRY_AGENT, "separate_metadata_usage"):
+        result = LLMToolAdapter(config).call_text(
+            [{"role": "user", "content": "local separate usage"}], timeout=8
+        )
+    assert [row["path"] for row in state["requests"]] == [
+        "/v1/chat/completions",
+        "/agent-backup/v1/chat/completions",
+    ]
+    assert result.content == "备用独立输出", result
+    failed, winner = run.attempts
+    assert failed.outbound and winner.outbound
+    assert failed.usage_provided
+    assert failed.usage_provided.get("total_tokens") == 5, failed
+    assert not winner.usage_provided and winner.usage_presence == "absent", winner
+
+
 def test_native_delivered_tool_delta_drop_ends_without_fallback_or_execution(
     native_env: tuple[dict[str, Any], dict[str, Any]],
 ) -> None:

@@ -56,6 +56,7 @@ from src.llm.generation_params import (
 )
 from src.llm.native_transport import (
     NativePartialDeliveryError,
+    NativeStreamIncompleteError,
     NativeStreamStopRequested,
     dispatch_native_plan,
     resolve_opted_in_native_plan,
@@ -1209,17 +1210,44 @@ class LLMToolAdapter:
         返回值与 litellm 聚合路径同一解析契约（:meth:`_parse_litellm_response`）。
         """
         run = current_research.get()
+        # 阶段窗口与派发共用同一 adapter Config 快照（不读全局 get_config）。
+        windows = (
+            float(self._config.llm_stream_first_chunk_timeout),
+            float(self._config.llm_stream_idle_chunk_timeout),
+        )
+        # 逐部署独立消费在派发方调用线程内完成（dispatch 循环边界）：失败
+        # 部署的纯元数据帧不进入下一部署的消费结果。流引用经 box 供胜者
+        # 交付事实与部分交付终局构造读取（与 _streamed_completion 的
+        # attempt_box 同一模式）。
+        stream_box: Dict[str, Any] = {}
 
         def _dispatch(kwargs: Dict[str, Any]) -> Any:
-            from src.config import get_config
+            def _consume(stream: Any) -> Any:
+                stream_box["stream"] = stream
+                chunks, finish, raw_usage = _collect_native_stream(stream, run)
+                if (
+                    finish is None
+                    and not bool(getattr(stream, "terminal_seen", True))
+                    and not _meaningful_stream_delivery(stream)
+                ):
+                    # 纯元数据流干净结束（无终结帧、零交付）：交还 dispatch
+                    # 部署推进——失败部署的元数据帧不进入下一部署的消费结果；
+                    # [DONE] 已到但无 finish 的零交付流不在此推进，保持既有
+                    # 终结证据回退语义。
+                    raise NativeStreamIncompleteError(
+                        "native stream ended without terminal frame",
+                        failoverable=True,
+                    )
+                return chunks, finish, raw_usage
 
-            windows = (
-                float(get_config().llm_stream_first_chunk_timeout),
-                float(get_config().llm_stream_idle_chunk_timeout),
+            return dispatch_native_plan(
+                native_plan,
+                kwargs,
+                stream_windows=windows,
+                stream_consumer=_consume,
             )
-            return dispatch_native_plan(native_plan, kwargs, stream_windows=windows)
 
-        stream = call_litellm_with_param_recovery(
+        collected = call_litellm_with_param_recovery(
             _dispatch,
             model=model,
             call_kwargs=call_kwargs,
@@ -1227,7 +1255,8 @@ class LLMToolAdapter:
             logger=logger,
             log_label="[NativeTransport]",
         )
-        chunks, finish, raw_usage = _collect_native_stream(stream, run)
+        chunks, finish, raw_usage = collected
+        winner_stream = stream_box.get("stream")
         try:
             if finish is None:
                 # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
@@ -1252,7 +1281,7 @@ class LLMToolAdapter:
         except Exception as exc:
             if getattr(exc, "partial_delivery", False):
                 raise
-            if not _meaningful_stream_delivery(stream):
+            if not _meaningful_stream_delivery(winner_stream):
                 # 纯元数据流（零内容、零工具 delta）：照旧允许按剩余预算
                 # 回退，已交付事实不构成重放风险。
                 raise
@@ -1261,14 +1290,14 @@ class LLMToolAdapter:
             # 已交付回合当可重放——转成结构化部分交付终局，调用方零回退、
             # 零执行已交付 delta。
             _refine_parse_error(exc)
-            delivered_chars = int(getattr(stream, "delivered_chars", 0) or 0)
+            delivered_chars = int(getattr(winner_stream, "delivered_chars", 0) or 0)
             delivered_tool_calls = bool(
-                getattr(stream, "delivered_tool_calls", False)
+                getattr(winner_stream, "delivered_tool_calls", False)
             )
             if finish is None:
                 cause = (
                     "done_without_finish"
-                    if getattr(stream, "terminal_seen", False)
+                    if getattr(winner_stream, "terminal_seen", False)
                     else "eof_without_terminal"
                 )
                 detail = "provider finish evidence missing"

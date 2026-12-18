@@ -126,6 +126,142 @@ class PinnedDailyFeaturesTestCase(unittest.TestCase):
         frame = _daily_frame(10.75, 10.50, 1.5).iloc[:-1]
         self.assertIsNone(compute_daily_features(frame, as_of_date="2026-12-18"))
 
+    def test_identical_duplicate_session_collapses_deterministically(self) -> None:
+        """同会话日完全一致的重复观测折叠为一行：特征与单份窗口一致。"""
+        base = _daily_frame(10.75, 10.50, 1.5)
+        duplicated = pd.concat([base, base.tail(1)], ignore_index=True)
+        features = compute_daily_features(duplicated, as_of_date="2026-12-18")
+        reference = compute_daily_features(base, as_of_date="2026-12-18")
+        assert features is not None and reference is not None
+        self.assertEqual(features["daily_data_points"], reference["daily_data_points"])
+        self.assertEqual(features["volume_ratio_20d"], reference["volume_ratio_20d"])
+        self.assertEqual(features["signal_score"], reference["signal_score"])
+        # 折叠事实如实披露（原始行数 − 合格行数）。
+        self.assertIn(
+            "strict_ohlcv_dropped_rows=1", features["daily_quality_flags"]
+        )
+        self.assertNotIn("strict_daily_conflict_dropped_rows", features["daily_quality_flags"])
+
+    def test_conflicting_as_of_session_fail_closed_both_orderings(self) -> None:
+        """as-of 会话日矛盾观测整组不合格：任一输入行序都 fail-closed。"""
+        base = _daily_frame(10.75, 10.50, 1.5)
+        conflicting = base.tail(1).assign(volume=1_000_000)
+        low_last = pd.concat([base.iloc[:-1], conflicting, base.tail(1)], ignore_index=True)
+        high_last = pd.concat([base, conflicting], ignore_index=True)
+        self.assertIsNone(compute_daily_features(low_last, as_of_date="2026-12-18"))
+        self.assertIsNone(compute_daily_features(high_last, as_of_date="2026-12-18"))
+
+    def test_conflicting_mid_window_session_dropped_and_disclosed(self) -> None:
+        """窗口中段会话日矛盾观测整组剔除并披露，窗口仍收在 as-of 可用。"""
+        base = _daily_frame(10.75, 10.50, 1.5)
+        conflict_index = base.index[len(base) - 10]
+        conflicting = base.loc[[conflict_index]].assign(volume=42_000_000)
+        mixed = pd.concat(
+            [base.iloc[:-1], conflicting, base.tail(1)], ignore_index=True
+        )
+        features = compute_daily_features(mixed, as_of_date="2026-12-18")
+        reference = compute_daily_features(base, as_of_date="2026-12-18")
+        assert features is not None and reference is not None
+        # 矛盾会话两行都剔除：点数 −2（原会话行不再计入）。
+        self.assertEqual(
+            features["daily_data_points"],
+            reference["daily_data_points"] - 1,
+        )
+        self.assertIn(
+            "strict_daily_conflict_dropped_rows=2", features["daily_quality_flags"]
+        )
+        self.assertEqual(features["volume_ratio_20d"], reference["volume_ratio_20d"])
+
+    def test_impossible_candle_rows_rejected(self) -> None:
+        """不可能 K 线（high 低于 open/close 或 low 高于 open/close）整行剔除。"""
+        base = _daily_frame(10.75, 10.50, 1.5)
+        # as-of 会话行畸形 → 窗口不再收在 as-of → fail-closed。
+        invalid_final = base.copy()
+        invalid_final.loc[invalid_final.index[-1], "high"] = 10.0
+        self.assertIsNone(compute_daily_features(invalid_final, as_of_date="2026-12-18"))
+        # 窗口中段畸形行剔除后窗口仍收在 as-of：可用并披露剔除数。
+        invalid_mid = base.copy()
+        invalid_mid.loc[invalid_mid.index[30], "low"] = 99.0
+        features = compute_daily_features(invalid_mid, as_of_date="2026-12-18")
+        reference = compute_daily_features(base, as_of_date="2026-12-18")
+        assert features is not None and reference is not None
+        self.assertEqual(
+            features["daily_data_points"], reference["daily_data_points"] - 1
+        )
+        self.assertIn(
+            "strict_ohlcv_dropped_rows=1", features["daily_quality_flags"]
+        )
+        self.assertNotIn("strict_daily_conflict_dropped_rows", features["daily_quality_flags"])
+
+    def test_malformed_as_of_cutoff_fails_closed(self) -> None:
+        """不可解析的截止日无有效窗口判定，fail-closed 返回 None。"""
+        frame = _daily_frame(10.75, 10.50, 1.5)
+        self.assertIsNone(compute_daily_features(frame, as_of_date="not-a-date"))
+
+
+class StrictDailySessionScreenPathTestCase(unittest.TestCase):
+    """provider/history→screen 全路径：同会话日冲突观测不因行序翻转资格。"""
+
+    _AS_OF = "2026-12-18"
+    _NOW = pd.Timestamp("2026-12-19T10:00:00+08:00")
+
+    def _run_screen_with_history(self, raw: pd.DataFrame) -> Dict[str, Any]:
+        from unittest.mock import patch
+
+        from src.services.screening import builtin_engine
+        from src.services.screening.service import BuiltinScreeningService
+
+        as_of = self._AS_OF
+
+        class Provider:
+            def get_daily_data(self, stock_code: str, *, end_date: str, **kwargs: Any):
+                assert stock_code == "600001" and end_date == as_of
+                return raw, "SyntheticDailyProvider"
+
+        service = BuiltinScreeningService(
+            config=Config(screening_builtin_enabled=True)
+        )
+        snapshot = builtin_engine.normalize_snapshot(
+            _snapshot_frame(daily_mode=True).head(1)
+        )
+        with patch(
+            "src.services.history_loader._get_fetcher_manager",
+            return_value=Provider(),
+        ):
+            return builtin_engine.run_screen(
+                snapshot,
+                max_results=20,
+                snapshot_source="eastmoney_clist",
+                enabled_markets=("cn",),
+                strategy="volume_breakout",
+                now=self._NOW,
+                snapshot_fetched_at=self._NOW.isoformat(),
+                daily_fetch_factory=service._daily_fetch_factory(),
+            )
+
+    def test_valid_and_identical_duplicate_qualify_identically(self) -> None:
+        base = _daily_frame(10.75, 10.50, 1.5)
+        identical = pd.concat([base, base.tail(1)], ignore_index=True)
+        valid = self._run_screen_with_history(base)
+        duplicated = self._run_screen_with_history(identical)
+        for result in (valid, duplicated):
+            self.assertEqual(result["daily_as_of"], self._AS_OF)
+            self.assertEqual(
+                [item["code"] for item in result["candidates"]], ["600001"]
+            )
+
+    def test_conflicting_and_impossible_sessions_never_qualify(self) -> None:
+        base = _daily_frame(10.75, 10.50, 1.5)
+        conflicting = base.tail(1).assign(volume=1_000_000)
+        low_last = pd.concat([base.iloc[:-1], conflicting, base.tail(1)], ignore_index=True)
+        high_last = pd.concat([base, conflicting], ignore_index=True)
+        impossible = base.copy()
+        impossible.loc[impossible.index[-1], "high"] = 10.0
+        for raw in (low_last, high_last, impossible):
+            result = self._run_screen_with_history(raw)
+            self.assertEqual(result["daily_as_of"], self._AS_OF)
+            self.assertEqual(result["candidates"], [])
+
 
 class PinnedRegistryTestCase(unittest.TestCase):
     """pinned 注册表与 #180 常量零漂移。"""

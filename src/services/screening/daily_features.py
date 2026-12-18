@@ -10,6 +10,11 @@
   非有限或非正的 OHLCV 行在资格边界整行剔除，并在质量旗标披露剔除数。
 - 日线窗口必须以 as-of 会话日收尾（``as_of_date``）才算完成；迟于 as-of
   的行剔除后若窗口不再收在 as-of，整体不可用（返回 None，fail-closed）。
+- 同一会话日的多行观测先折叠/裁定（#194）：完全一致的重复观测折叠为一
+  行；同一会话日互相矛盾的观测整组不合格（剔除并披露）——输入行序不
+  影响特征与资格；不可能的 K 线关系（low <= min(open, close) 且
+  max(open, close) <= high 不成立）整行剔除。as-of 会话日的冲突/畸形行
+  剔除后窗口不再收在 as-of，整体不可用（fail-closed）。
 - RSI 沿用旧实现的零损失语义：全涨窗口（loss 恒 0）返回 None 并按
   neutral 分类，不把零损失归一化为 RSI=100。
 """
@@ -19,6 +24,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional
 
+import icontract as icontract_mod
+import numpy as np
 import pandas as pd
 
 # 请求日线时向后取的交易日窗口（与旧实现 lookback 默认一致）。
@@ -35,43 +42,98 @@ _DAILY_RENAME_MAP = {
 }
 
 
+@icontract_mod.ensure(
+    lambda result, as_of_date: result is None
+    or _qualified_frame_invariant(result, pd.Timestamp(as_of_date)),
+    "合格日线帧的每行必须满足 low <= min(open, close) <= max(open, close) <= high，"
+    "且日期唯一升序并恰好收在 as-of",
+)
 def strict_completed_daily_frame(
     hist: pd.DataFrame, *, as_of_date: str
 ) -> Optional[pd.DataFrame]:
     """日线原始帧 → 严格合格帧（有限 OHLCV、按日期升序、收在 as-of）。
 
+    全程向量化、按位置索引（入口 ``reset_index``），不依赖原始行标签与
+    行序（#194）：
+
     - 非有限/非正价格或非有限成交量的行整行剔除（不补值、不外推）；
+    - 不可能的 K 线关系（``low <= min(open, close)`` 且
+      ``max(open, close) <= high`` 不成立）整行剔除——畸形 K 线不得进入
+      特征与资格；
     - 迟于 as-of 的行剔除（post-as-of 数据不得影响资格）；
+    - 同一会话日的多行观测在有效性过滤**之前**裁定（畸形竞争观测不能躲
+      过冲突裁定）：完全一致的重复观测折叠为一行；存在互异观测的会话日
+      整组剔除并在 quality flags 披露；
     - 剔除后最后一行日期必须等于 as_of（窗口以已完成会话收尾），否则
-      返回 None；
+      返回 None（as-of 会话日自身冲突/畸形同样 fail-closed）；
+    - ``as_of_date`` 不可解析返回 None（无有效截止即无可用窗口）；
     - 空帧返回 None。
     """
     if hist is None or getattr(hist, "empty", True):
         return None
-    df = hist.rename(columns=_DAILY_RENAME_MAP).copy()
+    try:
+        as_of = pd.Timestamp(as_of_date)
+    except (TypeError, ValueError):
+        # 不可解析的截止日：无法判定窗口完成性，fail-closed。
+        return None
+    df = hist.rename(columns=_DAILY_RENAME_MAP).reset_index(drop=True)
     if "date" not in df.columns or "close" not in df.columns:
         return None
     parsed = pd.to_datetime(df["date"], errors="coerce")
-    values: Dict[str, Any] = {"date": parsed}
+    numeric: Dict[str, Any] = {"date": parsed}
     for column in ("open", "high", "low", "close", "volume"):
         source = df[column] if column in df.columns else pd.Series(pd.NA, index=df.index)
-        values[column] = pd.to_numeric(source, errors="coerce")
-    normalized = pd.DataFrame(values)
-    as_of = pd.Timestamp(as_of_date)
-    finite_prices = (
-        normalized["open"].map(_finite_positive)
-        & normalized["high"].map(_finite_positive)
-        & normalized["low"].map(_finite_positive)
-        & normalized["close"].map(_finite_positive)
-        & normalized["volume"].map(_finite_non_negative)
+        numeric[column] = pd.to_numeric(source, errors="coerce")
+    normalized = pd.DataFrame(numeric)
+
+    # 同一会话日观测裁定（有效性过滤之前）：完全一致的重复观测折叠为
+    # 一行（NaN/pd.NA 按缺失一致语义相等）；折叠后仍有多行互异观测的
+    # 会话日为矛盾组，整组剔除并计数。
+    identical_collapsed = normalized.drop_duplicates(
+        subset=["date", "open", "high", "low", "close", "volume"], keep="first"
     )
-    not_late = parsed.map(lambda value: bool(pd.notna(value)) and value <= as_of)
-    valid = finite_prices & not_late
-    qualified = normalized.loc[valid.to_numpy(dtype=bool)].sort_values("date")
+    conflicting_dates = identical_collapsed.loc[
+        identical_collapsed["date"].duplicated(keep=False), "date"
+    ]
+    conflict_dropped = int(
+        (
+            normalized["date"].isin(conflicting_dates)
+            & parsed.notna()
+            & (parsed <= as_of)
+        ).sum()
+    )
+    resolved = identical_collapsed.loc[~identical_collapsed["date"].isin(conflicting_dates)]
+
+    # 行级有效性：有限正价格、非负有限成交量、K 线价格关系、不迟于 as-of。
+    open_values = resolved["open"].to_numpy(dtype="float64", na_value=np.nan)
+    high_values = resolved["high"].to_numpy(dtype="float64", na_value=np.nan)
+    low_values = resolved["low"].to_numpy(dtype="float64", na_value=np.nan)
+    close_values = resolved["close"].to_numpy(dtype="float64", na_value=np.nan)
+    volume_values = resolved["volume"].to_numpy(dtype="float64", na_value=np.nan)
+    finite_prices = (
+        np.isfinite(open_values) & (open_values > 0)
+        & np.isfinite(high_values) & (high_values > 0)
+        & np.isfinite(low_values) & (low_values > 0)
+        & np.isfinite(close_values) & (close_values > 0)
+        & np.isfinite(volume_values) & (volume_values >= 0)
+    )
+    candle_relations = (low_values <= np.minimum(open_values, close_values)) & (
+        np.maximum(open_values, close_values) <= high_values
+    )
+    not_late = resolved["date"].notna() & (resolved["date"] <= as_of)
+    valid = (
+        pd.Series(finite_prices, index=resolved.index)
+        & pd.Series(candle_relations, index=resolved.index)
+        & not_late
+    )
+    qualified = resolved.loc[valid.to_numpy(dtype=bool)].sort_values(
+        "date", kind="mergesort"
+    )
     if qualified.empty:
         return None
     if qualified["date"].iloc[-1] != as_of:
-        # 窗口未收在 as-of（供应商数据陈旧或被剔除）：不得用旧窗口冒充。
+        # 窗口未收在 as-of（供应商数据陈旧、as-of 会话日观测冲突或被剔除）：
+        # 不得用旧窗口冒充。
         return None
     if "amount" in df.columns:
         qualified = qualified.assign(
@@ -81,23 +143,28 @@ def strict_completed_daily_frame(
         )
     else:
         qualified = qualified.assign(amount=float("nan"))
-    return qualified.reset_index(drop=True)
+    qualified = qualified.reset_index(drop=True)
+    # 冲突观测审计事实随帧携带（reset_index 后写入，供质量旗标披露）。
+    qualified.attrs["strict_conflict_dropped_rows"] = conflict_dropped
+    return qualified
 
 
-def _finite_positive(value: Any) -> bool:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(number) and number > 0
-
-
-def _finite_non_negative(value: Any) -> bool:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(number) and number >= 0
+def _qualified_frame_invariant(result: pd.DataFrame, as_of: pd.Timestamp) -> bool:
+    """:func:`strict_completed_daily_frame` 非空结果的完整不变式（全帧复扫）。"""
+    open_values = result["open"].to_numpy(dtype="float64", na_value=np.nan)
+    high_values = result["high"].to_numpy(dtype="float64", na_value=np.nan)
+    low_values = result["low"].to_numpy(dtype="float64", na_value=np.nan)
+    close_values = result["close"].to_numpy(dtype="float64", na_value=np.nan)
+    relations = (low_values <= np.minimum(open_values, close_values)) & (
+        np.maximum(open_values, close_values) <= high_values
+    )
+    dates = result["date"]
+    return bool(
+        relations.all()
+        and dates.is_unique
+        and bool(dates.is_monotonic_increasing)
+        and dates.iloc[-1] == as_of
+    )
 
 
 def compute_daily_features(
@@ -181,6 +248,13 @@ def _compute_daily_quality(
         flags.append("short_history_lt60")
     if dropped_rows > 0:
         flags.append(f"strict_ohlcv_dropped_rows={dropped_rows}")
+    conflict_dropped = int(
+        getattr(strict, "attrs", {}).get("strict_conflict_dropped_rows", 0) or 0
+    )
+    if conflict_dropped > 0:
+        # 同一会话日互相矛盾的重复观测整组剔除数：与畸形/缺失剔除分开披露，
+        # 供应商数据冲突可归因。
+        flags.append(f"strict_daily_conflict_dropped_rows={conflict_dropped}")
     if bool(getattr(hist, "attrs", {}).get("daily_stale", False)):
         score -= 25
         flags.append("stale_cache")

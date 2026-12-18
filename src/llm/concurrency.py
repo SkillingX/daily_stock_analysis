@@ -19,6 +19,7 @@ from src.core.research_run import (
 )
 from src.llm.attempt import (
     ENTRY_ANALYSIS,
+    ENTRY_MARKET_REVIEW,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
@@ -403,12 +404,13 @@ def _start_request(slots: threading.BoundedSemaphore, kwargs: dict[str, Any], qu
 def _new_attempt(kwargs: dict[str, Any]) -> ModelAttempt:
     run = current_research.get()
     entry, purpose = attempt_entry.get()
-    # Message fingerprints are captured only for the ordinary report entry
-    # (#183): its per-attempt audit row replaces the legacy single-winner row
-    # and must keep the same metadata. Other entries' rows never carried
+    # Message fingerprints are captured for the entries whose per-attempt
+    # audit rows replace (ordinary report, #183) or join (market review,
+    # #194) legacy winner rows: the rows must keep the same metadata the
+    # legacy winner row carried. Other entries' rows never carried
     # fingerprints, so admission there stays free of extra hashing/key IO.
     hmac_fields: dict[str, Any] = {}
-    if entry == ENTRY_ANALYSIS:
+    if entry in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW):
         messages = kwargs.get("messages")
         if isinstance(messages, list):
             from src.llm.usage import build_message_hmacs
