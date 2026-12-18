@@ -8,6 +8,7 @@
 
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -32,6 +33,8 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
         "count": 0,
         "active": 0,
         "peak": 0,
+        # drip_headers 用例：客户端物理关闭相对请求接收的延迟（秒）。
+        "closes": [],
     }
     lock = threading.Lock()
 
@@ -107,6 +110,35 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
+                    return
+                if mode == "drip_headers":
+                    # 半截响应 header 按 interval 逐字节滴灌：header 等待
+                    # 必须受总体预算的绝对截止约束（httpx 不活动超时会被
+                    # 滴灌不断重置）；到期后的物理关闭必须送达服务端。
+                    sent_at = time.monotonic()
+                    try:
+                        self.connection.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Type: text/event-stream\r\nX-Drip: "
+                        )
+                        deadline = time.monotonic() + float(
+                            behavior.get("for_seconds", 30)
+                        )
+                        while time.monotonic() < deadline:
+                            ready, _, _ = select.select(
+                                [self.connection],
+                                [],
+                                [],
+                                float(behavior.get("interval", 0.06)),
+                            )
+                            if ready and not self.connection.recv(1):
+                                with lock:
+                                    state["closes"].append(time.monotonic() - sent_at)
+                                return
+                            self.connection.sendall(b"x")
+                    except OSError:
+                        with lock:
+                            state["closes"].append(time.monotonic() - sent_at)
                     return
                 if mode == "drip":
                     # 永远滴合法元数据帧、永不终结：只受客户端共享单调预算约束。
@@ -958,6 +990,101 @@ with run.bind():
     rows = attempt_rows(result)
     assert rows[0]["status"] == "timeout"
     assert rows[0]["timeout_phase"] in {"response_total", "call_budget"}
+
+
+def test_ordinary_dribbled_headers_bounded_by_total_deadline(
+    provider: tuple[str, dict[str, Any]],
+) -> None:
+    """普通路径（无 Agent 窗口）的半截响应 header 滴灌受总体预算绝对截止。
+
+    真实回环 raw/staggered headers：不完整 header 每 60ms 一字节，httpx
+    不活动超时被滴灌不断重置——只有 owning 泵消费侧的绝对单调截止能在
+    配置预算内终结 header 等待，stream 与 JSON 同一行为；超时归
+    ``response_total``（无比共享预算更紧的阶段窗口）；物理关闭在预算
+    slack 内送达服务端（同步 send 时代 send 会拖到 header 滴灌完成）。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {"mode": "drip_headers", "interval": 0.06, "for_seconds": 30},
+        {"mode": "drip_headers", "interval": 0.06, "for_seconds": 30},
+    ]
+    from src.llm.native_transport import (
+        NativeDeployment,
+        NativeTimeoutError,
+        native_completion,
+    )
+
+    deployment = NativeDeployment(
+        alias="fixture",
+        wire_model="fixture",
+        api_base=base,
+        api_key="fixture-key",
+    )
+    for stream in (True, False):
+        started = time.monotonic()
+        phase = ""
+        try:
+            response = native_completion(
+                deployment,
+                messages=[{"role": "user", "content": "ordinary"}],
+                stream=stream,
+                timeout=0.45,
+            )
+            if stream:
+                list(response)
+            raise AssertionError("expected timeout")
+        except NativeTimeoutError as exc:
+            phase = exc.timeout_phase
+        elapsed = time.monotonic() - started
+        mode = "streaming" if stream else "JSON"
+        assert phase == "response_total", (mode, phase)
+        assert elapsed < 0.95, (mode, elapsed)  # 预算 .45s + slack
+    assert observed["count"] == 2, observed["count"]
+    for _ in range(50):
+        if len(observed["closes"]) == observed["count"]:
+            break
+        time.sleep(0.02)
+    assert len(observed["closes"]) == 2, observed["closes"]
+    assert all(0 < close_lag < 0.95 for close_lag in observed["closes"]), (
+        observed["closes"]
+    )
+
+
+def test_ordinary_dribbled_headers_attempt_ledger(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """物理已接受的尝试（请求字节已完整写出）在 header 等待超时时仍记一行。
+
+    经普通分析入口断言逐物理请求账本：出站事实成立（``outbound=True``、
+    ``timeout``、``response_total``）——header 滴灌不改变既有的出站/超时
+    记账契约；header 等待失败属流返回前的传输失败，走跨模型回退而不再
+    对同一模型发非流式请求（单部署配置恰好一次物理请求一行）。
+    """
+    base, observed = provider
+    observed["script"] = [{"mode": "drip_headers", "interval": 0.06, "for_seconds": 30}]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    try:
+        analyzer._call_litellm("hello", {{"max_tokens": 64, "temperature": 0.7,
+                                          "timeout_seconds": 1.0}}, stream=True)
+        raise SystemExit("expected failure")
+    except Exception:
+        pass
+{print_attempts_expr()}''',
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1
+    rows = attempt_rows(result)
+    assert len(rows) == 1, rows
+    assert rows[0]["status"] == "timeout"
+    assert rows[0]["outbound"] is True
+    assert rows[0]["timeout_phase"] == "response_total"
 
 
 # ---------------------------------------------------------------------------

@@ -72,11 +72,17 @@
   出站的单调时钟起算，慢头部无法用只到 header 的响应重置窗口），其后每次
   读间隔受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算仍由调用
   方预算派生——到期按实际受限窗口归属 `first_response`/`idle_chunk`/
-  `response_total`（attempt 账本 `timeout_phase` 保留）。窗口路径的物理
-  `send` 在既有泵线程内执行，header 等待的截止由消费侧的**绝对单调截止**
-  强制执行：httpx read 是不活动超时，逐字节滴灌的半截 header 会不断重置
-  它，只有绝对截止能按配置窗口（而非滴灌节奏）终结请求。未注入窗口的
-  普通分析/渠道测试路径行为不变（send 仍在调用线程同步执行）。传输层
+  `response_total`（attempt 账本 `timeout_phase` 保留）。
+- **共享 owning 泵与 header 绝对截止**：所有原生物理请求（Agent 窗口路
+  径与普通分析/渠道测试路径共用同一 owning send+body 泵）的物理 `send`
+  都在泵线程内执行，header 等待的截止由消费侧的**绝对单调截止**强制执
+  行：httpx read 是不活动超时，逐字节滴灌的半截 header 会不断重置它，
+  只有绝对截止能终结请求——Agent 按上述配置窗口，普通路径按共享调用总
+  预算（header 等待与响应体读取同受总体预算，超时统一归属
+  `response_total`）。header 等待的停止核对策略随流式与否显式声明：流
+  式请求在轮询切片核对停止事实（send 在途零出站及时终局）；非流式不核
+  对——已 admitted 的调用跨 header/body 边界一致地跑完并按取消事实记
+  账。传输层
   read 上限在 header 期取首帧窗口、header 后放宽到两窗之上（httpcore 经
   `network_stream` 扩展按次读取 `request.extensions['timeout']['read']`，
   httpx 0.27.0/httpcore 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证），消费

@@ -123,6 +123,9 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
         adapter._config = _fake_agent_config()
         adapter._router = None
         adapter._legacy_router_model_list = []
+        # __new__ 绕过构造器：补齐派发路径读取的构造器初始状态。
+        adapter._native_plan_labels_seen = set()
+        adapter._stream_stop_check = None
 
         events = []
 
@@ -156,6 +159,9 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
             ],
         )
         adapter._legacy_router_model_list = []
+        # __new__ 绕过构造器：补齐派发路径读取的构造器初始状态。
+        adapter._native_plan_labels_seen = set()
+        adapter._stream_stop_check = None
 
         events = []
 
@@ -194,6 +200,9 @@ class LiteLLMFallbackPricingTestCase(unittest.TestCase):
             ],
         )
         adapter._legacy_router_model_list = []
+        # __new__ 绕过构造器：补齐派发路径读取的构造器初始状态。
+        adapter._native_plan_labels_seen = set()
+        adapter._stream_stop_check = None
 
         events = []
 
