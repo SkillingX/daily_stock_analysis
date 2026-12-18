@@ -477,13 +477,14 @@ def _metadata_frame() -> dict[str, Any]:
     }
 
 
-def _usage_frame() -> dict[str, Any]:
+def _usage_frame(usage: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "id": "fixture",
         "object": "chat.completion.chunk",
         "model": "fixture",
         "choices": [],
-        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+        "usage": usage
+        or {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
     }
 
 
@@ -2045,3 +2046,121 @@ print("USAGE-ROWS:" + json.dumps(rows))
     assert len(usage_rows) == 1, usage_rows
     assert usage_rows[0][0] == "analysis"
     assert usage_rows[0][2] == "600002"
+
+
+def test_stream_finalize_and_close_race_writes_single_usage_row(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """流终结采纳与并发早关的持久化竞争：一次物理请求只写一行用量。
+
+    普通分析器泵线程消费流、消费方主线程 close（analyzer 流消费 finally），
+    两线程可能在首写仍在进行时先后通过 usage_record_id 首写守卫。回归固定
+    该交错：读者线程自然耗尽 SSE（真实 usage 尾帧 total_tokens=3），首写
+    被闸门扣在真实 persist 入口（"写库进行中"的确定性等效现场）；并发
+    close 在未修复构建上越过守卫、发起第二次真实 persist 并写第二行独立
+    记录。终结必须有界收敛，且一次物理请求恰好落一行真实用量记录。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [
+                _content_frame("race-probe"),
+                _finish_frame(),
+                _usage_frame(
+                    usage={"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                ),
+            ],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+import json as _json, os, sqlite3, threading
+import src.storage as storage
+from src.core.research_run import ResearchRun
+from src.analyzer import GeminiAnalyzer
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope
+
+real_persist = storage.persist_llm_usage
+first_gate = threading.Event()
+first_entered = threading.Event()
+second_entered = threading.Event()
+
+def gated_persist(usage, model, **kw):
+    # 扣住第一次真实 persist（等效首写进行中的现场）；close 侧若越过守卫
+    # 会发起第二次真实 persist，second_entered 即竞争越过守卫的实锤。
+    if first_entered.is_set():
+        second_entered.set()
+        return real_persist(usage, model, **kw)
+    first_entered.set()
+    first_gate.wait(30)
+    return real_persist(usage, model, **kw)
+
+storage.persist_llm_usage = gated_persist
+
+run = ResearchRun(60)
+with run.bind(), attempt_scope(ENTRY_ANALYSIS, "race_regression", stock_code="600002"):
+    analyzer = GeminiAnalyzer()
+    stream = analyzer._dispatch_litellm_completion(
+        "openai/fixture",
+        {"model": "openai/fixture", "messages": [{"role": "user", "content": "hi"}],
+         "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True},
+        config=analyzer._get_runtime_config(),
+        use_channel_router=False,
+        router_model_names=set(),
+    )
+
+    def reader() -> None:
+        for _ in stream:
+            pass
+
+    pump = threading.Thread(target=reader, name="race-reader", daemon=True)
+    pump.start()
+    assert first_entered.wait(20), "first persist never entered"
+
+    close_done = threading.Event()
+
+    def closer() -> None:
+        stream.close()
+        close_done.set()
+
+    guard = threading.Thread(target=closer, name="race-closer", daemon=True)
+    guard.start()
+    # 未修复构建：close 在首写仍被扣住时越过守卫并触发第二次真实 persist
+    # （几乎立即）；已修复构建：close 阻塞在 per-attempt 持久化锁上直到
+    # 首写完成，等待超时后放开首写闸门让其收敛。
+    raced_past = second_entered.wait(2.0)
+    first_gate.set()
+    pump.join(20)
+    guard.join(20)
+    assert not pump.is_alive() and not guard.is_alive() and close_done.is_set(), (
+        "concurrent finalization did not settle in bounded time"
+    )
+    attempts = [[a.status, a.usage_presence, a.usage_record_id] for a in run.attempts]
+print("RACE:" + _json.dumps({"raced_past": raced_past, "attempts": attempts}))
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+rows = conn.execute(
+    "SELECT call_type, model, total_tokens FROM llm_usage ORDER BY id"
+).fetchall()
+print("USAGE-ROWS:" + _json.dumps(rows))
+''',
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    assert observed["count"] == 1  # 恰一次物理出站
+    assert observed["peak"] == 1  # 无并发重放：守卫竞争不产生第二个物理请求
+    race_line = [line for line in result.stdout.splitlines() if line.startswith("RACE:")]
+    assert race_line, result.stdout[-2000:]
+    race = json.loads(race_line[-1][len("RACE:"):])
+    assert race["attempts"], race
+    # 首写完成且 id 已赋值；并发早关的终结语义保持（truncated）。
+    assert race["attempts"][0][2] is not None, race
+    assert race["attempts"][0][0] == "truncated", race
+    usage_lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
+    assert usage_lines, result.stdout[-2000:]
+    usage_rows = json.loads(usage_lines[-1][len("USAGE-ROWS:"):])
+    assert len(usage_rows) == 1, usage_rows  # 一次物理请求 = 一行持久化记录
+    assert usage_rows[0] == ["analysis", "openai/fixture", 3], usage_rows  # 真实用量行而非未知行

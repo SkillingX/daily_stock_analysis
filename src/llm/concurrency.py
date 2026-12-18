@@ -563,7 +563,7 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     # The attempt's entry snapshot, not the ContextVar: streams may be
     # consumed after the business scope that created them has exited.
     entry = attempt.entry
-    if not entry or attempt.usage_record_id is not None:
+    if not entry:
         return
     from src.llm.usage import normalize_litellm_usage
     from src.storage import persist_llm_usage
@@ -589,18 +589,29 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
         if row_id is not None:
             attempt.usage_record_id = row_id
 
-    if attempt.usage_presence == "provided" and attempt.usage_provided:
-        _write(attempt.usage_provided)
-        return
-    # Per-physical-outbound audit: an outbound attempt whose provider never
-    # reported usage still gets its row at final state — never earlier, so
-    # late raw usage adoption (stream tail, error body) cannot be masked by
-    # the usage_record_id guard. Other entries keep usage-only rows.
-    if entry != ENTRY_ANALYSIS or not attempt.outbound:
-        return
-    if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
-        return
-    _write({})
+    # Exactly one row per physical request even when the stream reader (raw
+    # usage adoption) and the consumer/timeout close finalize the same
+    # attempt on different threads: the guard check, the durable write and
+    # the id assignment must be one critical section. Without the lock the
+    # close-side finalize passes the usage_record_id check while the
+    # reader-side write is still in flight and persists a second row. A db
+    # failure still leaves the id None (the row was not written), so a later
+    # finalize may retry — unchanged failure semantics.
+    with attempt.persist_lock:
+        if attempt.usage_record_id is not None:
+            return
+        if attempt.usage_presence == "provided" and attempt.usage_provided:
+            _write(attempt.usage_provided)
+            return
+        # Per-physical-outbound audit: an outbound attempt whose provider never
+        # reported usage still gets its row at final state — never earlier, so
+        # late raw usage adoption (stream tail, error body) cannot be masked by
+        # the usage_record_id guard. Other entries keep usage-only rows.
+        if entry != ENTRY_ANALYSIS or not attempt.outbound:
+            return
+        if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
+            return
+        _write({})
 
 
 def adopt_raw_stream_usage(

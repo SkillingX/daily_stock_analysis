@@ -125,6 +125,12 @@ class ModelAttempt:
     # the call's messages at admission. Runtime-only (never serialized); the
     # per-attempt audit row keeps the same metadata the legacy winner row had.
     usage_hmac_fields: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Serializes the audit-row guard check through the durable write and
+    # usage_record_id assignment: the stream reader (raw usage adoption) and
+    # the consumer/timeout close finalize the same attempt on different
+    # threads, and both must not pass the "no row yet" check while the other
+    # side's write is still in flight. Per attempt, never a process-wide lock.
+    persist_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     finish_reason: str | None = None
     started_at: float = field(default_factory=monotonic)
     _recorded: bool = field(default=False, repr=False)
