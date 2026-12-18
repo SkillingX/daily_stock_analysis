@@ -13,6 +13,7 @@ Responsibilities:
 from __future__ import annotations
 import json
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
@@ -33,6 +34,12 @@ from src.report_language import (
 from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
 from src.market_phase_summary import extract_market_phase_summary
+from src.daily_market_context_guardrail import project_guardrail_readback
+from src.services.score_reanchor import (
+    project_investment_conclusion_readback,
+    project_reanchored_summary,
+    reanchor_log_from_raw_result,
+)
 from src.schemas.decision_action import build_action_fields
 from src.utils.sniper_points import find_sniper_points
 from src.utils.data_processing import (
@@ -229,22 +236,26 @@ class HistoryService:
                 if not value:
                     return None
             parsed = float(value)
-            return parsed if parsed == parsed else None
-        except (TypeError, ValueError):
+            # NaN 与 ±inf 都不是测量结果（issue #170）：None 让上层继续找
+            # 后续有限候选，不把无定义值暴露给 API。
+            return parsed if math.isfinite(parsed) else None
+        except (TypeError, ValueError, OverflowError):
             return None
-
-    @staticmethod
-    def _first_present(*values: Any) -> Any:
-        for value in values:
-            if value is not None and value != "":
-                return value
-        return None
 
     def _extract_history_market_fields(
         self, context_snapshot: Any
     ) -> Dict[str, Optional[float]]:
         snapshot_obj = parse_json_field(context_snapshot)
         realtime_fields = extract_realtime_detail_fields(snapshot_obj)
+
+        def _first_finite(*values: Any) -> Optional[float]:
+            """取首个可测量候选：非有限值（inf 等）不占用名额，
+            让后续有限候选生效（issue #170）。"""
+            for value in values:
+                parsed = self._safe_float(value)
+                if parsed is not None:
+                    return parsed
+            return None
 
         volume_ratio = None
         turnover_rate = None
@@ -257,12 +268,12 @@ class HistoryService:
                 if not isinstance(source, dict):
                     continue
                 if volume_ratio is None:
-                    volume_ratio = self._first_present(
+                    volume_ratio = _first_finite(
                         source.get("volume_ratio"),
                         source.get("volumeRatio"),
                     )
                 if turnover_rate is None:
-                    turnover_rate = self._first_present(
+                    turnover_rate = _first_finite(
                         source.get("turnover_rate"),
                         source.get("turnoverRate"),
                         source.get("turnover"),
@@ -275,8 +286,20 @@ class HistoryService:
             "turnover_rate": self._safe_float(turnover_rate),
         }
 
+    def _project_guarded_raw_result(self, raw_result: Any) -> Optional[int]:
+        """Project a legacy guarded raw_result in-memory (issue #172).
+
+        Returns the canonical score when the guarded projection applied so the
+        visible rows can use it instead of the stale ORM column; the stored
+        SQLite row is never rewritten.
+        """
+        if isinstance(raw_result, dict):
+            return project_guardrail_readback(raw_result)
+        return None
+
     def _record_to_list_item_dict(self, record) -> Dict[str, Any]:
         raw_result = parse_json_field(getattr(record, "raw_result", None))
+        projected_score = self._project_guarded_raw_result(raw_result)
         model_used = (
             raw_result.get("model_used") if isinstance(raw_result, dict) else None
         )
@@ -295,8 +318,17 @@ class HistoryService:
             "stock_name": record.name,
             "report_type": record.report_type,
             "trend_prediction": record.trend_prediction,
-            "analysis_summary": record.analysis_summary,
-            "sentiment_score": record.sentiment_score,
+            # PR #189: 存档老行的旧算式摘要按再锚定审计日志投影为权威解释，
+            # 仅内存投影，不回写 SQLite 行。
+            "analysis_summary": project_reanchored_summary(
+                record.analysis_summary,
+                reanchor_log_from_raw_result(raw_result),
+            ),
+            "sentiment_score": (
+                projected_score
+                if projected_score is not None
+                else record.sentiment_score
+            ),
             "operation_advice": record.operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
@@ -540,6 +572,7 @@ class HistoryService:
         Convert an AnalysisHistory ORM record to a detail response dict.
         """
         raw_result = parse_json_field(record.raw_result)
+        projected_score = self._project_guarded_raw_result(raw_result)
 
         model_used = (
             (raw_result or {}).get("model_used")
@@ -596,6 +629,11 @@ class HistoryService:
                 investment_conclusion = json.loads(record.investment_conclusion)
             except json.JSONDecodeError:
                 investment_conclusion = record.investment_conclusion
+        # PR #189: 存档老行投资结论 rationale 里的分析摘要摘录按再锚定审计
+        # 投影（精确摘录相等才替换）；仅内存投影，raw_result/存档行不动。
+        investment_conclusion = project_investment_conclusion_readback(
+            investment_conclusion, raw_result
+        )
 
         action_fields = self._decision_action_fields_for_record(record, raw_result)
         return {
@@ -606,13 +644,32 @@ class HistoryService:
             "report_type": record.report_type,
             "created_at": record.created_at.isoformat() if record.created_at else None,
             "model_used": model_used,
-            "analysis_summary": market_review_content or record.analysis_summary,
+            "analysis_summary": (
+                market_review_content
+                # PR #189: 大盘复盘内容原样保留；个股摘要做再锚定一致性投影。
+                or project_reanchored_summary(
+                    record.analysis_summary,
+                    reanchor_log_from_raw_result(raw_result),
+                )
+            ),
             "operation_advice": record.operation_advice,
             "action": action_fields["action"],
             "action_label": action_fields["action_label"],
             "trend_prediction": record.trend_prediction,
-            "sentiment_score": record.sentiment_score,
-            "sentiment_label": self._get_sentiment_label(record.sentiment_score or 50),
+            "sentiment_score": (
+                projected_score
+                if projected_score is not None
+                else record.sentiment_score
+            ),
+            "sentiment_label": self._get_sentiment_label(
+                projected_score
+                if projected_score is not None
+                else (
+                    record.sentiment_score
+                    if record.sentiment_score is not None
+                    else 50
+                )
+            ),
             "ideal_buy": sniper_points.get("ideal_buy"),
             "secondary_buy": sniper_points.get("secondary_buy"),
             "stop_loss": sniper_points.get("stop_loss"),
@@ -907,6 +964,9 @@ class HistoryService:
         try:
             from src.analyzer import AnalysisResult
 
+            # Issue #172: legacy guarded rows read back the canonical score.
+            project_guardrail_readback(raw_result)
+
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
 
@@ -915,7 +975,8 @@ class HistoryService:
                 code=raw_result.get("code", record.code),
                 name=raw_result.get("name", record.name),
                 sentiment_score=raw_result.get(
-                    "sentiment_score", record.sentiment_score or 50
+                    "sentiment_score",
+                    record.sentiment_score if record.sentiment_score is not None else 50,
                 ),
                 trend_prediction=raw_result.get(
                     "trend_prediction", record.trend_prediction or ""
@@ -944,8 +1005,11 @@ class HistoryService:
                 news_summary=raw_result.get("news_summary", record.news_content or ""),
                 market_sentiment=raw_result.get("market_sentiment", ""),
                 hot_topics=raw_result.get("hot_topics", ""),
-                analysis_summary=raw_result.get(
-                    "analysis_summary", record.analysis_summary or ""
+                analysis_summary=project_reanchored_summary(
+                    raw_result.get(
+                        "analysis_summary", record.analysis_summary or ""
+                    ),
+                    reanchor_log_from_raw_result(raw_result),
                 ),
                 key_points=raw_result.get("key_points", ""),
                 risk_warning=raw_result.get("risk_warning", ""),
@@ -1330,6 +1394,7 @@ class HistoryService:
             result.operation_advice,
             result.sentiment_score,
             getattr(result, "report_language", "zh"),
+            action=getattr(result, "action", None),
         )
 
     @staticmethod

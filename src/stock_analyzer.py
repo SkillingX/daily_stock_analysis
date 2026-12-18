@@ -17,7 +17,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from enum import Enum
 
 import pandas as pd
@@ -46,6 +46,7 @@ class VolumeStatus(Enum):
     SHRINK_VOLUME_UP = "缩量上涨"      # 无量上涨
     SHRINK_VOLUME_DOWN = "缩量回调"    # 缩量回调（好）
     NORMAL = "量能正常"
+    UNAVAILABLE = "量能不可核实"       # issue #170：量维度缺失/无法核实，不参与量能判断
 
 
 class BuySignal(Enum):
@@ -101,8 +102,8 @@ class TrendAnalysisResult:
     bias_ma20: float = 0.0
     
     # 量能分析
-    volume_status: VolumeStatus = VolumeStatus.NORMAL
-    volume_ratio_5d: float = 0.0     # 当日成交量/5日均量
+    volume_status: VolumeStatus = VolumeStatus.UNAVAILABLE  # 未分析时无证据，不显示「量能正常」
+    volume_ratio_5d: Optional[float] = None  # 当日成交量/5日均量；未分析/不可计算为 None
     volume_trend: str = ""           # 量能趋势描述
     
     # 支撑压力
@@ -409,24 +410,66 @@ class StockTrendAnalyzer:
     def _analyze_volume(self, df: pd.DataFrame, result: TrendAnalysisResult) -> None:
         """
         分析量能
-        
+
         偏好：缩量回调 > 放量上涨 > 缩量上涨 > 放量下跌
         """
-        if len(df) < 5:
+        from src.utils.data_processing import (
+            finite_nonnegative_volume,
+            finite_price_change_ratio,
+            finite_volume_change_ratio,
+        )
+
+        def _mark_unavailable(text: str) -> None:
+            # 量维度不可核实（issue #170）：量比置空且状态显式不可用，
+            # 不得报「量能正常」或按量能加分（含正常量能分）。
+            result.volume_ratio_5d = None
+            result.volume_status = VolumeStatus.UNAVAILABLE
+            result.volume_trend = text
+
+        if len(df) < 6:
+            _mark_unavailable("量能样本不足")
             return
-        
+
+        if df.attrs.get("volume_unverified"):
+            # 成交量单位/观测日未经核实（issue #169）：不伪造量比，真零（停牌）不受影响。
+            _mark_unavailable("成交量数据无法核实")
+            return
+
         latest = df.iloc[-1]
-        vol_5d_avg = df['volume'].iloc[-6:-1].mean()
-        
-        if vol_5d_avg > 0:
-            result.volume_ratio_5d = float(latest['volume']) / vol_5d_avg
-        
-        # 判断价格变化
+        latest_vol = finite_nonnegative_volume(latest["volume"])
+        # 前 5 日基线必须完整：任一缺失/非有限/负样本都使量比不可计算，
+        # 不静默跳过（issue #170）。
+        base_volumes = [
+            finite_nonnegative_volume(value) for value in df["volume"].iloc[-6:-1]
+        ]
+        if latest_vol is None or any(v is None for v in base_volumes):
+            _mark_unavailable("量比暂无数据")
+            return
+
+        vol_5d_avg = sum(base_volumes) / len(base_volumes)
+        if vol_5d_avg <= 0:
+            # 零均量基线（连续停牌段）：量比无定义，不得判缩量。
+            _mark_unavailable("量比暂无数据")
+            return
+
+        # 共享比值公式（issue #170 复审）：有限输入的量比必须有限，溢出为
+        # inf 与缺失一样不产出（不冒充极端放量）。
+        ratio = finite_volume_change_ratio(latest_vol, vol_5d_avg)
+        if ratio is None:
+            _mark_unavailable("量比暂无数据")
+            return
+        result.volume_ratio_5d = ratio
+
+        # 量能方向需要合格价格（issue #170 复审）：前收非正/非有限时方向
+        # 不可核实，需要方向的分类不得用伪方向输出有利/不利判词。
         prev_close = df.iloc[-2]['close']
-        price_change = (latest['close'] - prev_close) / prev_close * 100
-        
+        price_change = finite_price_change_ratio(latest['close'], prev_close)
+
         # 量能状态判断
         if result.volume_ratio_5d >= self.VOLUME_HEAVY_RATIO:
+            if price_change is None:
+                _mark_unavailable("量能方向价格不可核实")
+                return
             if price_change > 0:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_UP
                 result.volume_trend = "放量上涨，多头力量强劲"
@@ -434,6 +477,9 @@ class StockTrendAnalyzer:
                 result.volume_status = VolumeStatus.HEAVY_VOLUME_DOWN
                 result.volume_trend = "放量下跌，注意风险"
         elif result.volume_ratio_5d <= self.VOLUME_SHRINK_RATIO:
+            if price_change is None:
+                _mark_unavailable("量能方向价格不可核实")
+                return
             if price_change > 0:
                 result.volume_status = VolumeStatus.SHRINK_VOLUME_UP
                 result.volume_trend = "缩量上涨，上攻动能不足"
@@ -667,6 +713,7 @@ class StockTrendAnalyzer:
             VolumeStatus.SHRINK_VOLUME_DOWN: 15,  # 缩量回调最佳
             VolumeStatus.HEAVY_VOLUME_UP: 12,     # 放量上涨次之
             VolumeStatus.NORMAL: 10,
+            VolumeStatus.UNAVAILABLE: 0,          # 量能不可核实：缺失不产生任何有利分
             VolumeStatus.SHRINK_VOLUME_UP: 6,     # 无量上涨较差
             VolumeStatus.HEAVY_VOLUME_DOWN: 0,    # 放量下跌最差
         }
@@ -753,6 +800,8 @@ class StockTrendAnalyzer:
         Returns:
             格式化的分析文本
         """
+        ratio = result.volume_ratio_5d
+        ratio_text = f"{ratio:.2f}" if ratio is not None else "暂无数据"
         lines = [
             f"=== {result.code} 趋势分析 ===",
             f"",
@@ -767,7 +816,7 @@ class StockTrendAnalyzer:
             f"   MA20: {result.ma20:.2f} (乖离 {result.bias_ma20:+.2f}%)",
             f"",
             f"📊 量能分析: {result.volume_status.value}",
-            f"   量比(vs5日): {result.volume_ratio_5d:.2f}",
+            f"   量比(vs5日): {ratio_text}",
             f"   量能趋势: {result.volume_trend}",
             f"",
             f"📈 MACD指标: {result.macd_status.value}",

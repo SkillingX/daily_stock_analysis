@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -172,16 +173,43 @@ def test_primary_non_finite_fields_purged_then_backup_fills(mock_get_config):
 
 @patch("src.config.get_config")
 def test_valid_primary_object_returned_as_is(mock_get_config):
-    """无非法字段的正常行情原样返回同一对象（兼容既有行为，不复制）。"""
+    """无非法字段且量比已准入的正常行情原样返回同一对象（不复制）。"""
     mock_get_config.return_value = _make_config()
-    primary = _make_quote(RealtimeSource.TENCENT)
+    primary = _make_quote(
+        RealtimeSource.TENCENT,
+        provider_timestamp="2024-06-17T01:40:00+00:00",  # 09:40+08 盘中
+    )
+    akshare = _MultiSourceFetcher({"tencent": primary})
+    manager = DataFetcherManager(fetchers=[akshare])
+
+    frozen = datetime(2024, 6, 17, 9, 41, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def _frozen_now(market, current_time=None):
+        return current_time if current_time is not None else frozen
+
+    with patch("data_provider.base.record_provider_run"), patch(
+        "src.core.trading_calendar.get_market_now", side_effect=_frozen_now
+    ):
+        quote = manager.get_realtime_quote("600519")
+
+    assert quote is primary
+
+
+@patch("src.config.get_config")
+def test_unadmitted_ratio_primary_returns_copy_and_keeps_original(mock_get_config):
+    """未准入量比的 Tencent 主源按隔离契约返回副本：原对象不被改写。"""
+    mock_get_config.return_value = _make_config()
+    primary = _make_quote(RealtimeSource.TENCENT)  # 无时间戳 → 量比未准入
     akshare = _MultiSourceFetcher({"tencent": primary})
     manager = DataFetcherManager(fetchers=[akshare])
 
     with patch("data_provider.base.record_provider_run"):
         quote = manager.get_realtime_quote("600519")
 
-    assert quote is primary
+    assert quote is not primary
+    assert quote.volume_ratio is None
+    assert primary.volume_ratio == 1.1  # fetcher 持有的原对象原样保留
+    assert "volume_ratio" not in (quote.field_meta or {})
 
 
 @patch("src.config.get_config")

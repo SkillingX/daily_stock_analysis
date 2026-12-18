@@ -872,11 +872,42 @@ def infer_decision_type_from_advice(value: Any, default: str = "hold") -> str:
 
 
 def get_signal_level(
-    advice: Any, score: Any, language: Optional[str]
+    advice: Any,
+    score: Any,
+    language: Optional[str],
+    action: Any = None,
 ) -> tuple[str, str, str]:
-    """Return localized signal text, emoji, and stable color tag."""
+    """Return localized signal text, emoji, and stable color tag.
+
+    Issue #172: the visible badge follows the operation advice first and the
+    single shared structured resolution (advice, action) second; the score
+    taxonomy only applies to payloads that resolve to neither, so a negated
+    non-buy phrase or a stale positive action can never re-badge the report
+    as Buy. Positive add/accumulate resolves onto the existing buy level
+    without demoting canonical advice strength; avoid/alert keep their own
+    localized action labels instead of implying a Sell exit; a legitimate
+    Compass sell passes through as sell.
+    """
+    # 延迟导入避免与 src.schemas.decision_action 的模块级互引。
+    from src.schemas.decision_action import (
+        localize_action_label,
+        resolve_public_decision_action,
+    )
+
     normalized_language = normalize_report_language(language)
     canonical = _canonicalize_lookup_value(advice, _OPERATION_ADVICE_CANONICAL_MAP)
+    structured = resolve_public_decision_action(
+        operation_advice=advice,
+        explicit_action=action,
+    )
+    if structured in ("avoid", "alert"):
+        label = localize_action_label(structured, normalized_language)
+        emoji = "🚨" if structured == "alert" else "⚪"
+        return (label or structured, emoji, structured)
+    if structured:
+        structured_level = "buy" if structured in ("buy", "add") else structured
+        if not (structured_level == "buy" and canonical == "strong_buy"):
+            canonical = structured_level
     if canonical == "strong_buy":
         return (
             _OPERATION_ADVICE_TRANSLATIONS["strong_buy"][normalized_language],

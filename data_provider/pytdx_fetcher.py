@@ -36,6 +36,7 @@ from .base import (
     STANDARD_COLUMNS,
     is_bse_code,
     normalize_stock_code,
+    resolve_daily_end_bound,
     _is_hk_market,
 )
 import os
@@ -274,9 +275,9 @@ class PytdxFetcher(BaseFetcher):
             return 0, code
 
         # 根据代码前缀判断市场
-        # 上海：60xxxx, 68xxxx（科创板）
-        # 深圳：00xxxx, 30xxxx（创业板）, 002xxx（中小板）
-        if code.startswith(("60", "68")):
+        # 上海：60xxxx, 68xxxx（科创板）, 51/52/56/58xxxx（上交所 ETF）
+        # 深圳：00xxxx, 30xxxx（创业板）, 002xxx（中小板）, 15/16/18xxxx（深交所 ETF）
+        if code.startswith(("60", "68", "51", "52", "56", "58")):
             return 1, code  # 上海
         else:
             return 0, code  # 深圳
@@ -372,9 +373,20 @@ class PytdxFetcher(BaseFetcher):
                 # 转换为 DataFrame
                 df = api.to_df(data)
 
-                # 过滤日期范围
+                # 过滤日期范围（issue #168）：pytdx 日线 datetime 带 15:00 收盘
+                # 时间部分，按自然日闭区间比较；原先与 end 日零点字符串比较会
+                # 把 end 当日 bar 丢掉。窗口上限先夹到最近已完成交易日，盘中不
+                # 返回当日未完成 bar，休市日回落上一交易日；夹取经市场本地时
+                # 区解析，与宿主机时区无关。可解析的缺失行（None→NaT）按既有
+                # 基线过滤、保留有效 bar；完全畸形值由 to_datetime 抛错走既有
+                # 换源契约。
                 df["datetime"] = pd.to_datetime(df["datetime"])
-                df = df[(df["datetime"] >= start_date) & (df["datetime"] <= end_date)]
+                df = df[df["datetime"].notna()]
+                end_bound = resolve_daily_end_bound(end_date, stock_code)
+                date_only = df["datetime"].dt.normalize()
+                start_ts = pd.Timestamp(start_date).normalize()
+                end_ts = pd.Timestamp(end_bound).normalize()
+                df = df[(date_only >= start_ts) & (date_only <= end_ts)]
 
                 return cast(pd.DataFrame, df)
 

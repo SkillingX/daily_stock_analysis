@@ -43,6 +43,7 @@ from src.report_language import (
     normalize_report_language,
 )
 from src.services.history_service import HistoryService, MarkdownReportGenerationError
+from src.daily_market_context_guardrail import project_guardrail_readback
 from src.schemas.decision_action import build_action_fields
 from src.utils.data_processing import (
     normalize_model_used,
@@ -283,6 +284,12 @@ def get_stock_bar(
         for norm_code in seen:
             record = seen[norm_code]
             raw_result = parse_json_field(getattr(record, "raw_result", None))
+            # Issue #172: legacy guarded rows read back the canonical score.
+            projected_score = (
+                project_guardrail_readback(raw_result)
+                if isinstance(raw_result, dict)
+                else None
+            )
             model_used = (
                 raw_result.get("model_used") if isinstance(raw_result, dict) else None
             )
@@ -316,7 +323,11 @@ def get_stock_bar(
                     stock_code=record.code or "",
                     stock_name=record.name,
                     report_type=record.report_type,
-                    sentiment_score=record.sentiment_score,
+                    sentiment_score=(
+                        projected_score
+                        if projected_score is not None
+                        else record.sentiment_score
+                    ),
                     operation_advice=record.operation_advice,
                     action=action_fields["action"],
                     action_label=action_fields["action_label"],

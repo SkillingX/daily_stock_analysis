@@ -184,7 +184,8 @@ def render(
     sorted_enriched: List[Dict[str, Any]] = []
     for r in sorted_results:
         st, se, _ = get_signal_level(
-            r.operation_advice, r.sentiment_score, report_language
+            r.operation_advice, r.sentiment_score, report_language,
+            action=getattr(r, "action", None),
         )
         rn = get_localized_stock_name(r.name, r.code, report_language)
         sorted_enriched.append(

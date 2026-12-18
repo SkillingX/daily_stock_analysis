@@ -154,13 +154,19 @@ export interface MarketReviewIndex {
 }
 
 export interface MarketReviewBreadth {
-  upCount?: number;
-  downCount?: number;
-  flatCount?: number;
-  limitUpCount?: number;
-  limitDownCount?: number;
-  totalAmount?: number;
+  // issue #171：源端未取得的字段以 null 下发，真实零保留为 0；
+  // missing 列出缺失字段名，observed* 仅在源端实际提供观测日/时点时存在。
+  upCount?: number | null;
+  downCount?: number | null;
+  flatCount?: number | null;
+  limitUpCount?: number | null;
+  limitDownCount?: number | null;
+  totalAmount?: number | null;
   turnoverUnit?: string;
+  missing?: string[];
+  // issue #171：新格式 payload 始终携带观测元数据键（值可空）；旧 payload 无键。
+  observedTradeDate?: string | null;
+  observedAt?: string | null;
 }
 
 export interface MarketReviewPayload {

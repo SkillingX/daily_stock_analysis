@@ -385,6 +385,7 @@ daily_stock_analysis/
 > - 官方 quickstart 已文档化 `quotes.get(universes=["CN_Equity_A"])`，但线上 smoke test 进一步确认：`TICKFLOW_API_KEY` 不等于一定具备该权限，且 `quotes.get(symbols=[...])` 单次存在标的数量限制。
 > - TickFlow 实际返回的 `change_pct` / `amplitude` 为比例值；系统已在接入层统一转换为百分比值，确保与现有数据源字段语义一致。
 > - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。
+> - 市场涨跌统计逐字段披露缺失（issue #171）：涨跌家数、涨跌停家数与两市成交额独立判断可用性，未取得的字段在 Prompt、Markdown 表、结构化 payload 与亮灯维度中如实披露（Markdown 显示「暂无」，payload 字段为 null 并附 `missing` 列表），不把缺失折算为零；涨跌停 0/0 这类真实零原样保留。供应商返回整包无效（如价格全为 0/`-`）时继续现有有界兜底链，返回部分有效（如仅成交额可核实）时保持部分统计、不跨源拼接。数据源实际提供观测日/时点时（TickFlow epoch 毫秒报价时间戳等），payload 以 `observed_trade_date`/`observed_at` 透出，未知保持未知、不回填宿主报告时间；观测日与报告日不同时报告在「数据边界」注明。供应商已知的上一交易日测量日（如 Tushare 最近完成日）保留展示并在报告/Prompt 中注明口径，但不作为今日 breadth/limit 评分；只有观测日已知且与报告日不同才算过期，观测日未知不视为过期。市场亮灯 `dimensions` 逐字段披露真实可用性（成对字段齐备才算可用，真实 0/0 合格），而聚合 `data_quality` 保留现有指数门槛：仅指数缺失仍为 `unavailable` 并沿用告警 skip 与跨日比较策略，指数可用而其余维度部分缺失时为 `partial`。
 > - 字段契约：
 >   - `fundamental_context.belong_boards` = 个股关联板块列表；A 股从 AkShare 板块名单写入，美股/港股从 yfinance `info.sector` / `info.industry` 写入，无数据时为 `[]`；
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
@@ -1290,6 +1291,10 @@ python main.py --debug
 
 未知或歧义建议不会兜底成 `watch` 或 `hold`，而是返回空 `action/action_label`。Web 历史卡片、StockBar、同股历史抽屉和回测结果行会在旧记录缺少 `action/action_label` 时从 `operation_advice` 做展示级 fallback；该 fallback 只影响前端标签，不等价于稳定 API action 或后续信号资产。Web 展示层在同时收到 `action` 与 `action_label` 时，会优先按当前界面语言从 `action` 生成标签；API 中的 `action_label` 仍按报告语言生成，供非 Web 客户端或无 `action` 的兼容展示使用。大盘复盘和其他非个股报告不会产生交易 `action`，只保留 `operation_advice` 文本。`dashboard.phase_decision.immediate_action` 属于市场阶段护栏报告字段，不参与 #1390 P0 的八态 action 派生；最终市场阶段仍来自 `report.meta.market_phase_summary.phase`。
 
+> Issue #172 补充：报告与通知中的可见信号徽章（`get_signal_level`）、历史/接口发射的 `action/action_label` 字段（`build_action_fields`）、决策信号提取与回测执行共用同一条动作归一链路（`resolve_public_decision_action`）：建议文本精确匹配优先；建议文本可明确解析出的否定语义（如 `Do not buy now.`、`Not a strong buy.`、`Never buy now.`）优先于过期的正向 `action`；罗盘等最终写入的非正向 `action`（如 `sell`/`watch`）优先于过期的正向建议文本；两者均为正向（buy/add）时保留显式 action 自身档位（显式 add 配「买入」仍为 add，显式 buy 配「加仓」仍为 buy，与既有外部 action/label 区分一致），正向一致时保留 `strong_buy` 等既有档位文案，加仓/Accumulate 归一到 buy 档位且不降级；共享动作解析边界归一英文弯撇号（`Don’t buy now.` 与 `Don't buy now.` 同义解析）。无法结构化解析的建议仍按原分数档位展示（分数档位本身不变）。`avoid`/`alert` 按既有本地化动作标签展示（回避/预警，中性/风险样式），不再映射为「卖出」以避免暗示离场；真实的罗盘 `sell` 仍按 `sell` 徽章通过。罗盘最终动作改写后会同步 `action/action_label`、dashboard 的建议/状态（含已存在的 action 镜像键）与可执行核心结论，原始证据保留在 `midtrend_compass` 快照；卖出场景的持仓者建议/仓位建议字段仅在存在大盘护栏软化证据时按事实动作（卖出离场，不宣称止损触发）对齐，无护栏证据的纯罗盘改写不动这两处指令字段。回测执行覆盖仅限实际受影响案例（映射到引擎既有意图关键词表，无平行分类器）：带护栏软化证据与最终存储动作的候选按最终动作推断持仓/方向（护栏 sell/watch），或构成真实否定买入的窄语义案例——按既有句读切分子句后：英文否定证据（`Do not buy.`/`Not a strong buy.`/`Avoid a strong buy` 等 avoid+冠词+buy 词项）或显式中文否定买入短语（`不建议买入`/`避免买入`，与共享 avoid 词表同源）落在某子句，且全文没有独立于否定子句的肯定动作子句（buy/add/hold/sell/reduce，如 `Buy at 10.`/`Hold the existing position.`/`先减仓`），否定子句内也没有明确肯定卖出/减仓；泛化 avoid 散文（`Buy at 10, avoid overpaying.`、`回避追高，建议分批买入` 等裸回避/规避措辞或肯定买入附带回避子句）与含独立肯定动作子句的文本（`Do not buy; sell the existing position.` 仍 down/cash、`Do not buy more. Hold the existing position.` 仍 not_down/long、`Do not buy above 11. Buy at 10.` 仍 up/long）保持原文本语义；纯 watch/hold 措辞的否定卖出、推迟/条件句与无存储动作的旧行保持原文本语义；watch/wait 子句不豁免覆盖（`Not a strong buy. Wait for confirmation.` 执行 non-buy，不再因 wait 后置落回 legacy up/long）；已完成回测行与原文不回改。大盘护栏触发的报告，顶层分数、`dashboard.sentiment_score` 与读回的历史/信号共用同一个权威封顶分（显式 0 保留；非有限/缺失按既有兜底 52）；旧护栏行在读回时按「已软化」限制证据在内存中投影为同一分数，并把 dashboard 建议/状态、可执行核心结论及卖出场景的持仓者建议与仓位建议字段对齐到最终动作（空仓指引、风险证据与用户通用文案保留；watch/无证据旧行不套用卖出指令；两种旧封顶朝向 top 0/dashboard 52 与 top 52/dashboard 0 均收敛），覆盖历史列表、个股栏、恢复任务、对比服务、详情与 Markdown 全部真实读点；SQLite 原始行不重写，无证据旧行保持原样。Agent 非有限分数经实际管线边界安全返回无结果，缺省分数沿用既有默认且真实 0 不丢失。
+
+> PR #189 补充：报告的数值评分只有一个权威来源——系统按模型上报的因子确定性再锚定（审计留存在 `dashboard._reanchor_log`）。`analysis_summary` 是纯定性正文：现行 prompt 不再要求模型发布评分算式；旧 prompt 形状的行首算式（`score = 50 ±… = N → 区间钳至M。` 及英文 `Score = … → clamped to M`、无箭头确定算式）在解析路径与全部读取面（历史列表/详情、Markdown 摘要 fallback、完成任务恢复）按再锚定审计在内存中投影移除、保留其后的定性正文，SQLite 行与 `raw_result` 审计 blob 不改写，无审计或形状不符的历史摘要原样保留。两个派生副本同规则覆盖：`investment_conclusion.rationale` 内精确复制的 `分析摘要: {summary[:100]}...` 摘录（截断发生在钳制段之前，仅接受 producer 位置——整条摘录或首段摘录+分隔符——并按审计日志 + 与历史同源的完整持久化摘要做精确原文相等识别）在详情与任务恢复读回时替换为投影后摘要的同一衍生格式，摘录仅由旧算式组成时删除摘录段与其分隔符，rationale 其余文字不动，任务恢复的字符串存储形状保持（无变更逐字返回）；`DecisionSignal.reason`（extractor 复制的旧摘要全文）在 `source_type=analysis` + `source_report_id` 关联的信号列表/详情/latest 与 create/状态变更响应的共享序列化出口按来源报告审计投影（规范化仅用于复制匹配与输出 redact，投影源与历史同源），独立撰写 reason、缺失报告/审计与存储行原样保留，算式-only 摘要投影为空显示文本。再锚定因子提取按 `trend_status.is_bullish` 标量与 `ma_alignment` 规范标注词联合判定 MA 信号资格（icontract 契约 `resolve_ma_alignment_signal`）：偏空确认要求裸规范词或结构分隔符后的显式 MA 技术标注，无佐证的 `false` 与矛盾/中性标注一律中性，权重不变。
+
 #1390 P0 不会把后续信号资产字段平铺到现有 summary、历史列表、StockBar 或回测响应。#1390 P1 开始通过独立 `DecisionSignal` 资源承接 `horizon`、`plan_quality`、`status` 等更细粒度计划字段，仍不改变既有报告主契约、不回填历史、不新增配置项。
 
 ### 决策信号资产（#1390 P1/P2/P3/P4）
@@ -1581,6 +1586,10 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。
 - `search_stock_news` 与 `search_comprehensive_intel` 成功返回后会 best-effort 写入 `news_intel`，复用现有 URL / fallback key 去重逻辑。
 - `get_realtime_quote` 不复用 `stock_daily` 作为实时行情缓存，也不会把盘中实时行情写入日线表；如需实时行情缓存，应单独设计实时行情存储。
+- 日线 `volume_ratio` 只在前 5 个交易日均有完整有效样本且均量为正时计算；零均量、样本缺失、当日量缺失或无前期基线时为 `null`（首根日线同样为 `null`，不再以 1.0 占位），有效零量对正基线仍为 `0`（issue #170）。
+- 趋势分析在量维度不可核实（基线样本不完整、当日量缺失、零均量或 issue #169 的 `volume_unverified`）时返回显式「量能不可核实」状态与 `null` 量比，不再显示「量能正常」或计入量能评分；真实零量对正基线仍按实测缩量处理。
+- `analyze_pattern` 的「放量突破20日高点」要求突破日与前 5 日共 6 个成交量样本完整、有限、非负，前 5 日均量为正且当日量严格大于 1.5 倍；量缺失、无效或窗口带 `volume_unverified` 标记时不确认突破，其余形态照常识别。
+- `get_volume_analysis` 的量价相关性只用已知有效量价对计算；五日趋势标签要求近 5 日与更早 5 日各含完整 5 个有效样本（否则「量能不可核实」），一侧无有效涨/跌日观测时不伪造方向性背离。
 
 ## Agent 事件告警监控
 

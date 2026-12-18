@@ -9,6 +9,7 @@ Tools:
 """
 
 import logging
+import math
 from time import monotonic
 from inspect import signature
 from datetime import date
@@ -59,6 +60,17 @@ def _get_db() -> Any:
     from src.storage import get_db
 
     return get_db()
+
+
+def _finite_volume_ratio(value: Any) -> Optional[float]:
+    """保留真实零量比；不可计算/非有限的量比统一 null（issue #170）。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _normalize_history_days(days: Any) -> Tuple[int, Dict[str, Any]]:
@@ -382,6 +394,8 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
             "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
         }
 
+    from data_provider.realtime_types import project_analytical_quote_payload
+
     response = {
         "code": quote.code,
         "name": quote.name,
@@ -390,7 +404,6 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         "change_amount": quote.change_amount,
         "volume": quote.volume,
         "amount": quote.amount,
-        "volume_ratio": quote.volume_ratio,
         "turnover_rate": quote.turnover_rate,
         "amplitude": quote.amplitude,
         "open": quote.open_price,
@@ -406,7 +419,21 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
         if hasattr(quote.source, "value")
         else str(quote.source),
     }
-    from data_provider.realtime_types import quote_field_records
+    # Issue #169 复审：分析视角投影——供应商量比随当日 session 准入；
+    # 未准入的 Tencent 报价原始量/额标记不可用（主管线当日 bar 准入
+    # 同语义），价格与交叉验证/溯源字段原样。
+    from data_provider.base import normalize_stock_code
+    from src.core.trading_calendar import get_market_for_stock
+
+    project_analytical_quote_payload(
+        response,
+        quote,
+        market=get_market_for_stock(normalize_stock_code(stock_code)) or "cn",
+    )
+    from data_provider.realtime_types import (
+        drop_rejected_volume_ratio_record,
+        quote_field_records,
+    )
     records = quote_field_records(quote)
     response["field_meta"] = records
     # 当前采用价作为核验主读数，逐字段保留真实来源。
@@ -430,6 +457,9 @@ def _handle_get_realtime_quote(stock_code: str) -> dict[str, Any]:
             if response["price"] is None and record["rule_eligible"]:
                 response["price"] = record["value"]
         response["cross_validation"] = _cv
+    # Issue #169：量比被投影拒绝时，其补充记录不再进模型提示词；
+    # 放在 _cv 写完 current_price 记录之后，避免提前重建副本丢掉核验记录。
+    response = drop_rejected_volume_ratio_record(response, response["volume_ratio"])
     return response
 
 
@@ -506,11 +536,18 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict[str, Any]
             )
 
     # Convert DataFrame to list of dicts (last N records)
-    records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
+    # A float column cannot hold None: convert missing/非有限 bar fields at
+    # export（issue #170）。Providers 与旧缓存都可能带 NaN/inf 指标；
+    # 缺失量比导出为 null，与 get_analysis_context 同口径，不回填 1.0。
+    history = df.tail(min(effective_days, len(df)))
+    valid = history.notna() & ~history.isin([float("inf"), float("-inf")])
+    records = history.astype(object).where(valid, None).to_dict(orient="records")
     # Ensure date is string
     for r in records:
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume_ratio" in r:
+            r["volume_ratio"] = _finite_volume_ratio(r["volume_ratio"])
 
     response_code = stock_code
     if source == "db_cache" and records:

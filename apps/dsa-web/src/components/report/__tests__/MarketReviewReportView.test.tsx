@@ -175,6 +175,118 @@ describe('MarketReviewReportView', () => {
     expect(screen.queryByText('Decliners')).not.toBeInTheDocument();
   });
 
+  it('renders partial breadth with dashes for missing fields and keeps real zeros', () => {
+    // issue #171：缺失字段以 null 下发渲染 '-'，真实零保留，部分字段不被整体隐藏。
+    const partialBreadthPayload: MarketReviewPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'en',
+      title: 'A股市场',
+      breadth: {
+        upCount: 1,
+        downCount: 1,
+        flatCount: 1,
+        limitUpCount: 0,
+        limitDownCount: 0,
+        totalAmount: null,
+        turnoverUnit: 'CNY 100m',
+        missing: ['total_amount'],
+        observedTradeDate: '2026-12-16',
+        observedAt: null,
+      },
+      indices: [{
+        code: '000300',
+        name: '沪深300',
+        current: 3920.2,
+        changePct: 1.2,
+        high: 3940.5,
+        low: 3860.1,
+      }],
+    };
+
+    render(
+      <MarketReviewReportView
+        payload={partialBreadthPayload}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
+    expect(screen.getByText('Advancers')).toBeInTheDocument();
+    expect(screen.getAllByText('1').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('0 / 0')).toBeInTheDocument();
+    // 缺失成交额只显示占位符，不得出现 "值 缺失" 形如 "- CNY 100m" 的假数值。
+    expect(screen.queryByText('- CNY 100m')).not.toBeInTheDocument();
+    // 源端观测日/时点一行对显式可空元数据披露（未知也明示）。
+    expect(screen.getByText('Observed date: 2026-12-16 · Observed time: unknown')).toBeInTheDocument();
+    expect(screen.queryByText('No data')).not.toBeInTheDocument();
+  });
+
+  it('shows unknown observation date when the payload discloses missing fields only', () => {
+    const missingOnlyPayload: MarketReviewPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'en',
+      title: 'A股市场',
+      breadth: {
+        upCount: 1,
+        downCount: 1,
+        flatCount: 1,
+        limitUpCount: 0,
+        limitDownCount: 0,
+        totalAmount: null,
+        turnoverUnit: 'CNY 100m',
+        missing: ['total_amount'],
+        observedTradeDate: null,
+        observedAt: null,
+      },
+      indices: [],
+    };
+
+    render(
+      <MarketReviewReportView
+        payload={missingOnlyPayload}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
+    expect(screen.getByText('Observed date: unknown · Observed time: unknown')).toBeInTheDocument();
+  });
+
+  it('hides observation metadata for legacy payloads without the fields', () => {
+    const legacyPayload: MarketReviewPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'en',
+      title: 'A股市场',
+      breadth: {
+        upCount: 1,
+        downCount: 1,
+        flatCount: 1,
+        limitUpCount: 0,
+        limitDownCount: 0,
+        totalAmount: 21,
+        turnoverUnit: 'CNY 100m',
+      },
+      indices: [],
+    };
+
+    render(
+      <MarketReviewReportView
+        payload={legacyPayload}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
+    expect(screen.getByText('Advancers')).toBeInTheDocument();
+    expect(screen.queryByText(/Observed date:/)).not.toBeInTheDocument();
+  });
+
   it('opens run flow for historical market review records', () => {
     const onOpenRunFlow = vi.fn();
 

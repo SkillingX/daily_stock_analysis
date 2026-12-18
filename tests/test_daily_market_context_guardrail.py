@@ -299,3 +299,196 @@ def test_conservative_market_context_does_not_soften_do_not_buy_in_english() -> 
     assert adjustments == []
     assert result.decision_type == "buy"
     assert result.operation_advice == "Do not buy now; sell into strength."
+
+
+def test_conservative_market_context_preserves_sentence_start_negation_in_english() -> None:
+    """Issue #172: "Not" at sentence start is a real negation; keep the bearish advice."""
+    result = _result()
+    result.decision_type = "hold"
+    result.sentiment_score = 65
+    result.dashboard["sentiment_score"] = 65
+    result.operation_advice = "Not a strong buy. Keep exposure low."
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Risk-off market. Position limit 30%.",
+            "risk_tags": [],
+        },
+        report_language="en",
+    )
+
+    assert adjustments == []
+    assert result.operation_advice == "Not a strong buy. Keep exposure low."
+    assert result.sentiment_score == 65
+    assert result.dashboard["sentiment_score"] == 65
+
+
+def test_conservative_market_context_softens_genuine_buy_after_wait_clause() -> None:
+    """Issue #172: negation must not leak across clause separators."""
+    result = _result()
+    result.decision_type = "hold"
+    result.operation_advice = "Wait. Buy now."
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Market cooling and elevated risk. Cautious on new positions.",
+        },
+        report_language="en",
+    )
+
+    assert "daily_market_context_buy_softened" in adjustments
+    assert result.operation_advice == "Watch"
+    assert result.action == "watch"
+    assert result.action_label == "Watch"
+
+
+def test_conservative_market_context_keeps_single_authoritative_score() -> None:
+    """Issue #172: top score and dashboard share one authoritative capped score."""
+    cases = [
+        # (input top, input dashboard, expected canonical)
+        (0, 82, 0),
+        (82, 0, 0),
+        (81, 52, 52),
+        (float("inf"), float("inf"), 52),
+        (float("-inf"), float("-inf"), 52),
+        (float("nan"), float("nan"), 52),
+        (None, None, 52),
+        (True, True, 52),
+    ]
+    for top, dashboard_score, expected in cases:
+        result = _result()
+        result.sentiment_score = top
+        result.dashboard["sentiment_score"] = dashboard_score
+
+        adjustments = apply_daily_market_context_guardrail(
+            result,
+            daily_market_context={
+                "region": "cn",
+                "trade_date": "2026-06-06",
+                "summary": "大盘退潮，高风险，建议观望，仓位上限30%。",
+                "risk_tags": ["high_risk", "low_position_cap"],
+            },
+            report_language="zh",
+        )
+
+        assert "daily_market_context_buy_softened" in adjustments
+        message = f"top={top!r} dashboard={dashboard_score!r}"
+        assert result.sentiment_score == expected, message
+        assert result.dashboard["sentiment_score"] == expected, message
+
+
+def test_conservative_market_context_updates_action_fields_immediately() -> None:
+    """Issue #172: stale buy action must be replaced while the guardrail runs,
+    so downstream consumers (Compass draft, persisted rows) never read it."""
+    result = _result()
+    result.action = "buy"
+    result.action_label = "买入"
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "cn",
+            "trade_date": "2026-06-06",
+            "summary": "大盘退潮，高风险，建议观望，仓位上限30%。",
+            "risk_tags": ["high_risk", "low_position_cap"],
+        },
+        report_language="zh",
+    )
+
+    assert "daily_market_context_buy_softened" in adjustments
+    assert result.action == "watch"
+    assert result.action_label == "观望"
+
+    en_result = _result()
+    en_result.report_language = "en"
+    en_result.operation_advice = "Buy now and add aggressively."
+    en_result.dashboard["operation_advice"] = en_result.operation_advice
+    en_result.action = "buy"
+    en_result.action_label = "Buy"
+    apply_daily_market_context_guardrail(
+        en_result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Risk-off market. Position limit 30%.",
+            "risk_tags": [],
+            "position_cap": "30%",
+        },
+        report_language="en",
+    )
+    assert en_result.action == "watch"
+    assert en_result.action_label == "Watch"
+
+
+def test_cap_conservative_sentiment_score_boundaries() -> None:
+    from src.daily_market_context_guardrail import _cap_conservative_sentiment_score
+
+    assert _cap_conservative_sentiment_score(0) == 0
+    assert _cap_conservative_sentiment_score(52) == 52
+    assert _cap_conservative_sentiment_score(81) == 52
+    assert _cap_conservative_sentiment_score(-3) == 0
+    assert _cap_conservative_sentiment_score("40") == 40
+    assert _cap_conservative_sentiment_score(None) == 52
+    assert _cap_conservative_sentiment_score(float("inf")) == 52
+    assert _cap_conservative_sentiment_score(float("-inf")) == 52
+    assert _cap_conservative_sentiment_score(float("nan")) == 52
+    assert _cap_conservative_sentiment_score(True) == 52
+
+
+def test_conservative_market_context_softens_not_only_strong_buy() -> None:
+    """Issue #172: "not only" is not a negation; the aggressive marker stands."""
+    result = _result()
+    result.decision_type = "hold"
+    result.operation_advice = "Not only a strong buy, but a confirmed breakout add aggressively."
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Market cooling and elevated risk. Cautious on new positions.",
+        },
+        report_language="en",
+    )
+
+    assert "daily_market_context_buy_softened" in adjustments
+    assert result.operation_advice == "Watch"
+
+
+def test_conservative_market_context_preserves_plain_never_buy_in_english() -> None:
+    """Issue #172 review: "Never buy now." is preserved (dev behavior) and the
+    structured action must agree — the shared decision-intent logic resolves
+    the same negation the guardrail recognizes."""
+    result = _result()
+    result.decision_type = "buy"
+    result.operation_advice = "Never buy now."
+    result.action = "buy"
+    result.action_label = "Buy"
+
+    adjustments = apply_daily_market_context_guardrail(
+        result,
+        daily_market_context={
+            "region": "us",
+            "trade_date": "2026-06-06",
+            "summary": "Market cooling and elevated risk. Cautious on new positions.",
+        },
+        report_language="en",
+    )
+
+    assert adjustments == []
+    assert result.operation_advice == "Never buy now."
+
+    from src.schemas.decision_action import build_action_fields
+
+    fields = build_action_fields(
+        operation_advice=result.operation_advice,
+        explicit_action=result.action,
+        report_language="en",
+    )
+    assert fields["action"] == "avoid"

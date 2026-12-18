@@ -74,6 +74,12 @@ from src.market_phase_summary import (
     render_market_phase_summary,
 )
 from src.report_language import get_localized_stock_name, normalize_report_language
+from src.daily_market_context_guardrail import project_guardrail_readback
+from src.services.score_reanchor import (
+    project_investment_conclusion_readback,
+    project_reanchored_summary,
+    reanchor_log_from_raw_result,
+)
 from src.schemas.decision_action import build_action_fields
 from src.services.name_to_code_resolver import resolve_name_to_code
 from src.services.stock_code_utils import is_code_like
@@ -1043,6 +1049,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
         if records:
             record = records[0]
             raw_result = parse_json_field(record.raw_result)
+            # Issue #172: legacy guarded rows read back the canonical score.
+            projected_score = (
+                project_guardrail_readback(raw_result)
+                if isinstance(raw_result, dict)
+                else None
+            )
             if getattr(record, "report_type", None) == "market_review":
                 market_review_report = None
                 context_snapshot = parse_json_field(
@@ -1172,13 +1184,22 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     market_phase_summary=cast(Any, market_phase_summary),
                 ),
                 summary=ReportSummary(
-                    sentiment_score=record.sentiment_score,
+                    sentiment_score=(
+                        projected_score
+                        if projected_score is not None
+                        else record.sentiment_score
+                    ),
                     sentiment_label=None,
                     operation_advice=record.operation_advice,
                     action=action_fields["action"],
                     action_label=action_fields["action_label"],
                     trend_prediction=record.trend_prediction,
-                    analysis_summary=record.analysis_summary,
+                    # PR #189: 完成任务从 DB 记录恢复时，旧算式摘要按再锚定
+                    # 审计日志投影为权威解释（内存投影，不改存档行）。
+                    analysis_summary=project_reanchored_summary(
+                        record.analysis_summary,
+                        reanchor_log_from_raw_result(raw_dict),
+                    ),
                 ),
                 strategy=ReportStrategy(
                     ideal_buy=_stringify_report_strategy_value(
@@ -1199,7 +1220,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 bayesian_framework=getattr(record, "bayesian_framework", None),
                 supply_chain=getattr(record, "supply_chain", None),
                 value_scenarios=getattr(record, "value_scenarios", None),
-                investment_conclusion=getattr(record, "investment_conclusion", None),
+                # PR #189: 完成任务恢复的投资结论按同一审计投影 rationale 摘录；
+                # 字符串存储形状保持不变（无变更逐字返回，有变更才重序列化）。
+                investment_conclusion=project_investment_conclusion_readback(
+                    getattr(record, "investment_conclusion", None),
+                    raw_dict,
+                ),
             ).model_dump()
             return TaskStatus(
                 task_id=task_id,

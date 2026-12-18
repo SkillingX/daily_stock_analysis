@@ -89,17 +89,37 @@ class MarketOverview:
 
     date: str  # 日期
     indices: List[MarketIndex] = field(default_factory=list)  # 主要指数
-    up_count: int = 0  # 上涨家数
-    down_count: int = 0  # 下跌家数
-    flat_count: int = 0  # 平盘家数
-    limit_up_count: int = 0  # 涨停家数
-    limit_down_count: int = 0  # 跌停家数
-    total_amount: float = 0.0  # 两市成交额（亿元）
+    # issue #171：市场统计逐字段可空——None 表示源端未取得该字段，
+    # 真实零（含 0.0）原样保留；渲染与评分不得把缺失折算为零。
+    up_count: Optional[int] = None  # 上涨家数
+    down_count: Optional[int] = None  # 下跌家数
+    flat_count: Optional[int] = None  # 平盘家数
+    limit_up_count: Optional[int] = None  # 涨停家数
+    limit_down_count: Optional[int] = None  # 跌停家数
+    total_amount: Optional[float] = None  # 两市成交额（亿元）
     # north_flow: float = 0.0           # 北向资金净流入（亿元）- 已废弃，接口不可用
 
     # 板块涨幅榜
     top_sectors: List[Dict[str, Any]] = field(default_factory=list)  # 涨幅前5板块
     bottom_sectors: List[Dict[str, Any]] = field(default_factory=list)  # 跌幅前5板块
+
+    stats_observed_trade_date: Optional[str] = None  # 源端交易日；未提供保持未知
+    stats_observed_at: Optional[str] = None  # 源端观测时点；未提供保持未知
+
+    @property
+    def has_market_stats(self) -> bool:
+        """区分供应商真实响应与概览对象的未取数默认值。"""
+        return any(
+            value is not None
+            for value in (
+                self.up_count,
+                self.down_count,
+                self.flat_count,
+                self.limit_up_count,
+                self.limit_down_count,
+                self.total_amount,
+            )
+        )
 
 
 @dataclass
@@ -425,23 +445,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
 
             if stats:
-                overview.up_count = stats.get("up_count", 0)
-                overview.down_count = stats.get("down_count", 0)
-                overview.flat_count = stats.get("flat_count", 0)
-                overview.limit_up_count = stats.get("limit_up_count", 0)
-                overview.limit_down_count = stats.get("limit_down_count", 0)
-                overview.total_amount = stats.get("total_amount", 0.0)
+                overview.up_count = stats.get("up_count")
+                overview.down_count = stats.get("down_count")
+                overview.flat_count = stats.get("flat_count")
+                overview.limit_up_count = stats.get("limit_up_count")
+                overview.limit_down_count = stats.get("limit_down_count")
+                overview.total_amount = stats.get("total_amount")
+                overview.stats_observed_trade_date = stats.get("observed_trade_date")
+                overview.stats_observed_at = stats.get("observed_at")
 
                 logger.info(
                     "[大盘] %s action=get_market_stats status=success up=%s down=%s flat=%s "
-                    "limit_up=%s limit_down=%s amount=%.0f亿",
+                    "limit_up=%s limit_down=%s amount=%s observed_date=%s",
                     self._log_context(),
                     overview.up_count,
                     overview.down_count,
                     overview.flat_count,
                     overview.limit_up_count,
                     overview.limit_down_count,
-                    overview.total_amount,
+                    overview.total_amount if overview.total_amount is not None else "missing",
+                    overview.stats_observed_trade_date or "unknown",
                 )
             else:
                 logger.warning(
@@ -582,6 +605,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             大盘复盘报告文本
         """
+        return self._apply_market_stats_limits(
+            self._generate_market_review_text(overview, news), overview
+        )
+
+    def _generate_market_review_text(
+        self, overview: MarketOverview, news: List[Any]
+    ) -> str:
         if not self.analyzer or not self.analyzer.is_available():
             logger.warning(
                 "[大盘] %s action=generate_review status=fallback_template reason=no_analyzer",
@@ -643,6 +673,49 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         )
         return self._generate_template_review(overview, news)
 
+    def _market_stats_limit_lines(self, overview: MarketOverview) -> List[str]:
+        """按逐字段可用性构造数据边界披露行；无缺失时为空。"""
+        if not self.profile.has_market_stats:
+            return []
+        language = self._get_review_language()
+        lines: List[str] = []
+        if not overview.has_market_stats:
+            lines.append(
+                "行情源未返回本次市场统计，涨跌家数、涨跌停家数和两市成交额暂无数据。"
+                if language != "en"
+                else "Quote providers returned no market statistics. Advance/decline counts, limit-up/down counts, and aggregate turnover are unavailable."
+            )
+            return lines
+        if overview.up_count is None:
+            lines.append(
+                "涨跌家数本次未取得。" if language != "en" else "Advance/decline counts are unavailable."
+            )
+        if overview.limit_up_count is None:
+            lines.append(
+                "涨跌停家数本次未取得。" if language != "en" else "Limit-up/down counts are unavailable."
+            )
+        if overview.total_amount is None:
+            lines.append(
+                "两市成交额本次未取得。" if language != "en" else "Aggregate turnover is unavailable."
+            )
+        disclosure = self._observation_disclosure(overview)
+        if disclosure:
+            lines.append(disclosure)
+        return lines
+
+    def _apply_market_stats_limits(
+        self, report: str, overview: MarketOverview
+    ) -> str:
+        """把统计缺失披露追加到报告尾部；已披露过的条目跳过，其余保留。"""
+        lines = self._market_stats_limit_lines(overview)
+        fresh_lines = [line for line in lines if line not in report]
+        if not fresh_lines:
+            return report
+        language = self._get_review_language()
+        title = "Data Limits" if language == "en" else "数据边界"
+        section = f"### {title}\n" + "\n".join(f"- {line}" for line in fresh_lines) + "\n"
+        return f"{report.rstrip()}\n\n{section}"
+
     def build_market_review_payload(
         self,
         overview: MarketOverview,
@@ -658,35 +731,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             or self._get_review_title(overview.date).lstrip("# ").strip()
         )
         light = market_light_snapshot or self.build_market_light_snapshot(overview)
-        breadth_dimensions = None
-        if isinstance(light, dict):
-            dimensions = light.get("dimensions")
-            if isinstance(dimensions, dict):
-                breadth_dimensions = dimensions.get("breadth")
-
-        breadth_supported = bool(self.profile.has_market_stats)
-        if (
-            breadth_supported
-            and isinstance(breadth_dimensions, dict)
-            and "available" in breadth_dimensions
-        ):
-            breadth_supported = bool(breadth_dimensions.get("available"))
-
-        has_breadth_data = False
-        if breadth_supported:
-            if (
-                isinstance(breadth_dimensions, dict)
-                and "available" in breadth_dimensions
-            ):
-                has_breadth_data = bool(breadth_dimensions.get("available"))
-            else:
-                breadth_available = (
-                    overview.up_count + overview.down_count + overview.flat_count > 0
-                )
-                limit_available = (
-                    overview.limit_up_count + overview.limit_down_count > 0
-                )
-                has_breadth_data = bool(breadth_available or limit_available)
+        # issue #171：payload 是否携带 breadth 跟随统计包逐字段接收情况；
+        # 部分缺失保持部分字段（缺的为 null），缺失字段名与源端观测时点一并披露。
+        has_breadth_data = bool(self.profile.has_market_stats and overview.has_market_stats)
 
         payload = {
             "version": 1,
@@ -709,7 +756,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         }
 
         if has_breadth_data:
-            payload["breadth"] = {
+            breadth = {
                 "up_count": overview.up_count,
                 "down_count": overview.down_count,
                 "flat_count": overview.flat_count,
@@ -718,6 +765,24 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "total_amount": overview.total_amount,
                 "turnover_unit": self._get_turnover_unit_label(),
             }
+            missing = [
+                name
+                for name, value in (
+                    ("up_count", overview.up_count),
+                    ("down_count", overview.down_count),
+                    ("flat_count", overview.flat_count),
+                    ("limit_up_count", overview.limit_up_count),
+                    ("limit_down_count", overview.limit_down_count),
+                    ("total_amount", overview.total_amount),
+                )
+                if value is None
+            ]
+            if missing:
+                breadth["missing"] = missing
+            # 观测元数据显式可空：Web/旧消费者按键存在与否识别新格式 payload。
+            breadth["observed_trade_date"] = overview.stats_observed_trade_date
+            breadth["observed_at"] = overview.stats_observed_at
+            payload["breadth"] = breadth
 
         return payload
 
@@ -857,31 +922,114 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             + text[insert_pos:].lstrip("\n")
         )
 
+    @staticmethod
+    def _format_stat_value(value: Optional[Any], unavailable_text: str) -> str:
+        """统计值渲染：缺失字段显示占位文本，绝不插值 None。"""
+        return unavailable_text if value is None else str(value)
+
+    def _observation_disclosure(self, overview: MarketOverview) -> str:
+        """已收到统计的源端交易日/观测时点一行披露（未知显式，Markdown 与 prompt 共用）。"""
+        if not (self.profile.has_market_stats and overview.has_market_stats):
+            return ""
+        observed = overview.stats_observed_trade_date
+        observed_at = overview.stats_observed_at
+        if self._get_review_language() == "en":
+            line = (
+                f"Market stats source trade date: {observed or 'unknown'}; "
+                f"observed at: {observed_at or 'unknown'}"
+            )
+            if observed is not None and observed != overview.date:
+                line += (
+                    f" (earlier than report date {overview.date}; "
+                    "do not treat as today's session)"
+                )
+            return line
+        line = (
+            f"市场统计源端交易日：{observed or '未知'}；观测时点：{observed_at or '未知'}"
+        )
+        if observed is not None and observed != overview.date:
+            line += f"（早于报告日 {overview.date}，勿当作今日盘面）"
+        return line
+
     def _build_stats_block(self, overview: MarketOverview) -> str:
         """Build market statistics block."""
-        has_stats = overview.up_count or overview.down_count or overview.total_amount
+        has_stats = bool(self.profile.has_market_stats and overview.has_market_stats)
         if not has_stats:
             return ""
         if self._get_review_language() == "en":
             light = self.build_market_light_snapshot(overview)
-            return "\n".join(
-                [
-                    f"- **Market Signal**: {light['score']}/100 "
-                    f"({light['temperature_label']}, {light['label']})",
-                    f"- **Drivers**: {'; '.join(light['reasons'])}",
-                    f"- **Guidance**: {light['guidance']}",
-                    "",
-                    f"- **Breadth**: Advancers {overview.up_count} / Decliners {overview.down_count} / "
-                    f"Flat {overview.flat_count}; "
-                    f"Limit-up {overview.limit_up_count} / Limit-down {overview.limit_down_count}; "
-                    f"Turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})",
-                ]
+            up_count = overview.up_count
+            down_count = overview.down_count
+            flat_count = overview.flat_count
+            limit_up_count = overview.limit_up_count
+            limit_down_count = overview.limit_down_count
+            total_amount = overview.total_amount
+            breadth_line = (
+                f"- **Breadth**: "
+                + (
+                    f"Advancers {self._format_stat_value(up_count, 'N/A')} / "
+                    f"Decliners {self._format_stat_value(down_count, 'N/A')} / "
+                    f"Flat {self._format_stat_value(flat_count, 'N/A')}"
+                )
+                + "; "
+                + (
+                    f"Limit-up {self._format_stat_value(limit_up_count, 'N/A')} / "
+                    f"Limit-down {self._format_stat_value(limit_down_count, 'N/A')}"
+                )
+                + "; "
+                + (
+                    f"Turnover {total_amount:.0f} ({self._get_turnover_unit_label()})"
+                    if total_amount is not None
+                    else "Turnover unavailable"
+                )
             )
+            lines = [
+                f"- **Market Signal**: {light['score']}/100 "
+                f"({light['temperature_label']}, {light['label']})",
+                f"- **Drivers**: {'; '.join(light['reasons'])}",
+                f"- **Guidance**: {light['guidance']}",
+                "",
+                breadth_line,
+            ]
+            disclosure = self._observation_disclosure(overview)
+            if disclosure:
+                lines.append(disclosure)
+            return "\n".join(lines)
         light = self.build_market_light_snapshot(overview)
         score, label = light["score"], light["temperature_label"]
-        participation = overview.up_count + overview.down_count
-        up_ratio = overview.up_count / participation if participation else 0.0
-        limit_spread = overview.limit_up_count - overview.limit_down_count
+        up_count = overview.up_count
+        down_count = overview.down_count
+        flat_count = overview.flat_count
+        limit_up_count = overview.limit_up_count
+        limit_down_count = overview.limit_down_count
+        total_amount = overview.total_amount
+        counts_value = (
+            f"{self._format_stat_value(up_count, '暂无')} / "
+            f"{self._format_stat_value(down_count, '暂无')} / "
+            f"{self._format_stat_value(flat_count, '暂无')}"
+        )
+        # 基线口径：上涨占比按涨跌家数计，不含平盘；双方齐备且非昨日证据才计算。
+        if up_count is not None and down_count is not None and self._today_market_stats_usable(overview):
+            participation = up_count + down_count
+            up_ratio = (up_count / participation) if participation else 0.0
+            counts_row = f"| 上涨/下跌/平盘 | {counts_value} | 上涨占比(不含平盘) {up_ratio:.1%} |"
+        elif up_count is not None and down_count is not None:
+            counts_row = f"| 上涨/下跌/平盘 | {counts_value} | 源端 {overview.stats_observed_trade_date} 观测，不作今日占比 |"
+        else:
+            counts_row = f"| 上涨/下跌/平盘 | {counts_value} | 源未返回完整涨跌家数 |"
+        limits_value = (
+            f"{self._format_stat_value(limit_up_count, '暂无')} / "
+            f"{self._format_stat_value(limit_down_count, '暂无')}"
+        )
+        if limit_up_count is not None and limit_down_count is not None:
+            limit_spread = limit_up_count - limit_down_count
+            limits_row = f"| 涨停/跌停 | {limits_value} | 涨跌停差 {limit_spread:+d} |"
+        else:
+            limits_row = f"| 涨停/跌停 | {limits_value} | 源未返回完整涨跌停家数 |"
+        if total_amount is not None:
+            amount_row = f"| 两市成交额 | {total_amount:.0f} 亿 | {self._describe_turnover(total_amount)} |"
+        else:
+            amount_row = "| 两市成交额 | 暂无 | 源未返回成交额 |"
         lines = [
             f"- **盘面信号**：{score}/100（{label}，{light['label']}）",
             f"- **信号依据**：{'；'.join(light['reasons'])}",
@@ -889,10 +1037,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "",
             "| 指标 | 数值 | 观察 |",
             "|------|------|------|",
-            f"| 上涨/下跌/平盘 | {overview.up_count} / {overview.down_count} / {overview.flat_count} | 上涨占比(不含平盘) {up_ratio:.1%} |",
-            f"| 涨停/跌停 | {overview.limit_up_count} / {overview.limit_down_count} | 涨跌停差 {limit_spread:+d} |",
-            f"| 两市成交额 | {overview.total_amount:.0f} 亿 | {self._describe_turnover(overview.total_amount)} |",
+            counts_row,
+            limits_row,
+            amount_row,
         ]
+        disclosure = self._observation_disclosure(overview)
+        if disclosure:
+            lines.append(f"> {disclosure}")
         return "\n".join(lines)
 
     def build_market_light_snapshot(self, overview: MarketOverview) -> Dict[str, Any]:
@@ -950,7 +1101,14 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
     def _build_market_light_reasons_zh(
         self, overview: MarketOverview, score: int
     ) -> List[str]:
-        participation = overview.up_count + overview.down_count
+        stats_usable = self._today_market_stats_usable(overview)
+        participation = (
+            overview.up_count + overview.down_count
+            if stats_usable
+            and overview.up_count is not None
+            and overview.down_count is not None
+            else 0
+        )
         up_ratio = overview.up_count / participation if participation else None
         reasons: List[str] = []
         if up_ratio is not None:
@@ -966,11 +1124,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if index_changes:
             avg_change = sum(index_changes) / len(index_changes)
             reasons.append(f"主要指数平均涨跌幅 {avg_change:+.2f}%")
-        if overview.limit_up_count or overview.limit_down_count:
+        if (
+            stats_usable
+            and overview.limit_up_count is not None
+            and overview.limit_down_count is not None
+            and (overview.limit_up_count or overview.limit_down_count)
+        ):
             reasons.append(
                 f"涨跌停差 {overview.limit_up_count - overview.limit_down_count:+d}"
             )
-        if not reasons and overview.total_amount:
+        if not reasons and stats_usable and overview.total_amount:
             reasons.append(
                 f"成交额 {overview.total_amount:.0f} 亿，{self._describe_turnover(overview.total_amount)}"
             )
@@ -981,7 +1144,14 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
     def _build_market_light_reasons_en(
         self, overview: MarketOverview, score: int
     ) -> List[str]:
-        participation = overview.up_count + overview.down_count
+        stats_usable = self._today_market_stats_usable(overview)
+        participation = (
+            overview.up_count + overview.down_count
+            if stats_usable
+            and overview.up_count is not None
+            and overview.down_count is not None
+            else 0
+        )
         up_ratio = overview.up_count / participation if participation else None
         reasons: List[str] = []
         if up_ratio is not None:
@@ -999,11 +1169,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if index_changes:
             avg_change = sum(index_changes) / len(index_changes)
             reasons.append(f"average major-index change {avg_change:+.2f}%")
-        if overview.limit_up_count or overview.limit_down_count:
+        if (
+            stats_usable
+            and overview.limit_up_count is not None
+            and overview.limit_down_count is not None
+            and (overview.limit_up_count or overview.limit_down_count)
+        ):
             reasons.append(
                 f"limit-up/down spread {overview.limit_up_count - overview.limit_down_count:+d}"
             )
-        if not reasons and overview.total_amount:
+        if not reasons and stats_usable and overview.total_amount:
             reasons.append(
                 f"turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
             )
@@ -1178,13 +1353,42 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return "缩量观望"
         return "暂无数据"
 
+    def _today_market_stats_usable(self, overview: MarketOverview) -> bool:
+        """统计包可否作为今日宽度评分口径（展示与披露不受此影响）。
+
+        issue #171：已知观测日早于报告日的统计是昨日证据——数值保留展示，
+        但不参与今日 breadth/limit 维度评分；观测日未知时不视为过期。
+        """
+        if not (self.profile.has_market_stats and overview.has_market_stats):
+            return False
+        observed = overview.stats_observed_trade_date
+        return observed is None or observed == overview.date
+
     def _build_market_light_scores(self, overview: MarketOverview) -> Dict[str, Any]:
         """Build the canonical Market Light scores used by reports and alerts."""
 
-        participants = overview.up_count + overview.down_count
-        breadth_available = bool(self.profile.has_market_stats and participants > 0)
+        # issue #171：维度可用性跟随统计包逐字段接收情况（可空字段非 None）；
+        # 真实零（如未触及涨跌停的 0/0）不视为缺失；成对字段缺一不得把维度
+        # 标为可用再静默使用中性分；已知昨日观测不作为今日评分证据。
+        stats_received = self._today_market_stats_usable(overview)
+        breadth_available = bool(
+            stats_received
+            and overview.up_count is not None
+            and overview.down_count is not None
+        )
+        limit_available = bool(
+            stats_received
+            and overview.limit_up_count is not None
+            and overview.limit_down_count is not None
+        )
+
+        participants = (
+            overview.up_count + overview.down_count
+            if overview.up_count is not None and overview.down_count is not None
+            else 0
+        )
         breadth_score = 50
-        if breadth_available:
+        if breadth_available and participants > 0:
             breadth_score = int(overview.up_count / participants * 100)
 
         index_changes = [
@@ -1196,10 +1400,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             avg_change = sum(index_changes) / len(index_changes)
             index_score = int(max(0, min(100, 50 + avg_change * 12)))
 
-        limit_total = overview.limit_up_count + overview.limit_down_count
-        limit_available = bool(self.profile.has_market_stats and limit_total > 0)
+        limit_total = (
+            overview.limit_up_count + overview.limit_down_count
+            if overview.limit_up_count is not None and overview.limit_down_count is not None
+            else 0
+        )
         limit_score = 50
-        if limit_available:
+        if limit_available and limit_total > 0:
             limit_score = int(overview.limit_up_count / limit_total * 100)
 
         dimensions = {
@@ -1208,6 +1415,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "limit": {"score": limit_score, "available": limit_available},
         }
 
+        # 聚合质量保留现有指数要求（alerts 的 skip/比较策略不变）；
+        # 维度披露保持逐字段真实，仅指数缺失也如实展示已取得的统计。
         if not index_available:
             data_quality = "unavailable"
         elif all(dimension["available"] for dimension in dimensions.values()):
@@ -1248,6 +1457,72 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         score = int(scores["score"])
         label = str(scores["temperature_label"])
         return score, label
+
+    def _market_breadth_prompt_block(self, overview: MarketOverview, language: str) -> str:
+        """市场统计 prompt 区块：逐字段披露缺失，缺失值不得渲染为零。"""
+        if not overview.has_market_stats:
+            if language == "en":
+                return (
+                    "## Market Breadth\n"
+                    "(Quote providers returned no market statistics. Advance/decline counts, "
+                    "limit-up/down counts, and aggregate turnover are unavailable.)"
+                )
+            return (
+                "## 市场概况\n"
+                "（行情源未返回本次市场统计，涨跌家数、涨跌停家数和两市成交额暂无数据。）"
+            )
+
+        fmt = self._format_stat_value
+        if language == "en":
+            counts_known = overview.up_count is not None or overview.down_count is not None
+            counts_line = (
+                f"- Advancers: {fmt(overview.up_count, 'N/A')} | Decliners: "
+                f"{fmt(overview.down_count, 'N/A')} | Flat: "
+                f"{fmt(overview.flat_count, 'N/A')}"
+                if counts_known
+                else "- Advancers/Decliners/Flat: not returned by quote providers"
+            )
+            limits_known = overview.limit_up_count is not None or overview.limit_down_count is not None
+            limits_line = (
+                f"- Limit-up: {fmt(overview.limit_up_count, 'N/A')} | Limit-down: "
+                f"{fmt(overview.limit_down_count, 'N/A')}"
+                if limits_known
+                else "- Limit-up/Limit-down: not returned by quote providers"
+            )
+            amount_line = (
+                f"- Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
+                if overview.total_amount is not None
+                else "- Turnover: not returned by quote providers"
+            )
+        else:
+            counts_known = overview.up_count is not None or overview.down_count is not None
+            counts_line = (
+                f"- 上涨: {fmt(overview.up_count, '暂无')} 家 | 下跌: "
+                f"{fmt(overview.down_count, '暂无')} 家 | 平盘: "
+                f"{fmt(overview.flat_count, '暂无')} 家"
+                if counts_known
+                else "- 涨跌家数：源未返回（勿当作零解读）"
+            )
+            limits_known = overview.limit_up_count is not None or overview.limit_down_count is not None
+            limits_line = (
+                f"- 涨停: {fmt(overview.limit_up_count, '暂无')} 家 | 跌停: "
+                f"{fmt(overview.limit_down_count, '暂无')} 家"
+                if limits_known
+                else "- 涨跌停家数：源未返回（勿当作零解读）"
+            )
+            amount_line = (
+                f"- 两市成交额: {overview.total_amount:.0f} 亿元"
+                if overview.total_amount is not None
+                else "- 两市成交额：源未返回（勿当作零解读）"
+            )
+        heading = "## Market Breadth" if language == "en" else "## 市场概况"
+        lines = [heading, counts_line, limits_line, amount_line]
+        # 源端交易日/观测时点对 LLM 显式披露（未知也明示），避免把昨日统计
+        # 或未知口径当作今日盘面。
+        disclosure = self._observation_disclosure(overview)
+        if disclosure:
+            lines.append(disclosure)
+        return "\n".join(lines)
 
     def _build_review_prompt(self, overview: MarketOverview, news: List[Any]) -> str:
         """构建复盘报告 Prompt"""
@@ -1297,10 +1572,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         sector_block = ""
         if review_language == "en":
             if self.profile.has_market_stats:
-                stats_block = f"""## Market Breadth
-- Advancers: {overview.up_count} | Decliners: {overview.down_count} | Flat: {overview.flat_count}
-- Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}
-- Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"""
+                stats_block = self._market_breadth_prompt_block(overview, "en")
             else:
                 stats_block = "## Market Breadth\n(No equivalent advance/decline statistics are available for this market.)"
 
@@ -1312,10 +1584,7 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
                 sector_block = "## Sector Performance\n(Sector data not available for this market.)"
         else:
             if self.profile.has_market_stats:
-                stats_block = f"""## 市场概况
-- 上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | 平盘: {overview.flat_count} 家
-- 涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家
-- 两市成交额: {overview.total_amount:.0f} 亿元"""
+                stats_block = self._market_breadth_prompt_block(overview, "zh")
             else:
                 stats_block = "## 市场概况\n（该市场暂无涨跌家数等统计）"
 
@@ -1526,15 +1795,21 @@ Output the report content directly, no extra commentary.
         if template_language == "en":
             stats_section = ""
             if self.profile.has_market_stats:
+                _na = "N/A"
+                turnover = (
+                    f"{overview.total_amount:.0f}"
+                    if overview.total_amount is not None
+                    else _na
+                )
                 stats_section = f"""
 ### 3. Breadth & Liquidity
 | Metric | Value |
 |--------|-------|
-| Advancers | {overview.up_count} |
-| Decliners | {overview.down_count} |
-| Limit-up | {overview.limit_up_count} |
-| Limit-down | {overview.limit_down_count} |
-| Turnover ({self._get_turnover_unit_label()}) | {overview.total_amount:.0f} |
+| Advancers | {overview.up_count if overview.up_count is not None else _na} |
+| Decliners | {overview.down_count if overview.down_count is not None else _na} |
+| Limit-up | {overview.limit_up_count if overview.limit_up_count is not None else _na} |
+| Limit-down | {overview.limit_down_count if overview.limit_down_count is not None else _na} |
+| Turnover ({self._get_turnover_unit_label()}) | {turnover} |
 """
             sector_section = ""
             if self.profile.has_sector_rankings and (top_text or bottom_text):
@@ -1569,6 +1844,19 @@ Market conditions can change quickly. The data above is for reference only and d
         dashboard_block = self._build_stats_block(overview)
         indices_block = self._build_indices_block(overview)
         sector_block = self._build_sector_block(overview)
+        # issue #171：仅当家数与成交额都已取得且非昨日证据时，
+        # 才引导模型结合两者解读；部分已知或全缺时不得使用该文案。
+        fund_flow_known = (
+            self._today_market_stats_usable(overview)
+            and overview.up_count is not None
+            and overview.down_count is not None
+            and overview.total_amount is not None
+        )
+        fund_flow_line = (
+            "- 结合成交额和涨跌家数看，当前更适合等待确认，避免仅凭单一热点追高。"
+            if fund_flow_known
+            else "- 本次市场宽度统计不完整，判断以指数表现与已取得数据为主，避免臆测量能。"
+        )
         return f"""## {overview.date} 大盘复盘
 
 > 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察指数承接、成交额变化和板块持续性。
@@ -1583,7 +1871,7 @@ Market conditions can change quickly. The data above is for reference only and d
 {sector_block or "- 暂无板块涨跌榜数据。"}
 
 ### 四、资金与情绪
-- 结合成交额和涨跌家数看，当前更适合等待确认，避免仅凭单一热点追高。
+{fund_flow_line}
 
 ### 五、消息催化
 - 暂无可用新闻时，应降低对题材持续性的确定性判断。
@@ -1655,13 +1943,19 @@ if __name__ == "__main__":
 
     # 测试获取市场概览
     overview = analyzer.get_market_overview()
+    missing_text = "暂无"
     print(f"\n=== 市场概览 ===")
     print(f"日期: {overview.date}")
     print(f"指数数量: {len(overview.indices)}")
     for idx in overview.indices:
         print(f"  {idx.name}: {idx.current:.2f} ({idx.change_pct:+.2f}%)")
-    print(f"上涨: {overview.up_count} | 下跌: {overview.down_count}")
-    print(f"成交额: {overview.total_amount:.0f}亿")
+    print(
+        f"上涨: {overview.up_count if overview.up_count is not None else missing_text} | "
+        f"下跌: {overview.down_count if overview.down_count is not None else missing_text}"
+    )
+    print(
+        f"成交额: {f'{overview.total_amount:.0f}亿' if overview.total_amount is not None else missing_text}"
+    )
 
     # 测试生成模板报告
     report = analyzer._generate_template_review(overview, [])

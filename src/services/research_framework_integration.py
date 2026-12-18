@@ -9,6 +9,7 @@ import logging
 from typing import Dict, Any, Optional, List, Tuple
 
 from src.analyzer import AnalysisResult
+from src.services.score_reanchor import summary_excerpt
 from src.services.supply_chain_data_service import (
     SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS as _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS,
 )
@@ -1754,8 +1755,7 @@ def _generate_rationale(result: AnalysisResult, edge: float, posterior_p: float)
     parts = []
 
     if result.analysis_summary:
-        summary = result.analysis_summary[:100]
-        parts.append(f"分析摘要: {summary}...")
+        parts.append(f"分析摘要: {summary_excerpt(result.analysis_summary)}")
 
     if edge > 0.2:
         parts.append(f"认知差显著 ({edge * 100:.1f}%)，市场可能低估了公司价值")
