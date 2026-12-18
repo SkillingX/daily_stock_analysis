@@ -329,6 +329,8 @@ class RunMetadataPersistenceTestCase(unittest.TestCase):
         """二次复审条 2：重建 Markdown 披露实际采纳的行情字段来源与观测时间。
 
         含整源接管前缀、未知时间如实标注；被拒量比（payload 无）不显示。
+        三次复审：观测时间按存储时钟显式标注时区（UTC/时区未知），
+        不截掉偏移把 UTC 时刻误读为本地时钟。
         """
         outcome = build_news_outcome_from_intel(
             {
@@ -362,6 +364,13 @@ class RunMetadataPersistenceTestCase(unittest.TestCase):
                         "selection_reason": "quote_supplement",
                         "is_stale": False,
                     },
+                    "turnover_rate": {
+                        "source": "akshare_em",
+                        "observed_at": "2026-12-17T09:59:00",
+                        "fetched_at": None,
+                        "selection_reason": "quote_supplement",
+                        "is_stale": False,
+                    },
                 },
             },
             query_id="q-markdown-quote",
@@ -385,6 +394,8 @@ class RunMetadataPersistenceTestCase(unittest.TestCase):
         self.assertIn("观测时间未知", markdown)
         self.assertIn("量比", markdown)
         self.assertIn("akshare_em", markdown)
+        self.assertIn("2026-12-17 09:59 UTC", markdown)
+        self.assertIn("2026-12-17 09:59，时区未知", markdown)
 
 
 class RunMetadataDiagnosticsTestCase(unittest.TestCase):

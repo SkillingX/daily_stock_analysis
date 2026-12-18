@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -1097,11 +1098,39 @@ _QUOTE_FIELD_LABELS_EN = {
 }
 
 
-def _short_observed_time(observed_at: Any) -> Optional[str]:
-    """观测时间的紧凑展示；None（未知）保持未知。"""
+# 两消费入口共用的最小 ISO 子集：YYYY-MM-DD[T ]HH:MM[:SS[.小数]][Z|±HH:MM]。
+# 偏移限 HH≤23、MM≤59（防止 +00:60 被 datetime 归一化成另一时区），拒绝 0000 年；
+# date-only / 紧凑形式不进子集，不为历史观测编造 00:00 时分。日历/时刻合法性
+# （如 02-30、25:99）由 datetime.fromisoformat 在文法之后校验。
+_OBSERVED_ISO_RE = re.compile(
+    r"(?!0000)\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?"
+)
+
+
+def _short_observed_time(observed_at: Any, *, en: bool = False) -> Optional[str]:
+    """观测时间的紧凑展示：按存储时钟显示并显式标注时区。
+
+    只接受上述最小 ISO 子集；有偏移值标注 ``UTC`` / ``UTC±HH:MM``（不在消费方
+    换算本地时钟、不重算偏移）；缺时区的旧值保留原时钟并如实标注时区未知；
+    缺失、形状或日历/时刻非法的值保持未知。
+    """
     if not isinstance(observed_at, str) or not observed_at:
         return None
-    return observed_at[:16].replace("T", " ")
+    text = observed_at.strip()
+    if not _OBSERVED_ISO_RE.fullmatch(text):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    clock = parsed.strftime("%Y-%m-%d %H:%M")
+    if parsed.tzinfo is None:
+        return f"{clock}，时区未知" if not en else f"{clock}, timezone unknown"
+    zone = parsed.strftime("%z")  # 形如 +0000 / +0800 / -0530
+    if zone == "+0000":
+        return f"{clock} UTC"
+    return f"{clock} UTC{zone[:-2]}:{zone[-2:]}"
 
 
 def render_adopted_quote_provenance_text(
@@ -1112,7 +1141,8 @@ def render_adopted_quote_provenance_text(
     """把已采用行情字段溯源渲染为一行紧凑披露（重建 Markdown 与 Web 共用）。
 
     同源同时点的字段折叠为一组，不逐字段堆砌；补充采纳的字段单独标注；
-    未知观测时间如实标注；主源失败的整源接管在组前缀披露。
+    未知观测时间如实标注；观测时间按存储时钟显式标注时区（UTC/UTC±HH:MM，
+    缺时区旧值标注时区未知）；主源失败的整源接管在组前缀披露。
     """
     if not isinstance(provenance, Mapping):
         return ""
@@ -1129,7 +1159,7 @@ def render_adopted_quote_provenance_text(
             continue
         label = labels.get(str(key), str(key))
         source = str(record.get("source") or "unknown")
-        observed = _short_observed_time(record.get("observed_at"))
+        observed = _short_observed_time(record.get("observed_at"), en=en)
         observed_text = observed if observed else ("unknown time" if en else "观测时间未知")
         supplement = record.get("selection_reason") == "quote_supplement"
         group_key = f"{source}|{observed_text}|{supplement}"

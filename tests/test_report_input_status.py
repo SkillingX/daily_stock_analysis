@@ -29,6 +29,7 @@ from src.services.report_input_status import (
     build_adopted_quote_provenance,
     compose_report_run_metadata,
     parse_report_run_metadata,
+    render_adopted_quote_provenance_text,
     render_news_status_text,
 )
 
@@ -467,6 +468,106 @@ class AdoptedQuoteProvenanceTestCase(unittest.TestCase):
         provenance = build_adopted_quote_provenance(payload)
         self.assertEqual(provenance["quote_source"], "efinance")
         self.assertIn("price", provenance["fields"])
+
+
+class AdoptedQuoteProvenanceTextTestCase(unittest.TestCase):
+    """行情采纳紧凑披露的观测时间时区标注（issue #173 三次复审）。
+
+    重建 Markdown 与 Web 消费同一元数据：观测时间按存储时钟显示并显式标注
+    时区（UTC / UTC±HH:MM，不在消费方换算本地时钟），缺时区旧值如实标注
+    时区未知，缺失或畸形值保持观测时间未知。
+    """
+
+    @staticmethod
+    def _provenance(observed_at: Any) -> Dict[str, Any]:
+        return {
+            "quote_source": "tencent",
+            "fallback_from": None,
+            "provider_timestamp": observed_at,
+            "fields": {
+                "price": {
+                    "source": "tencent",
+                    "observed_at": observed_at,
+                    "fetched_at": None,
+                    "selection_reason": "primary",
+                    "is_stale": None,
+                },
+            },
+        }
+
+    def test_utc_observation_keeps_stored_clock_labeled_utc(self) -> None:
+        """存储 +00:00 的时刻显示 UTC 标注，不被误读为本地时钟。"""
+        text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T03:34:56+00:00")
+        )
+        self.assertIn("2026-12-18 03:34 UTC", text)
+        self.assertNotIn("11:34", text)
+
+    def test_nonzero_offset_shows_explicit_utc_offset(self) -> None:
+        text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T11:34:56+08:00")
+        )
+        self.assertIn("2026-12-18 11:34 UTC+08:00", text)
+        en_text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T11:34:56+08:00"), report_language="en"
+        )
+        self.assertIn("2026-12-18 11:34 UTC+08:00", en_text)
+
+    def test_valid_negative_offset_shows_explicit_utc_offset(self) -> None:
+        text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T03:34:56-05:30")
+        )
+        self.assertIn("2026-12-18 03:34 UTC-05:30", text)
+
+    def test_shape_valid_invalid_calendar_time_or_offset_stays_unknown(self) -> None:
+        """形状合法但日历/时刻/偏移非法的值一致拒绝为未知，不归一化偏移。
+
+        02-30 无此日、25:99 时刻越界、偏移 +00:60 不得被 datetime 归一为 +01:00。
+        """
+        for bad in (
+            "2026-02-30T03:34:56+00:00",
+            "2026-12-18T25:99:99+99:99",
+            "2026-12-18T03:34:56+00:60",
+        ):
+            text = render_adopted_quote_provenance_text(self._provenance(bad))
+            self.assertIn("观测时间未知", text, bad)
+            self.assertNotIn("UTC", text, bad)
+
+    def test_naive_legacy_value_keeps_clock_marked_timezone_unknown(self) -> None:
+        """缺时区旧值保留原时钟并显式标注时区未知。"""
+        text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T11:34:56")
+        )
+        self.assertIn("2026-12-18 11:34，时区未知", text)
+        en_text = render_adopted_quote_provenance_text(
+            self._provenance("2026-12-18T11:34:56"), report_language="en"
+        )
+        self.assertIn("2026-12-18 11:34, timezone unknown", en_text)
+
+    def test_absent_observation_stays_unknown(self) -> None:
+        text = render_adopted_quote_provenance_text(self._provenance(None))
+        self.assertIn("观测时间未知", text)
+        self.assertNotIn("UTC", text)
+        en_text = render_adopted_quote_provenance_text(
+            self._provenance(None), report_language="en"
+        )
+        self.assertIn("unknown time", en_text)
+
+    def test_malformed_observation_stays_unknown(self) -> None:
+        text = render_adopted_quote_provenance_text(
+            self._provenance("not-a-timestamp")
+        )
+        self.assertIn("观测时间未知", text)
+        en_text = render_adopted_quote_provenance_text(
+            self._provenance(""), report_language="en"
+        )
+        self.assertIn("unknown time", en_text)
+
+    def test_date_only_value_stays_unknown(self) -> None:
+        """date-only 不补造 00:00 观测时分（与 Web 全串校验同语义）。"""
+        text = render_adopted_quote_provenance_text(self._provenance("2026-12-18"))
+        self.assertIn("观测时间未知", text)
+        self.assertNotIn("00:00", text)
 
 
 class RunMetadataEnvelopeTestCase(unittest.TestCase):

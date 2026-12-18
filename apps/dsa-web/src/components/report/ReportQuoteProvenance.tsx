@@ -54,16 +54,40 @@ const FIELD_LABELS_EN: Record<string, string> = {
   low_52w: '52w low',
 };
 
-function shortObservedTime(observedAt?: string | null): string | null {
-  if (!observedAt) return null;
-  return observedAt.slice(0, 16).replace('T', ' ');
+// 与重建 Markdown 共用的最小 ISO 子集：YYYY-MM-DD[T ]HH:MM[:SS[.小数]][Z|±HH:MM]。
+// 偏移限 HH≤23 MM≤59、拒绝 0000 年；日历/时刻非法（如 02-30、25:99、24:00）
+// 由墙钟探针拒绝——补临时 Z 校验捕获的墙钟，比对分钟级往返，渲染仍用原墙钟与原偏移。
+const OBSERVED_ISO_RE =
+  /^(?!0000)(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/;
+
+function shortObservedTime(
+  observedAt: string | null | undefined,
+  en: boolean,
+): string | null {
+  const matched = observedAt?.trim().match(OBSERVED_ISO_RE);
+  if (!observedAt || !matched) return null;
+  const [, date, time, zone] = matched;
+  const probe = new Date(`${date}T${time}Z`);
+  // 先做有限时间检查：Invalid Date 的 toISOString 会抛 RangeError；
+  // 被归一化（无效日、24:00、分秒进位）说明墙钟非法，一律按未知处理。
+  if (Number.isNaN(probe.getTime())) return null;
+  if (probe.toISOString().slice(0, 16) !== `${date}T${time.slice(0, 5)}`) {
+    return null;
+  }
+  const rendered = `${date} ${time.slice(0, 5)}`;
+  if (!zone) return en ? `${rendered}, timezone unknown` : `${rendered}，时区未知`;
+  if (zone === 'Z' || zone === '+00:00' || zone === '-00:00') {
+    return `${rendered} UTC`;
+  }
+  return `${rendered} UTC${zone}`;
 }
 
 /**
  * 已采用行情字段溯源紧凑披露（issue #173 二次复审）。
  *
  * 数据来自历史详情 `details.runMetadata.adoptedQuoteFields`（与通知/诊断/
- * 重建 Markdown 同一元数据）：逐字段实际来源与观测时间（未知如实标注），
+ * 重建 Markdown 同一元数据）：逐字段实际来源与观测时间（未知如实标注；
+ * 观测时间按存储时钟显式标注时区 UTC/UTC±HH:MM，缺时区旧值标注时区未知），
  * 补充采纳单独标注，主源失败的整源接管在前缀披露；payload 里不存在的
  * 字段（如被 #169 拒绝的量比）自然不显示。旧记录无元数据不渲染。
  */
@@ -84,7 +108,7 @@ export const ReportQuoteProvenance: React.FC<ReportQuoteProvenanceProps> = ({
     if (!record) continue;
     const label = labels[key] ?? key;
     const source = record.source || 'unknown';
-    const observed = shortObservedTime(record.observedAt);
+    const observed = shortObservedTime(record.observedAt, en);
     const observedText = observed ?? (en ? 'unknown time' : '观测时间未知');
     const supplement = record.selectionReason === 'quote_supplement';
     const groupKey = `${source}|${observedText}|${supplement}`;

@@ -89,6 +89,8 @@
 3. **主次源观测时点不同**：各字段记录保留各自 `observed_at`；
 4. **未知时间**：供应商未给出时间时 `observed_at=null`、`provider_timestamp=null`，如实为 null，不以宿主时间冒充。
 
+观测时间的展示（重建 Markdown 与 Web 同形）：两个入口只接受同一最小 ISO 子集 `YYYY-MM-DD[T ]HH:MM[:SS[.小数]][Z|±HH:MM]`（偏移限 ≤23:59、拒绝 0000 年；date-only 不接受，不编造 00:00 时分），按**存储时钟**显示并显式标注时区——有偏移值标注 `UTC` / `UTC±HH:MM`（不在消费方换算本地时钟、不归一化偏移，避免 UTC 时刻被误读为本地数据时间）；缺时区的旧值保留原时钟并标注「时区未知」；缺失、形状或日历/时刻非法（如 02-30、25:99、偏移 `+00:60`）的值一致保持「观测时间未知」。
+
 ## 持久化与读回
 
 - **写入**：`DatabaseManager.save_analysis_history(..., run_metadata=...)`；普通与 Agent 两条管线在保存报告时组合并传入。`run_metadata` 与 `save_snapshot` 相互独立——`SAVE_CONTEXT_SNAPSHOT=false` 时快照列保持 NULL、元数据照常落库。
@@ -96,7 +98,7 @@
 - **历史 API**：`GET /api/v1/history/{record_id}` 的 `details.run_metadata` 返回结构化 `ReportRunMetadata`（读回统一经容错归一入口：非法计数按 0、错误自由文本折叠为 `provider_error`、坏载荷降级为 `null`、attempts 非列表归一为空列表且嵌套条目只保留批准投影键 provider/success/result_count/error_category；**不记录验证输入载荷**）。旧记录该字段为 `null`。
 - **读回统一契约**：历史详情、运行诊断、在用通知与重建 Markdown（`/history/{id}/markdown`，进程重启后）经同一容错归一入口消费 `run_metadata`，无效存储值一致 fallback，不再出现详情降级而诊断抛 `ValueError` 的分歧。
 - **诊断快照与 run-flow 事件**：搜索侧 `_record_news_search_run` 在进入 `run_diagnostics` 前把错误统一为稳定类别或本地安全短语（BaseException 经 `source_failure_reason`，非允许集合自由文本折叠为类别码），供应商原始字符串（appid/token）不进诊断快照、run-flow 事件或任何持久化面。
-- **行情采纳紧凑披露**：重建 Markdown（`行情采纳` 行）与 Web 报告页（`ReportQuoteProvenance`）从同一 `adopted_quote_fields` 渲染逐字段实际来源与观测时间——同源同时点字段折叠为一组、补充采纳单独标注、未知观测时间如实标注、主源失败接管在前缀披露；payload 中不存在的字段（被拒量比）不显示。只列有用字段，不堆砌装饰。
+- **行情采纳紧凑披露**：重建 Markdown（`行情采纳` 行）与 Web 报告页（`ReportQuoteProvenance`）从同一 `adopted_quote_fields` 渲染逐字段实际来源与观测时间——同源同时点字段折叠为一组、补充采纳单独标注、未知观测时间如实标注、观测时间按存储时钟显式标注时区（UTC/UTC±HH:MM，缺时区旧值标注时区未知、缺失或畸形保持未知）、主源失败接管在前缀披露；payload 中不存在的字段（被拒量比）不显示。只列有用字段，不堆砌装饰。
 - **Web 报告页**：资讯区上方按 `details.runMetadata.news` 渲染输入状态行（`ReportNewsInputStatus`）——全源失败（danger）/ 零命中、部分失败（warning）/ 不可用（灰）视觉可区分；成功有结果与旧记录不渲染。补充资讯区（`/news` 端点）保持独立并按 `adopted`/`supplement` 分组，请求世代守卫与文章归属见 issue #175 节。
 - **运行诊断**：`GET /api/v1/history/{record_id}/diagnostics` 的 news 组件优先按 `run_metadata.news` 区分失败/零命中/不可用（`evidence_scope=run_metadata`）；旧记录无元数据时保持原有判断逻辑。
 - **通知**：`result.report_run_metadata.news` 渲染状态行——`success_with_results` 不追加（新闻内容本身可见），其余状态在仪表盘、企业微信、单股与简报渲染（jinja 模板与 legacy 回退两条路径）如实披露，中英文随报告语言。
