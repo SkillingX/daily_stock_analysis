@@ -146,6 +146,19 @@ def summarize_exception(exc: Exception) -> Tuple[str, str]:
     return error_type, " ".join(message.split())
 
 
+def _capital_block_status(flow_status: Any) -> str:
+    """把资金流源块状态映射为基本面块顶层状态（issue #174 复审）。
+
+    ``ok`` → ok；``failed``/``not_supported``/``error`` → failed（全部窗口
+    失败且无事实不得伪装 partial）；其余（含显式 ``partial``）→ partial。
+    """
+    if flow_status == "ok":
+        return "ok"
+    if flow_status in ("failed", "not_supported", "error"):
+        return "failed"
+    return "partial"
+
+
 @require(
     lambda stock_code: isinstance(stock_code, str) and len(stock_code.strip()) > 0,
     "stock_code must be a non-empty string",
@@ -5912,8 +5925,10 @@ class DataFetcherManager:
             if not include_sector_flows:
                 # issue #64：行业资金榜退役路径——零 sector 出站，状态只看个股资金；
                 # 退役字段整键缺席（真实报告反例：{} 空占位曾进入模型输入）。
+                # issue #174 复审：源块 failed（全部窗口失败、无事实）顶层如实
+                # failed，不得伪装 partial；真实 partial（含合法 0.0）保持。
                 return self._build_fundamental_block(
-                    "ok" if stock_flow["status"] == "ok" else "partial",
+                    _capital_block_status(stock_flow["status"]),
                     {"stock_flow": stock_flow},
                     [{"provider": str(stock_flow.get("source") or "choice"), "result": stock_flow["status"], "duration_ms": 0}],
                     stock_flow["errors"],
@@ -5924,8 +5939,27 @@ class DataFetcherManager:
                 max(0.0, deadline - time.monotonic()), "capital_sector",
             )
             sector = sector if isinstance(sector, dict) else {}
+            stock_ok = stock_flow["status"] == "ok"
+            stock_failed = _capital_block_status(stock_flow["status"]) == "failed"
+            # 行业榜可用行按既有结果契约判定（top/bottom 任一非空；行由
+            # 适配器数值化后产出，缺席/空/不可用行不构成 partial）。
+            sector_rankings = sector.get("sector_rankings") or {}
+            sector_has_rows = bool(sector_rankings.get("top")) or bool(
+                sector_rankings.get("bottom")
+            )
+            # issue #174 回归收尾：个股全部窗口失败但已独立核验的行业榜有
+            # 可用行时，顶层如实 partial（行业-only partial），不得整块误标
+            # failed 抹掉有效行业事实；行业榜缺席/空时无任何已验证事实仍为
+            # failed。无行业榜（深研范围）不新增出站，状态只看个股资金。
+            block_status = (
+                "partial"
+                if stock_failed and sector_has_rows
+                else "failed"
+                if stock_failed
+                else ("ok" if stock_ok and not sector_error and not sector.get("errors") else "partial")
+            )
             return self._build_fundamental_block(
-                "ok" if stock_flow["status"] == "ok" and not sector_error and not sector.get("errors") else "partial", {"stock_flow": stock_flow, "sector_rankings": sector.get("sector_rankings", {})},
+                block_status, {"stock_flow": stock_flow, "sector_rankings": sector_rankings},
                 [{"provider": str(stock_flow.get("source") or "choice"), "result": stock_flow["status"], "duration_ms": cost_ms}],
                 stock_flow["errors"] + sector.get("errors", []) + ([sector_error] if sector_error else []),
             )

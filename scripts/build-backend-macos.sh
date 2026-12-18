@@ -89,7 +89,7 @@ if [[ -d "${ROOT_DIR}/build/stock_analysis" ]]; then
 fi
 
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --collect-data litellm --collect-data tiktoken)
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --add-data "templates:templates" --collect-data litellm --collect-data tiktoken)
 cmd+=("--collect-all" "alphasift")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
@@ -147,6 +147,22 @@ fi
 packaged_strategy_count="$(find "${packaged_strategies}" -maxdepth 1 -type f -name '*.yaml' | wc -l | tr -d '[:space:]')"
 if [[ "${packaged_strategy_count}" != "${source_strategy_count}" ]]; then
   echo "ERROR: packaged strategies count mismatch: expected ${source_strategy_count}, got ${packaged_strategy_count}."
+  exit 1
+fi
+
+log "Verifying packaged report templates..."
+source_template_count="$(find "${ROOT_DIR}/templates" -maxdepth 1 -type f -name '*.j2' | wc -l | tr -d '[:space:]')"
+packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/_internal/templates"
+if [[ ! -d "${packaged_templates}" ]]; then
+  packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/templates"
+fi
+if [[ ! -d "${packaged_templates}" ]]; then
+  echo "ERROR: packaged templates directory not found under dist/backend/stock_analysis."
+  exit 1
+fi
+packaged_template_count="$(find "${packaged_templates}" -maxdepth 1 -type f -name '*.j2' | wc -l | tr -d '[:space:]')"
+if [[ "${packaged_template_count}" != "${source_template_count}" ]]; then
+  echo "ERROR: packaged templates count mismatch: expected ${source_template_count}, got ${packaged_template_count}."
   exit 1
 fi
 

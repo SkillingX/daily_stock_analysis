@@ -20,6 +20,7 @@ import {
   type SupplyChainReportDetail,
 } from '../api/supplyChainReports';
 import { cn } from '../utils/cn';
+import { toolStepVerb } from '../utils/toolStepStatus';
 
 // 主题快捷模板（仅填充「分析主题」，不改变后端契约）
 const TOPIC_TEMPLATES: readonly string[] = [
@@ -373,7 +374,7 @@ export function SupplyChainReportPage() {
                       <span>
                         {s.type === 'thinking' && s.message}
                         {s.type === 'tool_start' && `调用工具：${s.display_name || s.tool}`}
-                        {s.type === 'tool_done' && `完成：${s.display_name || s.tool}`}
+                        {s.type === 'tool_done' && `${toolStepVerb(s)}：${s.display_name || s.tool}`}
                         {s.type === 'generating' && s.message}
                       </span>
                     </div>

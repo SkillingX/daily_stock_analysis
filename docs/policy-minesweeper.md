@@ -40,7 +40,7 @@ src/services/policy_minesweeper_service.py (编排: 校验→生成→存盘→�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/generate/stream` | SSE 流式生成。请求体 `{stock_code, stock_name?, horizon?}`；事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳，含 `agent` 字段标记 α/β/Ω）|
+| POST | `/generate/stream` | SSE 流式生成。请求体 `{stock_code, stock_name?, horizon?}`；事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳，含 `agent` 字段标记 α/β/Ω）；`tool_start`/`tool_done` 携带 `call_id`，`tool_done` 另有 `status`（success/partial/failed/timeout/cancelled）与脱敏 `message`（issue #174）|
 | GET | `/reports?limit=50&offset=0` | 历史报告列表（分页，按时间倒序）|
 | GET | `/reports/{report_id}` | 报告详情（含 Markdown 正文）|
 | DELETE | `/reports/{report_id}` | 删除报告（元数据 + .md + .pdf）|

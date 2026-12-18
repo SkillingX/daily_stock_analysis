@@ -8,18 +8,74 @@ Provides:
 - @tool decorator for easy tool registration
 """
 
-import json
 import inspect
 import logging
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
 
 # ============================================================
+# Tool result terminal semantics (issue #174)
+#
+# 单一共享判定：tool_done 终态、研究证据留存、下游覆盖校验都以同一份
+# 生产者契约为准。只认顶层失败/部分成功状态，不解读嵌套质量或覆盖标签；
+# 空列表或有效空数据沿用成功契约。
+# ============================================================
+
+_TOOL_FAILURE_STATUSES = frozenset({"failed", "not_supported", "error"})
+
+
+def classify_tool_result(result: Any) -> str:
+    """Classify one tool result into its terminal status per producer contract.
+
+    Returns ``"success"`` | ``"partial"`` | ``"failed"``.
+
+    - 顶层 ``error`` 为真值或 ``success is False`` → 结构化失败。
+    - 顶层 ``status`` 为 ``failed`` / ``not_supported`` / ``error`` → 失败
+      （如 ``get_portfolio_snapshot``、``get_capital_flow`` 的顶层失败状态）。
+    - 顶层 ``status == "partial"`` → 显式部分成功（生产者声明部分窗口/分区
+      已验证可用，如 ``get_capital_flow``）。
+    - 顶层 ``status == "ok"`` 且声明的可选组合块失败 → 部分成功（生产者
+      承诺主数据加可选块，如 ``get_portfolio_snapshot`` 的 ``risk``）。
+    - 其余（含空列表、``None``）→ 成功。
+    """
+    if not isinstance(result, dict):
+        return "success"
+    if result.get("error"):
+        return "failed"
+    if result.get("success") is False:
+        return "failed"
+    status = result.get("status")
+    if status in _TOOL_FAILURE_STATUSES:
+        return "failed"
+    if status == "partial":
+        return "partial"
+    if status == "ok":
+        for value in result.values():
+            if isinstance(value, dict) and value.get("status") == "failed":
+                return "partial"
+    return "success"
+
+
+def is_structured_tool_failure(result: Any) -> bool:
+    """Return True when a tool result carries a producer-contract failure."""
+    return classify_tool_result(result) == "failed"
+
+
+# ============================================================
 # Data classes
 # ============================================================
+
+
+class ToolNotFoundError(KeyError):
+    """注册表精确名未命中。
+
+    消息由本地注册表组装（请求名 + 可用名清单），不含供应商/用户数据，
+    作为工具协议的结构化答复原样进入模型侧结果（issue #174 复审）。
+    """
 
 
 @dataclass
@@ -154,7 +210,7 @@ class ToolRegistry:
         """
         tool_def = self.resolve(name)
         if tool_def is None:
-            raise KeyError(
+            raise ToolNotFoundError(
                 f"Tool '{name}' not found in registry. Available: {self.list_names()}"
             )
 

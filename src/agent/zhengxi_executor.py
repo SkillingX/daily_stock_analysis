@@ -124,7 +124,11 @@ class ZhengxiExecutor:
     ):
         """执行一轮郑希投研问答（ReAct 工具循环 + 会话持久化）。"""
         from src.agent.chat_context import build_agent_chat_context_bundle
-        from src.agent.conversation import conversation_manager
+        from src.agent.conversation import (
+            build_tool_steps_summary,
+            conversation_manager,
+            record_tool_step_events,
+        )
         from src.agent.executor import AgentResult
         from src.agent.runner import run_agent_loop
 
@@ -144,24 +148,31 @@ class ZhengxiExecutor:
         # 持久化用户消息，使会话在处理期间即出现在历史列表
         conversation_manager.add_message(session_id, "user", message)
 
+        # issue #174：收集工具终态事件，恢复摘要挂到 assistant 消息上。
+        recorded_progress, progress_events = record_tool_step_events(progress_callback)
+
         loop_result = run_agent_loop(
             messages=messages,
             tool_registry=self.tool_registry,
             llm_adapter=self.llm_adapter,
             max_steps=self.max_steps,
-            progress_callback=progress_callback,
+            progress_callback=recorded_progress,
             max_wall_clock_seconds=self.timeout_seconds,
             stock_scope=None,  # 郑希是基金/基金经理主题，不做股票 scope 约束
         )
 
         # 持久化助手回复（或失败标注），保证多轮上下文连续
+        steps_summary = build_tool_steps_summary(progress_events)
         if loop_result.success:
-            conversation_manager.add_message(session_id, "assistant", loop_result.content)
+            conversation_manager.add_message(
+                session_id, "assistant", loop_result.content, steps_summary=steps_summary
+            )
         else:
             conversation_manager.add_message(
                 session_id,
                 "assistant",
                 f"[分析失败] {loop_result.error or '未知错误'}",
+                steps_summary=steps_summary,
             )
 
         return AgentResult(

@@ -248,7 +248,9 @@ class ChanLunEngine:
         strokes: List[Dict[str, Any]] = []
         stroke_macd_list: List[Dict[str, Any]] = []
         prev_idx = None
-        prev_price = None
+        # 价格哨兵非 Optional（类型缺口修正）：哨兵仅在首支初始化分支前存在，
+        # 真实价格原样赋值，零数值强转、无新运行时分支。
+        prev_price: float = 0.0
         prev_type = None
 
         for i, pivot in enumerate(self.pivots):

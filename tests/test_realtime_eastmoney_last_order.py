@@ -473,15 +473,31 @@ def test_primary_complete_quote_carries_per_field_source_and_time(mock_get_confi
 
     此前 quote_field_records 仅覆盖锚点与被补充字段；主源自身携带的
     补充字段无逐字段记录，真实工具/报告无法核实其来源与时间。
+
+    夹具时间确定性（回归收尾）：观察时间锚定到与量比准入对照夹具同一的
+    盘中观察点（09:40+08），市场时钟冻结为同一当日盘中（09:41+08），
+    新鲜度时钟（fetched_at）冻结在观察后 30 秒——量比 session 准入与
+    is_stale=False 判定都不再依赖墙钟，交易时段外结果一致。
     """
     mock_get_config.return_value = _make_config()
-    observed = datetime.now(timezone.utc).isoformat()
+    observed = "2024-06-17T01:40:00+00:00"  # 09:40+08 盘中（同准入对照夹具锚点）
     akshare = _MultiSourceFetcher(
         {"tencent": _make_quote(RealtimeSource.TENCENT, provider_timestamp=observed)}
     )
     manager = DataFetcherManager(fetchers=[akshare])
 
-    with patch("data_provider.base.record_provider_run"):
+    frozen = datetime(2024, 6, 17, 9, 41, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def _frozen_now(market, current_time=None):
+        return current_time if current_time is not None else frozen
+
+    with patch("data_provider.base.record_provider_run"), patch(
+        "src.core.trading_calendar.get_market_now", side_effect=_frozen_now
+    ), patch.object(
+        DataFetcherManager,
+        "_utc_now_iso",
+        side_effect=lambda: "2024-06-17T01:40:30+00:00",  # 观察后 30s：远小于 TTL
+    ):
         quote = manager.get_realtime_quote("600519")
 
     expectations = {

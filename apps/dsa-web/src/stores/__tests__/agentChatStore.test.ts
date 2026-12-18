@@ -256,3 +256,54 @@ describe('agentChatStore.switchSession', () => {
     ]);
   });
 });
+
+describe('agentChatStore.switchSession 恢复工具终态', () => {
+  it('restores terminal tool steps from the persisted steps summary (issue #174)', async () => {
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue([
+      { id: 'msg-1', role: 'user', content: '帮我看看新闻', created_at: null },
+      {
+        id: 'msg-2',
+        role: 'assistant',
+        content: '两条检索一成一败。',
+        created_at: null,
+        steps_summary: [
+          { tool: 'search_stock_news', display_name: '搜索股票新闻', call_id: 'call_b', status: 'success', duration: 0.1 },
+          { tool: 'search_stock_news', display_name: '搜索股票新闻', call_id: 'call_a', status: 'failed', duration: 0.3, message: 'search failed' },
+        ],
+      },
+    ]);
+
+    await useAgentChatStore.getState().switchSession('session-restore');
+
+    const state = useAgentChatStore.getState();
+    expect(state.messages[1].thinkingSteps).toEqual([
+      {
+        type: 'tool_done',
+        tool: 'search_stock_news',
+        display_name: '搜索股票新闻',
+        call_id: 'call_b',
+        status: 'success',
+        duration: 0.1,
+      },
+      {
+        type: 'tool_done',
+        tool: 'search_stock_news',
+        display_name: '搜索股票新闻',
+        call_id: 'call_a',
+        status: 'failed',
+        duration: 0.3,
+        message: 'search failed',
+      },
+    ]);
+  });
+
+  it('keeps legacy messages without a steps summary readable (issue #174)', async () => {
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue([
+      { id: 'msg-1', role: 'assistant', content: '旧消息', created_at: null },
+    ]);
+
+    await useAgentChatStore.getState().switchSession('session-legacy');
+
+    expect(useAgentChatStore.getState().messages[0].thinkingSteps).toBeUndefined();
+  });
+});

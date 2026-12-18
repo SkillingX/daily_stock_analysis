@@ -22,6 +22,7 @@ import {
   type DeepResearchReportDetail,
 } from '../api/deepResearch';
 import { cn } from '../utils/cn';
+import { toolStepVerb } from '../utils/toolStepStatus';
 
 interface SelectedStock {
   code: string;
@@ -524,7 +525,7 @@ export function DeepResearchPage() {
                       <span>
                         {s.type === 'thinking' && s.message}
                         {s.type === 'tool_start' && `调用工具：${s.display_name || s.tool}`}
-                        {s.type === 'tool_done' && `完成：${s.display_name || s.tool}`}
+                        {s.type === 'tool_done' && `${toolStepVerb(s)}：${s.display_name || s.tool}`}
                         {s.type === 'generating' && s.message}
                         {s.type === 'dim_queued' && `等待研究：${dimName(s.dim || '')}`}
                         {s.type === 'model_queued' && `等待模型额度：${dimName(s.dim || '')}`}

@@ -154,7 +154,22 @@ def standalone_specialty_scope(run: "ResearchRun | None", deadline: float) -> It
 
 
 class ResearchStopped(TimeoutError):
-    """No new work may start; completed evidence can still be rendered."""
+    """No new work may start; completed evidence can still be rendered.
+
+    ``stop_reason``（issue #174 复审收尾）：抛出点自带的结构化停止原因
+    （``cancelled``/``report_budget``）。专项独立作用域内 current_research
+    已清除，终态标注改由异常自带原因驱动；缺省 None 保持既有调用方兼容
+    （无 run 上下文时按既有 report_budget 语义降级）。
+
+    位置参数形状与父类 ``TimeoutError`` 完全一致（``*args``，含无参与裸
+    ``.args``）：此前 ``reason_text`` 必填破坏了既有 ``ResearchStopped()``
+    构造兼容（issue #174 回归收尾）。``stop_reason`` 仅限关键字，带结构化
+    原因的抛出点必须显式 ``stop_reason=`` 传入。
+    """
+
+    def __init__(self, *args: object, stop_reason: str | None = None) -> None:
+        super().__init__(*args)
+        self.stop_reason = stop_reason
 
 
 def is_cancellation_exception(exc: BaseException) -> bool:
@@ -287,7 +302,9 @@ class ResearchRun:
         if self.remaining() <= 0:
             self.stop("report_budget")
         if self.stop_reason or self.finalized:
-            raise ResearchStopped(self.reason_text)
+            raise ResearchStopped(
+                self.reason_text, stop_reason=self.stop_reason or "report_budget"
+            )
 
     @property
     def reason_text(self) -> str:
@@ -614,7 +631,19 @@ class ResearchRun:
 
     def retain(self, tool: str, result: Any) -> None:
         """Retain bounded search evidence, never arbitrary raw tool responses."""
-        if not isinstance(result, dict) or result.get("error") or result.get("success") is False:
+        from src.agent.tools.registry import is_structured_tool_failure
+
+        if not isinstance(result, dict) or is_structured_tool_failure(result):
+            return
+        # issue #174 复审：证据采纳以生效派发截止时间为条件。handler 线程在
+        # runner 的 ``request_deadline.set(batch_deadline)`` 作用域内调用；
+        # 等待方超时后迟到的返回（SSE 已宣告 timeout）在此被拒，不得进入
+        # 事实/证据并流入冻结报告。deadline 未知（非派发上下文）沿用下方
+        # 停止/预算门。
+        from src.patches.eastmoney_patch import request_deadline
+
+        dispatch_deadline = request_deadline.get()
+        if dispatch_deadline is not None and monotonic() >= dispatch_deadline:
             return
         self.retain_facts(tool, result)
         from src.schemas.deep_research_dims import RetainedEvidence
@@ -672,7 +701,9 @@ class ResearchRun:
 
 def retained_tool_facts(tool: str, result: Any) -> list[dict[str, str]]:
     """Keep only known scalar source fields; never dump arbitrary tool JSON."""
-    if not isinstance(result, dict) or result.get("error") or result.get("success") is False:
+    from src.agent.tools.registry import is_structured_tool_failure
+
+    if not isinstance(result, dict) or is_structured_tool_failure(result):
         return []
     from src.schemas.deep_research_dims import RetainedFact
     from pydantic import ValidationError

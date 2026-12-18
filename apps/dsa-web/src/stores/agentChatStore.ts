@@ -4,6 +4,7 @@ import type {
   ChatSessionItem,
   ChatSessionMessage,
   ChatStreamRequest,
+  PersistedToolStep,
 } from '../api/agent';
 import {
   getParsedApiError,
@@ -20,8 +21,31 @@ export interface ProgressStep {
   display_name?: string;
   success?: boolean;
   duration?: number;
+  /** issue #174：工具终态与调用标识（与后端 tool_done 事件契约一致）。 */
+  call_id?: string;
+  status?: import('../api/agent').ToolTerminalStatus;
   message?: string;
   content?: string;
+}
+
+/**
+ * 把持久化的工具步骤摘要投影回实时步骤形状（issue #174）。
+ * 摘要由后端脱敏后挂在本条 assistant 消息上；旧消息没有摘要时返回 undefined，
+ * 会话照常可读。
+ */
+export function toProgressSteps(
+  summary: PersistedToolStep[] | undefined,
+): ProgressStep[] | undefined {
+  if (!Array.isArray(summary) || summary.length === 0) return undefined;
+  return summary.map((step) => ({
+    type: 'tool_done',
+    tool: step.tool,
+    display_name: step.display_name,
+    call_id: step.call_id,
+    status: step.status,
+    duration: step.duration,
+    message: step.message,
+  }));
 }
 
 export interface Message {
@@ -183,11 +207,15 @@ export function createAgentChatStore(options: CreateAgentChatStoreOptions) {
             const msgs = await api.getChatSessionMessages(savedId);
             if (msgs.length > 0) {
               set({
-                messages: msgs.map((m) => ({
-                  id: m.id,
-                  role: m.role,
-                  content: m.content,
-                })),
+                messages: msgs.map((m) => {
+                  const thinkingSteps = toProgressSteps(m.steps_summary);
+                  return {
+                    id: m.id,
+                    role: m.role,
+                    content: m.content,
+                    ...(thinkingSteps ? { thinkingSteps } : {}),
+                  };
+                }),
               });
             }
           } else {
@@ -226,11 +254,15 @@ export function createAgentChatStore(options: CreateAgentChatStoreOptions) {
           return;
         }
         set({
-          messages: msgs.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-          })),
+          messages: msgs.map((m) => {
+            const thinkingSteps = toProgressSteps(m.steps_summary);
+            return {
+              id: m.id,
+              role: m.role,
+              content: m.content,
+              ...(thinkingSteps ? { thinkingSteps } : {}),
+            };
+          }),
         });
       } catch {
         // Ignore

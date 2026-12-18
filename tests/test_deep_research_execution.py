@@ -381,3 +381,59 @@ def test_interrupted_report_keeps_completed_research_without_waiting_for_pending
         release_pending.set()
         for future in completed.values():
             future.result(timeout=2)
+
+
+def test_producer_declared_failure_keeps_no_tool_facts() -> None:
+    """生产者顶层失败状态不得留下事实（issue #174 共享失败谓词）。"""
+    from src.core.research_run import retained_tool_facts
+
+    failed = {
+        "stock_code": "600519",
+        "status": "failed",
+        "main_net_inflow": -123.0,
+        "inflow_5d": None,
+        "inflow_10d": None,
+        "errors": ["资金流查询未完成"],
+    }
+    assert retained_tool_facts("get_capital_flow", failed) == []
+    assert retained_tool_facts(
+        "get_capital_flow",
+        {"stock_code": "600519", "status": "not_supported", "note": "not an A-share stock"},
+    ) == []
+
+
+def test_partial_capital_flow_keeps_only_validated_fields() -> None:
+    """显式部分成功契约只保留通过校验的字段（issue #174）。"""
+    from src.core.research_run import retained_tool_facts
+
+    partial = {
+        "stock_code": "600519",
+        "status": "partial",
+        "main_net_inflow": -123.0,
+        "inflow_5d": None,
+        "inflow_10d": None,
+        "errors": ["5d 窗口查询未完成"],
+    }
+    records = retained_tool_facts("get_capital_flow", partial)
+    assert [record["label"] for record in records] == ["单日主力净流入"]
+    assert records[0]["value"] == "-123.0"
+
+
+def test_tool_coverage_ignores_failed_calls() -> None:
+    """失败的工具调用不得满足层级工具组覆盖（issue #174）。
+
+    内容关键词满足「消息面与产业政策」层，但两个工具调用都结构化失败；
+    覆盖校验必须把它们视为未完成，而不是按工具名放行。
+    """
+    from src.agent.deep_research_validator import DeepResearchValidator
+
+    validator = DeepResearchValidator()
+    markdown = "消息面：新闻显示政策有分歧，市场流动性收紧。"
+    result = validator.validate(
+        markdown,
+        [
+            {"tool": "search_stock_news", "success": False, "status": "failed"},
+            {"tool": "get_market_indices", "success": False, "status": "timeout"},
+        ],
+    )
+    assert "消息面与产业政策" in result.missing_tool_groups

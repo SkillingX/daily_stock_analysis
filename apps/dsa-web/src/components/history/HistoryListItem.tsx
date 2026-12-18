@@ -3,7 +3,7 @@ import { Badge } from '../common';
 import type { HistoryItem } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
 import { buildDecisionActionLabelMap, getDecisionActionLabel } from '../../utils/decisionAction';
-import { formatDateTime } from '../../utils/format';
+import { formatDateTime, formatShanghaiDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel } from '../../utils/marketPhase';
 import { truncateStockName } from '../../utils/stockName';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -99,9 +99,30 @@ export const HistoryListItem: React.FC<HistoryListItemProps> = ({
                 {item.stockCode}
               </span>
               <span className="w-1 h-1 rounded-full bg-subtle-hover" />
-              <span className="text-[11px] text-muted-text">
-                {formatDateTime(item.createdAt)}
-              </span>
+              {/*
+                issue #176：新记录带时区可证 UTC 锚点，按 Asia/Shanghai 渲染
+                （与上海日筛口径一致，浏览器本地时区无关）；旧记录保持原
+                naive 日期展示并标注时区未知。
+              */}
+              {item.createdAtUtc ? (
+                <>
+                  <span className="text-[11px] text-muted-text">
+                    {formatShanghaiDateTime(item.createdAtUtc)}
+                  </span>
+                  <span className="text-[10px] text-secondary-text">
+                    {t('history.shanghaiTime')}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-[11px] text-muted-text">
+                    {formatDateTime(item.createdAt)}
+                  </span>
+                  <span className="text-[10px] text-secondary-text">
+                    {t('history.timezoneUnknown')}
+                  </span>
+                </>
+              )}
               {phaseLabel ? (
                 <>
                   <span className="w-1 h-1 rounded-full bg-subtle-hover" />

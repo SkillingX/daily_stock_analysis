@@ -11,10 +11,14 @@ Responsibilities:
 """
 
 from __future__ import annotations
+import base64
+import hashlib
 import json
 import logging
+import re
 import math
-from datetime import date, datetime, timedelta
+import time as time_module
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
 from src.config import get_config, resolve_news_window_days
@@ -33,6 +37,18 @@ from src.report_language import (
 )
 from src.storage import DatabaseManager
 from src.services.run_diagnostics import build_run_diagnostic_summary
+from src.services.report_input_status import (
+    NEWS_EVIDENCE_CLASS_ADOPTED,
+    NEWS_EVIDENCE_CLASS_SUPPLEMENT,
+    NEWS_EVIDENCE_CLASS_UNKNOWN,
+    NEWS_EVIDENCE_STATUS_FROZEN,
+    NEWS_EVIDENCE_STATUS_UNKNOWN,
+    news_content_fingerprint,
+    news_status_line_for_result,
+    parse_report_run_metadata,
+    public_news_url,
+    render_adopted_quote_provenance_text,
+)
 from src.market_phase_summary import extract_market_phase_summary
 from src.daily_market_context_guardrail import project_guardrail_readback
 from src.services.score_reanchor import (
@@ -62,6 +78,163 @@ class MarkdownReportGenerationError(Exception):
         self.message = message
         self.record_id = record_id
         super().__init__(self.message)
+
+
+class HistoryCursorError(ValueError):
+    """issue #176：首页快照分页游标无法解码（协议损坏）。
+
+    过期与筛选不匹配不算错误——那是正常生命周期，返回 snapshot_expired；
+    只有服务端从未发出过的畸形 token 才按 400 拒绝。新参数 report_day
+    由 API 层 Pydantic 严格校验（422），不走本异常。
+    """
+
+
+# issue #176：首页“普通报告”集合。ReportType 枚举为 simple/full/brief
+# （detailed 为旧版完整报告的存量值，ReportType.from_str 已映射 full），
+# 大盘复盘 market_review 与其他类型均不属于普通个股报告。
+NORMAL_REPORT_TYPES: Tuple[str, ...] = ("simple", "full", "brief", "detailed")
+
+# 快照游标版本与有效期。TTL 从首页第一页快照创建时刻起算，翻页链传递
+# 原始签发时刻；过期后由服务端显式标记 snapshot_expired，客户端重开第一页。
+# v2：排序键为整型微秒 sort_us，同刻由 record_id 决胜，与存储 ORDER BY
+# 完全同一口径（跨宿主同刻并列不再产生幽灵游标）。
+_HISTORY_CURSOR_VERSION = "v2"
+SNAPSHOT_CURSOR_TTL_SECONDS = 30 * 60
+
+# SQLite INTEGER 有符号 64 位绑定边界；越界值会在参数绑定时抛
+# sqlite3.OverflowError 被端点误报成 500，协议损坏必须在此先拒（400）。
+_SQLITE_INT64_MAX = 2**63 - 1
+
+
+_HISTORY_TIME_EPOCH = datetime(1970, 1, 1)
+
+
+def history_cursor_boundary(record: Any) -> int:
+    """从记录投影快照排序键（整型微秒）。
+
+    与 ``DatabaseManager._analysis_history_snapshot_key`` 完全同一公式
+    （UTC 语义解释 naive 存储值 + 定点微秒）：已知时刻记录取真实瞬时
+    （跨宿主一致），旧记录按原值参与、时区来源未知。同键由 id 决胜。
+    """
+    anchor = record.created_at_utc or record.created_at
+    if anchor is None:
+        return 0
+    delta = anchor - _HISTORY_TIME_EPOCH
+    return int(
+        (delta.days * 86400 + delta.seconds) * 1_000_000 + anchor.microsecond
+    )
+
+
+def _history_filter_fingerprint(
+    *,
+    stock_code: Optional[Union[str, List[str]]],
+    report_type: Optional[str],
+    normal_only: bool,
+    report_day: Optional[str],
+    start_date: Optional[str],
+    end_date: Optional[str],
+) -> str:
+    """把快照绑定的筛选条件压缩成指纹，翻页链参数漂移时显式失效。"""
+    codes = (
+        ",".join(sorted(stock_code))
+        if isinstance(stock_code, list)
+        else (stock_code or "")
+    )
+    material = "|".join(
+        [
+            codes,
+            report_type or "",
+            "normal" if normal_only else "",
+            report_day or "",
+            start_date or "",
+            end_date or "",
+        ]
+    )
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()
+
+
+def encode_history_cursor(
+    *,
+    sort_us: int,
+    record_id: int,
+    watermark: int,
+    fingerprint: str,
+    issued_at: float,
+) -> str:
+    """编码首页快照续页游标（不透明 token）。
+
+    排序键为整型微秒（与存储 ORDER BY 同式），水位自包含下发：续页一律
+    以游标内嵌水位为准，客户端参数不可覆写，避免水位漂移放行回填行
+    （issue #176 快照语义）。
+    """
+    payload = "|".join(
+        [
+            _HISTORY_CURSOR_VERSION,
+            str(int(sort_us)),
+            str(int(record_id)),
+            str(int(watermark)),
+            fingerprint,
+            str(int(issued_at)),
+        ]
+    )
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def decode_history_cursor(cursor: str) -> Dict[str, Any]:
+    """解码快照游标；畸形 token 抛 ``HistoryCursorError``。
+
+    只接受服务端下发形状：严格 URL-safe Base64（解码后按原字节重编码必须
+    逐字节一致，拒收替代填充/多余位的宽松解码）+ 规范十进制整数字段
+    （``encode_history_cursor`` 只发 ``str(int(x))``，拒收 ``+5``、前导零、
+    下划线分隔与浮点 issued_at）。record_id/watermark 在 SQL 绑定前限制
+    在 SQLite 有符号 64 位范围内，越界协议损坏按 400 拒绝而非误报 500。
+    这是客户端分页协议校验，不做签名/鉴权类基础设施。
+    """
+    try:
+        token = cursor.encode("ascii")
+        raw = base64.urlsafe_b64decode(token).decode("utf-8")
+    except Exception as exc:
+        raise HistoryCursorError("cursor 无法解码") from exc
+    if base64.urlsafe_b64encode(raw.encode("utf-8")) != token:
+        raise HistoryCursorError("cursor 编码不合规")
+    parts = raw.split("|")
+    if len(parts) != 6 or parts[0] != _HISTORY_CURSOR_VERSION:
+        raise HistoryCursorError("cursor 版本或结构不识别")
+    try:
+        sort_us = int(parts[1])
+        record_id = int(parts[2])
+        watermark = int(parts[3])
+        issued_at = int(parts[5])
+    except ValueError as exc:
+        raise HistoryCursorError("cursor 字段损坏") from exc
+    if (
+        str(sort_us) != parts[1]
+        or str(record_id) != parts[2]
+        or str(watermark) != parts[3]
+        or str(issued_at) != parts[5]
+    ):
+        raise HistoryCursorError("cursor 字段损坏")
+    if record_id < 0 or watermark < 0 or issued_at < 0:
+        raise HistoryCursorError("cursor 字段取值非法")
+    if (
+        record_id > _SQLITE_INT64_MAX
+        or watermark > _SQLITE_INT64_MAX
+        or issued_at > _SQLITE_INT64_MAX
+    ):
+        # 签发时刻同样封顶：规范整数 10**309 会在 TTL 减法转 float 时
+        # OverflowError 被端点误报成 500。
+        raise HistoryCursorError("cursor 字段取值超出可绑定范围")
+    if abs(sort_us) > 99_999_999_999_999_999:
+        raise HistoryCursorError("cursor 时间键取值非法")
+    if not re.fullmatch(r"[0-9a-f]{40}", parts[4]):
+        raise HistoryCursorError("cursor 筛选指纹非法")
+    return {
+        "sort_us": sort_us,
+        "record_id": record_id,
+        "watermark": watermark,
+        "fingerprint": parts[4],
+        "issued_at": issued_at,
+    }
 
 
 class HistoryService:
@@ -155,6 +328,10 @@ class HistoryService:
         end_date: Optional[str] = None,
         page: int = 1,
         limit: int = 20,
+        *,
+        normal_only: bool = False,
+        report_day: Optional[date] = None,
+        cursor: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Get history analysis list.
@@ -166,9 +343,16 @@ class HistoryService:
             end_date: End date (YYYY-MM-DD)
             page: Page number
             limit: Items per page
+            normal_only: issue #176 首页普通报告过滤（simple/full/brief/legacy
+                detailed）；快照分页机制（水位/游标/失效）仅作用于该路径，
+                旧偏移调用方契约不变（响应附加字段为 null）
+            report_day: Asia/Shanghai 归档日筛选；API 层按 Pydantic date
+                严格校验（非法 422），旧 start/end 保持宽松解析
+            cursor: 快照续页游标（自包含水位）；给定时忽略 page 走 keyset
 
         Returns:
-            Dictionary containing total count and items
+            Dictionary containing total count, items, and snapshot fields
+            (watermark / next_cursor / snapshot_expired, issue #176)
         """
         try:
             if stock_code:
@@ -199,32 +383,125 @@ class HistoryService:
                 except ValueError:
                     logger.warning(f"无效的 end_date 格式: {end_date}")
 
-            # Calculate offset
-            offset = (page - 1) * limit
+            report_types = NORMAL_REPORT_TYPES if normal_only else None
+            report_day_text = report_day.isoformat() if report_day else None
 
-            # Use new paginated query method
+            # 快照机制只服务首页（normal_only）路径：旧偏移调用方不做水位
+            # 查询、不产游标，响应附加字段保持 null（R1 收敛）。
+            keyset = None
+            issued_at = time_module.time()
+            effective_watermark = None
+            fingerprint = ""
+            snapshot_mode = bool(normal_only)
+            if snapshot_mode:
+                fingerprint = _history_filter_fingerprint(
+                    stock_code=stock_code,
+                    report_type=report_type,
+                    normal_only=normal_only,
+                    report_day=report_day_text,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                if cursor:
+                    # 解码自包含游标（内嵌权威水位），绑定筛选指纹与有效期；
+                    # 过期或筛选漂移显式失效（snapshot_expired），畸形 token
+                    # 按 HistoryCursorError 上抛由端点返回 400。
+                    decoded = decode_history_cursor(cursor)
+                    if decoded["fingerprint"] != fingerprint:
+                        return self._expired_history_snapshot()
+                    if (
+                        time_module.time() - decoded["issued_at"]
+                        > SNAPSHOT_CURSOR_TTL_SECONDS
+                    ):
+                        return self._expired_history_snapshot()
+                    keyset = (decoded["sort_us"], decoded["record_id"])
+                    # 水位以游标内嵌值为准，客户端参数不可覆写（防漂移）。
+                    effective_watermark = decoded["watermark"]
+                    issued_at = decoded["issued_at"]
+                else:
+                    # 首页第一页固定快照水位：翻页期间的新写入 id 大于水位，
+                    # 不混入未完成的页链。
+                    effective_watermark = self.db.get_analysis_history_max_id(
+                        code=stock_code,
+                        report_type=report_type,
+                        report_types=report_types,
+                        start_date=start_dt,
+                        end_date=end_dt,
+                        report_day=report_day,
+                    )
+
+            # Calculate offset（keyset 续页时忽略 page 偏移）
+            offset = 0 if keyset is not None else (page - 1) * limit
+
+            # 快照路径多取一条做精确 has_more 探测：恰好取尽的结果不再发
+            # 游标，避免客户端一次幻影 load-more。
+            fetch_limit = limit + 1 if snapshot_mode else limit
             records, total = self.db.get_analysis_history_paginated(
                 code=stock_code,
                 report_type=report_type,
                 start_date=start_dt,
                 end_date=end_dt,
                 offset=offset,
-                limit=limit,
+                limit=fetch_limit,
+                report_types=report_types,
+                report_day=report_day,
+                max_id=effective_watermark,
+                keyset=keyset,
+                snapshot_order=snapshot_mode,
             )
+            has_more = snapshot_mode and len(records) > limit
+            if has_more:
+                records = records[:limit]
 
             # Convert to response format
             items = []
             for record in records:
                 items.append(self._record_to_list_item_dict(record))
 
+            # 续页游标（仅快照路径）：确有后续行才发；键投影与存储排序/
+            # 比较完全同一口径（整型微秒键 + id 决胜），自包含权威水位。
+            next_cursor = None
+            if has_more:
+                next_cursor = encode_history_cursor(
+                    sort_us=history_cursor_boundary(records[-1]),
+                    record_id=int(records[-1].id or 0),
+                    watermark=int(effective_watermark or 0),
+                    fingerprint=fingerprint,
+                    issued_at=issued_at,
+                )
+
             return {
                 "total": total,
                 "items": items,
+                "watermark": effective_watermark,
+                "next_cursor": next_cursor,
+                "snapshot_expired": False,
             }
 
+        except HistoryCursorError:
+            raise
         except Exception as e:
+            if normal_only:
+                # 首页路径的读失败必须与真实空列表可区分（R1）：上抛由
+                # 端点按既有脱敏 500 契约返回。
+                raise
             logger.error(f"查询历史列表失败: {e}", exc_info=True)
             return {"total": 0, "items": []}
+
+    @staticmethod
+    def _expired_history_snapshot() -> Dict[str, Any]:
+        """issue #176：快照过期/筛选漂移的显式失效响应。
+
+        与“成功空列表”不同：items 恒为空且不携带任何续页游标，客户端
+        应丢弃旧快照重新拉取第一页。
+        """
+        return {
+            "total": 0,
+            "items": [],
+            "watermark": None,
+            "next_cursor": None,
+            "snapshot_expired": True,
+        }
 
     @staticmethod
     def _safe_float(value: Any) -> Optional[float]:
@@ -334,6 +611,15 @@ class HistoryService:
             "action_label": action_fields["action_label"],
             "model_used": normalize_model_used(model_used),
             "created_at": record.created_at.isoformat() if record.created_at else None,
+            # issue #176：时区可证 UTC 锚点；旧记录为 None。前端对新记录
+            # 按 Asia/Shanghai 渲染卡片时间，旧记录保持原 naive 日期。
+            "created_at_utc": (
+                record.created_at_utc.isoformat() if record.created_at_utc else None
+            ),
+            # Asia/Shanghai 归档日；旧记录为 None（时区未知）。
+            "report_day": (
+                record.report_day.isoformat() if record.report_day else None
+            ),
             "market_phase_summary": market_phase_summary,
             **market_fields,
         }
@@ -348,23 +634,30 @@ class HistoryService:
         """
         Resolve a record_id parameter to an AnalysisHistory object.
 
-        Tries integer primary key first; falls back to query_id string lookup
-        when the value is not a valid integer.
+        Numeric values resolve strictly against the integer primary key and
+        never fall back to a query_id string lookup — a deleted record must
+        stay 404 even when another report's legacy query_id collides with
+        the number (issue #175). Non-numeric values keep the legacy
+        query_id entry point. Only the int() conversion is guarded; ORM
+        load failures (e.g. corrupt rows) propagate so callers surface a
+        sanitized 500 instead of a fake 404.
 
         Args:
             record_id: integer PK (as string) or query_id string
 
         Returns:
             AnalysisHistory object or None
+
+        Raises:
+            Exception: storage failures propagate.
         """
         try:
             int_id = int(record_id)
-            record = self.db.get_analysis_history_by_id(int_id)
-            if record:
-                return record
         except (ValueError, TypeError):
-            pass
-        # Fall back to query_id lookup. Keep the old no-kwargs call for
+            int_id = None
+        if int_id is not None:
+            return self.db.get_analysis_history_by_id(int_id)
+        # Non-numeric legacy query_id lookup. Keep the old no-kwargs call for
         # unfiltered paths so existing test doubles and integrations remain compatible.
         if code is None and report_type is None:
             return self.db.get_latest_analysis_by_query_id(record_id)
@@ -397,30 +690,209 @@ class HistoryService:
 
     def resolve_and_get_news(
         self, record_id: str, limit: int = 20
-    ) -> List[Dict[str, str]]:
+    ) -> Optional[Dict[str, Any]]:
         """
-        Resolve record_id (int PK or query_id string) and return associated news.
+        Resolve record_id and return news with per-record evidence scoping
+        (issue #175).
+
+        Failure modes are distinct on purpose:
+
+        - Record deleted / not found → ``None`` (endpoint maps to 404).
+        - Storage read failure → the exception propagates (endpoint maps to
+          a sanitized 500); a failed read must not masquerade as empty.
+        - Success with zero items → a result dict with an empty item list.
+
+        Evidence scoping:
+
+        - Reports saved with frozen ``adopted_news`` evidence (issue #175)
+          read back those exact saved versions (``adopted``), plus bounded
+          same-stock supplemental pool rows (``supplement``) inside the
+          run's fetch window. Later summary updates on shared URLs show up
+          as separate supplement entries and never overwrite saved versions.
+        - Legacy records without frozen evidence read the pool scoped to the
+          record's own stock (``unknown``); same-batch records of other
+          securities sharing the query_id never leak in.
 
         Args:
             record_id: integer PK (as string) or query_id string
-            limit: max items to return
+            limit: hard cap on the flat ``items`` list (legacy contract);
+                grouped ``adopted_items`` / ``supplement_items`` carry the
+                complete classified view within their own bounds.
 
         Returns:
-            List of news intel dicts
+            ``{"evidence_status": "frozen"|"unknown", "items": [...]}``
+            (frozen records additionally carry ``adopted_items`` /
+            ``supplement_items``), or ``None`` when the record does not
+            exist.
         """
-        try:
-            record = self._resolve_record(record_id)
-            if not record:
-                logger.warning(
-                    f"resolve_and_get_news: record not found for {record_id}"
-                )
-                return []
-            return self.get_news_intel(query_id=record.query_id or "", limit=limit)  # type: ignore[reportArgumentType]
-        except Exception as e:
-            logger.error(
-                f"resolve_and_get_news failed for {record_id}: {e}", exc_info=True
+        record = self._resolve_record(record_id)
+        if not record:
+            logger.warning(
+                f"resolve_and_get_news: record not found for {record_id}"
             )
+            return None
+
+        run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
+        adopted = (
+            run_metadata.get("adopted_news") if isinstance(run_metadata, dict) else None
+        )
+        if adopted is None:
+            # 旧记录：归属无法证明，池读取与兜底都锚定已解析记录本身
+            items = self.get_news_intel(
+                query_id=record.query_id or "",
+                limit=limit,
+                code=record.code,
+                record=record,
+            )
+            return {"evidence_status": NEWS_EVIDENCE_STATUS_UNKNOWN, "items": items}
+
+        # 排除集合覆盖全部 adopted 版本（在 limit 截断之前构建）：
+        # 指纹在完整（未展示截断）内容上计算，末尾不同的真更正与日期变化
+        # 都是新版本；旧投影无指纹时回退前缀键。
+        adopted_fingerprints: set[str] = set()
+        adopted_version_keys: set[tuple[str, str, str, str]] = set()
+        for item in adopted:
+            fingerprint = item.get("fingerprint")
+            if fingerprint:
+                adopted_fingerprints.add(fingerprint)
+            else:
+                adopted_version_keys.add(
+                    (
+                        public_news_url(item.get("url")),
+                        (item.get("title") or "").strip(),
+                        (item.get("snippet") or "").strip()[:200],
+                        (item.get("source") or "").strip(),
+                    )
+                )
+        adopted_items = [
+            {**item, "evidence_class": NEWS_EVIDENCE_CLASS_ADOPTED}
+            for item in adopted[:limit]
+        ]
+
+        supplement_items = self._supplement_news_for_record(
+            record,
+            limit=limit,
+            adopted_fingerprints=adopted_fingerprints,
+            adopted_version_keys=adopted_version_keys,
+        )
+        return {
+            "evidence_status": NEWS_EVIDENCE_STATUS_FROZEN,
+            "items": (adopted_items + supplement_items)[:limit],
+            "adopted_items": adopted_items,
+            "supplement_items": supplement_items,
+        }
+
+    def _supplement_news_for_record(
+        self,
+        record: Any,
+        *,
+        limit: int,
+        adopted_fingerprints: set[str],
+        adopted_version_keys: set[tuple[str, str, str, str]],
+    ) -> List[Dict[str, Any]]:
+        """冻结记录的补充资讯（issue #175）。
+
+        只从已解析记录的证券有界获取；抓取窗口（报告 ±6h）与发布日期
+        窗口都在 SQL 选择前生效，窗外行不挤占 limit（复审反例）。与冻结
+        证据完全同版本的行不重复展示，同 URL 的后续改写以独立 supplement
+        条目呈现，不覆盖冻结版本。
+        """
+        if not record.code or not record.created_at:
             return []
+        fetched_start, fetched_end, published_start, published_end = (
+            self._report_news_window_bounds(record.created_at)
+        )
+        # overfetch 精确有界（#175 复审收尾）：URL 全局唯一 ⇒ 每条 adopted
+        # 至多排除一个池行，候选取 limit + 排除集合大小即可保证去重后仍有
+        # limit 条真补充；排除发生在截断之前，同版本行不挤掉真补充。
+        exclusion_bound = len(adopted_fingerprints) + len(adopted_version_keys)
+        candidates = self.db.get_news_intel_in_window(
+            record.code,
+            fetched_start=fetched_start,
+            fetched_end=fetched_end,
+            published_start=published_start,
+            published_end=published_end,
+            limit=limit + exclusion_bound,
+        )
+        items: List[Dict[str, Any]] = []
+        for item in candidates:
+            snippet = (item.snippet or "").strip()
+            # 与全部 adopted 版本比对（指纹优先，兼容回退前缀键），再应用 limit
+            if self._matches_adopted_version(
+                item, adopted_fingerprints, adopted_version_keys
+            ):
+                continue
+            if len(snippet) > 200:
+                snippet = f"{snippet[:197]}..."
+            items.append(
+                {
+                    "title": item.title,
+                    "snippet": snippet,
+                    "url": public_news_url(item.url),
+                    "source": (item.source or "").strip() or None,
+                    "published_date": (
+                        item.published_date.isoformat() if item.published_date else None
+                    ),
+                    "evidence_class": NEWS_EVIDENCE_CLASS_SUPPLEMENT,
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
+    def _report_news_window_bounds(
+        self, created_at: datetime
+    ) -> tuple[datetime, datetime, datetime, datetime]:
+        """报告锚点的抓取（±6h）与发布日期窗口（#697 规则的 SQL 边界）。
+
+        发布窗口以报告日为锚（anchor−(window_days−1) 至 anchor+1，含），
+        不按 now 截断——23h 前的报告、报告前 2h 抓取的条目仍然可见。
+        ``published_end`` 为排他上界。
+        """
+        cfg = get_config()
+        window_days = resolve_news_window_days(
+            news_max_age_days=getattr(cfg, "news_max_age_days", 3),
+            news_strategy_profile=getattr(cfg, "news_strategy_profile", "short"),
+        )
+        anchor_date = created_at.date()
+        fetched_start = created_at - timedelta(hours=6)
+        fetched_end = created_at + timedelta(hours=6)
+        published_start = datetime.combine(
+            anchor_date - timedelta(days=max(0, window_days - 1)), time.min
+        )
+        published_end = datetime.combine(anchor_date + timedelta(days=2), time.min)
+        return fetched_start, fetched_end, published_start, published_end
+
+    def _matches_adopted_version(
+        self,
+        item: Any,
+        adopted_fingerprints: set[str],
+        adopted_version_keys: set[tuple[str, str, str, str]],
+    ) -> bool:
+        """supplement 排除：指纹优先；旧投影（无指纹）回退前缀键。
+
+        指纹的 URL 段经 ``public_news_url`` 公开规范化（无链接合成键与空
+        公开 URL 同一公开身份），时间精度由指纹规范化承载。
+        """
+        fingerprint = news_content_fingerprint(
+            url=item.url,
+            title=item.title,
+            snippet=item.snippet or "",
+            source=item.source,
+            published_date=item.published_date,
+        )
+        if fingerprint and fingerprint in adopted_fingerprints:
+            return True
+        snippet = (item.snippet or "").strip()
+        legacy_key = (
+            public_news_url(item.url),
+            (item.title or "").strip(),
+            snippet[:200],
+            (item.source or "").strip(),
+        )
+        return legacy_key in adopted_version_keys
 
     def resolve_and_get_diagnostics(self, record_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -442,6 +914,9 @@ class HistoryService:
             raw_result=self._parse_diagnostic_json_field(
                 getattr(record, "raw_result", None),
                 "raw_result",
+            ),
+            run_metadata=parse_report_run_metadata(
+                getattr(record, "run_metadata", None)
             ),
             report_saved=True,
             query_id=getattr(record, "query_id", None),
@@ -589,6 +1064,11 @@ class HistoryService:
             except json.JSONDecodeError:
                 context_snapshot = record.context_snapshot
 
+        # issue #173：按次运行/每只证券的最小输入状态；旧记录与坏载荷为 None。
+        run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
+
         market_review_content = None
         if getattr(record, "report_type", None) == "market_review":
             market_review_content = self._extract_market_review_content(
@@ -677,6 +1157,7 @@ class HistoryService:
             "news_content": market_review_content or record.news_content,
             "raw_result": raw_result,
             "context_snapshot": context_snapshot,
+            "run_metadata": run_metadata,
             "research_framework": research_framework,
             "bayesian_framework": bayesian_framework,
             "supply_chain": supply_chain,
@@ -715,75 +1196,87 @@ class HistoryService:
         """
         return self.db.delete_analysis_history_records(record_ids)
 
-    def get_news_intel(self, query_id: str, limit: int = 20) -> List[Dict[str, str]]:
+    def get_news_intel(
+        self,
+        query_id: str,
+        limit: int = 20,
+        code: Optional[str] = None,
+        record: Any = None,
+    ) -> List[Dict[str, str]]:
         """
         Get news intelligence associated with a specified query_id.
 
         Args:
             query_id: Unique analysis identifier
             limit: Result limit
+            code: Optional stock code scope (issue #175). Records sharing a
+                batch query_id across securities never leak across stocks:
+                only rows saved for this exact code are returned (filtered
+                inside the query before limit).
+            record: Optional already-resolved AnalysisHistory record. When
+                given, the empty-result fallback anchors to this record's
+                own stock/time window instead of reselecting the latest
+                report under a shared query_id (issue #175).
 
         Returns:
             List of news intelligence (containing title, snippet, and url)
-        """
-        try:
-            records = self.db.get_news_intel_by_query_id(query_id=query_id, limit=limit)
 
-            if not records:
+        Raises:
+            Exception: storage failures propagate so callers can surface
+                backend errors instead of a silent empty list.
+        """
+        # 最终复审 3：发布窗口边界绑进 SQL 直查（limit 之前），过期行不挤占
+        # 限额；legacy 直读语义保留未知日期（IS NULL OR in bounds）。
+        published_start: Optional[datetime] = None
+        published_end: Optional[datetime] = None
+        if record is not None and getattr(record, "created_at", None):
+            _, _, published_start, published_end = self._report_news_window_bounds(
+                record.created_at
+            )
+        records = self.db.get_news_intel_by_query_id(
+            query_id=query_id,
+            limit=limit,
+            code=code,
+            published_start=published_start,
+            published_end=published_end,
+        )
+
+        if not records:
+            if record is not None:
+                records = self._fallback_news_by_analysis_context(
+                    query_id=query_id,
+                    limit=limit,
+                    code=record.code,
+                    created_at=record.created_at,
+                )
+            else:
                 records = self._fallback_news_by_analysis_context(
                     query_id=query_id, limit=limit
                 )
 
-            items: List[Dict[str, str]] = []
-            for record in records:
-                snippet = (record.snippet or "").strip()
-                if len(snippet) > 200:
-                    snippet = f"{snippet[:197]}..."
-                items.append(
-                    {
-                        "title": record.title,
-                        "snippet": snippet,
-                        "url": record.url,
-                    }
-                )
+        items: List[Dict[str, str]] = []
+        for news_row in records:
+            snippet = (news_row.snippet or "").strip()
+            if len(snippet) > 200:
+                snippet = f"{snippet[:197]}..."
+            items.append(
+                {
+                    "title": news_row.title,
+                    "snippet": snippet,
+                    "url": public_news_url(news_row.url),
+                    "evidence_class": NEWS_EVIDENCE_CLASS_UNKNOWN,
+                }
+            )
 
-            return items
-
-        except Exception as e:
-            logger.error(f"查询新闻情报失败: {e}", exc_info=True)
-            return []
-
-    def get_news_intel_by_record_id(
-        self, record_id: int, limit: int = 20
-    ) -> List[Dict[str, str]]:
-        """
-        Get associated news intelligence based on analysis history record ID.
-
-        Parses record_id to query_id, then calls get_news_intel.
-
-        Args:
-            record_id: Analysis history primary key ID
-            limit: Result limit
-
-        Returns:
-            List of news intelligence (containing title, snippet, and url)
-        """
-        try:
-            # Look up the corresponding AnalysisHistory record by record_id
-            record = self.db.get_analysis_history_by_id(record_id)
-            if not record:
-                logger.warning(f"No analysis record found for record_id={record_id}")
-                return []
-
-            # Get query_id from record, then call original method
-            return self.get_news_intel(query_id=record.query_id or "", limit=limit)  # type: ignore[reportArgumentType]
-
-        except Exception as e:
-            logger.error(f"根据 record_id 查询新闻情报失败: {e}", exc_info=True)
-            return []
+        return items
 
     def _fallback_news_by_analysis_context(
-        self, query_id: str, limit: int
+        self,
+        query_id: str,
+        limit: int,
+        *,
+        code: Optional[str] = None,
+        created_at: Optional[datetime] = None,
     ) -> List[Any]:
         """
         Fallback by analysis context when direct query_id lookup returns no news.
@@ -791,54 +1284,37 @@ class HistoryService:
         Typical scenarios:
         - URL-level dedup keeps one canonical news row across repeated analyses.
         - Legacy records may have different historical query_id strategies.
+
+        When ``code``/``created_at`` come from an already-resolved record
+        (issue #175), the fallback anchors to that record instead of
+        reselecting "the latest report under a shared query_id" — which
+        could belong to a different security in the same batch.
         """
-        records = self.db.get_analysis_history(query_id=query_id, limit=1)
-        if not records:
+        if code is None or created_at is None:
+            records = self.db.get_analysis_history(query_id=query_id, limit=1)
+            if not records:
+                return []
+
+            analysis = records[0]
+            code = analysis.code
+            created_at = analysis.created_at
+        if not code or not created_at:
             return []
 
-        analysis = records[0]
-        if not analysis.code or not analysis.created_at:
-            return []
-
-        # Narrow down to same-stock recent news, then filter by analysis time window.
-        days = max(1, (datetime.now() - analysis.created_at).days + 1)
-        candidates = self.db.get_recent_news(
-            code=analysis.code, days=days, limit=max(limit * 5, 50)
+        # 窗口条件在 SQL 选择前生效（issue #175 复审）：抓取窗口与发布日期
+        # 窗口都以报告为锚，不按 now 截断；窗外行不得挤占 limit。
+        fetched_start, fetched_end, published_start, published_end = (
+            self._report_news_window_bounds(created_at)
         )
-
-        start_time = analysis.created_at - timedelta(hours=6)
-        end_time = analysis.created_at + timedelta(hours=6)
-        matched = [
-            item
-            for item in candidates
-            if item.fetched_at and start_time <= item.fetched_at <= end_time
-        ]
-
-        # 历史兜底链路也做发布时间硬过滤，避免旧库脏数据重新冒出。
-        cfg = get_config()
-        window_days = resolve_news_window_days(
-            news_max_age_days=getattr(cfg, "news_max_age_days", 3),
-            news_strategy_profile=getattr(cfg, "news_strategy_profile", "short"),
+        candidates = self.db.get_news_intel_in_window(
+            code,
+            fetched_start=fetched_start,
+            fetched_end=fetched_end,
+            published_start=published_start,
+            published_end=published_end,
+            limit=max(limit * 5, 50),
         )
-        # Anchor to analysis date instead of "today" to preserve historical context.
-        anchor_date = analysis.created_at.date()
-        latest_allowed = anchor_date + timedelta(days=1)
-        earliest_allowed = anchor_date - timedelta(days=max(0, window_days - 1))
-
-        filtered = []
-        for item in matched:
-            if not item.published_date:
-                continue
-            if isinstance(item.published_date, datetime):
-                published = item.published_date.date()
-            elif isinstance(item.published_date, date):
-                published = item.published_date
-            else:
-                continue
-            if earliest_allowed <= published <= latest_allowed:
-                filtered.append(item)
-
-        return filtered[:limit]
+        return candidates[:limit]
 
     def _get_sentiment_label(self, score: int) -> str:
         """
@@ -921,6 +1397,12 @@ class HistoryService:
             raise MarkdownReportGenerationError(
                 "Failed to rebuild AnalysisResult from raw_result", record_id=record_id
             )
+
+        # issue #173 复审：进程重启后的历史/独立 Markdown 重建与通知渲染
+        # 消费同一份持久化元数据（统一 typed 读契约），新闻状态行真实。
+        result.report_run_metadata = parse_report_run_metadata(
+            getattr(record, "run_metadata", None)
+        )
 
         # Generate Markdown report
         try:
@@ -1107,17 +1589,37 @@ class HistoryService:
                     "",
                 ]
             )
+        # issue #173 二次复审：已采纳行情字段的实际来源与观测时间紧凑披露
+        # （含整源接管、未知时间；被拒字段不声称），与通知/详情同一元数据。
+        adopted_quote_line = render_adopted_quote_provenance_text(
+            (getattr(result, "report_run_metadata", None) or {}).get(
+                "adopted_quote_fields"
+            ),
+            report_language=report_language,
+        )
+        if adopted_quote_line:
+            report_lines.extend(
+                [
+                    f"> {labels['quote_provenance_label']}: {adopted_quote_line}",
+                    "",
+                ]
+            )
         report_lines.extend(["---", ""])
 
         # ========== 舆情与基本面概览（放在最前面）==========
         intel = dashboard.get("intelligence", {}) if dashboard else {}
-        if intel:
+        # issue #173 复审：新闻检索状态行与通知渲染同一份元数据；
+        # intel 为空时状态行独立成立（检索失败通常无舆情内容）。
+        news_status_line = news_status_line_for_result(result, report_language)
+        if intel or news_status_line:
             report_lines.extend(
                 [
                     f"### 📰 {labels['info_heading']}",
                     "",
                 ]
             )
+            if news_status_line:
+                report_lines.extend([f"**⚠️ {news_status_line}**", ""])
             # 舆情情绪总结
             if intel.get("sentiment_summary"):
                 report_lines.append(
@@ -1350,11 +1852,22 @@ class HistoryService:
                         f"**{volume_analysis_label}**: {result.volume_analysis}"
                     )
                 report_lines.append("")
-            # 消息面
-            if result.news_summary:
+            # 消息面（issue #173 复审：重建 Markdown 与通知消费同一份
+            # 持久化元数据，新闻检索状态行真实一致）
+            news_status_line = news_status_line_for_result(result, report_language)
+            if news_status_line:
                 report_lines.extend(
                     [
                         f"### 📰 {news_heading}",
+                        f"⚠️ {news_status_line}",
+                        "",
+                    ]
+                )
+            if result.news_summary:
+                if not news_status_line:
+                    report_lines.extend([f"### 📰 {news_heading}"])
+                report_lines.extend(
+                    [
                         f"{result.news_summary}",
                         "",
                     ]

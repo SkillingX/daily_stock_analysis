@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.config import get_config
 from src.agent.chat_context import build_agent_chat_context_bundle
+from src.agent.conversation import build_tool_steps_summary, record_tool_step_events
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.provider_trace import extract_provider_trace_turns
 from src.agent.runner import run_agent_loop, parse_dashboard_json
@@ -630,17 +631,25 @@ class AgentExecutor:
         # Persist the user turn immediately so the session appears in history during processing
         user_message_id = conversation_manager.add_message(session_id, "user", message)
 
+        # issue #174：记录工具终态事件流，用于把用户可见步骤摘要挂到 assistant
+        # 消息上（重开会话恢复实时步骤，不暴露原始输入与 trace）。
+        recorded_progress, progress_events = record_tool_step_events(progress_callback)
+
         result = self._run_loop(
             messages,
             tool_decls,
             parse_dashboard=False,
-            progress_callback=progress_callback,
+            progress_callback=recorded_progress,
             stock_scope=scope_resolution.stock_scope,
         )
 
+        steps_summary = build_tool_steps_summary(progress_events)
+
         # Persist assistant reply (or error note) for context continuity
         if result.success:
-            assistant_message_id = conversation_manager.add_message(session_id, "assistant", result.content)
+            assistant_message_id = conversation_manager.add_message(
+                session_id, "assistant", result.content, steps_summary=steps_summary
+            )
             self._persist_provider_trace(
                 session_id=session_id,
                 run_id=run_id,
@@ -651,7 +660,9 @@ class AgentExecutor:
             )
         else:
             error_note = f"[分析失败] {result.error or '未知错误'}"
-            conversation_manager.add_message(session_id, "assistant", error_note)
+            conversation_manager.add_message(
+                session_id, "assistant", error_note, steps_summary=steps_summary
+            )
 
         return result
 

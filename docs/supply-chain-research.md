@@ -66,7 +66,7 @@
 
 **报告端点**（`/api/v1/supply-chain/...`，与旧 chat 同前缀、路径不冲突）：
 
-- `POST /generate/stream` —— SSE 流式生成（事件 `thinking` / `tool_start` / `tool_done` / `generating` / `heartbeat` / `done` / `error`，30s 心跳）。`done` 携带 `report_id` / `markdown` / `status` / `total_steps` / `total_tokens` / `provider`。
+- `POST /generate/stream` —— SSE 流式生成（事件 `thinking` / `tool_start` / `tool_done` / `generating` / `heartbeat` / `done` / `error`，30s 心跳）。`done` 携带 `report_id` / `markdown` / `status` / `total_steps` / `total_tokens` / `provider`；`tool_start`/`tool_done` 携带 `call_id`，`tool_done` 另有 `status`（success/partial/failed/timeout/cancelled）与脱敏 `message`（issue #174）。
 - `GET /reports` / `GET /reports/{id}` / `DELETE /reports/{id}` —— 历史报告列表（按时间倒序）/ 详情（含 Markdown 正文）/ 删除（元数据 + `.md` + `.pdf`）。
 - `GET /reports/{id}/pdf` —— PDF 惰性下载（首次请求触发渲染，后续直接发文件）。
 

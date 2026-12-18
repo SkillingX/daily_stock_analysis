@@ -621,25 +621,35 @@ class SupplyChainExecutor:
 
         conversation_manager.add_message(session_id, "user", message)
 
+        # issue #174：收集工具终态事件，恢复摘要挂到 assistant 消息上。
+        from src.agent.conversation import (
+            build_tool_steps_summary,
+            record_tool_step_events,
+        )
+
+        recorded_progress, progress_events = record_tool_step_events(progress_callback)
+
         loop_result = run_agent_loop(
             messages=messages,
             tool_registry=self.tool_registry,
             llm_adapter=self.llm_adapter,
             max_steps=self.max_steps,
-            progress_callback=progress_callback,
+            progress_callback=recorded_progress,
             max_wall_clock_seconds=self.timeout_seconds,
             stock_scope=None,
         )
 
+        steps_summary = build_tool_steps_summary(progress_events)
         if loop_result.success:
             conversation_manager.add_message(
-                session_id, "assistant", loop_result.content
+                session_id, "assistant", loop_result.content, steps_summary=steps_summary
             )
         else:
             conversation_manager.add_message(
                 session_id,
                 "assistant",
                 f"[分析失败] {loop_result.error or '未知错误'}",
+                steps_summary=steps_summary,
             )
 
         # [v3] Extract v3 structured deep dive data from tool call results

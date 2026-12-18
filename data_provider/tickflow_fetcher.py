@@ -53,22 +53,25 @@ _MAX_SYMBOLS_PER_QUOTE_REQUEST = 5
 _UNIVERSE_PERMISSION_NEGATIVE_CACHE_TTL_SECONDS = 900
 
 
-def _quote_observation(quote: dict) -> tuple[Optional[str], Optional[str]]:
-    """从 quote 的 epoch 毫秒时间戳派生 (ISO 本地时点, 本地日期)；畸形不算已知。"""
+def _quote_observation(quote: dict) -> tuple[Optional[str], Optional[str], Optional[datetime]]:
+    """从 quote 的 epoch 毫秒时间戳派生 (ISO 本地时点, 本地日期, aware 时刻)。
+
+    畸形不算已知；aware 时刻供字段组盘段一致性判定使用（issue #177）。
+    """
     raw = quote.get("timestamp")
     if isinstance(raw, bool):
-        return None, None
+        return None, None, None
     try:
         milliseconds = float(raw)
     except (TypeError, ValueError):
-        return None, None
+        return None, None, None
     if not math.isfinite(milliseconds) or milliseconds <= 0:
-        return None, None
+        return None, None, None
     try:
         moment = datetime.fromtimestamp(milliseconds / 1000, tz=_CN_QUOTE_TZ)
     except (OverflowError, OSError, ValueError):
-        return None, None
-    return moment.isoformat(), moment.date().isoformat()
+        return None, None, None
+    return moment.isoformat(), moment.date().isoformat(), moment
 
 
 class TickFlowFetcher(BaseFetcher):
@@ -226,13 +229,23 @@ class TickFlowFetcher(BaseFetcher):
                 continue
 
             ext = quote.get("ext") or {}
-            current = self._safe_float(quote.get("last_price")) or 0.0
-            prev_close = self._safe_float(quote.get("prev_close")) or 0.0
+            # issue #177：每条指数行情保留自己的观测证据；涨跌幅保留可信
+            # 值或明确缺失，缺失不得折算为真实平盘 0.0。
+            observed_at, observed_trade_date, _moment = _quote_observation(quote)
+            # issue #177 复审：last_price 缺失保持缺失（不产 0.0 占位），
+            # 涨跌幅不受缺价影响；有价有昨收才推导涨跌点数。
+            current = self._safe_float(quote.get("last_price"))
+            prev_close = self._safe_float(quote.get("prev_close"))
             change = self._safe_float(ext.get("change_amount"))
             if change is None:
-                change = current - prev_close if current or prev_close else 0.0
+                if current is not None and prev_close is not None:
+                    change = current - prev_close
+                else:
+                    # issue #177 复审：无前收不得把整笔点位当涨跌点数；
+                    # 优先用已返回的真实涨跌点，否则保持未知。
+                    change = None
             amplitude = self._ratio_to_percent(ext.get("amplitude"))
-            if amplitude is None and prev_close > 0:
+            if amplitude is None and prev_close is not None and prev_close > 0:
                 high = self._safe_float(quote.get("high")) or 0.0
                 low = self._safe_float(quote.get("low")) or 0.0
                 amplitude = (high - low) / prev_close * 100
@@ -243,7 +256,7 @@ class TickFlowFetcher(BaseFetcher):
                     "name": name,
                     "current": current,
                     "change": change,
-                    "change_pct": self._ratio_to_percent(ext.get("change_pct")) or 0.0,
+                    "change_pct": self._ratio_to_percent(ext.get("change_pct")),
                     "open": self._safe_float(quote.get("open")) or 0.0,
                     "high": self._safe_float(quote.get("high")) or 0.0,
                     "low": self._safe_float(quote.get("low")) or 0.0,
@@ -251,6 +264,9 @@ class TickFlowFetcher(BaseFetcher):
                     "volume": self._safe_float(quote.get("volume")) or 0.0,
                     "amount": self._safe_float(quote.get("amount")) or 0.0,
                     "amplitude": amplitude or 0.0,
+                    "observed_at": observed_at,
+                    "observed_trade_date": observed_trade_date,
+                    "source": "tickflow_index_quotes",
                 }
             )
 
@@ -307,14 +323,26 @@ class TickFlowFetcher(BaseFetcher):
         observed_trade_date: Optional[str] = None
         observed_at: Optional[str] = None
         observation_conflict = False
+        # issue #177：价格组与金额组各自收集贡献行时间证据
+        # (时点原文, 已验证交易日)，组时钟在包尾统一发布。
+        price_group_clocks: List[tuple[Optional[str], Optional[str]]] = []
+        amount_group_clocks: List[tuple[Optional[str], Optional[str]]] = []
 
-        def _observe_contribution(quote: dict) -> None:
+        def _observe_contribution(
+            quote: dict, *, amount_row: bool, price_row: bool
+        ) -> None:
             # 观察只取自贡献成交额或进入统计的行情行；畸形值保持未知，
             # 贡献行之间日期冲突时不发布任何一侧（不冒充已核实精度）。
+            # 每个贡献行的时间证据同时归入其字段组（issue #177）。
             nonlocal observed_at, observed_trade_date, observation_conflict
+            new_at, new_date, _moment = _quote_observation(quote)
+            row_clock = (new_at, new_date)
+            if amount_row:
+                amount_group_clocks.append(row_clock)
+            if price_row:
+                price_group_clocks.append(row_clock)
             if observation_conflict:
                 return
-            new_at, new_date = _quote_observation(quote)
             if new_at is None and new_date is None:
                 return
             if observed_at is None and observed_trade_date is None:
@@ -357,7 +385,7 @@ class TickFlowFetcher(BaseFetcher):
                 and not (amount is not None and amount == 0)
             )
             if amount_qualified or row_counts:
-                _observe_contribution(quote)
+                _observe_contribution(quote, amount_row=amount_qualified, price_row=row_counts)
 
             if not row_counts:
                 continue
@@ -401,6 +429,10 @@ class TickFlowFetcher(BaseFetcher):
             return None
 
         priced = valid_rows > 0
+        from src.core.market_observation import publish_group_clock
+
+        breadth_clock = publish_group_clock(price_group_clocks)
+        amount_clock = publish_group_clock(amount_group_clocks)
         return {
             "up_count": stats["up_count"] if priced else None,
             "down_count": stats["down_count"] if priced else None,
@@ -410,4 +442,11 @@ class TickFlowFetcher(BaseFetcher):
             "total_amount": stats["total_amount"] if stats["total_amount"] > 0 else None,
             "observed_trade_date": observed_trade_date,
             "observed_at": observed_at,
+            "breadth_observed_at": breadth_clock.latest_at,
+            "breadth_first_observed_at": breadth_clock.earliest_at,
+            "breadth_observed_trade_date": breadth_clock.trade_date,
+            "amount_observed_at": amount_clock.latest_at,
+            "amount_first_observed_at": amount_clock.earliest_at,
+            "amount_observed_trade_date": amount_clock.trade_date,
+            "source": "tickflow_universe_quotes",
         }

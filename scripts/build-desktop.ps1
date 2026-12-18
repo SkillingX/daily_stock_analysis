@@ -72,6 +72,15 @@ function Ensure-DesktopDependencies {
   }
 }
 
+Write-Host 'Staging desktop DB guard helper into build resources...'
+$guardHelperSource = Join-Path $repoRoot 'dist\desktop_db_guard.exe'
+if (!(Test-Path $guardHelperSource)) {
+  throw "Desktop DB guard helper not found: $guardHelperSource. Run scripts\build-backend.ps1 first."
+}
+$buildResourcesDir = Join-Path $repoRoot 'apps\dsa-desktop\build'
+New-Item -ItemType Directory -Force -Path $buildResourcesDir | Out-Null
+Copy-Item -Path $guardHelperSource -Destination (Join-Path $buildResourcesDir 'desktop_db_guard.exe') -Force
+
 Write-Host 'Building Electron desktop app...'
 Push-Location (Join-Path $repoRoot 'apps\dsa-desktop')
 Ensure-DesktopDependencies

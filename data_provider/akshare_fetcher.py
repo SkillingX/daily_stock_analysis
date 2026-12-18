@@ -1845,10 +1845,10 @@ class AkshareFetcher(BaseFetcher):
 
                     if not row.empty:
                         row = row.iloc[0]
-                        current = safe_float(row.get("最新价", 0))
-                        prev_close = safe_float(row.get("昨收", 0))
-                        high = safe_float(row.get("最高", 0))
-                        low = safe_float(row.get("最低", 0))
+                        current = safe_float(row.get("最新价"))
+                        prev_close = safe_float(row.get("昨收"))
+                        high = safe_float(row.get("最高"))
+                        low = safe_float(row.get("最低"))
 
                         # 计算振幅
                         amplitude = 0.0
@@ -1862,8 +1862,8 @@ class AkshareFetcher(BaseFetcher):
                                 "code": code,
                                 "name": name,
                                 "current": current,
-                                "change": safe_float(row.get("涨跌额", 0)),
-                                "change_pct": safe_float(row.get("涨跌幅", 0)),
+                                "change": safe_float(row.get("涨跌额")),
+                                "change_pct": safe_float(row.get("涨跌幅")),
                                 "open": safe_float(row.get("今开", 0)),
                                 "high": high,
                                 "low": low,
@@ -1871,6 +1871,10 @@ class AkshareFetcher(BaseFetcher):
                                 "volume": safe_float(row.get("成交量", 0)),
                                 "amount": safe_float(row.get("成交额", 0)),
                                 "amplitude": amplitude,
+                                # issue #177：新浪指数快照无时间字段，观测保持未知。
+                                "observed_trade_date": None,
+                                "observed_at": None,
+                                "source": "akshare_sina_index_spot",
                             }
                         )
             return results
@@ -1909,6 +1913,7 @@ class AkshareFetcher(BaseFetcher):
             if df is not None and not df.empty:
                 stats = reduce_market_stats_frame(df)
                 if stats is not None:
+                    stats["source"] = "akshare_eastmoney_spot"
                     return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
@@ -1941,6 +1946,7 @@ class AkshareFetcher(BaseFetcher):
             if df is not None and not df.empty:
                 stats = reduce_market_stats_frame(df)
                 if stats is not None:
+                    stats["source"] = "akshare_sina_spot"
                     return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "

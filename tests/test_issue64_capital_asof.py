@@ -208,7 +208,9 @@ def test_nonfinite_value_is_rejected_not_adopted(choice_capital) -> None:
     set_series(values)
     flow = _flow()
     assert calls.count("csd") == 1, "日历校验先行通过、CSD 恰好出站一次（issue #156）"
-    assert flow["status"] == "partial"
+    # 非有限数整响应被拒：全部窗口失败、零已验证事实，顶层如实 failed
+    # （issue #174 全失败语义；不再伪装 partial）。
+    assert flow["status"] == "failed"
     assert flow["inflow_10d"] is None
     assert any("invalid_response" in error for error in flow["errors"]), "非有限数按真实错误处理"
 

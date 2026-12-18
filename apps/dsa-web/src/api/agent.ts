@@ -42,11 +42,25 @@ export interface ChatSessionItem {
   last_active: string | null;
 }
 
+/** 工具终态（issue #174）：与后端 tool_done 事件的 status 契约一致。 */
+export type ToolTerminalStatus = 'success' | 'partial' | 'failed' | 'timeout' | 'cancelled';
+
+/** 持久化在 assistant 消息上的用户可见工具步骤摘要（后端已脱敏）。 */
+export interface PersistedToolStep {
+  tool: string;
+  display_name?: string;
+  call_id?: string;
+  status?: ToolTerminalStatus;
+  duration?: number;
+  message?: string;
+}
+
 export interface ChatSessionMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   created_at: string | null;
+  steps_summary?: PersistedToolStep[];
 }
 
 export const agentApi = {

@@ -39,7 +39,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/generate/stream` | SSE 流式生成。事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳）|
+| POST | `/generate/stream` | SSE 流式生成。事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳）；`tool_start`/`tool_done` 携带 `call_id`，`tool_done` 另有 `status`（success/partial/failed/timeout/cancelled）与脱敏 `message`（issue #174）|
 | GET | `/runs/{run_id}` | 当前运行状态：running/cancelling/finishing/finished；进程内查询 |
 | POST | `/runs/{run_id}/cancel` | 取消指定运行；等待实际在途清理，重复调用不影响后续运行 |
 | GET | `/reports?limit=50&offset=0` | 历史报告列表（分页，按时间倒序）|

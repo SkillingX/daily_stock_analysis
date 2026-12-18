@@ -90,6 +90,7 @@ $pyInstallerArgs = @(
   '--noconsole',
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
+  '--add-data', 'templates;templates',
   '--collect-data', 'litellm',
   '--collect-data', 'tiktoken',
   '--collect-all', 'alphasift'
@@ -157,4 +158,36 @@ if ($packagedStrategyCount -ne $sourceStrategyCount) {
   throw "Packaged strategies count mismatch: expected $sourceStrategyCount, got $packagedStrategyCount."
 }
 
+Write-Host 'Verifying packaged report templates...'
+$sourceTemplateCount = @(Get-ChildItem -Path 'templates' -Filter '*.j2' -File).Count
+$packagedTemplates = Join-Path 'dist\backend\stock_analysis' '_internal\templates'
+if (-not (Test-Path $packagedTemplates)) {
+  $packagedTemplates = Join-Path 'dist\backend\stock_analysis' 'templates'
+}
+if (-not (Test-Path $packagedTemplates)) {
+  throw 'Packaged templates directory not found under dist\backend\stock_analysis.'
+}
+$packagedTemplateCount = @(Get-ChildItem -Path $packagedTemplates -Filter '*.j2' -File).Count
+if ($packagedTemplateCount -ne $sourceTemplateCount) {
+  throw "Packaged templates count mismatch: expected $sourceTemplateCount, got $packagedTemplateCount."
+}
+
 Write-Host 'Backend build completed.'
+
+Write-Host 'Building desktop DB guard helper (onefile, stdlib only)...'
+$guardPyInstallerArgs = @(
+  '-m', 'PyInstaller',
+  '--name', 'desktop_db_guard',
+  '--onefile',
+  '--noconfirm',
+  '--console',
+  "${PSScriptRoot}\desktop_db_guard_entry.py"
+)
+Write-Host "Running: $pythonBin $($guardPyInstallerArgs -join ' ')"
+& $pythonBin @guardPyInstallerArgs
+if ($LASTEXITCODE -ne 0) {
+  throw "PyInstaller desktop_db_guard helper failed with exit code $LASTEXITCODE."
+}
+if (!(Test-Path 'dist\desktop_db_guard.exe')) {
+  throw 'desktop_db_guard.exe was not generated.'
+}

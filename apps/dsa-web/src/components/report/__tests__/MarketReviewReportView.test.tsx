@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AnalysisReport, MarketReviewPayload } from '../../../types/analysis';
 import { MarketReviewReportView } from '../MarketReviewReportView';
+import { historyApi } from '../../../api/history';
 
 vi.mock('../../../api/history', () => ({
   historyApi: {
@@ -176,7 +177,8 @@ describe('MarketReviewReportView', () => {
   });
 
   it('renders partial breadth with dashes for missing fields and keeps real zeros', () => {
-    // issue #171：缺失字段以 null 下发渲染 '-'，真实零保留，部分字段不被整体隐藏。
+    // issue #177 复审：真实旧 #171 基线包形状（invalid-price-positive-amount）
+    // ——仅成交额、无涨跌家数、整包一个中性统计观测时点（无分组键）。
     const partialBreadthPayload: MarketReviewPayload = {
       version: 1,
       kind: 'market_review',
@@ -184,14 +186,8 @@ describe('MarketReviewReportView', () => {
       language: 'en',
       title: 'A股市场',
       breadth: {
-        upCount: 1,
-        downCount: 1,
-        flatCount: 1,
-        limitUpCount: 0,
-        limitDownCount: 0,
-        totalAmount: null,
-        turnoverUnit: 'CNY 100m',
-        missing: ['total_amount'],
+        totalAmount: 12,
+        turnoverUnit: '亿',
         observedTradeDate: '2026-12-16',
         observedAt: null,
       },
@@ -214,12 +210,13 @@ describe('MarketReviewReportView', () => {
     );
 
     expect(screen.getByText('Advancers')).toBeInTheDocument();
-    expect(screen.getAllByText('1').length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText('0 / 0')).toBeInTheDocument();
-    // 缺失成交额只显示占位符，不得出现 "值 缺失" 形如 "- CNY 100m" 的假数值。
-    expect(screen.queryByText('- CNY 100m')).not.toBeInTheDocument();
-    // 源端观测日/时点一行对显式可空元数据披露（未知也明示）。
-    expect(screen.getByText('Observed date: 2026-12-16 · Observed time: unknown')).toBeInTheDocument();
+    expect(screen.getByText('12 亿')).toBeInTheDocument();
+    // 缺失家数逐项占位符，不伪造数值。
+    expect(screen.getByText('- / -')).toBeInTheDocument();
+    // 缺失成交额只显示占位符，不得出现单位跟随占位符的假数值。
+    expect(screen.queryByText('- 亿')).not.toBeInTheDocument();
+    // 旧整包统计时钟（无 firstObservedAt 分组键）用中性「统计」标签披露。
+    expect(screen.getByText('Stats observed date: 2026-12-16 · Stats observed time: unknown')).toBeInTheDocument();
     expect(screen.queryByText('No data')).not.toBeInTheDocument();
   });
 
@@ -253,7 +250,43 @@ describe('MarketReviewReportView', () => {
       />,
     );
 
-    expect(screen.getByText('Observed date: unknown · Observed time: unknown')).toBeInTheDocument();
+    expect(screen.getByText('Stats observed date: unknown · Stats observed time: unknown')).toBeInTheDocument();
+  });
+
+  it('uses group labels for the modern packet whose grouped clock is explicitly null', () => {
+    // 显式 null 亦为新分组包：用家数组组标签，未知如实披露，不夸大证据。
+    const modernNullPayload: MarketReviewPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'en',
+      title: 'A股市场',
+      breadth: {
+        upCount: 1,
+        downCount: 1,
+        flatCount: 1,
+        limitUpCount: 0,
+        limitDownCount: 0,
+        totalAmount: null,
+        turnoverUnit: 'CNY 100m',
+        missing: ['total_amount'],
+        observedTradeDate: null,
+        observedAt: null,
+        firstObservedAt: null,
+      },
+      indices: [],
+    };
+
+    render(
+      <MarketReviewReportView
+        payload={modernNullPayload}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
+    expect(screen.getByText('Breadth observed date: unknown · Breadth observed time: unknown')).toBeInTheDocument();
+    expect(screen.queryByText(/Stats observed date:/)).not.toBeInTheDocument();
   });
 
   it('hides observation metadata for legacy payloads without the fields', () => {
@@ -284,7 +317,7 @@ describe('MarketReviewReportView', () => {
     );
 
     expect(screen.getByText('Advancers')).toBeInTheDocument();
-    expect(screen.queryByText(/Observed date:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Breadth observed date:/)).not.toBeInTheDocument();
   });
 
   it('opens run flow for historical market review records', () => {
@@ -303,5 +336,254 @@ describe('MarketReviewReportView', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看历史记录 7 运行流' }));
 
     expect(onOpenRunFlow).toHaveBeenCalledWith(7);
+  });
+});
+
+describe('MarketReviewReportView issue #177 field provenance', () => {
+  const provenancePayload: MarketReviewPayload = {
+    version: 1,
+    kind: 'market_review',
+    region: 'cn',
+    language: 'zh',
+    title: 'A股市场',
+    breadth: {
+      upCount: 3000,
+      downCount: 800,
+      limitUpCount: 12,
+      limitDownCount: 3,
+      totalAmount: 26000,
+      turnoverUnit: '亿',
+      observedTradeDate: '2026-12-17',
+      observedAt: '2026-12-17T10:43:00+08:00',
+      firstObservedAt: '2026-12-17T10:43:00+08:00',
+      amountObservedTradeDate: '2026-12-17',
+      amountObservedAt: '2026-12-17T14:03:00+08:00',
+    },
+    indices: [
+      {
+        code: '000001',
+        name: '上证指数',
+        current: 3950.7,
+        changePct: 0,
+        observedAt: '2026-12-17T10:42:00+08:00',
+      },
+      {
+        code: '399001',
+        name: '深证成指',
+        current: 13600.1,
+        changePct: null,
+        observedAt: null,
+      },
+    ],
+    sections: [],
+  };
+
+  it('renders null changePct as missing and keeps true zero', () => {
+    render(
+      <MarketReviewReportView
+        payload={provenancePayload}
+        content="# 大盘复盘"
+        reportLanguage="zh"
+      />,
+    );
+
+    // 真实平盘 0 保留为 0%，缺失渲染为占位符而不是 "null%"。
+    expect(screen.getByText('0%')).toBeInTheDocument();
+    // 缺失涨跌幅与缺失观测时点共用占位符（各一处以上）。
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('null%')).not.toBeInTheDocument();
+  });
+
+  it('shows per-index observed time and separated amount-group clock', () => {
+    render(
+      <MarketReviewReportView
+        payload={provenancePayload}
+        content="# 大盘复盘"
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.getByText('指数观测时点')).toBeInTheDocument();
+    expect(screen.getByText('2026-12-17T10:42:00+08:00')).toBeInTheDocument();
+    // 观测行一条文本内分组呈现：家数组与成交额组各自标注。
+    const observedLine = screen.getByText(/家数组观测日:/);
+    expect(observedLine.textContent).toContain('家数组观测时点: 2026-12-17T10:43:00+08:00');
+    expect(observedLine.textContent).toContain('成交额组观测时点: 2026-12-17T14:03:00+08:00');
+  });
+});
+
+describe('MarketReviewReportView #177 revision malformed fallback', () => {
+  it('keeps legacy Markdown when a stored payload sections has the wrong type', () => {
+    const malformedPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'zh',
+      title: 'A股市场',
+      sections: 'malformed',
+      markdownReport: '## 2026-12-17 大盘复盘\n\n### 一、盘面总览\n正文可读。',
+    } as unknown as MarketReviewPayload;
+
+    render(
+      <MarketReviewReportView
+        payload={malformedPayload}
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.getByText('正文可读。')).toBeInTheDocument();
+  });
+});
+
+describe('MarketReviewReportView #177 review3 recorded ingress', () => {
+  const baseReport: AnalysisReport = {
+    meta: {
+      queryId: 'q-recorded',
+      stockCode: 'MARKET',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      reportLanguage: 'zh',
+      createdAt: '2026-12-17T15:20:00Z',
+    },
+    summary: {
+      analysisSummary: '',
+      operationAdvice: '',
+      trendPrediction: '',
+      sentimentScore: undefined as unknown as number,
+    },
+  };
+
+  it('requests history markdown when structured sections are not usable (real recorded ingress)', async () => {
+    vi.mocked(historyApi.getMarkdown).mockResolvedValue('## 历史正文\n\n可读正文。');
+    const payload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'zh',
+      title: 'A股市场',
+      sections: 'malformed',
+    } as unknown as MarketReviewPayload;
+
+    render(
+      <MarketReviewReportView
+        report={baseReport}
+        recordId={7}
+        payload={payload}
+        reportLanguage="zh"
+      />,
+    );
+
+    // 筛选后的结构化章节为空且无嵌入 Markdown：回读历史 Markdown 并展示。
+    expect(await screen.findByText('可读正文。')).toBeInTheDocument();
+    expect(historyApi.getMarkdown).toHaveBeenCalledWith(7);
+  });
+
+  it('keeps valid sections from an array containing null and non-string members', () => {
+    const payload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'zh',
+      title: 'A股市场',
+      sections: [
+        null,
+        { title: 123, markdown: '正文甲' },
+        { title: '章节乙', markdown: 456 },
+        { title: '章节丙', markdown: '正文丙' },
+      ],
+      markdownReport: '## 最终嵌入正文\n\n章节内容。',
+    } as unknown as MarketReviewPayload;
+
+    render(
+      <MarketReviewReportView
+        payload={payload}
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.getByText('正文丙')).toBeInTheDocument();
+    expect(screen.queryByText('正文甲')).not.toBeInTheDocument();
+    expect(screen.queryByText('456')).not.toBeInTheDocument();
+  });
+});
+
+describe('MarketReviewReportView #177 review3 blank embedded markdown', () => {
+  it('falls back to history markdown when embedded markdown is blank', async () => {
+    const { historyApi } = await import('../../../api/history');
+    vi.mocked(historyApi.getMarkdown).mockResolvedValue('## HTTP 正文\n\n历史可读。');
+    const payload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'zh',
+      title: 'A股市场',
+      sections: [],
+      markdownReport: '   ',
+    } as unknown as MarketReviewPayload;
+
+    render(
+      <MarketReviewReportView
+        report={{
+          meta: {
+            queryId: 'q-blank',
+            stockCode: 'MARKET',
+            stockName: '大盘复盘',
+            reportType: 'market_review',
+            reportLanguage: 'zh',
+            createdAt: '2026-12-17T15:20:00Z',
+          },
+          summary: {
+            analysisSummary: '',
+            operationAdvice: '',
+            trendPrediction: '',
+            sentimentScore: undefined as unknown as number,
+          },
+        }}
+        recordId={9}
+        payload={payload}
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(await screen.findByText('历史可读。')).toBeInTheDocument();
+    expect(historyApi.getMarkdown).toHaveBeenCalledWith(9);
+  });
+
+  it('ignores raw empty markets objects without structured content', () => {
+    const payload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'zh',
+      title: 'A股市场',
+      markets: {},
+    } as unknown as MarketReviewPayload;
+
+    render(
+      <MarketReviewReportView
+        report={{
+          meta: {
+            queryId: 'q-empty-markets',
+            stockCode: 'MARKET',
+            stockName: '大盘复盘',
+            reportType: 'market_review',
+            reportLanguage: 'zh',
+            createdAt: '2026-12-17T15:20:00Z',
+          },
+          summary: {
+            analysisSummary: '',
+            operationAdvice: '',
+            trendPrediction: '',
+            sentimentScore: undefined as unknown as number,
+          },
+        }}
+        content={'## 任务正文\n\n即时文本。'}
+        payload={payload}
+        reportLanguage="zh"
+      />,
+    );
+
+    console.log('BODY_TEXT:', JSON.stringify(document.body.textContent).slice(0, 900));
+    expect(screen.getByText('即时文本。')).toBeInTheDocument();
   });
 });
