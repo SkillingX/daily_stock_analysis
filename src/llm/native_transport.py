@@ -176,8 +176,10 @@ class NativeStreamStopRequested(Exception):
 
     ``stream_stop = True``：调用方适配层以此终局整个调用，不进入任何
     部署/模型回退（断开的请求不再产生第二次物理出站）。流经
-    ``_LimitedStream`` 既有收尾归还名额并落审计行；无 run 上下文的早关
-    按既有 close 语义落截断终态。
+    ``_LimitedStream`` 既有收尾归还名额并落审计行：出站已建立但尚未交付
+    有意义文本/工具 delta 时落 ``cancelled_in_flight``（出站前保持
+    ``stopped_pre_outbound``）；已有有意义交付后保持部分交付截断终态、
+    零重放。run 级停止保持取消优先。
     """
 
     stream_stop = True

@@ -87,17 +87,18 @@
   不计。`connection.connect_tcp.complete`/`connection.start_tls.complete`
   的已完成连接流按官方契约取自 `info["return_value"]`；owning 泵停止后
   迟到完成的连接立即 shutdown、不留悬挂传输，`send_request_headers.started`
-  事件同时作为写前栅栏——停止态不再写出任何请求字节（复刻
-  spec185-lateconnect 序列：解析器放行后的迟到连接零物理出站）。
+  事件同时作为写前栅栏——停止态不再写出任何请求字节（解析器阻塞下断开
+  停止、放行后连接迟到完成的序列零物理出站）。
 - **排队取消零出站**：名额等待超时/取消发生在请求出站前，审计行
   `outbound=false`，零物理请求。请求级停止探针同样在准入边界核对——已关
   闭的请求不在共享名额上空等（同步与异步准入共用同一有界轮询核对），
   获准后、任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对
-  一次，零新出站；出站前的停止审计终态保持 `stopped_pre_outbound`，出站
-  事实成立后的停止（run 级与请求级同一分类）落 `cancelled_in_flight`——
-  经既有 `classify_call_error` 单点归类，send 失败路径（`_fail_attempt`）
-  与流消费（`_LimitedStream`）两处一致，结构化 `timeout_phase` 随超时
-  错误保留；名额仅在传输关闭/所有权结束后归还。
+  一次，零新出站；请求级停止在出站已建立但尚未交付有意义文本/工具 delta
+  时审计落 `cancelled_in_flight`（出站前保持 `stopped_pre_outbound`；
+  已有意义交付后保持部分交付截断终态、零重放）；run 级停止保持取消
+  优先——经既有 `classify_call_error` 单点归类，send 失败路径
+  （`_fail_attempt`）与流消费（`_LimitedStream`）两处一致，结构化
+  `timeout_phase` 随超时错误保留；名额仅在传输关闭/所有权结束后归还。
 - **终结裁定收敛一处**：流迭代器只做观测（usage/finish_reason/交付
   事实），终结状态由 `_LimitedStream` 单点裁定，优先级为 owning-run
   取消 > 供应商截断（`finish_reason` 为 `length`/`content_filter`）>
@@ -168,9 +169,11 @@
   等待期间断开的请求同样零出站及时终局。探针同时覆盖流在途之前与之后：
   获准后任何物理派发前最后核对；模型回退循环的每个别名派发前也核对——
   请求已关闭时，即使下一配置是 LiteLLM 协议的备用别名（原生不可接管的
-  渠道）也不得再出站。已关闭的请求零新出站、零重试、零回退（出站前审计
-  保持 `stopped_pre_outbound`，出站事实成立后的停止落
-  `cancelled_in_flight`）。二者共用 `_LimitedStream` 既有收尾（终态
+  渠道）也不得再出站。已关闭的请求零新出站、零重试、零回退（请求级停止
+  在出站已建立但尚未交付有意义文本/工具 delta 时审计落
+  `cancelled_in_flight`，出站前保持 `stopped_pre_outbound`；已有有意义
+  交付后保持部分交付截断终态、零重放；run 级停止保持取消优先）。
+  二者共用 `_LimitedStream` 既有收尾（终态
   落账、名额归还），无第二条监视线程。非流式响应体读取不在途中中断
   （#183 语义：已出站的完整响应返回后按取消事实记账）。
 - **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的

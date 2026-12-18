@@ -890,10 +890,13 @@ def test_native_stopped_call_with_late_connect_sends_zero_outbound(
     等待期收尾（零出站、名额归还）→ 解析器放行后连接才迟到完成——按
     httpx 官方 trace 契约（完成事件的流对象在 ``info["return_value"]``）
     立即 shutdown，写前栅栏在 header 字节写出前中止 send：供应商零请求、
-    无悬挂泵线程。"""
-    env, state = native_env
+    无悬挂泵线程。零出站断言落在被测的 GuardProvider 自身（do_POST 入口
+    置位事件），请求 URL 已覆盖到该服务器，native_env 主服务器计数与本次
+    出站无关。"""
+    env, _ = native_env
     entered = threading.Event()
     release = threading.Event()
+    guard_hit = threading.Event()
 
     real_getaddrinfo = socket.getaddrinfo
 
@@ -908,6 +911,8 @@ def test_native_stopped_call_with_late_connect_sends_zero_outbound(
             pass
 
         def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            # 零出站的直接证据：任何到达本供应商的 POST 都置位。
+            guard_hit.set()
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
     primary = ThreadingHTTPServer(("127.0.0.1", 0), GuardProvider)
@@ -938,10 +943,10 @@ def test_native_stopped_call_with_late_connect_sends_zero_outbound(
         assert entered.wait(3)
         stopped.set()
         worker.join(timeout=4)
-        # 停止在 header 等待期收尾：worker 失败终局、名额归还、零出站。
+        # 停止在 header 等待期收尾：worker 失败终局、名额归还、供应商零请求。
         assert result and result[0].provider == "error"
         assert concurrency._in_flight == 0
-        assert state["count"] == 0
+        assert not guard_hit.is_set()
         # 解析器放行：迟到的连接完成即被 shutdown，写前栅栏拦截字节。
         release.set()
         end = time.monotonic() + 2
@@ -957,7 +962,8 @@ def test_native_stopped_call_with_late_connect_sends_zero_outbound(
             if thread.name == "native-transport-pump" and thread not in orig_threads
         ]
         assert not live_pumps, live_pumps
-        assert state["count"] == 0, state["requests"]
+        # 供应商零请求：迟到连接零物理出站的直接证据（GuardProvider 自身）。
+        assert not guard_hit.is_set()
     finally:
         release.set()
         primary.shutdown()
