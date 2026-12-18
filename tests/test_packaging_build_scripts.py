@@ -296,3 +296,34 @@ def test_backend_scripts_read_shared_hidden_import_list() -> None:
     # Literal-path reads: checkout paths with '[', ']' or spaces must not be treated as wildcards.
     assert "Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf" in ps_script
     assert "Get-Content -LiteralPath $hiddenImportsFile" in ps_script
+
+
+def test_windows_build_pipelines_stage_desktop_db_guard_helper() -> None:
+    """Issue #179: NSIS 预安装备份 helper 必须由构建管线产出并进入打包资源。"""
+    backend_script = _read_text(REPO_ROOT / "scripts" / "build-backend.ps1")
+    desktop_script = _read_text(REPO_ROOT / "scripts" / "build-desktop.ps1")
+    installer_nsh = _read_text(REPO_ROOT / "apps" / "dsa-desktop" / "installer.nsh")
+    entry_py = _read_text(REPO_ROOT / "scripts" / "desktop_db_guard_entry.py")
+
+    # backend 构建产出 onefile helper（同一 desktop_db_guard 实现）。
+    assert "'desktop_db_guard'" in backend_script
+    assert "--onefile" in backend_script
+    assert "desktop_db_guard_entry.py" in backend_script
+    assert "dist\\desktop_db_guard.exe" in backend_script
+
+    # desktop 构建把 helper 放进 electron-builder build resources。
+    assert "desktop_db_guard.exe" in desktop_script
+    assert "apps\\dsa-desktop\\build" in desktop_script
+    assert "Run scripts\\build-backend.ps1 first" in desktop_script
+
+    # NSIS 在卸载前用 helper 做逻辑快照；卸载器路径不重复备份。
+    assert "desktop_db_guard.exe" in installer_nsh
+    assert "--desktop-db-snapshot" in installer_nsh
+    assert "nsis-preinstall" in installer_nsh
+    assert "${APP_PACKAGE_NAME}" in installer_nsh
+    assert "BUILD_UNINSTALLER" in installer_nsh
+    assert "_CHECK_APP_RUNNING" in installer_nsh
+
+    # helper 入口只做分发，快照语义来自共享模块。
+    assert "run_desktop_db_snapshot_cli" in entry_py
+    assert "run_desktop_db_identity_check_cli" in entry_py

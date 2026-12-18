@@ -380,6 +380,32 @@ def parse_arguments() -> argparse.Namespace:
         help="强制回测（即使已有回测结果也重新计算）",
     )
 
+    # === 桌面端数据库守护（Issue #179）===
+    parser.add_argument(
+        "--desktop-db-identity-check",
+        type=str,
+        default=None,
+        help="桌面端启动前校验 SQLite 业务库身份（库路径），校验后立即退出",
+    )
+    parser.add_argument(
+        "--desktop-db-identity-report",
+        type=str,
+        default=None,
+        help="身份校验/逻辑快照结果 JSON 输出路径",
+    )
+    parser.add_argument(
+        "--desktop-db-snapshot",
+        type=str,
+        default=None,
+        help="桌面端把源库（含已提交 WAL）合并为单文件逻辑快照（源库路径），完成后退出",
+    )
+    parser.add_argument(
+        "--desktop-db-snapshot-output",
+        type=str,
+        default=None,
+        help="逻辑快照输出库路径（配合 --desktop-db-snapshot，先写临时名再原子落位）",
+    )
+
     return parser.parse_args()
 
 
@@ -1102,6 +1128,25 @@ def main() -> int:
     """
     # 解析命令行参数
     args = parse_arguments()
+
+    # 桌面端启动前数据库身份校验/逻辑快照（Issue #179）：独立子命令，
+    # 不加载业务配置、不初始化业务日志，校验后立即退出。
+    if args.desktop_db_snapshot:
+        from src.services.desktop_db_guard import run_desktop_db_snapshot_cli
+
+        return run_desktop_db_snapshot_cli(
+            source_path=args.desktop_db_snapshot,
+            output_path=args.desktop_db_snapshot_output or "",
+            report_path=args.desktop_db_identity_report,
+        )
+
+    if args.desktop_db_identity_check:
+        from src.services.desktop_db_guard import run_desktop_db_identity_check_cli
+
+        return run_desktop_db_identity_check_cli(
+            db_path=args.desktop_db_identity_check,
+            report_path=args.desktop_db_identity_report,
+        )
 
     # 在配置加载前先初始化 bootstrap 日志，确保早期失败也能落盘
     try:

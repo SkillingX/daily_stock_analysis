@@ -173,3 +173,21 @@ if ($packagedTemplateCount -ne $sourceTemplateCount) {
 }
 
 Write-Host 'Backend build completed.'
+
+Write-Host 'Building desktop DB guard helper (onefile, stdlib only)...'
+$guardPyInstallerArgs = @(
+  '-m', 'PyInstaller',
+  '--name', 'desktop_db_guard',
+  '--onefile',
+  '--noconfirm',
+  '--console',
+  "${PSScriptRoot}\desktop_db_guard_entry.py"
+)
+Write-Host "Running: $pythonBin $($guardPyInstallerArgs -join ' ')"
+& $pythonBin @guardPyInstallerArgs
+if ($LASTEXITCODE -ne 0) {
+  throw "PyInstaller desktop_db_guard helper failed with exit code $LASTEXITCODE."
+}
+if (!(Test-Path 'dist\desktop_db_guard.exe')) {
+  throw 'desktop_db_guard.exe was not generated.'
+}

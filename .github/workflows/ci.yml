@@ -238,6 +238,195 @@ jobs:
         working-directory: apps/dsa-desktop
       - name: Verify updater artifacts
         run: powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-updater-artifacts.ps1 -DistDir apps/dsa-desktop/dist
+      - name: Checkout old baseline (5ec71aad) into sibling directory
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        uses: actions/checkout@v5
+        with:
+          ref: 5ec71aadc83c88d12824f3211a8559ec0b52dae8
+          path: old-baseline
+          persist-credentials: false
+      - name: Derive candidate metadata from latest.yml
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        id: candidate-meta
+        run: |
+          $latestPath = 'apps/dsa-desktop/dist/latest.yml'
+          $candidateVersion = $null
+          Get-Content $latestPath | ForEach-Object {
+            if ($_ -match '^version:\s*(.+)$') { $candidateVersion = $Matches[1].Trim() }
+          }
+          if (!$candidateVersion) { throw 'latest.yml has no version' }
+          $installerName = "daily-stock-analysis-windows-installer-v$candidateVersion.exe"
+          if (!(Test-Path "apps/dsa-desktop/dist/$installerName")) { throw "candidate installer missing: $installerName" }
+          "candidate-version=$candidateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "candidate-installer-name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Sanitize and build old baseline installer (sibling directory)
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        run: |
+          # 净化：旧样例整体替换为候选空白样例（不读取/不比较/不输出旧值）。
+          Copy-Item .env.example old-baseline/.env.example -Force
+          $hashed = (Get-FileHash 'old-baseline/.env.example' -Algorithm SHA256).Hash
+          Write-Host "old baseline env.example sanitized; sha256=$hashed"
+          # 旧测试构建版本必须低于候选（仅测试工作目录内指定）。
+          $pkgPath = 'old-baseline/apps/dsa-desktop/package.json'
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $pkg.version = '3.20.0'
+          $pkg | ConvertTo-Json -Depth 20 | Set-Content $pkgPath -Encoding UTF8
+          python -m pip install -r old-baseline/requirements.txt
+          Push-Location old-baseline
+          $env:DSA_SKIP_DEVMODE_CHECK = 'true'
+          powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          Pop-Location
+          if (!(Test-Path 'old-baseline/apps/dsa-desktop/dist')) { throw 'old baseline installer missing after build' }
+          Write-Host 'old baseline installer built in sibling directory.'
+      - name: Run real installer/portable/in-app-update acceptance
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        env:
+          CANDIDATE_INSTALLER_NAME: ${{ steps.candidate-meta.outputs.candidate-installer-name }}
+        run: |
+          $oldInstaller = Get-ChildItem 'old-baseline/apps/dsa-desktop/dist' -Recurse -Filter 'daily-stock-analysis-windows-installer-*.exe' | Select-Object -First 1
+          if (!$oldInstaller) { throw 'old installer artifact missing' }
+          # fixture 生成需要仓库 sqlalchemy（candidate job 的 Python 已装）。
+          python -m pip install sqlalchemy
+          $evidenceDir = Join-Path $env:RUNNER_TEMP 'dsa-acceptance-evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+          if (!(Test-Path 'apps/dsa-desktop/dist/win-unpacked')) { throw 'candidate win-unpacked missing in dist' }
+          $params = @{
+            OldInstaller           = $oldInstaller.FullName
+            CandidateInstaller     = "apps/dsa-desktop/dist/$env:CANDIDATE_INSTALLER_NAME"
+            CandidateWinUnpacked   = 'apps/dsa-desktop/dist/win-unpacked'
+            CandidateDist          = 'apps/dsa-desktop/dist'
+            RepoRoot               = (Get-Location).Path
+            EvidenceDir            = $evidenceDir
+            PythonBin              = (Join-Path $env:pythonLocation 'python.exe')
+            NodeBin                = (Get-Command node).Source
+            GatedRunner            = $true
+          }
+          & ./scripts/accept-desktop-windows.ps1 @params 2>&1 |
+            Out-File -FilePath acceptance-stdout.log -Encoding utf8
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content acceptance-stdout.log -Tail 60 | Write-Host
+            throw "acceptance failed (exit $LASTEXITCODE); full log in acceptance-stdout.log"
+          }
+      - name: Real three-route report rendering (ordinary CLI + fundamentals + deep SSE)
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        run: |
+          # 真实三路（独立于更新场景 7 的空 profile 实例——该实例
+          # Agent 关闭、API 400，不能承担深研/基本面验收）：
+          # 1) 候选捆绑 backend 复制进私有 fixture 目录（exe 目录已知），
+          #    ordinary 报告真实写在 exe 旁 _internal/reports/。
+          # 2) 深研/基本面用同一私有副本以 --serve-only 独立启动（私有
+          #    ENV_FILE/DB/日志，fixture 环回模型 127.0.0.1:9 占位，
+          #    环境取自已验证的 Mac runner 语义），health 后跑精确的
+          #    accept-desktop-three-routes.py HTTP/SSE。
+          # 只停本步 spawn 的进程；无生产路由、无凭据，报告仅私有
+          # fixture 标记。
+          $candidateBackendDir = 'apps/dsa-desktop/dist/win-unpacked/resources/backend/stock_analysis'
+          if (!(Test-Path $candidateBackendDir)) { throw 'candidate bundled backend missing' }
+          $routeRoot = Join-Path $env:RUNNER_TEMP ("dsa-three-routes-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $routeRoot | Out-Null
+          $fixtureExeDir = Join-Path $routeRoot 'backend'
+          Copy-Item $candidateBackendDir $fixtureExeDir -Recurse -Force
+          $fixtureExe = Join-Path $fixtureExeDir 'stock_analysis.exe'
+          if (!(Test-Path $fixtureExe)) { throw 'candidate backend copy missing stock_analysis.exe' }
+
+          # ordinary：私有 DB/ENV_FILE，报告真实位置 = exe 目录旁 _internal/reports。
+          $env:DATABASE_PATH = Join-Path $routeRoot 'ordinary.db'
+          $env:ENV_FILE = Join-Path $routeRoot 'ordinary.env'
+          Set-Content -Path $env:ENV_FILE -Value "# three-route ordinary stub config`n" -Encoding UTF8
+          python scripts/replay-178-ordinary-cli.py $fixtureExe
+          if ($LASTEXITCODE -ne 0) { throw 'ordinary CLI three-route smoke failed' }
+          $reportDir = Join-Path (Split-Path $fixtureExe -Parent) '_internal\reports'
+          if (!(Test-Path $reportDir)) { throw "ordinary report directory missing at the exe side: $reportDir" }
+          $reportFiles = Get-ChildItem $reportDir -Recurse -Filter 'report_*.md' -ErrorAction SilentlyContinue
+          $reportText = ($reportFiles | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          if ($reportText -notmatch '盘中决策护栏') { throw 'ordinary report missing 盘中决策护栏' }
+          if ($reportText -notmatch '行动窗口') { throw 'ordinary report missing 行动窗口 table' }
+          Write-Host 'ordinary OK: 盘中决策护栏 + 行动窗口 table present (exe-side _internal/reports)'
+          Remove-Item Env:DATABASE_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:ENV_FILE -ErrorAction SilentlyContinue
+
+          # 深研/基本面：独立候选 backend --serve-only（私有状态）。
+          # DATABASE_PATH/ENV_FILE 必须在 Start-Process 之前写入进程
+          # 环境——子进程只继承 spawn 时刻的环境，之后修改无效。
+          $svcRoot = Join-Path $routeRoot 'service'
+          $svcLogDir = Join-Path $svcRoot 'logs'
+          New-Item -ItemType Directory -Force -Path $svcLogDir | Out-Null
+          $svcEnvPath = Join-Path $svcRoot 'route.env'
+          # 环境取自已验证的 Mac runner（replay-178-macos-routes.sh 语义）：
+          # fixture 环回模型占位 base URL 不触外网，无任何真实凭据。
+          Set-Content -Path $svcEnvPath -Value @(
+            'REPORT_RENDERER_ENABLED=true'
+            'AGENT_MODE=true'
+            'LITELLM_MODEL=openai/fixture'
+            'OPENAI_API_KEY=fixture-only'
+            'OPENAI_BASE_URL=http://127.0.0.1:9/v1'
+            'FUNDAMENTALS_REPORT_TIMEOUT_SECONDS=8'
+            'FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=3'
+            'DEEP_RESEARCH_TIMEOUT_SECONDS=90'
+            'DATA_SOURCE_PROFILE=legacy'
+            'ENABLE_IFIND_MCP=false'
+            'ENABLE_IFIND_HTTP_API=false'
+            'TUSHARE_TOKEN='
+            'LITELLM_MODE=PRODUCTION'
+            'LITELLM_LOCAL_MODEL_COST_MAP=true'
+          ) -Encoding UTF8
+          # 可用端口：探测后立即释放，后端以该端口启动。
+          $svcListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $svcListener.Start()
+          $svcPort = $svcListener.LocalEndpoint.Port
+          $svcListener.Stop()
+          $env:DATABASE_PATH = Join-Path $svcRoot 'service.db'
+          $env:ENV_FILE = $svcEnvPath
+          $svcProc = Start-Process -FilePath $fixtureExe `
+            -ArgumentList '--serve-only','--host','127.0.0.1','--port',"$svcPort" `
+            -WorkingDirectory $svcRoot -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $svcLogDir 'service.out.log') `
+            -RedirectStandardError (Join-Path $svcLogDir 'service.err.log')
+          $svcReady = $false
+          try {
+            $svcDeadline = (Get-Date).AddSeconds(75)
+            while ((Get-Date) -lt $svcDeadline) {
+              Start-Sleep -Milliseconds 800
+              try {
+                $health = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$svcPort/api/health" -TimeoutSec 3
+                if ($health.StatusCode -eq 200) { $svcReady = $true; break }
+              } catch {
+                if ($svcProc.HasExited) { break }
+              }
+            }
+            if (-not $svcReady) { throw 'three-route service backend health not reachable on the fixture port' }
+            python scripts/accept-desktop-three-routes.py "http://127.0.0.1:$svcPort"
+            if ($LASTEXITCODE -ne 0) { throw 'three-route fundamentals/deep SSE acceptance failed' }
+            Write-Host 'three-route OK: fundamentals template + deep SSE terminal accepted'
+          } finally {
+            Remove-Item Env:DATABASE_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:ENV_FILE -ErrorAction SilentlyContinue
+            if ($svcProc -and -not $svcProc.HasExited) {
+              Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Collect scrubbed acceptance evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        run: |
+          # 白名单证据：验收状态 JSON 与操作日志；绝不上传旧安装树、
+          # 生成的 .env、SQLite 库或任何密钥材料。
+          $evidenceDir = Join-Path $env:RUNNER_TEMP 'dsa-acceptance-evidence'
+          if (Test-Path 'acceptance-stdout.log') {
+            Copy-Item 'acceptance-stdout.log' (Join-Path $evidenceDir 'acceptance-stdout.log') -Force
+          }
+          Get-ChildItem $evidenceDir | Select-Object -ExpandProperty Name
+      - name: Upload acceptance evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-acceptance-evidence
+          path: ${{ runner.temp }}/dsa-acceptance-evidence
+          if-no-files-found: ignore
+          retention-days: 14
 
   web-gate:
     name: web-gate
