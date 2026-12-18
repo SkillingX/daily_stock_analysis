@@ -23,6 +23,7 @@ from json_repair import repair_json
 from litellm.router import Router
 
 from src.llm.concurrency import limited_completion
+from src.llm.native_transport import NativeTransportError, dispatch_native_plan
 from src.agent.llm_adapter import (
     get_thinking_extra_body,
     resolve_fallback_litellm_wire_models,
@@ -2464,6 +2465,7 @@ class GeminiAnalyzer:
         self._resolved_prompt_state: Optional[Dict[str, Any]] = None
         self._router: Optional[Router] = None
         self._legacy_router_model_list: List[Dict[str, Any]] = []
+        self._native_transport_labels_emitted: set[str] = set()
         self._litellm_available = False
         self._init_litellm()
         if not self._litellm_available:
@@ -2716,6 +2718,45 @@ class GeminiAnalyzer:
         """Check if LiteLLM is properly configured with at least one API key."""
         return self._router is not None or self._litellm_available
 
+    def _resolve_native_transport_plan(self, model: str, config: Config) -> Any:
+        """Return a native plan when the model is opted in and fully native-capable.
+
+        ``LLM_NATIVE_TRANSPORT=native`` 时仅接管已验证形态（openai 兼容 +
+        显式 api_base）的部署；其余渠道保持 LiteLLM 路径并记录一次性明确
+        标签，保证过渡期默认行为与回滚不变。
+        """
+        if getattr(config, "llm_native_transport", "") != "native":
+            return None
+        from src.llm.native_transport import (
+            native_block_reason,
+            resolve_native_plan,
+        )
+
+        plan = resolve_native_plan(model, config.llm_model_list)
+        if plan is not None:
+            return plan
+        reason: str
+        entries = [
+            entry
+            for entry in config.llm_model_list or []
+            if isinstance(entry, dict)
+            and str(entry.get("model_name") or "").strip() == model
+        ]
+        if not entries:
+            reason = "no matching model_list deployment (legacy/direct path keeps LiteLLM)"
+        else:
+            params = entries[0].get("litellm_params") or {}
+            reason = native_block_reason(params) or "unknown"
+        if model not in self._native_transport_labels_emitted:
+            self._native_transport_labels_emitted.add(model)
+            logger.warning(
+                "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s keeps "
+                "the LiteLLM path: %s",
+                model,
+                reason,
+            )
+        return None
+
     def _dispatch_litellm_completion(
         self,
         model: str,
@@ -2733,6 +2774,9 @@ class GeminiAnalyzer:
             wire_models,
             config.minimax_reasoning_effort,
         )
+        native_plan = self._resolve_native_transport_plan(model, config)
+        if native_plan is not None:
+            return dispatch_native_plan(native_plan, effective_kwargs)
         if use_channel_router and self._router and model in router_model_names:
             return limited_completion(self._router.completion, **effective_kwargs)
         if self._router and model == config.litellm_model and not use_channel_router:
@@ -2759,6 +2803,23 @@ class GeminiAnalyzer:
         if messages is not None:
             usage = attach_message_hmacs(usage, messages)
         return usage
+
+    def _shrink_call_budget_after_stream_failure(
+        self,
+        stream_response: Any,
+        call_kwargs: Dict[str, Any],
+    ) -> None:
+        """流失败后把非流式回退的预算收缩到共享调用预算的剩余值。
+
+        原生流边界经 ``remaining_timeout`` 暴露单调预算余量（元数据帧滴流
+        或断流后剩余可能为 0）；LiteLLM 流没有该属性，行为保持不变。
+        """
+        remaining = getattr(stream_response, "remaining_timeout", None)
+        if not isinstance(remaining, (int, float)) or remaining < 0:
+            return
+        current = call_kwargs.get("timeout")
+        if isinstance(current, (int, float)):
+            call_kwargs["timeout"] = min(float(current), float(remaining))
 
     @staticmethod
     def _get_response_field(obj: Any, key: str) -> Any:
@@ -3087,6 +3148,22 @@ class GeminiAnalyzer:
         )
         requested_temperature = generation_config.get("temperature", 0.7)
 
+        # 原生模式下由本次调用持有单一单调预算：跨别名、跨部署与参数恢复
+        # 尝试共享（legacy 路径保持逐模型完整超时的既有行为不变）。
+        native_call_deadline: Optional[float] = None
+        if getattr(config, "llm_native_transport", "") == "native":
+            call_budget_seconds = generation_config.get("timeout_seconds")
+            if call_budget_seconds is None:
+                call_budget_seconds = getattr(
+                    config, "llm_stream_response_timeout", 90.0
+                )
+            try:
+                call_budget = float(call_budget_seconds)
+            except (TypeError, ValueError):
+                call_budget = 90.0
+            if call_budget > 0:
+                native_call_deadline = time.monotonic() + call_budget
+
         models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
         models_to_try = [m for m in models_to_try if m]
 
@@ -3156,9 +3233,20 @@ class GeminiAnalyzer:
                     requested_temperature,
                     model_list=recovery_model_list,
                 )
+                if native_call_deadline is not None:
+                    # 单一预算所有者：本别名（含其部署与恢复尝试）只拿剩余值。
+                    remaining_budget = native_call_deadline - time.monotonic()
+                    if remaining_budget <= 0:
+                        raise NativeTransportError(
+                            f"shared native call budget exhausted before model "
+                            f"{model}; no request sent",
+                            failoverable=False,
+                        )
+                    call_kwargs["timeout"] = remaining_budget
 
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
+                stream_response: Any = None
 
                 if stream:
                     try:
@@ -3184,6 +3272,9 @@ class GeminiAnalyzer:
                             progress_callback=stream_progress_callback,
                         )
                     except _LiteLLMStreamError as exc:
+                        self._shrink_call_budget_after_stream_failure(
+                            stream_response, call_kwargs
+                        )
                         if exc.partial_received:
                             logger.warning(
                                 "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
@@ -3197,7 +3288,22 @@ class GeminiAnalyzer:
                                 exc,
                             )
                         last_error = exc
+                    except NativeTransportError as exc:
+                        # 原生边界的预流显式传输失败：部署/模型回退按剩余预算
+                        # 处理（dispatch 内跨部署、此处跨模型），不对同一模型
+                        # 再发一次仅切换流模式的物理请求。
+                        logger.warning(
+                            "[NativeTransport] %s stream request failed before "
+                            "first chunk, continuing deployment/model fallback: %s",
+                            model,
+                            exc,
+                        )
+                        last_error = exc
+                        continue
                     except Exception as exc:
+                        self._shrink_call_budget_after_stream_failure(
+                            stream_response, call_kwargs
+                        )
                         logger.warning(
                             "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
                             model,
