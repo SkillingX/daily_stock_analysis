@@ -265,6 +265,36 @@ export type AlphaSiftScreenTaskStatus = {
   engine?: ScreeningEngine | null;
 };
 
+export type PromotionAction = 'watchlist' | 'analysis';
+
+export type PromotionItemStatus =
+  | 'added'
+  | 'submitted'
+  | 'duplicate'
+  | 'already_promoted'
+  | 'rejected';
+
+export type AlphaSiftPromotionItem = {
+  code: string;
+  requestedCode: string;
+  status: PromotionItemStatus;
+  taskId?: string | null;
+  existingTaskId?: string | null;
+  reason?: string | null;
+};
+
+export type AlphaSiftPromotionResponse = {
+  runId: string;
+  action: PromotionAction;
+  sessionDate: string;
+  items: AlphaSiftPromotionItem[];
+  addedCount: number;
+  submittedCount: number;
+  duplicateCount: number;
+  alreadyPromotedCount: number;
+  rejectedCount: number;
+};
+
 async function setAlphaSiftEnabled(value: 'true' | 'false'): Promise<void> {
   const config = await systemConfigApi.getConfig(false);
   await systemConfigApi.update({
@@ -304,6 +334,15 @@ export const alphasiftApi = {
   async getScreenTask(taskId: string): Promise<AlphaSiftScreenTaskStatus> {
     const response = await apiClient.get<Record<string, unknown>>(`/api/v1/alphasift/screen/tasks/${encodeURIComponent(taskId)}`);
     return toCamelCase<AlphaSiftScreenTaskStatus>(response.data);
+  },
+
+  async promoteCandidates(payload: { runId: string; action: PromotionAction; codes: string[] }): Promise<AlphaSiftPromotionResponse> {
+    const response = await apiClient.post<Record<string, unknown>>(
+      `/api/v1/alphasift/screen/runs/${encodeURIComponent(payload.runId)}/promote`,
+      { action: payload.action, codes: payload.codes },
+      { timeout: ALPHASIFT_SCREEN_TIMEOUT_MS },
+    );
+    return toCamelCase<AlphaSiftPromotionResponse>(response.data);
   },
 
   async getStrategies(): Promise<AlphaSiftStrategiesResponse> {

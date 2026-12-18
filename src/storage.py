@@ -802,6 +802,32 @@ class ScreeningRun(Base):
         }
 
 
+class ScreeningPromotion(Base):
+    """内置选股候选的显式晋升账本（#181）。
+
+    (run_id, action, code) 唯一，code 为规范形态。analysis 动作记录提交
+    的分析任务 ID（即报告 query_id）：同一晋升操作在任务完成或服务重启
+    后重试时指向同一份报告，不创建第二份；任务失败/取消且无历史报告时
+    同操作重放更新本行 task_id。watchlist 动作不记账（自选本身是幂等
+    集合，已存在即重复）。
+    """
+
+    __tablename__ = "screening_promotions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    code: Mapped[str] = mapped_column(String(16), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", "action", "code", name="uq_screening_promotion_key"
+        ),
+    )
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 

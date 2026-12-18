@@ -9,7 +9,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
-from api.deps import get_config_dep
+from api.deps import get_config_dep, get_system_config_service
 from api.v1.errors import api_error
 from src.config import Config
 from src.services.alphasift_service import AlphaSiftService
@@ -25,11 +25,21 @@ from src.services.screening.contract import (
     BuiltinScreeningRunListResponse,
     BuiltinScreeningRunPayload,
     BuiltinScreeningRunResultPayload,
+    CandidatePromotionRequest,
+    CandidatePromotionResponse,
+)
+from src.services.screening.promotion import (
+    CandidatePromotionService,
+    PromotionLedgerUnavailableError,
+    ScreeningRunExpiredError,
+    ScreeningRunNotFoundError,
 )
 from src.services.screening.service import (
     BuiltinScreeningService,
     ScreeningDisabledError,
 )
+from src.services.system_config_service import ConfigConflictError
+from src.services.system_config_service import SystemConfigService
 from src.services.task_queue import TaskStatus as QueueTaskStatus
 from src.services.task_queue import get_task_queue
 
@@ -351,6 +361,57 @@ def builtin_screening_run_detail(
             f"选股运行 {run_id} 不存在",
         )
     return BuiltinScreeningRunPayload(**run)
+
+
+@router.post(
+    "/screen/runs/{run_id}/promote",
+    response_model=CandidatePromotionResponse,
+    summary="晋升内置选股候选",
+    description=(
+        "把已持久化内置选股 run 的合格候选显式加入自选（watchlist）或提交"
+        "现有分析任务（analysis）。服务端校验 run 资格与会话过期，以规范"
+        "码匹配存储候选；页面提供的行情、风险标记或元数据不作为权限或资格"
+        "依据。同一晋升操作最多产出一份报告，会话滚动后的旧运行不可晋升。"
+    ),
+)
+def promote_screening_run(
+    run_id: str,
+    request: CandidatePromotionRequest,
+    config: Config = Depends(get_config_dep),
+    system_config: SystemConfigService = Depends(get_system_config_service),
+) -> CandidatePromotionResponse:
+    _ensure_builtin_enabled(config)
+    # 共享 app 生命周期的 SystemConfigService：晋升的自选写入必须与
+    # settings/watchlist 共享同一 ConfigManager 实例（同一把 mutation
+    # lock 与版本 CAS 边界），per-request 新实例会绕开原子性契约。
+    service = CandidatePromotionService(
+        config, system_config_service=system_config
+    )
+    try:
+        outcome = service.promote(
+            run_id=run_id,
+            action=request.action,
+            codes=list(request.codes),
+        )
+    except ScreeningRunNotFoundError as exc:
+        raise api_error(404, "screening_run_not_found", str(exc))
+    except ScreeningRunExpiredError as exc:
+        raise api_error(410, "screening_run_expired", str(exc))
+    except PromotionLedgerUnavailableError as exc:
+        raise api_error(503, "promotion_ledger_unavailable", str(exc))
+    except ScreeningDisabledError as exc:
+        raise api_error(403, "screening_builtin_disabled", str(exc))
+    except ConfigConflictError as exc:
+        # watchlist 合并重试耗尽：与 settings 一致的 409 契约（顶层字段）。
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "config_version_conflict",
+                "message": "自选列表已被并发修改，请刷新后重试",
+                "current_config_version": exc.current_version,
+            },
+        )
+    return CandidatePromotionResponse(**outcome)
 
 
 @router.post("/screen")

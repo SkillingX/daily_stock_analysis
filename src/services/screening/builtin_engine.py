@@ -1370,6 +1370,19 @@ def _infer_phase_at(observed_at: pd.Timestamp) -> str:
     return phase
 
 
+def effective_session_date(now: Optional[Any] = None) -> str:
+    """当前有效快照会话日（真实交易日历）。
+
+    盘中与收盘后为当日 session；开盘前与非交易日为上一已完成 session。
+    候选晋升的 run 过期判定以此为唯一口径：run 的 session_date 与当前
+    有效会话日一致才可晋升，会话滚动后旧 run 的快照不再代表当前会话。
+    ``now`` 可为 datetime 或 pd.Timestamp，缺省为市场当前时钟。
+    """
+    clock = _assessment_clock("", pd.Timestamp(now) if now is not None else None)
+    _window_open, session_date = _valid_session_window(clock)
+    return session_date
+
+
 def _data_scope_note(
     *, snapshot_source: str, snapshot_observed_at: str, snapshot_phase: str, session_date: str
 ) -> str:

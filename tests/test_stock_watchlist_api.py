@@ -1,66 +1,74 @@
 # -*- coding: utf-8 -*-
-"""Watchlist API regressions for stock-code variant matching."""
+"""Watchlist API regressions for stock-code variant matching.
+
+自选突变经 SystemConfigService.mutate_stock_list 共享入口（与候选晋升
+同一写契约）；本回归用真实服务加临时 .env 验证端点层的等价变体匹配。
+"""
+
+import tempfile
+from pathlib import Path
 
 from api.v1.endpoints.stocks import add_to_watchlist, remove_from_watchlist
 from api.v1.schemas.history import WatchlistRequest
+from src.core.config_manager import ConfigManager
+from src.services.system_config_service import SystemConfigService
 
 
-class FakeSystemConfigService:
+class _EnvStore:
     def __init__(self, stock_list: str) -> None:
-        self.stock_list = stock_list
-        self.config_version = "cfg-v1"
-        self.update_calls: list[str] = []
+        self._tmp = tempfile.TemporaryDirectory()
+        self.env_path = Path(self._tmp.name) / ".env"
+        self.env_path.write_text(f"STOCK_LIST={stock_list}\n", encoding="utf-8")
+        self.service = SystemConfigService(
+            manager=ConfigManager(env_path=self.env_path)
+        )
 
-    def get_config(self, include_schema: bool = False) -> dict:
-        return {
-            "config_version": self.config_version,
-            "items": [{"key": "STOCK_LIST", "value": self.stock_list}],
-        }
+    def cleanup(self) -> None:
+        self._tmp.cleanup()
 
-    def update(self, **kwargs) -> None:
-        items = kwargs["items"]
-        self.stock_list = items[0]["value"]
-        self.update_calls.append(self.stock_list)
+    def stock_list(self) -> str:
+        return self.env_path.read_text(encoding="utf-8").strip()
 
 
 def test_watchlist_add_deduplicates_raw_hk_code_against_prefixed_variant() -> None:
-    service = FakeSystemConfigService("00700")
+    store = _EnvStore("00700")
 
     response = add_to_watchlist(
         WatchlistRequest(stock_code="HK00700"),
-        service=service,
+        service=store.service,
     )
 
     assert response.stock_codes == ["00700"]
-    assert service.stock_list == "00700"
-    assert service.update_calls == []
+    assert store.stock_list() == "STOCK_LIST=00700"
+    store.cleanup()
 
 
 def test_watchlist_remove_deletes_raw_hk_code_from_prefixed_variant_request() -> None:
-    service = FakeSystemConfigService("00700")
+    store = _EnvStore("00700")
 
     response = remove_from_watchlist(
         WatchlistRequest(stock_code="HK00700"),
-        service=service,
+        service=store.service,
     )
 
     assert response.stock_codes == []
-    assert service.stock_list == ""
-    assert service.update_calls == [""]
+    assert store.stock_list() == "STOCK_LIST="
+    store.cleanup()
 
 
 def test_watchlist_matching_is_case_insensitive_for_us_tickers() -> None:
-    service = FakeSystemConfigService("aapl")
+    store = _EnvStore("aapl")
 
     add_response = add_to_watchlist(
         WatchlistRequest(stock_code="AAPL"),
-        service=service,
+        service=store.service,
     )
     remove_response = remove_from_watchlist(
         WatchlistRequest(stock_code="AAPL"),
-        service=service,
+        service=store.service,
     )
 
     assert add_response.stock_codes == ["aapl"]
     assert remove_response.stock_codes == []
-    assert service.update_calls == [""]
+    assert store.stock_list() == "STOCK_LIST="
+    store.cleanup()

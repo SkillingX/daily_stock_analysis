@@ -37,12 +37,17 @@ import {
   type AlphaSiftScreenTaskStatus,
   type AlphaSiftStrategy,
   type BuiltinScreeningStatusBlock,
+  type PromotionAction,
+  type AlphaSiftPromotionResponse,
   type ScreeningEngine,
 } from '../api/alphasift';
 import { formatParsedApiError, getParsedApiError, toApiErrorMessage, type ParsedApiError } from '../api/error';
 import { AppPage, Button, InlineAlert } from '../components/common';
 
 const MARKETS = [{ id: 'cn', label: 'A 股' }];
+// 晋升单请求上限与后端分析准入一致（50 distinct 规范码）。
+const PROMOTION_MAX_CODES = 50;
+
 const BUILTIN_STRATEGY: AlphaSiftStrategy = {
   id: 'dual_low',
   name: '双低选股（内置）',
@@ -472,6 +477,10 @@ const StockScreeningPage: React.FC = () => {
   const [hotspotError, setHotspotError] = useState('');
   const [screenMeta, setScreenMeta] = useState<AlphaSiftScreenResponse | null>(null);
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
+  const [selectedCandidateCodes, setSelectedCandidateCodes] = useState<string[]>([]);
+  const [promotionBusy, setPromotionBusy] = useState(false);
+  const [promotionNotice, setPromotionNotice] = useState<AlphaSiftPromotionResponse | null>(null);
+  const [promotionError, setPromotionError] = useState('');
   const [loading, setLoading] = useState(Boolean(restoredTask?.taskId));
   const [enabling, setEnabling] = useState(false);
   const [loadingStrategies, setLoadingStrategies] = useState(false);
@@ -512,12 +521,82 @@ const StockScreeningPage: React.FC = () => {
     setScreenMeta(result);
     setCandidates(nextCandidates);
     setExpandedCode(nextCandidates[0]?.code ?? null);
+    setSelectedCandidateCodes([]);
+    setPromotionNotice(null);
+    setPromotionError('');
   }, []);
 
   const clearScreeningResults = () => {
     setCandidates([]);
     setScreenMeta(null);
     setExpandedCode(null);
+    setSelectedCandidateCodes([]);
+    setPromotionNotice(null);
+    setPromotionError('');
+  };
+
+  // 晋升只对「已持久化的内置 run」有意义：外部引擎候选没有服务端 run
+  // 身份，不显示选择列与晋升操作（资格由服务端按存储的 run 候选校验）。
+  const promotableRunId = isBuiltinRun && screenMeta?.persisted && screenMeta.runId
+    ? screenMeta.runId
+    : null;
+  const latestRunIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    latestRunIdRef.current = screenMeta?.runId ?? null;
+  }, [screenMeta?.runId]);
+  const selectedCandidateSet = useMemo(
+    () => new Set(selectedCandidateCodes),
+    [selectedCandidateCodes],
+  );
+  // 晋升单请求上限与后端准入一致（50）；全选在超过时截断，避免不透明 422。
+  const allSelectableSelected =
+    selectedCandidateCodes.length > 0 &&
+    candidates.slice(0, PROMOTION_MAX_CODES).every((item) => selectedCandidateSet.has(item.code));
+  const selectionTruncated = candidates.length > PROMOTION_MAX_CODES;
+
+  const toggleCandidateSelection = (code: string) => {
+    setSelectedCandidateCodes((previous) => {
+      if (previous.includes(code)) {
+        return previous.filter((value) => value !== code);
+      }
+      return candidates
+        .filter((item) => previous.includes(item.code) || item.code === code)
+        .map((item) => item.code);
+    });
+  };
+
+  const toggleAllCandidateSelection = () => {
+    setSelectedCandidateCodes(
+      allSelectableSelected ? [] : candidates.slice(0, PROMOTION_MAX_CODES).map((item) => item.code),
+    );
+  };
+
+  const handlePromote = async (action: PromotionAction) => {
+    if (!promotableRunId || selectedCandidateCodes.length === 0) {
+      return;
+    }
+    const requestRunId = promotableRunId;
+    setPromotionBusy(true);
+    setPromotionError('');
+    try {
+      const outcome = await alphasiftApi.promoteCandidates({
+        runId: requestRunId,
+        action,
+        codes: selectedCandidateCodes,
+      });
+      // 新的筛选运行已替换当前结果时丢弃过期晋升反馈，避免旧操作的
+      // 响应覆盖新 run 的状态。
+      if (latestRunIdRef.current === requestRunId) {
+        setPromotionNotice(outcome);
+        setSelectedCandidateCodes([]);
+      }
+    } catch (promotionFailure: unknown) {
+      if (latestRunIdRef.current === requestRunId) {
+        setPromotionError(formatParsedApiError(getParsedApiError(promotionFailure)));
+      }
+    } finally {
+      setPromotionBusy(false);
+    }
   };
 
   const loadHotspotDetail = useCallback(async (topic: string, options: { refresh?: boolean } = {}) => {
@@ -1409,6 +1488,95 @@ const StockScreeningPage: React.FC = () => {
           </div>
         </div>
 
+        {promotableRunId && candidates.length > 0 ? (
+          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-border bg-surface/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3 text-sm text-secondary-text">
+              <label className="flex items-center gap-2 font-medium text-foreground">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-cyan"
+                  checked={allSelectableSelected}
+                  disabled={promotionBusy}
+                  onChange={toggleAllCandidateSelection}
+                  aria-label="全选候选"
+                />
+                全选
+              </label>
+              <span>
+                已选 {selectedCandidateCodes.length} / {candidates.length} 条
+                {selectionTruncated ? '（晋升单次最多 50 条，全选取前 50）' : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="rounded-lg border border-border bg-surface px-4 py-2 text-sm font-semibold text-foreground transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={promotionBusy || selectedCandidateCodes.length === 0}
+                onClick={() => void handlePromote('watchlist')}
+              >
+                加入自选
+              </button>
+              <button
+                type="button"
+                className="rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-white transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={promotionBusy || selectedCandidateCodes.length === 0}
+                onClick={() => void handlePromote('analysis')}
+              >
+                提交分析
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {promotionError ? (
+          <p className="mb-4 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning">
+            {promotionError}
+          </p>
+        ) : null}
+
+        {promotionNotice ? (
+          <div className="mb-4 rounded-xl border border-border bg-surface/80 px-4 py-3 text-sm">
+            <p className="font-semibold text-foreground">
+              {promotionNotice.action === 'watchlist' ? '加入自选结果' : '提交分析结果'}
+              ：
+              {promotionNotice.action === 'watchlist'
+                ? `新增 ${promotionNotice.addedCount} 条`
+                : `新提交 ${promotionNotice.submittedCount} 个任务`}
+              {promotionNotice.duplicateCount > 0 ? ` · 重复跳过 ${promotionNotice.duplicateCount}` : ''}
+              {promotionNotice.alreadyPromotedCount > 0 ? ` · 已晋升 ${promotionNotice.alreadyPromotedCount}` : ''}
+              {promotionNotice.rejectedCount > 0 ? ` · 拒绝 ${promotionNotice.rejectedCount}` : ''}
+            </p>
+            {promotionNotice.action === 'analysis' &&
+            promotionNotice.items.some((item) => item.status === 'submitted') ? (
+              <p className="mt-1 text-secondary-text">
+                任务{' '}
+                {promotionNotice.items
+                  .filter((item) => item.status === 'submitted')
+                  .map((item) => item.taskId)
+                  .join('、')}{' '}
+                已加入队列，
+                <button
+                  type="button"
+                  className="font-semibold text-cyan hover:underline"
+                  onClick={() => navigate('/')}
+                >
+                  到首页查看进度与报告
+                </button>
+                ；同一晋升操作重试不会创建第二份报告。
+              </p>
+            ) : null}
+            {promotionNotice.items.some((item) => item.status === 'rejected') ? (
+              <p className="mt-1 text-warning">
+                未晋升：
+                {promotionNotice.items
+                  .filter((item) => item.status === 'rejected')
+                  .map((item) => `${item.requestedCode}（${item.reason || 'rejected'}）`)
+                  .join('，')}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
         {candidates.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-surface/70 px-5 py-10 text-center">
             <p className="text-sm font-medium text-foreground">
@@ -1427,6 +1595,9 @@ const StockScreeningPage: React.FC = () => {
             <table className="w-full min-w-[860px] border-collapse text-sm">
               <thead className="bg-surface text-left text-xs text-secondary-text">
                 <tr>
+                  {promotableRunId ? (
+                    <th className="w-10 px-3 py-3" aria-label="选择列" />
+                  ) : null}
                   <th className="w-14 px-4 py-3 font-semibold">#</th>
                   <th className="px-4 py-3 font-semibold">代码</th>
                   <th className="px-4 py-3 font-semibold">名称</th>
@@ -1454,6 +1625,24 @@ const StockScreeningPage: React.FC = () => {
                   return (
                     <Fragment key={`${item.rank}-${item.code}`}>
                       <tr className="border-t border-border align-top transition-colors hover:bg-hover/50">
+                        {promotableRunId ? (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              className="h-4 w-4 accent-cyan"
+                              checked={selectedCandidateSet.has(item.code)}
+                              disabled={
+                                promotionBusy ||
+                                // 单请求上限与后端准入一致：满员时未勾选行
+                                // 禁用（取消勾选仍可用），避免必败 422。
+                                (!selectedCandidateSet.has(item.code) &&
+                                  selectedCandidateCodes.length >= PROMOTION_MAX_CODES)
+                              }
+                              onChange={() => toggleCandidateSelection(item.code)}
+                              aria-label={`选择 ${item.code}`}
+                            />
+                          </td>
+                        ) : null}
                         <td className="px-4 py-3 text-secondary-text">{item.rank}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-foreground">{item.code}</td>
                         <td className="px-4 py-3 font-semibold text-foreground">{item.name || '-'}</td>
@@ -1479,7 +1668,7 @@ const StockScreeningPage: React.FC = () => {
                       </tr>
                       {expanded ? (
                         <tr className="border-t border-border bg-surface/45">
-                          <td colSpan={10} className="px-4 py-4">
+                          <td colSpan={promotableRunId ? 11 : 10} className="px-4 py-4">
                             <div className="grid gap-4 lg:grid-cols-[1.1fr_1fr]">
                               <div className="space-y-3">
                                 <div>

@@ -120,3 +120,52 @@ class BuiltinScreeningRunListResponse(BaseModel):
     engine: Literal["builtin"]
     total: Annotated[int, Field(ge=0)]
     runs: List[BuiltinScreeningRunPayload]
+
+
+class CandidatePromotionRequest(BaseModel):
+    """POST /screen/runs/{run_id}/promote 请求（#181 候选晋升）。
+
+    ``codes`` 为页面呈现的原始候选码；服务端只以存储的 run 候选做
+    canonical 匹配，页面携带的行情、风险标记或元数据不作为权限或资格
+    依据。单请求 distinct 规范码上限与现有分析准入一致（50）。
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    action: Literal["watchlist", "analysis"]
+    codes: Annotated[
+        List[Annotated[str, Field(min_length=1, max_length=32)]],
+        Field(min_length=1, max_length=50),
+    ]
+
+
+class PromotionItemPayload(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    # code 为 canonical 形态：A 股候选规范形（6 位数字）或空串（畸形
+    # 输入无法 canonical 化时逐码拒绝，保留 requested_code）——服务端
+    # 在匹配前强制该形，保证响应契约有界。
+    code: Annotated[str, Field(max_length=16)]
+    requested_code: Annotated[str, Field(min_length=1, max_length=32)]
+    status: Literal["added", "submitted", "duplicate", "already_promoted", "rejected"]
+    task_id: Optional[str] = None
+    existing_task_id: Optional[str] = None
+    reason: Optional[
+        Literal["not_in_run", "market_disabled", "invalid_code", "submit_lost"]
+    ] = None
+
+
+class CandidatePromotionResponse(BaseModel):
+    """晋升逐码稳定结果：unlisted/过期/重复输入各自得到确定结局。"""
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    run_id: Annotated[str, Field(min_length=6, max_length=32)]
+    action: Literal["watchlist", "analysis"]
+    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    items: List[PromotionItemPayload] = Field(min_length=1)
+    added_count: Annotated[int, Field(ge=0)]
+    submitted_count: Annotated[int, Field(ge=0)]
+    duplicate_count: Annotated[int, Field(ge=0)]
+    already_promoted_count: Annotated[int, Field(ge=0)]
+    rejected_count: Annotated[int, Field(ge=0)]

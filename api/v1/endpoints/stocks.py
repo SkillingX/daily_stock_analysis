@@ -18,6 +18,7 @@ import re
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, Depends
 
 from api.deps import get_system_config_service
+from src.services.system_config_service import ConfigConflictError
 
 from api.v1.schemas.stocks import (
     ExtractFromImageResponse,
@@ -61,18 +62,6 @@ def _read_watchlist_codes(service: SystemConfigService) -> list[Any]:
     return [c.strip() for c in stock_list_str.split(",") if c.strip()]
 
 
-def _write_watchlist_codes(service: SystemConfigService, codes: list[Any]) -> None:
-    """Persist stock codes to STOCK_LIST as-is (no normalization)."""
-    config_data = service.get_config(include_schema=False)
-    config_version = config_data.get("config_version", "")
-    service.update(
-        config_version=config_version,
-        items=[{"key": "STOCK_LIST", "value": ",".join(codes)}],
-        mask_token="******",
-        reload_now=True,
-    )
-
-
 # Stock code validation patterns (aligned with frontend validateStockCode)
 _STOCK_CODE_RE = re.compile(
     r"^(?:\d{6}"  # A-share 6-digit
@@ -107,14 +96,6 @@ def _validate_and_normalize_stock_code(code: str) -> str:
             },
         )
     return normalize_stock_code(stripped)
-
-
-def _watchlist_match_key(code: str) -> str:
-    """Return the equivalence key used for watchlist add/remove matching."""
-    normalized = normalize_stock_code(code.strip())
-    if re.fullmatch(r"\d{5}", normalized):
-        return f"HK{normalized}"
-    return normalized.upper()
 
 
 @router.post(
@@ -356,12 +337,25 @@ def get_watchlist(
         )
 
 
+def _watchlist_conflict_error(exc: ConfigConflictError) -> HTTPException:
+    """重试上限内仍冲突：返回 409，成功写不被覆盖（与 settings 一致）。"""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "config_version_conflict",
+            "message": "自选列表已被并发修改，请刷新后重试",
+            "current_config_version": exc.current_version,
+        },
+    )
+
+
 @router.post(
     "/watchlist/add",
     response_model=WatchlistResponse,
     responses={
         200: {"description": "已加入自选"},
         400: {"description": "参数错误", "model": ErrorResponse},
+        409: {"description": "并发版本冲突", "model": ErrorResponse},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
     summary="加入自选队列",
@@ -375,17 +369,16 @@ def add_to_watchlist(
     require_stock_market(request.stock_code)
 
     try:
-        validated = _validate_and_normalize_stock_code(request.stock_code)
-        codes = _read_watchlist_codes(service)
-        existing_keys = [_watchlist_match_key(c) for c in codes]
-        if _watchlist_match_key(validated) not in existing_keys:
-            codes.append(request.stock_code.strip())
-            _write_watchlist_codes(service, codes)
+        _validate_and_normalize_stock_code(request.stock_code)
+        mutation = service.mutate_stock_list(add=[request.stock_code.strip()])
         return WatchlistResponse(
-            stock_codes=codes, message=f"已加入 {request.stock_code.strip()}"
+            stock_codes=mutation.final_codes,
+            message=f"已加入 {request.stock_code.strip()}",
         )
     except HTTPException:
         raise
+    except ConfigConflictError as exc:
+        raise _watchlist_conflict_error(exc)
     except Exception as e:
         logger.error(f"加入自选失败: {e}", exc_info=True)
         raise HTTPException(
@@ -400,6 +393,7 @@ def add_to_watchlist(
     responses={
         200: {"description": "已从自选删除"},
         400: {"description": "参数错误", "model": ErrorResponse},
+        409: {"description": "并发版本冲突", "model": ErrorResponse},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
     summary="从自选队列删除",
@@ -410,19 +404,16 @@ def remove_from_watchlist(
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
     try:
-        validated = _validate_and_normalize_stock_code(request.stock_code)
-        codes = _read_watchlist_codes(service)
-        existing_keys = [_watchlist_match_key(c) for c in codes]
-        requested_key = _watchlist_match_key(validated)
-        if requested_key in existing_keys:
-            idx = existing_keys.index(requested_key)
-            codes.pop(idx)
-            _write_watchlist_codes(service, codes)
+        _validate_and_normalize_stock_code(request.stock_code)
+        mutation = service.mutate_stock_list(remove=[request.stock_code.strip()])
         return WatchlistResponse(
-            stock_codes=codes, message=f"已移除 {request.stock_code.strip()}"
+            stock_codes=mutation.final_codes,
+            message=f"已移除 {request.stock_code.strip()}",
         )
     except HTTPException:
         raise
+    except ConfigConflictError as exc:
+        raise _watchlist_conflict_error(exc)
     except Exception as e:
         logger.error(f"从自选删除失败: {e}", exc_info=True)
         raise HTTPException(

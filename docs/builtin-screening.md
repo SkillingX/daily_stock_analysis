@@ -78,3 +78,50 @@
 
 - 不含模型重排（#187）、自选/分析写入（#181）、旧 AlphaSift 入口接管（#182）、ETF/可转债轮动。
 - **待 live 验证**：东财 clist 字段映射（f115/f124/f23 等）与分页行为基于公开接口惯例、akshare 同源实现与仓库内同端点 provider 证据，本地与协调者的直连探测均被代理拦截；真实网络证据待有可达环境补充，在此之前功能保持默认关闭。
+
+## 候选晋升（#181：自选与分析写入）
+
+已持久化的内置运行（engine=builtin、`persisted=true`）的合格候选可显式晋升——加入自选或提交**现有**分析任务。筛选与复算路径不经过晋升，不产生任何写入；promotion 本身不做行情/新闻/模型请求（分析动作产出的报告走现有分析任务全链路）。
+
+### API 契约
+
+- `POST /api/v1/alphasift/screen/runs/{run_id}/promote`：请求 `{action: "watchlist" | "analysis", codes: [原始码, ...]}`（1–50 个，元素 1–32 字符，strict JSON）。响应为逐码稳定结果 `{run_id, action, session_date, items: [{code（canonical 形态，畸形输入允许空串）, requested_code, status, task_id?, existing_task_id?, reason?}], added/submitted/duplicate/already_promoted/rejected 各计数}`。
+- 逐码 `status`：`added`（新加入自选）/ `submitted`（新分析任务）/ `duplicate`（已在自选，或同码任务在跑含其他入口提交的 in-flight）/ `already_promoted`（该操作已产出过报告，带原任务 ID 即报告 query_id）/ `rejected`（`reason`：`not_in_run`/`market_disabled`/`invalid_code`/`submit_lost`）。等价码变体（`600519`、`SH600519`、`600519.SH`）收敛为同一条结果。
+- 运行级错误码：`403 screening_builtin_disabled`（与读回一致）、`404 screening_run_not_found`、`410 screening_run_expired`、`409 config_version_conflict`（自选合并重试耗尽，与 settings 同形含 `current_config_version`）、`503 promotion_ledger_unavailable`（账本判定/写入失败，未提交任何请求）、`422`（请求形状：空 codes、>50、非法 action、非字符串元素）。认证沿用全局中间件：未认证 401 且零副作用。
+
+### 服务端资格：页面数据不作依据
+
+- run 必须存在且为内置引擎持久化运行；`run.session_date` 必须等于当前有效会话日（`builtin_engine.effective_session_date`，真实交易日历：盘中/收盘后为当日 session，盘前与非交易日为上一已完成 session——周五的 run 周六仍可晋升）。会话滚动后旧 run 的快照不再代表当前会话，晋升拒绝（410）。
+- 请求码经 canonical 归一（去交易所前后缀、统一大写）后必须命中该 run 存储结果中的候选；页面提供的行情、风险标记、评分或元数据一律不作权限或资格依据。候选码在自选已存在也不构成晋升资格（`not_in_run`）。
+- 单请求 distinct 规范码上限 50，与现有 `/analyze` 批量准入一致；不新增全局自选规模上限。
+
+### analysis 幂等（pinned）
+
+- 同一晋升操作 =（run_id, action, 规范码）。操作级幂等由 SQLite 账本 `screening_promotions`（`UNIQUE(run_id, action, code)`）承载，**不依赖**队列的 in-flight 去重：
+  - 任务在队列且处于 pending/processing → `duplicate`（带 existing_task_id）；
+  - 任务完成、或队列内存清空（服务重启）后账本行经分析历史确认有报告 → `already_promoted`，不创建第二份报告；
+  - 任务失败/取消且历史确认无报告 → 同操作重放提交并覆盖账本 task_id；
+  - 队列已有其他入口（如普通 `/analyze`）提交的同码 in-flight 任务 → `duplicate` 并记账，该任务完成后同操作重试指向它，不产生第二份报告；
+  - 不同 run 是新的显式操作，不受账本约束，按既有队列准入语义正常提交。普通分析入口行为不变（终态后可重新分析）。
+- **凭据原子性**：`AnalysisTaskQueue.submit_tasks_batch` 新增可选 `admission_callback`——在本批任务 ID 与重复项全部确定之后、任何作业开始执行之前、`_data_lock` 临界区内被调用一次（含仅重复的批次）；晋升在该回调内以**单事务**写入全部 accepted+duplicate 凭据（`ScreeningPromotionRepository.record_many`）。写失败走既有整批回滚：零作业运行、零模型请求，请求以 503 结束，可安全重试。标准调用方不传该参数，行为不变。
+- **并发同操作**：账本读 → 凭据写 → 入队整个 handoff 在晋升服务进程级临界区内串行；快速完成的任务不会在账本行可见前被并发请求重复入队。多实例部署本就有单进程约束（见大盘复盘接口同款说明）。
+
+### 与 settings / 自选编辑的并发契约
+
+- `ConfigManager.apply_updates` 支持 `expected_version`：在 mutation lock 内做版本 CAS，过期提交抛 `ConfigConflictError`（定义在契约层 `src.core.config_manager`，服务层单类 re-export——API 捕获的类与 lock 时冲突实际抛出的类一致）。
+- `ConfigManager.read_snapshot` 一次锁内捕获（config map, config_version, updated_at）：设置页读回（GET）与 STOCK_LIST 突变共用同一一致快照，杜绝「旧列表 + 新版本」配对绕过 CAS。
+- STOCK_LIST 突变收敛为 `SystemConfigService.mutate_stock_list`：自选 add/remove 与晋升共用——单快照读 + 幂等合并（HK 5 位/US 大小写等价匹配同现有 watchlist 语义，新码保留原始输入形态）+ 版本冲突时以最新快照重读合并重试。与 settings 编辑并发时**两个被接受的编辑都保留**；重试上限（4 次）内仍冲突返回 409，成功写幸存。
+- 晋升端点注入 app 生命周期的共享 `SystemConfigService`（`api.deps.get_system_config_service`），与 settings/watchlist 共享同一 ConfigManager 的锁与 CAS 边界。
+
+### Web 行为
+
+- 选股页内置结果区：已持久化运行显示候选选择列（行选择 + 表头全选）与「加入自选」「提交分析」按钮；外部引擎候选无服务端 run 身份，不显示晋升控件。
+- 晋升请求进行中锁定选择控件（含全选）；全选在候选超过 50 时截断到前 50 并提示（与单请求上限一致，避免不透明 422）。
+- 新筛选运行替换结果时清空过期选择并丢弃飞行中旧请求的响应反馈（按 run ID 判定）；晋升反馈逐码展示计数、拒绝原因（含原始码）、analysis 的任务 ID 与「到首页查看进度与报告」链接。
+
+### 验证记录
+
+- `python -m pytest tests/test_config_manager_cas.py tests/test_stock_list_mutation.py tests/test_config_write_race.py tests/test_stock_watchlist_api.py tests/test_system_config_api.py tests/test_screening_promotion_service.py tests/test_screening_promotion_api.py -q`（全绿）
+- `python -m pytest tests/test_screening_promotion_flow.py -q`（真实 uvicorn + 已配置 loopback 模型 + 合成行情回放：401 无副作用、真实报告入历史、完成/重启后重试零第二份、promote 与 settings 真实交错，全绿）
+- `cd apps/dsa-web && npx vitest run src/pages/__tests__/StockScreeningPage.test.tsx`（28 passed）、`npm run lint`、`npm run build`
+- 类型检查见交付说明（mypy/pyright 改动模块）。

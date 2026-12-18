@@ -37,6 +37,7 @@ from src.config import (
     resolve_llm_channel_protocol,
     setup_env,
 )
+from src.core.config_manager import ConfigConflictError
 from src.core.config_manager import ConfigManager
 from src.core.config_registry import (
     build_schema_response,
@@ -70,12 +71,10 @@ class ConfigValidationError(Exception):
         self.issues = issues
 
 
-class ConfigConflictError(Exception):
-    """Raised when submitted config_version is stale."""
-
-    def __init__(self, current_version: str):
-        super().__init__("Configuration version conflict")
-        self.current_version = current_version
+# ConfigConflictError 从 src.core.config_manager 单类 re-export：
+# `SystemConfigService.update` 的锁外预检查与 `ConfigManager.apply_updates`
+# 的锁内 CAS 抛出同一异常类型，既有导入点（API 端点等）捕获的类与
+# lock 时冲突实际抛出的类保持一致，不会把真实冲突漏成 500。
 
 
 class ConfigImportError(Exception):
@@ -108,6 +107,27 @@ class _LLMDiagnostic:
     message: str
     reason: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StockListMutation:
+    """STOCK_LIST 一次幂等合并突变的逐码结果。"""
+
+    final_codes: List[str]
+    added: Tuple[str, ...] = ()
+    duplicates: Tuple[str, ...] = ()
+    removed: Tuple[str, ...] = ()
+    not_present: Tuple[str, ...] = ()
+
+
+def watchlist_match_key(code: str) -> str:
+    """自选码等价键：去交易所前缀/后缀；裸 5 位港股归一为 HK 前缀形。"""
+    from data_provider.base import normalize_stock_code
+
+    normalized = normalize_stock_code(code.strip())
+    if re.fullmatch(r"\d{5}", normalized):
+        return f"HK{normalized}"
+    return normalized.upper()
 
 
 class SystemConfigService:
@@ -404,9 +424,11 @@ class SystemConfigService:
         self, include_schema: bool = True, mask_token: str = "******"
     ) -> Dict[str, Any]:
         """Return display config values with mask metadata for server-masked fields."""
-        saved_config_map = self._build_display_config_map(
-            self._manager.read_config_map(interpolate=False)
+        # 内容与版本/更新时间在同一次锁内快照；schema/items 构建在锁外。
+        saved_raw_map, config_version, updated_at = self._manager.read_snapshot(
+            interpolate=False
         )
+        saved_config_map = self._build_display_config_map(saved_raw_map)
         runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
         config_map = {
             **runtime_config_map,
@@ -459,10 +481,10 @@ class SystemConfigService:
         )
 
         return {
-            "config_version": self._manager.get_config_version(),
+            "config_version": config_version,
             "mask_token": mask_token,
             "items": items,
-            "updated_at": self._manager.get_updated_at(),
+            "updated_at": updated_at,
         }
 
     def validate(
@@ -1721,6 +1743,7 @@ class SystemConfigService:
             updates=updates,
             sensitive_keys=sensitive_keys,
             mask_token=mask_token,
+            expected_version=config_version,
         )
 
         warnings: List[str] = []
@@ -1759,6 +1782,78 @@ class SystemConfigService:
             "updated_keys": updated_keys,
             "warnings": warnings,
         }
+
+    def mutate_stock_list(
+        self,
+        *,
+        add: Sequence[str] = (),
+        remove: Sequence[str] = (),
+        max_attempts: int = 4,
+    ) -> StockListMutation:
+        """对 STOCK_LIST 做幂等合并突变（自选编辑与选股晋升共用入口）。
+
+        代码列表与 config_version 绑定同一次 ``get_config`` 快照，写入经
+        ``ConfigManager.apply_updates`` 的锁内 CAS。版本冲突时以最新快照
+        重读合并重试——与 settings 编辑或其他写入并发时，两个被接受的
+        编辑都保留；重试上限内仍冲突则抛出 ConfigConflictError，不静默
+        丢弃任何一侧。新增/删除均无变化时不触发写入与重载。
+        """
+        last_conflict: Optional[ConfigConflictError] = None
+        for _attempt in range(max(1, max_attempts)):
+            # 一致快照：列表与版本同一次锁内读取，settings 写入无法让本
+            # 突变配对「旧列表 + 新版本」绕过 CAS。
+            current_map, config_version, _updated_at = self._manager.read_snapshot()
+            current = self._split_csv(current_map.get("STOCK_LIST", ""))
+            keys: Dict[str, int] = {}
+            for index, code in enumerate(current):
+                keys.setdefault(watchlist_match_key(code), index)
+
+            added: List[str] = []
+            duplicates: List[str] = []
+            removed: List[str] = []
+            not_present: List[str] = []
+            for code in add:
+                key = watchlist_match_key(code)
+                if key in keys:
+                    duplicates.append(code)
+                    continue
+                current.append(code)
+                keys[key] = len(current) - 1
+                added.append(code)
+            for code in remove:
+                key = watchlist_match_key(code)
+                if key not in keys:
+                    not_present.append(code)
+                    continue
+                del current[keys[key]]
+                removed.append(code)
+                keys = {watchlist_match_key(c): i for i, c in enumerate(current)}
+
+            if not added and not removed:
+                return StockListMutation(
+                    final_codes=current,
+                    duplicates=tuple(duplicates),
+                    not_present=tuple(not_present),
+                )
+            try:
+                self.update(
+                    config_version=config_version,
+                    items=[{"key": "STOCK_LIST", "value": ",".join(current)}],
+                    mask_token="******",
+                    reload_now=True,
+                )
+            except ConfigConflictError as exc:
+                last_conflict = exc
+                continue
+            return StockListMutation(
+                final_codes=current,
+                added=tuple(added),
+                duplicates=tuple(duplicates),
+                removed=tuple(removed),
+                not_present=tuple(not_present),
+            )
+        assert last_conflict is not None
+        raise last_conflict
 
     def _build_explainability_warnings(
         self,
