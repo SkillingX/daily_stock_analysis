@@ -75,6 +75,23 @@ def attempt_scope(
         attempt_entry.reset(token)
 
 
+@contextmanager
+def attempt_scope_if_unbound(
+    entry: str, purpose: str = "", *, stock_code: str = ""
+) -> Iterator[None]:
+    """Bind a business attempt scope only when no owning scope is bound.
+
+    普通报告的下游直调（产业链提取、评分富集等，issue #186）在无归属时以
+    普通报告入口逐物理请求记账；已有业务 scope（深研评分、Agent 回合等）
+    保持原 scope——嵌套调用不得改写归属。
+    """
+    if attempt_entry.get()[0]:
+        yield
+        return
+    with attempt_scope(entry, purpose, stock_code=stock_code):
+        yield
+
+
 @dataclass
 class ModelAttempt:
     """One admission attempt with attribution and provider-provided usage only."""

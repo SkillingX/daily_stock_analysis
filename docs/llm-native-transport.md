@@ -1,4 +1,4 @@
-# 原生 HTTPX/SSE 模型传输（过渡期，issue #183）
+# 原生 HTTPX/SSE 模型传输（过渡期，issue #183–#186）
 
 本文描述 `LLM_NATIVE_TRANSPORT=native` 的原生模型传输边界：范围、配置语义、
 应用级回执与已验证的边界条件。上游参考：ZhuLinsen PR 2682/2683/2778 的行为
@@ -16,11 +16,18 @@
   任一部署不可接管时，整个别名保持 LiteLLM，避免半套路径。
 - **本批入口**：普通个股分析报告（`GeminiAnalyzer._call_litellm` 的流式与
   非流式）、渠道测试诊断（`POST /api/v1/config/llm/test-channel`，
-  含 json/tools/stream/vision 能力探测），以及 #185 迁移的 Agent 工具回合
+  含 json/tools/stream/vision 能力探测），#185 迁移的 Agent 工具回合
   （`LLMToolAdapter` 的 `call_with_tools`/`call_text` 共享 completion 路径）
-  与图像识股（`/api/v1/stocks/extract-from-image`）。三处入口共用同一
+  与图像识股（`/api/v1/stocks/extract-from-image`），以及 #186 迁移的
+  报告直调点：产业链数据 C 链路（`SupplyChainDataService._fetch_from_llm`，
+  普通报告与异步 Serenity 共用）、研究评分两处提取
+  （`ResearchScoringService.extract_supply_chain_from_llm` 与
+  `.extract_supply_chain_from_annual_report`，内嵌五段式/深研框架共用）与
+  主观评分（`LLMSubjectiveScoringService._call_llm`）。以上入口共用同一
   opt-in 解析入口（`resolve_opted_in_native_plan`，一次性保持标签）；
-  其余工单入口（Scheduler、深研等）未转换，由后续工单复用同一边界扩展。
+  深研执行器、六维评分与大盘复盘分别经 #185 的共享 completion 路径与
+  #183 的分析入口随批生效。AlphaSift 热点摘要与 `litellm.token_counter`
+  不在本批范围（分别属 #182 / #188）。
 - **LiteLLM 依赖保留**：本批不移除依赖；默认（未配置或 `litellm`）行为与
   回滚方式完全不变。
 
@@ -189,7 +196,45 @@
   消息（assistant 消息携带 reasoning_content 与同 id 工具调用），回放
   表示与 legacy 路径一致，不扩模型支持面、不改提示词。
 
+## 报告直调点与 Scheduler 热身执行器（issue #186 复用语义）
+
+- **共享非流式 shim**：既有 `limited_completion(litellm.completion)` 直调
+  点（产业链 C 链路、研究评分提取、主观评分）在原生 opt-in 下经
+  `native_completion_text`（`src.llm.native_transport`）出站：admission、
+  逐请求审计、共享单调预算与 #183 完全一致；生成参数被网关拒绝时按共享
+  恢复机制重试一次。返回空字符串表示响应无文本（与既有
+  `content or ""` 语义一致），结构失败原样抛出、由调用方既有异常分支
+  兜底，不新增第二套生成路径。
+- **调用预算**：调用方未给显式正 `timeout` 时，shim 套用配置的
+  `LLM_STREAM_RESPONSE_TIMEOUT` 每调用硬上限并经共享预算传导到参数恢复
+  重试与备用部署——无界物理请求不得占住并发名额（legacy LiteLLM 路径
+  自带默认请求超时）；显式正预算原样保留。超时保持未知用量语义。
+- **生效别名**：直调点的原生分支取生效配置角色别名
+  （`config.litellm_model`，渠道 profile 可不经 `LITELLM_MODEL` env 推断，
+  Scheduler 以 YAML 部署别名为准），未配置时落回各调用文档化默认模型；
+  `LLMSubjectiveScoringService` 保持入口显式 `self.model` 优先于配置推断
+  别名。legacy（非 opt-in）分支保持既有 env 默认模型行为不变。
+- **用量归属（仅 opt-in）**：原生 opt-in 下，直调在无归属 scope 时经
+  `attempt_scope_if_unbound` 以普通报告入口（`analysis`）逐物理请求写
+  审计行——供应商已报用量写已知行，出站未报用量的终态补未知行，行带
+  stock 归属与消息指纹；已有业务 scope（深研评分、Agent 回合）保持原
+  归属不被改写。legacy 默认不绑 scope，保持既有无逐笔审计行为不变
+  （无文档化契约要求改变它）。
+- **Scheduler 热身执行器重载**：`supply_chain_report_service` 与
+  `deep_research_service`（executor 与双轨 adapter）的缓存与其构建时的
+  确切 Config 对象一起按对象同一性判定，检查与返回在同一把锁内完成
+  （`get_config` 锁内读一次），工厂显式传入捕获的 config 快照。独立
+  Scheduler 重载 `SCHEDULER_LITELLM_CONFIG`（或 Web 设置保存
+  `reset_instance`）替换单例后，热身执行器重建——同端点的参数/凭据/
+  开关变化同样生效，异步 Serenity 不再沿用旧端点出站；同一 Config
+  快照内保持温暖。policy minesweeper 无本票入口依赖，保持原缓存行为。
+- **范围外**：AlphaSift 热点摘要（#182）、`litellm.token_counter` 上下文
+  预算（#188 拆除项）、大盘复盘与普通报告主链路（#183 已覆盖）。深研
+  与专项的模型调用经 #185 共享 completion 路径随批原生，无独立直调点。
+
 ## 已知边界（本批显式限制）
+
+
 
 - 协议仅 OpenAI 兼容 Chat Completions；Anthropic Messages / Gemini REST /
   OpenAI Responses 等适配器留给后续工单按需扩展。

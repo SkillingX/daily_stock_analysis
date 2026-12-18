@@ -10,12 +10,18 @@ P3: Integrated with SupplyChainAgent and ValueAgent for LLM-driven analysis.
 import json
 import logging
 import os
+from contextlib import nullcontext
 from typing import cast, Dict, Any, Optional, List
 
 from data_provider.supply_chain import latest_fiscal_year
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.llm.concurrency import limited_completion
 from src.config import get_config
 from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    native_completion_text,
+    resolve_opted_in_native_plan,
+)
 from src.scoring import (
     aggregate_framework,
     calculate_bayesian,
@@ -36,6 +42,9 @@ from src.storage import DatabaseManager
 import json_repair  # type: ignore[import-not-found]
 
 logger = logging.getLogger(__name__)
+
+# 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
+_NATIVE_LABELS: set[str] = set()
 
 
 class ResearchScoringService:
@@ -763,18 +772,52 @@ class ResearchScoringService:
 只输出JSON，不要其他内容。"""
 
         try:
-            from litellm import completion
-
-            response = limited_completion(completion,
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=500,
+            extraction_model = "gpt-4o-mini"
+            config = get_config()
+            # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据
+            # 解析：model_list 中可接管的部署经共享原生边界直连；其余渠道
+            # 保持既有 LiteLLM 路径（一次性标签）。原生分支取生效配置角色
+            # 别名，未配置时落回本调用显式文档化模型；legacy 分支行为不变。
+            native_model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or extraction_model
             )
+            native_plan = resolve_opted_in_native_plan(
+                native_model, config, labels_seen=_NATIVE_LABELS
+            )
+            model = native_model if native_plan is not None else extraction_model
+            call_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 500,
+            }
+            # 原生 opt-in 下，普通报告下游直调在无归属 scope 时以普通报告
+            # 入口逐物理请求记账（issue #186 用量归属，已有业务 scope 时
+            # 保持原归属）；legacy 默认保持既有无逐笔审计行为不变。
+            ledger_scope = (
+                attempt_scope_if_unbound(
+                    ENTRY_ANALYSIS,
+                    "supply_chain_annual_extraction",
+                    stock_code=stock_code,
+                )
+                if getattr(config, "llm_native_transport", "") == "native"
+                else nullcontext()
+            )
+            with ledger_scope:
+                if native_plan is not None:
+                    content: str = native_completion_text(
+                        native_plan,
+                        call_kwargs,
+                        model_list=config.llm_model_list,
+                        logger=logger,
+                    )
+                else:
+                    from litellm import completion
 
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
+                    response = limited_completion(completion, **call_kwargs)
+                    content_raw: Any = response.choices[0].message.content
+                    content = content_raw if content_raw is not None else ""
             import json
             import json_repair
 
@@ -845,10 +888,22 @@ class ResearchScoringService:
 只输出JSON，不要其他内容。如果文本中没有相关信息，字段值填null或空数组。"""
 
         try:
-            from litellm import completion
-
             model = os.environ.get("LITELLM_MODEL", "openai/MiniMax-M3.1-Flash")
+            config = get_config()
 
+            # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据
+            # 解析：model_list 中可接管的部署经共享原生边界直连；其余渠道
+            # 保持既有 LiteLLM 路径（一次性标签）。原生分支取生效配置角色
+            # 别名——渠道 profile 可不经 LITELLM_MODEL env 推断别名——未配置
+            # 时落回本调用文档化默认模型；legacy 分支保持 env 默认不变。
+            native_model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or "openai/MiniMax-M3.1-Flash"
+            )
+            native_plan = resolve_opted_in_native_plan(
+                native_model, config, labels_seen=_NATIVE_LABELS
+            )
+            model = native_model if native_plan is not None else model
             call_kwargs = apply_minimax_reasoning_params(
                 {
                     "model": model,
@@ -857,13 +912,34 @@ class ResearchScoringService:
                     "max_tokens": 500,
                 },
                 [model],
-                get_config().minimax_reasoning_effort,
+                config.minimax_reasoning_effort,
             )
-            response = limited_completion(completion, **call_kwargs)
+            # 原生 opt-in 下，普通报告下游直调在无归属 scope 时以普通报告
+            # 入口逐物理请求记账（issue #186 用量归属，已有业务 scope 时
+            # 保持原归属）；legacy 默认保持既有无逐笔审计行为不变。
+            ledger_scope = (
+                attempt_scope_if_unbound(
+                    ENTRY_ANALYSIS,
+                    "research_scoring_enrichment",
+                    stock_code=stock_code,
+                )
+                if getattr(config, "llm_native_transport", "") == "native"
+                else nullcontext()
+            )
+            with ledger_scope:
+                if native_plan is not None:
+                    content_raw: Any = native_completion_text(
+                        native_plan,
+                        call_kwargs,
+                        model_list=config.llm_model_list,
+                        logger=logger,
+                    )
+                else:
+                    from litellm import completion
 
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
+                    response = limited_completion(completion, **call_kwargs)
+                    content_raw = response.choices[0].message.content
+            content = content_raw if isinstance(content_raw, str) else ""
 
             try:
                 import json

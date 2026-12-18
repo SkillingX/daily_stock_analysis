@@ -1496,3 +1496,52 @@ def dispatch_native_plan(
     raise last_error if last_error is not None else NativeProviderError(
         "native plan has no deployments"
     )
+
+
+def native_completion_text(
+    plan: NativePlan,
+    call_kwargs: dict[str, Any],
+    *,
+    model_list: Any | None = None,
+    logger: Any | None = None,
+) -> str:
+    """非流式原生请求的共享文本 shim（issue #186）。
+
+    产业链/评分/主观分析等既有 ``limited_completion(litellm.completion)``
+    直调点在原生 opt-in 下的统一出口：经 :func:`dispatch_native_plan`
+    发送一次物理请求（admission、逐请求审计与预算语义与 #183 完全一致），
+    再按响应字典契约提取首个 choice 的文本内容。生成参数被网关拒绝时经
+    :func:`call_litellm_with_param_recovery` 按共享恢复机制重试一次；
+    ``model_list`` 提供恢复记忆的模型清单键，与 analyzer/adapter 同源。
+    调用方未给显式正 ``timeout`` 时套用配置的
+    ``llm_stream_response_timeout`` 每调用硬上限，避免无界请求占住并发
+    名额；显式预算原样保留。
+    返回空字符串表示响应无文本内容（与既有 ``content or ""`` 语义一致），
+    结构失败原样抛出，由调用方既有异常分支兜底。
+    """
+    from src.llm.errors import call_litellm_with_param_recovery
+
+    effective_kwargs = dict(call_kwargs)
+    timeout = effective_kwargs.get("timeout")
+    if not isinstance(timeout, (int, float)) or float(timeout) <= 0:
+        # 直调点无显式调用预算时套用既有每调用硬上限：原生物理请求不能像
+        # ``httpx.Client(timeout=None)`` 那样无限占用唯一并发名额（legacy
+        # LiteLLM 路径自身有默认请求超时）。显式正预算原样保留；该值经
+        # dispatch 的共享预算传导到参数恢复重试与备用部署。
+        from src.config import get_config
+
+        effective_kwargs["timeout"] = float(get_config().llm_stream_response_timeout)
+    payload = call_litellm_with_param_recovery(
+        lambda kwargs: dispatch_native_plan(plan, kwargs),
+        model=plan.alias,
+        call_kwargs=effective_kwargs,
+        model_list=model_list,
+        logger=logger,
+        log_label="[NativeTransport]",
+    )
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if choices and isinstance(choices[0], dict):
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, str):
+            return content
+    return ""

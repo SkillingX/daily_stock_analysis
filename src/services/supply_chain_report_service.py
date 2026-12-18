@@ -30,6 +30,7 @@ from src.storage import get_db
 if TYPE_CHECKING:
     # 仅类型检查期导入（from __future__ annotations 使运行期注解为字符串，无循环 import）
     from src.agent.supply_chain_executor import SupplyChainExecutor
+    from src.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ _MAX_REPORTS = 200
 from src.md2pdf import strip_emoji_for_pdf  # noqa: E402,F401  (re-export for back-compat)
 
 _executor_instance: Optional["SupplyChainExecutor"] = None
+_executor_config: Optional["Config"] = None
 _executor_lock = threading.Lock()
 _report_id_lock = threading.Lock()
 
@@ -66,16 +68,23 @@ def get_supply_chain_report_dir() -> Path:
 def _get_executor() -> "SupplyChainExecutor":
     """获取（缓存的）SupplyChainExecutor 单例（复用问股工具集 + 供应链打分工具）。
 
-    双检加锁：并发后台生成（方案 C 多线程）时只构建一次。
+    执行器与其构建时使用的确切 Config 对象一起缓存，检查与返回都在同一
+    把锁内完成（``get_config`` 也在锁内读一次）：读者不会看到「新执行器
+    旧配置」的错配，也不会用过时的锁前快照覆写缓存。按对象同一性判定：
+    调度进程 YAML 重载（``reload_for_scheduler``）或 Web 设置保存
+    （``reset_instance``）替换单例后重建已缓存执行器——同端点的参数/
+    凭据/开关变化同样生效（issue #186 验收项：独立 Scheduler 的热身
+    执行器不得在重载后继续向旧端点出站）。同一 Config 快照内保持温暖。
     """
-    global _executor_instance
-    if _executor_instance is None:
-        with _executor_lock:
-            if _executor_instance is None:
-                from src.agent.factory import build_supply_chain_executor
+    global _executor_instance, _executor_config
+    with _executor_lock:
+        config = get_config()
+        if _executor_instance is None or config is not _executor_config:
+            from src.agent.factory import build_supply_chain_executor
 
-                _executor_instance = build_supply_chain_executor(get_config())
-    return _executor_instance
+            _executor_instance = build_supply_chain_executor(config)
+            _executor_config = config
+        return _executor_instance
 
 
 def build_supply_chain_user_message(topic: str, research_hint: Optional[str]) -> str:
