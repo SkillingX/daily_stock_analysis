@@ -250,11 +250,8 @@ def test_ci_windows_build_job_covers_packaged_templates() -> None:
     assert "desktop-windows-build" in jobs
     job = jobs["desktop-windows-build"]
     assert job["runs-on"] == "windows-latest"
-    # 手动触发默认不跑重量级 Windows 构建，仅显式 desktop_artifacts=true 时执行。
-    assert job["if"] == (
-        "github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true"
-        " || github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true'"
-    )
+    # PR 和普通手动 CI 均跳过 Windows 候选构建。
+    assert job["if"] == "github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true"
     assert doc[True]["workflow_dispatch"]["inputs"]["desktop_artifacts"]["default"] is False
     assert job["permissions"] == {"contents": "read"}
     steps = {step["name"]: step for step in job["steps"]}
@@ -265,12 +262,13 @@ def test_ci_windows_build_job_covers_packaged_templates() -> None:
     # 证据不能只看 job 绿灯：updater 校验对空 dist 跳过，成品存在性必须前置确认。
     step_order = [step["name"] for step in job["steps"]]
     assert step_order.index("Verify packaged desktop template resources") < step_order.index("Verify updater artifacts")
-    # PR checkout 显式取 PR head SHA；手动触发取 github.sha（候选分支运行时人工校对实际 SHA）。
+    # 手动触发按选中分支的 github.sha 构建候选产物。
     checkout_with = steps["Checkout"]["with"]
     assert checkout_with["persist-credentials"] is False
-    assert checkout_with["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    assert checkout_with["ref"] == "${{ github.sha }}"
     assert steps["Build desktop candidate (publish never)"]["env"]["DSA_SKIP_DEVMODE_CHECK"] == "true"
-    assert doc["jobs"]["changes"]["outputs"]["desktop"] == "${{ steps.filter.outputs.desktop }}"
+    assert jobs["changes"]["outputs"] == {"frontend": "${{ steps.filter.outputs.frontend }}"}
+    assert doc[True]["pull_request"]["branches"] == ["main"]
 
 
 def test_backend_scripts_read_shared_hidden_import_list() -> None:
