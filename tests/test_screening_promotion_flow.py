@@ -223,6 +223,9 @@ class PromotionFlowTestCase(unittest.TestCase):
 
         model_server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelFixtureHandler)
         cls.model_server = model_server
+        # 构造成功即注册 socket 关闭：线程启动失败也能关闭已绑定端口；
+        # LIFO 保证 cleanup 先 shutdown 停止 serve_forever 再 server_close。
+        cls.addClassCleanup(model_server.server_close)
         cls.model_thread = threading.Thread(target=model_server.serve_forever, daemon=True)
         cls.model_thread.start()
         cls.addClassCleanup(model_server.shutdown)
@@ -724,7 +727,21 @@ class PromotionFlowSetupFailureIsolationTest(unittest.TestCase):
 
             self.assertIs(sentinel_db, DatabaseManager._instance)
             self.assertIs(sentinel_queue, AnalysisTaskQueue._instance)
-            self.assertEqual(env_snapshot, dict(os.environ))
+            # 仍做整体环境比对，但失败输出只含键名，不回显任何环境值
+            # （凭据护栏，与 _restore_env_and_verify 同一约定）。
+            current_env = dict(os.environ)
+            extra_env_keys = sorted(
+                key for key in current_env if key not in env_snapshot
+            )
+            changed_env_keys = sorted(
+                key for key in env_snapshot if env_snapshot[key] != current_env.get(key)
+            )
+            self.assertFalse(
+                extra_env_keys, f"环境残留非快照键: {extra_env_keys}"
+            )
+            self.assertFalse(
+                changed_env_keys, f"既有环境变量未还原: {changed_env_keys}"
+            )
         finally:
             DatabaseManager._instance = saved_db
             AnalysisTaskQueue._instance = saved_queue
