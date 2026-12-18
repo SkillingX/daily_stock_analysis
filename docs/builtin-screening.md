@@ -86,7 +86,7 @@
 ### API 契约
 
 - `POST /api/v1/alphasift/screen/runs/{run_id}/promote`：请求 `{action: "watchlist" | "analysis", codes: [原始码, ...]}`（1–50 个，元素 1–32 字符，strict JSON）。响应为逐码稳定结果 `{run_id, action, session_date, items: [{code（canonical 形态，畸形输入允许空串）, requested_code, status, task_id?, existing_task_id?, reason?}], added/submitted/duplicate/already_promoted/rejected 各计数}`。
-- 逐码 `status`：`added`（新加入自选）/ `submitted`（新分析任务）/ `duplicate`（已在自选，或同码任务在跑含其他入口提交的 in-flight）/ `already_promoted`（该操作已产出过报告，带原任务 ID 即报告 query_id）/ `rejected`（`reason`：`not_in_run`/`market_disabled`/`invalid_code`/`submit_lost`）。等价码变体（`600519`、`SH600519`、`600519.SH`）收敛为同一条结果。
+- 逐码 `status`：`added`（新加入自选）/ `submitted`（新分析任务）/ `duplicate`（已在自选，或同码任务在跑含其他入口提交的 in-flight）/ `already_promoted`（该操作已产出过报告，带原任务 ID 即报告 query_id）/ `rejected`（`reason`：`not_in_run`/`market_disabled`/`invalid_code`）。等价码变体（`600519`、`SH600519`、`600519.SH`）收敛为同一条结果。
 - 运行级错误码：`403 screening_builtin_disabled`（与读回一致）、`404 screening_run_not_found`、`410 screening_run_expired`、`409 config_version_conflict`（自选合并重试耗尽，与 settings 同形含 `current_config_version`）、`503 promotion_ledger_unavailable`（账本判定/写入失败，未提交任何请求）、`422`（请求形状：空 codes、>50、非法 action、非字符串元素）。认证沿用全局中间件：未认证 401 且零副作用。
 
 ### 服务端资格：页面数据不作依据
@@ -110,7 +110,7 @@
 
 - `ConfigManager.apply_updates` 支持 `expected_version`：在 mutation lock 内做版本 CAS，过期提交抛 `ConfigConflictError`（定义在契约层 `src.core.config_manager`，服务层单类 re-export——API 捕获的类与 lock 时冲突实际抛出的类一致）。
 - `ConfigManager.read_snapshot` 一次锁内捕获（config map, config_version, updated_at）：设置页读回（GET）与 STOCK_LIST 突变共用同一一致快照，杜绝「旧列表 + 新版本」配对绕过 CAS。
-- STOCK_LIST 突变收敛为 `SystemConfigService.mutate_stock_list`：自选 add/remove 与晋升共用——单快照读 + 幂等合并（HK 5 位/US 大小写等价匹配同现有 watchlist 语义，新码保留原始输入形态）+ 版本冲突时以最新快照重读合并重试。与 settings 编辑并发时**两个被接受的编辑都保留**；重试上限（4 次）内仍冲突返回 409，成功写幸存。
+- STOCK_LIST 突变收敛为 `SystemConfigService.mutate_stock_list`：自选 add/remove 与晋升共用——单快照读 + 幂等合并（HK 5 位/US 大小写等价匹配同现有 watchlist 语义，新码保留原始输入形态）+ 版本冲突时以最新快照重读合并重试。基准列表取与设置 GET 相同的 effective 值解析：显式保存值优先（显式保存的空列表覆盖运行时注入），`STOCK_LIST` 未持久化时回退 Docker 进程环境注入的运行时值——突变不会把运行时注入的列表整体替换成只含新码的列表。与 settings 编辑并发时**两个被接受的编辑都保留**；重试上限（4 次）内仍冲突返回 409，成功写幸存。
 - 晋升端点注入 app 生命周期的共享 `SystemConfigService`（`api.deps.get_system_config_service`），与 settings/watchlist 共享同一 ConfigManager 的锁与 CAS 边界。
 
 ### Web 行为

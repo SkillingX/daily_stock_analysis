@@ -1792,17 +1792,31 @@ class SystemConfigService:
     ) -> StockListMutation:
         """对 STOCK_LIST 做幂等合并突变（自选编辑与选股晋升共用入口）。
 
-        代码列表与 config_version 绑定同一次 ``get_config`` 快照，写入经
-        ``ConfigManager.apply_updates`` 的锁内 CAS。版本冲突时以最新快照
-        重读合并重试——与 settings 编辑或其他写入并发时，两个被接受的
-        编辑都保留；重试上限内仍冲突则抛出 ConfigConflictError，不静默
-        丢弃任何一侧。新增/删除均无变化时不触发写入与重载。
+        基准列表取与设置 GET 相同的 effective 值解析：显式保存值优先
+        （含显式保存的空列表覆盖运行时），``STOCK_LIST`` 未持久化时回退
+        Docker 进程环境注入的运行时值（``_build_runtime_display_config_map``
+        与 ``get_config`` 共用同一合并语义）。代码列表与 config_version
+        绑定同一次 ``read_snapshot`` 快照，写入经 ``ConfigManager
+        .apply_updates`` 的锁内 CAS。版本冲突时以最新快照重读合并重试
+        ——与 settings 编辑或其他写入并发时，两个被接受的编辑都保留；
+        重试上限内仍冲突则抛出 ConfigConflictError，不静默丢弃任何一侧。
+        新增/删除均无变化时不触发写入与重载。
         """
         last_conflict: Optional[ConfigConflictError] = None
         for _attempt in range(max(1, max_attempts)):
             # 一致快照：列表与版本同一次锁内读取，settings 写入无法让本
-            # 突变配对「旧列表 + 新版本」绕过 CAS。
-            current_map, config_version, _updated_at = self._manager.read_snapshot()
+            # 突变配对「旧列表 + 新版本」绕过 CAS。列表用与 get_config
+            # 相同的 effective 合并（saved-first + runtime fallback），
+            # 避免只读 .env 的突变把运行时注入的列表整体替换掉。
+            saved_raw_map, config_version, _updated_at = self._manager.read_snapshot(
+                interpolate=False
+            )
+            saved_config_map = self._build_display_config_map(saved_raw_map)
+            runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
+            current_map = {
+                **runtime_config_map,
+                **saved_config_map,
+            }
             current = self._split_csv(current_map.get("STOCK_LIST", ""))
             keys: Dict[str, int] = {}
             for index, code in enumerate(current):

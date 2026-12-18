@@ -358,6 +358,82 @@ class PromotionServiceTestCase(unittest.TestCase):
         self.assertEqual(2, len(self.queue.submitted))
         self.assertEqual(item["task_id"], self._ledger("600000")["task_id"])
 
+    def test_failed_task_with_saved_report_is_already_promoted(self) -> None:
+        """终态失败但历史已落库：复用已保存报告 task_id，零队列重提交。
+
+        真实管线在 _build_analysis_response 之前已 save_analysis_history
+        （src/core/pipeline.py）——最终响应组装失败让队列任务显示 FAILED，
+        但报告已生成；重开会对已付费报告再次提交。修复前内存 FAILED 立即
+        reopen，正是协调者 Uvicorn 故障复现中模型调用从 1 涨到 2 的路径。
+        """
+        first = self.service.promote(now=_NOW_INTRADAY, run_id=_RUN_ID, action="analysis", codes=["600000"])
+        task_id = first["items"][0]["task_id"]
+        self.queue.fail(task_id)
+        with self.db.session_scope() as session:
+            from src.storage import AnalysisHistory
+
+            session.add(
+                AnalysisHistory(
+                    query_id=task_id,
+                    code="600000",
+                    name="样本股份",
+                    report_type="detailed",
+                    sentiment_score=70.0,
+                )
+            )
+        retry = self.service.promote(
+            now=_NOW_INTRADAY,
+            run_id=_RUN_ID, action="analysis", codes=["600000"]
+        )
+        item = self._by_code(retry)["600000"]
+        self.assertEqual("already_promoted", item["status"])
+        self.assertEqual(task_id, item["existing_task_id"])
+        self.assertEqual(1, len(self.queue.submitted))  # 零队列重提交
+
+    def test_failed_task_history_unavailable_rejects_without_submit(self) -> None:
+        """终态失败与重启后走同一历史判定：历史读失败按 fail-closed 拒绝。"""
+        from src.services.screening.promotion import PromotionLedgerUnavailableError
+
+        first = self.service.promote(now=_NOW_INTRADAY, run_id=_RUN_ID, action="analysis", codes=["600000"])
+        task_id = first["items"][0]["task_id"]
+        self.queue.fail(task_id)
+        original = self.db.get_analysis_history
+
+        def broken_history(*args: Any, **kwargs: Any) -> List[Any]:
+            raise RuntimeError("history unavailable")
+
+        self.db.get_analysis_history = broken_history  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(PromotionLedgerUnavailableError):
+                self.service.promote(
+                    now=_NOW_INTRADAY,
+                    run_id=_RUN_ID, action="analysis", codes=["600000"]
+                )
+        finally:
+            self.db.get_analysis_history = original  # type: ignore[method-assign]
+        self.assertEqual(1, len(self.queue.submitted))
+
+    def test_ledger_read_failure_rejects_without_any_dispatch(self) -> None:
+        """账本初始读取失败：与凭据写入同契约（503），零队列请求。"""
+        from unittest.mock import patch
+
+        from src.repositories.screening_repo import ScreeningPromotionRepository
+        from src.services.screening.promotion import PromotionLedgerUnavailableError
+
+        with patch.object(
+            ScreeningPromotionRepository,
+            "list_for_run",
+            side_effect=RuntimeError("db down"),
+        ):
+            with self.assertRaises(PromotionLedgerUnavailableError):
+                self.service.promote(
+                    now=_NOW_INTRADAY,
+                    run_id=_RUN_ID, action="analysis", codes=["600000"]
+                )
+        self.assertEqual(0, len(self.queue.submitted))
+        self.assertEqual({}, self.queue.tasks)
+        self.assertEqual({}, self.queue.in_flight)
+
     def test_in_flight_task_from_other_entry_is_duplicate_and_recorded(self) -> None:
         """其他入口（普通分析）已提交的同码任务：晋升判 duplicate 并记账，
         该任务完成后同操作重试不得创建第二份报告。"""

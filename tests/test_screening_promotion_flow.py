@@ -196,22 +196,25 @@ class PromotionFlowTestCase(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.env_file = Path(cls.tmp.name) / ".env"
         cls.db_path = Path(cls.tmp.name) / "dsa.sqlite"
-        # 进程级状态（env / 全局方法 patch / auth 缓存 / Config 单例）全部
-        # 经 addClassCleanup 还原：setup 中途失败同样清理，不污染同进程
-        # 后续测试（如 DataFetcherManager.get_stock_name 的真实实现）。
-        cls._saved_env = {
-            key: os.environ.get(key)
-            for key in (
-                "ENV_FILE",
-                "DATABASE_PATH",
-                "LITELLM_CONFIG",
-                "LITELLM_MODEL",
-                "AGENT_LITELLM_MODEL",
-                "LITELLM_LOCAL_MODEL_COST_MAP",
-                "NO_PROXY",
-            )
-        }
-        cls.addClassCleanup(cls._restore_env)
+        # 进程级状态（env / DB 单例 / 全局方法 patch / auth 缓存 / Config
+        # 单例）先快照再经 addClassCleanup 还原：setup 中途失败同样清理。
+        # flow 期间 setup_env 会把 .env 全部内容注入 os.environ（不止本套件
+        # 显式设置的键），DatabaseManager 单例会被指向临时 DB——还原必须
+        # 覆盖整体环境与单例本身，只恢复显式编辑过的键会泄漏 dotenv 注入
+        # 值并让后续测试撞到已删除的临时库。
+        cls._env_snapshot = dict(os.environ)
+        from src.services.task_queue import AnalysisTaskQueue
+        from src.storage import DatabaseManager
+
+        cls._saved_db_instance = DatabaseManager._instance
+        cls._saved_queue_instance = AnalysisTaskQueue._instance
+        # 进入即隔离：单例先置 None 再做任何 seed/API 调用。DatabaseManager
+        # 的 __new__ 会返回已初始化实例并忽略新 db_url——不隔离时 seed 行会
+        # 写进原 DB、cleanup 还会 dispose 原 engine；队列同理，重启模拟的
+        # _tasks.clear() 不得清到全局队列。
+        DatabaseManager._instance = None
+        AnalysisTaskQueue._instance = None
+        cls.addClassCleanup(cls._restore_env_and_verify)
 
         model_server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelFixtureHandler)
         cls.model_server = model_server
@@ -230,6 +233,8 @@ class PromotionFlowTestCase(unittest.TestCase):
             "      api_key: local-smoke-fixture-key\n",
             encoding="utf-8",
         )
+        # 可选外联能力全部显式关闭（现有开关，保持离线确定性）：真实任务、
+        # 持久化与适配器执行不受影响；残余出站由 loopback socket guard 兜底。
         cls.env_file.write_text(
             "SCREENING_BUILTIN_ENABLED=true\n"
             "ADMIN_AUTH_ENABLED=true\n"
@@ -237,6 +242,14 @@ class PromotionFlowTestCase(unittest.TestCase):
             "ALPHASIFT_ENABLED=false\n"
             "STOCK_LIST=600519\n"
             "STOCK_INDEX_REMOTE_UPDATE_ENABLED=false\n"
+            "AGENT_MODE=false\n"
+            "DAILY_MARKET_CONTEXT_ENABLED=false\n"
+            "ENABLE_REALTIME_QUOTE=false\n"
+            "ENABLE_FUNDAMENTAL_PIPELINE=false\n"
+            "SUPPLY_CHAIN_ANALYSIS_ENABLED=false\n"
+            "RESEARCH_FRAMEWORK_ENABLED=false\n"
+            "MARKET_REVIEW_ENABLED=false\n"
+            "ENABLE_FILE_STORAGE=false\n"
             f"LITELLM_CONFIG={model_yaml}\n"
             "LITELLM_MODEL=openai/local-probe\n"
             "AGENT_LITELLM_MODEL=openai/local-probe\n",
@@ -267,6 +280,10 @@ class PromotionFlowTestCase(unittest.TestCase):
 
         cls.addClassCleanup(_install_provider_fixture())
         cls.addClassCleanup(cls._install_race_patch())
+        cls.addClassCleanup(cls._install_loopback_socket_guard())
+        # 清理为 LIFO：服务先停、Config 单例重置，然后关闭 fixture 引擎与
+        # 线程池并恢复原 DB/队列单例，最后才删除临时目录（含临时 DB 文件）。
+        cls.addClassCleanup(cls._restore_singletons_and_verify)
 
         from src.config import Config
 
@@ -286,12 +303,76 @@ class PromotionFlowTestCase(unittest.TestCase):
         assert login.status_code == 200, login.text
 
     @classmethod
-    def _restore_env(cls) -> None:
-        for key, value in cls._saved_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    def _restore_env_and_verify(cls) -> None:
+        """整体还原 os.environ 并证明与 flow 前快照一致。
+
+        setup_env 注入的 dotenv 内容、litellm 运行时注入（如
+        TIKTOKEN_CACHE_DIR）等 flow 期间的一切环境变化在此整体清除；
+        清除后允许的残留只有 pytest 运行期 bookkeeping 键（PYTEST_ 前缀）。
+        断言消息只含键名，不回显任何环境值（凭据护栏）。
+        """
+        os.environ.clear()
+        os.environ.update(cls._env_snapshot)
+        restored = dict(os.environ)
+        extra = [
+            key
+            for key in restored
+            if key not in cls._env_snapshot and not key.startswith("PYTEST_")
+        ]
+        assert not extra, f"flow 后环境仍有非快照键: {extra}"
+        changed = [
+            key
+            for key in cls._env_snapshot
+            if restored.get(key) != cls._env_snapshot[key]
+        ]
+        assert not changed, f"flow 后既有环境变量未还原: {changed}"
+
+    @classmethod
+    def _restore_singletons_and_verify(cls) -> None:
+        """先关闭 fixture 专属单例资源，再恢复原 DB/队列单例并证明一致。
+
+        服务已停、fixture 引擎与线程池已关闭后临时 DB 才被删除
+        （tmp.cleanup 最后执行）：同进程后续测试拿回原实例，或在其自身
+        DATABASE_PATH 上重建。
+        """
+        from src.services.task_queue import AnalysisTaskQueue
+        from src.storage import DatabaseManager
+
+        fixture_db = DatabaseManager._instance
+        if fixture_db is not None and fixture_db._engine is not None:
+            fixture_db._engine.dispose()
+        fixture_queue = AnalysisTaskQueue._instance
+        if fixture_queue is not None:
+            fixture_queue.shutdown()
+        DatabaseManager._instance = cls._saved_db_instance
+        AnalysisTaskQueue._instance = cls._saved_queue_instance
+        assert DatabaseManager._instance is cls._saved_db_instance, (
+            "flow 后 DatabaseManager 单例未恢复"
+        )
+        assert AnalysisTaskQueue._instance is cls._saved_queue_instance, (
+            "flow 后 AnalysisTaskQueue 单例未恢复"
+        )
+
+    @classmethod
+    def _install_loopback_socket_guard(cls) -> Any:
+        """兜底阻断剩余出站连接：fixture 全链路（uvicorn、模型端点、
+        requests）都在 127.0.0.1；可选开关之外的隐性出网在此显式失败。"""
+        import socket as socket_mod
+
+        original_connect = socket_mod.socket.connect
+
+        def loopback_only_connect(self: Any, address: Any) -> Any:
+            if isinstance(address, tuple) and address and isinstance(address[0], str):
+                if address[0] not in ("127.0.0.1", "localhost", "::1"):
+                    raise AssertionError(f"flow fixture 阻断出站连接: {address!r}")
+            return original_connect(self, address)
+
+        socket_mod.socket.connect = loopback_only_connect  # type: ignore[method-assign]
+
+        def restore() -> None:
+            socket_mod.socket.connect = original_connect  # type: ignore[method-assign]
+
+        return restore
 
     @staticmethod
     def _restore_auth(

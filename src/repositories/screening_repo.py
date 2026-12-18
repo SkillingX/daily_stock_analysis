@@ -69,19 +69,6 @@ class ScreeningPromotionRepository:
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
         self.db = db_manager or DatabaseManager.get_instance()
 
-    def record(self, *, run_id: str, action: str, code: str, task_id: str) -> None:
-        """记录一次晋升；同键重放（失败任务重试）覆盖 task_id。"""
-        self.record_many(
-            [
-                {
-                    "run_id": run_id,
-                    "action": action,
-                    "code": code,
-                    "task_id": task_id,
-                }
-            ]
-        )
-
     def record_many(self, rows: List[Dict[str, str]]) -> None:
         """一个事务内写多条晋升凭据（同键覆盖 task_id）。
 

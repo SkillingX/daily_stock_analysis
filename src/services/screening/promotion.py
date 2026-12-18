@@ -203,7 +203,7 @@ class CandidatePromotionService:
                 resolved.append(_ResolvedCode(raw or "", "", reason="invalid_code"))
                 continue
             canonical = canonical_candidate_code(text)
-            if not re.fullmatch(r"\d{6}", canonical):
+            if not re.fullmatch(r"[0-9]{6}", canonical):
                 resolved.append(_ResolvedCode(text, "", reason="invalid_code"))
                 continue
             if canonical in seen:
@@ -257,12 +257,20 @@ class CandidatePromotionService:
             return items
 
         with _PROMOTION_HANDOFF_LOCK:
-            ledger = {
-                row["code"]: row["task_id"]
-                for row in self._promotions.list_for_run(
+            try:
+                ledger_rows = self._promotions.list_for_run(
                     run_id=run_id, action="analysis"
                 )
-            }
+            except Exception as exc:
+                # 与凭据写入同契约：账本判定不可用时明确拒绝（503），
+                # 不做任何新的队列/模型请求。
+                logger.error(
+                    "晋升账本读取失败（run_id=%s）: %s（拒绝本次请求）", run_id, exc
+                )
+                raise PromotionLedgerUnavailableError(
+                    "晋升账本暂不可用，未提交任何请求"
+                ) from exc
+            ledger = {row["code"]: row["task_id"] for row in ledger_rows}
             fresh: List[_ResolvedCode] = []
             for r in eligible:
                 existing = ledger.get(r.canonical)
@@ -361,7 +369,10 @@ class CandidatePromotionService:
                 return "duplicate", task_id
             if status == QueueTaskStatus.COMPLETED:
                 return "already_promoted", task_id
-            return "reopen", task_id
+            # 终态（FAILED/CANCELLED 等）不能凭内存状态断定未产出报告：
+            # 真实管线在最终响应组装失败前已把分析历史落库，此时重开
+            # 会对已生成的付费报告重复提交。与重启后一样走持久化历史
+            # 判定（有历史 → already_promoted；确认无历史 → reopen）。
         # 服务重启后内存队列清空：以分析历史判定该任务是否产出了报告。
         # 历史不可用时不得重开——重开可能对已生成的付费报告重复提交；
         # 明确拒绝请求，不做任何新的队列/模型请求。

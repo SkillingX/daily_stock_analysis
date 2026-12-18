@@ -150,9 +150,7 @@ class PromotionItemPayload(BaseModel):
     status: Literal["added", "submitted", "duplicate", "already_promoted", "rejected"]
     task_id: Optional[str] = None
     existing_task_id: Optional[str] = None
-    reason: Optional[
-        Literal["not_in_run", "market_disabled", "invalid_code", "submit_lost"]
-    ] = None
+    reason: Optional[Literal["not_in_run", "market_disabled", "invalid_code"]] = None
 
 
 class CandidatePromotionResponse(BaseModel):
