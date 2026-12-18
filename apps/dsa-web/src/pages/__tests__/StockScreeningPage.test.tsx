@@ -1101,6 +1101,8 @@ describe('StockScreeningPage', () => {
       enabled: true,
       available: true,
       installSpecIsDefault: true,
+      engine: 'builtin',
+      engineSource: 'screening_builtin_enabled',
       builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
     });
     screenStocks.mockResolvedValueOnce({
@@ -1143,7 +1145,8 @@ describe('StockScreeningPage', () => {
     expect(await screen.findByText('选股已开启')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
 
-    expect(screen.getByText('双低选股（内置）')).toBeInTheDocument();
+    // 内置模式下策略卡来自服务端清单（兼容路径返回 pinned 策略）。
+    expect(screen.getByText('Dual Low')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
 
@@ -1279,6 +1282,8 @@ describe('StockScreeningPage', () => {
       enabled: true,
       available: true,
       installSpecIsDefault: true,
+      engine: 'builtin',
+      engineSource: 'screening_builtin_enabled',
       builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
     });
     screenStocks.mockResolvedValueOnce({
@@ -1402,6 +1407,8 @@ describe('StockScreeningPage', () => {
       enabled: true,
       available: true,
       installSpecIsDefault: true,
+      engine: 'builtin',
+      engineSource: 'screening_builtin_enabled',
       builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
     });
     screenStocks.mockResolvedValueOnce({

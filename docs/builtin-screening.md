@@ -1,15 +1,15 @@
-# 内置规则选股引擎（A 股双低）
+# 内置规则选股引擎（A 股 pinned 策略）
 
-内置规则选股是随应用发布的确定性选股路径，作为外部 AlphaSift 选股的**显式可选补充**，默认关闭。首版交付 A 股双低策略（`dual_low` v1.2）：从全市场快照按固定硬过滤与因子权重评分，产出可解释、可复算的候选列表与运行详情。规则模式**不发起任何模型生成调用**——同步接口与后台任务路径在已配置真实可用模型的环境下均保持零出站。
+内置规则选股是随应用发布的确定性选股路径，作为外部 AlphaSift 选股的**显式可选补充**，默认关闭。#180 首版交付 A 股双低策略（`dual_low` v1.2）；#182 起扩展为旧 AlphaSift 的 pinned 八策略（注册表见 `src/services/screening/legacy_strategies.py`，语义见 `docs/alphasift-compat.md`），其中带日线硬过滤的策略经注入回调完成有界日线富化。规则模式**不发起任何模型生成调用**——同步接口与后台任务路径在已配置真实可用模型的环境下均保持零出站。
 
 策略语义 pinned 自上游 `ZhuLinsen/daily_stock_analysis` `src/services/screening/strategies/dual_low.yaml`（version 1.2，派生自 AlphaSift revision `9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf`，Apache-2.0 许可，归因保留在 `src/services/screening/builtin_engine.py` 头部）。过滤、评分与风控公式按该 pinned 版本移植；本模块不复制外部 AlphaSift 包代码。许可证与归因：`src/services/screening/LICENSE`（上游同目录 Apache-2.0 副本）与根 `THIRD_PARTY_NOTICES.md`（AlphaSift 派生范围说明；仓库根 `LICENSE` 保持 MIT，仅覆盖本仓库原创代码）。快照源的 A 股市场过滤（fs 组合）与字段编号参考 akshare（MIT License）`stock_zh_a_spot_em` 的公开实现，归因见 `data_provider/akshare_fetcher.py` 注释。
 
 ## 启用与回滚
 
 - 启用：`.env` 设 `SCREENING_BUILTIN_ENABLED=true`（或设置页开关「内置规则选股」），重启服务。与外部 AlphaSift 的 `ALPHASIFT_ENABLED` 相互独立，互不依赖。
-- 使用：选股页切换到「内置引擎」，或 API 请求显式传 `engine: "builtin"`。未传 `engine` 的请求保持外部 AlphaSift 行为，旧客户端无感知。
-- 未启用时内置路径返回 `403 screening_builtin_disabled`；部署 `ENABLED_MARKETS` 未含 `cn` 时在**任何取数或入队前**返回 `403 screening_market_disabled`。
-- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响外部选股、分析、报告与通知链路。
+- 使用：选股页切换到「内置引擎」，或 API 请求显式传 `engine: "builtin"`。#182 起未传 `engine` 的请求按服务端生效引擎执行（`SCREENING_BUILTIN_ENABLED` / 外部适配层可用性 / 旧配置兼容回退，见 `docs/alphasift-compat.md`）；显式 `engine=external` 保持外部路径不变。
+- 未启用任何引擎时内置路径返回 `403 screening_builtin_disabled`；部署 `ENABLED_MARKETS` 未含 `cn` 时在**任何取数或入队前**返回 `403 screening_market_disabled`。
+- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响外部选股、分析、报告与通知链路。运行历史读回在任一 screening 入口启用时保持可用（回切外部仍可读既有内置历史）。
 
 ## 策略语义（pinned：dual_low v1.2）
 

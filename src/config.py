@@ -1066,8 +1066,10 @@ class Config:
     # === AlphaSift optional stock screening integration ===
     alphasift_enabled: bool = False
     alphasift_install_spec: str = DEFAULT_ALPHASIFT_INSTALL_SPEC
-    # === 内置规则选股引擎（A 股双低，默认关闭，见 src/services/screening/） ===
+    # === 内置规则选股引擎（A 股 pinned 策略，默认关闭，见 src/services/screening/） ===
     screening_builtin_enabled: bool = False
+    # 带日线硬过滤策略的临时入围富化上限（沿用旧 AlphaSift 环境变量名）。
+    screening_daily_enrich_max_candidates: int = 100
 
     # === AI 分析配置 ===
     # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
@@ -2840,6 +2842,12 @@ class Config:
             ),
             screening_builtin_enabled=parse_env_bool(
                 os.getenv("SCREENING_BUILTIN_ENABLED"), default=False
+            ),
+            screening_daily_enrich_max_candidates=parse_env_int(
+                os.getenv("DAILY_ENRICH_MAX_CANDIDATES"),
+                100,
+                field_name="DAILY_ENRICH_MAX_CANDIDATES",
+                minimum=1,
             ),
             alphasift_install_spec=(
                 DEFAULT_ALPHASIFT_INSTALL_SPEC

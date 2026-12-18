@@ -14,6 +14,7 @@ from api.v1.errors import api_error
 from src.config import Config
 from src.services.alphasift_service import AlphaSiftService
 from src.core.market_policy import MarketDisabledError, require_market
+from src.services.screening import compat
 from src.services.screening.builtin_engine import (
     ENGINE_ID,
     STRATEGY_ID,
@@ -27,6 +28,10 @@ from src.services.screening.contract import (
     BuiltinScreeningRunResultPayload,
     CandidatePromotionRequest,
     CandidatePromotionResponse,
+)
+from src.services.screening.legacy_strategies import (
+    get_strategy_definition,
+    load_screening_strategies,
 )
 from src.services.screening.promotion import (
     CandidatePromotionService,
@@ -54,10 +59,17 @@ class AlphaSiftScreenRequest(BaseModel):
     market: str = Field("cn", min_length=1, max_length=16)
     strategy: str = Field("dual_low", min_length=1, max_length=64)
     # 外部路径保留旧的 lax 收敛行为（字符串 "1" 等可转换值收敛为整数）；
-    # engine=builtin 时经 model_validator 强制严格 JSON 整数（bool 一并拒绝）。
+    # 显式 engine=builtin 时经 model_validator 强制严格 JSON 整数（bool 一并拒绝）。
     max_results: Annotated[int, Field(ge=1, le=100)] = 20
-    # engine=builtin 时走内置规则选股（显式启用路径）；默认保留外部 AlphaSift 行为。
-    engine: ScreeningEngine = "external"
+    # 省略（或显式 null）＝服务端按当前生效引擎选择（SCREENING_BUILTIN_ENABLED
+    # /外部适配层可用性/旧配置兼容回退）；显式 external / builtin 覆盖默认，
+    # 已安装外部包的用户可显式回退外部路径。
+    engine: Optional[ScreeningEngine] = None
+
+    @property
+    def engine_explicit(self) -> bool:
+        """是否显式指定了 engine（model_fields_set 区分省略与显式）。"""
+        return "engine" in self.model_fields_set and self.engine is not None
 
     @model_validator(mode="before")
     @classmethod
@@ -67,6 +79,13 @@ class AlphaSiftScreenRequest(BaseModel):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("engine=builtin 要求 max_results 为严格 JSON 整数")
         return data
+
+
+def _resolved_engine(request: AlphaSiftScreenRequest, config: Config) -> str:
+    """本请求实际生效的引擎：显式指定优先，否则用共享的兼容解析。"""
+    if request.engine_explicit:
+        return str(request.engine)
+    return str(compat.resolve_screening_engine(config)["engine"])
 
 
 class AlphaSiftStrategyResponse(BaseModel):
@@ -111,8 +130,22 @@ def _builtin_service(config: Config) -> BuiltinScreeningService:
     return BuiltinScreeningService(config)
 
 
-def _ensure_builtin_enabled(config: Config) -> None:
-    if not bool(getattr(config, "screening_builtin_enabled", False)):
+def _ensure_builtin_enabled(config: Config, *, allow_compat: bool) -> None:
+    """内置入口启用判定：``allow_compat`` 时任一 screening 入口启用即可读。
+
+    读回入口（runs 列表/详情）不要求外部导入：内置历史在 SQLite，回切到
+    外部引擎（ALPHASIFT_ENABLED=true + 外部包在位）后仍可读取既有的内置
+    持久化历史。晋升等写入口保持严格 SCREENING_BUILTIN_ENABLED 门
+    （allow_compat=False），不因读回放行而开放写操作。
+    """
+    if allow_compat:
+        gate = (
+            bool(getattr(config, "screening_builtin_enabled", False))
+            or bool(getattr(config, "alphasift_enabled", False))
+        )
+    else:
+        gate = bool(getattr(config, "screening_builtin_enabled", False))
+    if not gate:
         raise api_error(
             403,
             "screening_builtin_disabled",
@@ -128,18 +161,21 @@ def _ensure_builtin_target(request: AlphaSiftScreenRequest) -> None:
             "screening_builtin_invalid_target",
             f"内置选股当前仅支持 {STRATEGY_MARKET} 市场，收到 market={request.market}",
         )
-    if request.strategy != STRATEGY_ID:
+    try:
+        get_strategy_definition(request.strategy)
+    except KeyError:
+        supported = "、".join(load_screening_strategies())
         raise api_error(
             422,
             "screening_builtin_invalid_target",
-            f"内置选股当前仅提供 {STRATEGY_ID} 策略，收到 strategy={request.strategy}",
+            f"内置选股当前仅提供 {supported} 策略，收到 strategy={request.strategy}",
         )
 
 
 def _ensure_builtin_request(request: AlphaSiftScreenRequest, config: Config) -> None:
     """builtin 请求前置校验：目标、启用开关与市场政策，先于取数与入队。"""
     _ensure_builtin_target(request)
-    _ensure_builtin_enabled(config)
+    _ensure_builtin_enabled(config, allow_compat=True)
     try:
         require_market(STRATEGY_MARKET, config.enabled_markets)
     except MarketDisabledError as exc:
@@ -150,9 +186,53 @@ def _ensure_builtin_request(request: AlphaSiftScreenRequest, config: Config) -> 
         ) from exc
 
 
-def _builtin_status_block(config: Config) -> Dict[str, Any]:
+def _builtin_strategies_payload() -> Dict[str, Any]:
+    """内置引擎的 pinned 策略清单（与外部 list_strategies 响应同形）。"""
+    strategies = []
+    for definition in load_screening_strategies().values():
+        strategies.append(
+            {
+                "id": definition.strategy_id,
+                "name": definition.display_name,
+                "title": definition.display_name,
+                "description": definition.description,
+                "category": definition.category,
+                "tag": definition.category,
+                "tags": list(definition.tags),
+                "market_scope": list(definition.market_scope),
+                "market": STRATEGY_MARKET,
+            }
+        )
     return {
-        "enabled": bool(getattr(config, "screening_builtin_enabled", False)),
+        "enabled": True,
+        "engine": ENGINE_ID,
+        "strategies": strategies,
+        "strategy_count": len(strategies),
+    }
+
+
+def _project_builtin_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """内置结果的旧 REST 投影：score 为 final_score 的别名（additive）。
+
+    严格归一化历史（契约模型）保持类型化形状；投影只发生在 REST 边界，
+    旧客户端按 score 读取候选不破坏内置历史的存储契约。
+    """
+    payload = dict(result)
+    payload["enabled"] = True
+    projected: List[Dict[str, Any]] = []
+    for item in payload.get("candidates") or []:
+        row = dict(item)
+        row.setdefault("score", row.get("final_score"))
+        projected.append(row)
+    payload["candidates"] = projected
+    return payload
+
+
+def _builtin_status_block(config: Config) -> Dict[str, Any]:
+    # enabled 报告生效态：显式开关或旧配置兼容回退均视为内置入口可用；
+    # 真实的市场准入拒绝仍由各执行入口独立给出。
+    return {
+        "enabled": compat.builtin_gate_active(config),
         "engine": ENGINE_ID,
         "strategy": STRATEGY_ID,
         "strategy_version": STRATEGY_VERSION,
@@ -172,7 +252,9 @@ def _screening_task_not_found(task_id: str) -> HTTPException:
 def alphasift_status(config: Config = Depends(get_config_dep)) -> Dict[str, Any]:
     payload = _service(config).status()
     payload["builtin"] = _builtin_status_block(config)
-    return payload
+    # 兼容语义（additive）：engine 为省略 engine 字段请求的生效引擎；
+    # 旧配置下外部包缺失时 available 描述「启用入口可服务」并披露原因。
+    return compat.compat_status_payload(config, payload)
 
 
 @router.get("/strategies")
@@ -180,6 +262,9 @@ def alphasift_strategies(
     request: Request,
     config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
+    resolved = compat.resolve_screening_engine(config)
+    if resolved["engine"] == "builtin":
+        return _builtin_strategies_payload()
     return _service(config).strategies()
 
 
@@ -230,9 +315,12 @@ def alphasift_start_screen_task(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> AlphaSiftScreenAccepted:
-    use_builtin = request.engine == "builtin"
+    use_builtin = _resolved_engine(request, config) == "builtin"
     if use_builtin:
         _ensure_builtin_request(request, config)
+    # 同一判定结论经不可变闭包传入执行层：兼容生效时服务层放行，不再
+    # 重复探测；显式开关路径行为不变。
+    compat_allowed = use_builtin
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
 
@@ -243,16 +331,21 @@ def alphasift_start_screen_task(
                 20,
                 "正在执行内置规则选股（零生成调用）",
             )
-            result = _builtin_service(config).screen(max_results=request.max_results)
+            result = _builtin_service(config).screen(
+                max_results=request.max_results,
+                strategy=request.strategy,
+                compat_allowed=compat_allowed,
+            )
             # 与同步路径共用同一严格结果模型先行验证；结构损坏的任务按
-            # failed 落账，不产生 succeeded 的畸形结果。
+            # failed 落账，不产生 succeeded 的畸形结果。REST 投影附带
+            # score 别名（旧客户端读取），存储结果仍为严格形状。
             validated = BuiltinScreeningRunResultPayload(**result)
             task_queue.update_task_progress(
                 task_id,
                 90,
                 f"选股已完成，正在整理 {validated.candidate_count} 条候选",
             )
-            return validated.model_dump()
+            return _project_builtin_result(validated.model_dump())
         else:
             task_queue.update_task_progress(
                 task_id,
@@ -292,7 +385,7 @@ def alphasift_start_screen_task(
         strategy=request.strategy,
         market=request.market,
         max_results=request.max_results,
-        engine=request.engine,
+        engine="builtin" if use_builtin else "external",
     )
 
 
@@ -324,7 +417,7 @@ def builtin_screening_runs(
     limit: int = Query(20, ge=1, le=100),
     config: Config = Depends(get_config_dep),
 ) -> BuiltinScreeningRunListResponse:
-    _ensure_builtin_enabled(config)
+    _ensure_builtin_enabled(config, allow_compat=True)
     try:
         runs = _builtin_service(config).list_runs(limit=limit)
     except Exception as exc:
@@ -345,7 +438,7 @@ def builtin_screening_run_detail(
     run_id: str,
     config: Config = Depends(get_config_dep),
 ) -> BuiltinScreeningRunPayload:
-    _ensure_builtin_enabled(config)
+    _ensure_builtin_enabled(config, allow_compat=True)
     try:
         run = _builtin_service(config).get_run(run_id)
     except Exception as exc:
@@ -380,7 +473,8 @@ def promote_screening_run(
     config: Config = Depends(get_config_dep),
     system_config: SystemConfigService = Depends(get_system_config_service),
 ) -> CandidatePromotionResponse:
-    _ensure_builtin_enabled(config)
+    # 晋升写入口保持严格显式开关门（兼容回退只授权筛选与历史读取）。
+    _ensure_builtin_enabled(config, allow_compat=False)
     # 共享 app 生命周期的 SystemConfigService：晋升的自选写入必须与
     # settings/watchlist 共享同一 ConfigManager 实例（同一把 mutation
     # lock 与版本 CAS 边界），per-request 新实例会绕开原子性契约。
@@ -420,10 +514,14 @@ def alphasift_screen(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> Any:
-    if request.engine == "builtin":
+    if _resolved_engine(request, config) == "builtin":
         _ensure_builtin_request(request, config)
         try:
-            result = _builtin_service(config).screen(max_results=request.max_results)
+            result = _builtin_service(config).screen(
+                max_results=request.max_results,
+                strategy=request.strategy,
+                compat_allowed=True,
+            )
         except (ScreeningDisabledError, MarketDisabledError) as exc:
             raise api_error(
                 403,
@@ -442,7 +540,8 @@ def alphasift_screen(
                 "builtin_screening_failed",
                 f"内置选股运行失败：{exc}",
             ) from exc
-        return BuiltinScreeningRunResultPayload(**result)
+        validated = BuiltinScreeningRunResultPayload(**result)
+        return _project_builtin_result(validated.model_dump())
     return _service(config).screen(
         strategy=request.strategy,
         market=request.market,

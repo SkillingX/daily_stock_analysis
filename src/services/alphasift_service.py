@@ -28,10 +28,17 @@ from pydantic import BaseModel, Field
 
 from src.llm.concurrency import limited_completion
 from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    native_completion_text,
+    resolve_opted_in_native_plan,
+)
 from src.auth import COOKIE_NAME, is_auth_enabled, refresh_auth_state, verify_session
 from src.config import Config, DEFAULT_ALPHASIFT_INSTALL_SPEC, get_configured_llm_models
 
 logger = logging.getLogger(__name__)
+
+# native 路由保持 LiteLLM 时的「一次性原因」标签集合（进程级去重）。
+_HOTSPOT_SUMMARY_NATIVE_LABELS: set[str] = set()
 
 ALPHASIFT_DSA_ADAPTER_MODULE = "alphasift.dsa_adapter"
 ALPHASIFT_EXPECTED_MISSING_MODULES = frozenset(
@@ -121,7 +128,10 @@ def _resolve_alphasift_data_dir() -> Path:
     return DSA_ALPHASIFT_DATA_DIR
 
 
-def _alphasift_hotspot_cache_path() -> Path:
+def _alphasift_hotspot_cache_path(*, builtin: bool = False) -> Path:
+    """热点缓存路径：内置引擎写独立命名空间，旧文件保持原位不覆写。"""
+    if builtin:
+        return _resolve_alphasift_data_dir() / "hotspots-builtin.json"
     if _env_text(os.getenv("ALPHASIFT_DATA_DIR")):
         return _resolve_alphasift_data_dir() / "hotspots.json"
     return DSA_ALPHASIFT_HOTSPOT_CACHE_PATH
@@ -133,16 +143,22 @@ def _alphasift_hotspot_history_path() -> Path:
     return DSA_ALPHASIFT_HOTSPOT_HISTORY_PATH
 
 
-def _alphasift_hotspot_detail_cache_dir() -> Path:
-    return _resolve_alphasift_data_dir() / "hotspot_details"
+def _alphasift_hotspot_detail_cache_dir(*, builtin: bool = False) -> Path:
+    name = "hotspot_details_builtin" if builtin else "hotspot_details"
+    return _resolve_alphasift_data_dir() / name
 
 
-def _alphasift_hotspot_detail_cache_path(*, provider: str, topic: str) -> Path:
+def _alphasift_hotspot_detail_cache_path(
+    *, provider: str, topic: str, builtin: bool = False
+) -> Path:
     provider_text = re.sub(r"[^A-Za-z0-9_.-]+", "_", _env_text(provider) or "akshare")
     digest = hashlib.sha1(
         f"{provider_text}\0{_env_text(topic)}".encode("utf-8")
     ).hexdigest()
-    return _alphasift_hotspot_detail_cache_dir() / f"{provider_text}.{digest}.json"
+    return (
+        _alphasift_hotspot_detail_cache_dir(builtin=builtin)
+        / f"{provider_text}.{digest}.json"
+    )
 
 
 def _parse_cache_datetime(value: Any) -> Optional[datetime]:
@@ -158,21 +174,33 @@ def _parse_cache_datetime(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def _read_json_file(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        logger.warning("Failed to read cache file %s: %s", path, exc)
+        return None
+
+
 def _load_alphasift_hotspot_detail_cache(
     *,
     provider: str,
     topic: str,
     allow_stale: bool = False,
+    builtin: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    cache_path = _alphasift_hotspot_detail_cache_path(provider=provider, topic=topic)
-    try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except Exception as exc:
-        logger.warning(
-            "Failed to read AlphaSift hotspot detail cache from %s: %s", cache_path, exc
+    cache_path = _alphasift_hotspot_detail_cache_path(
+        provider=provider, topic=topic, builtin=builtin
+    )
+    raw = _read_json_file(cache_path)
+    if raw is None and builtin:
+        # 内置命名空间未命中：旧外部缓存文件只读回退（不覆写、不迁移）。
+        raw = _read_json_file(
+            _alphasift_hotspot_detail_cache_path(provider=provider, topic=topic)
         )
+    if raw is None:
         return None
 
     payload = raw.get("payload") if isinstance(raw, dict) else None
@@ -204,9 +232,15 @@ def _load_alphasift_hotspot_detail_cache(
 
 
 def _write_alphasift_hotspot_detail_cache(
-    *, provider: str, topic: str, payload: Dict[str, Any]
+    *,
+    provider: str,
+    topic: str,
+    payload: Dict[str, Any],
+    builtin: bool = False,
 ) -> None:
-    cache_path = _alphasift_hotspot_detail_cache_path(provider=provider, topic=topic)
+    cache_path = _alphasift_hotspot_detail_cache_path(
+        provider=provider, topic=topic, builtin=builtin
+    )
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cleaned = _remove_non_finite_json_values(dict(payload))
@@ -232,17 +266,15 @@ def _write_alphasift_hotspot_detail_cache(
 
 
 def _load_alphasift_hotspot_cache(
-    *, provider: str, top: int
+    *, provider: str, top: int, builtin: bool = False
 ) -> Optional[Dict[str, Any]]:
-    cache_path = _alphasift_hotspot_cache_path()
-    try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except Exception as exc:
-        logger.warning(
-            "Failed to read AlphaSift hotspot cache from %s: %s", cache_path, exc
-        )
+    cache_path = _alphasift_hotspot_cache_path(builtin=builtin)
+    raw = _read_json_file(cache_path)
+    if raw is None and builtin:
+        # 内置命名空间未命中：旧外部缓存只读回退（不覆写、不迁移），
+        # 保留已装外部包用户回退时的旧缓存文件。
+        raw = _read_json_file(_alphasift_hotspot_cache_path())
+    if raw is None:
         return None
 
     payload = _normalize_alphasift_hotspot_cache_payload(raw)
@@ -407,7 +439,7 @@ def _build_hotspot_event_routes_from_search(
             first_published = published
     if not event_parts:
         return []
-    description = _summarize_hotspot_news_event(
+    description, summary_source = _summarize_hotspot_news_event(
         topic=topic_text,
         title="",
         snippet="；".join(event_parts),
@@ -422,22 +454,32 @@ def _build_hotspot_event_routes_from_search(
             "date": date,
             "published_at": first_published or date,
             "url": first_url,
+            # 摘要来源披露（additive）：model=原生模型摘要，local=本地摘要
+            # 回退（模型不可用/被拒时），新闻 provider 的 source/URL 保持不变。
+            "summary_source": summary_source,
         }
     ]
 
 
 def _summarize_hotspot_news_event(
     *, topic: str, title: str, snippet: str, config: Config
-) -> str:
+) -> Tuple[str, str]:
+    """返回（摘要文本, 来源标识 "model"|"local"）。"""
     compact_text = _compact_hotspot_news_text(title=title, snippet=snippet)
     llm_summary = _summarize_hotspot_news_event_with_llm(
         topic=topic, text=compact_text, config=config
     )
     if llm_summary:
-        return _truncate_text(
-            llm_summary, DSA_ALPHASIFT_HOTSPOT_EVENT_SUMMARY_MAX_CHARS
+        return (
+            _truncate_text(
+                llm_summary, DSA_ALPHASIFT_HOTSPOT_EVENT_SUMMARY_MAX_CHARS
+            ),
+            "model",
         )
-    return _summarize_hotspot_news_event_locally(topic=topic, text=compact_text)
+    return (
+        _summarize_hotspot_news_event_locally(topic=topic, text=compact_text),
+        "local",
+    )
 
 
 def _summarize_hotspot_news_event_locally(*, topic: str, text: str) -> str:
@@ -555,35 +597,59 @@ def _truncate_text(text: str, max_chars: int) -> str:
 def _summarize_hotspot_news_event_with_llm(
     *, topic: str, text: str, config: Config
 ) -> str:
+    """热点事件摘要：runtime profile 决定 native 路由（issue #182）。
+
+    ``LLM_NATIVE_TRANSPORT=native`` 且部署形态可接管时经共享
+    :func:`native_completion_text` 发送一次物理请求（admission、审计与
+    预算语义与 #186 直调点一致，无归属时按普通分析入口逐请求记账）；
+    其余保持既有 LiteLLM 直调与 DSA 头路由不变。失败一律返回空串，由
+    调用方落本地摘要并披露回退（不再叠加 LiteLLM 二次尝试）。
+    """
     model, _fallback_models = _resolve_alphasift_llm_models(config)
     if not _env_text(model) or not text:
         return ""
+    native_plan = resolve_opted_in_native_plan(
+        model, config, labels_seen=_HOTSPOT_SUMMARY_NATIVE_LABELS
+    )
+    prompt = (
+        "请把下面新闻压缩成一句 A 股热点题材催化摘要。"
+        "要求：不超过 70 个中文字符，只保留事件、影响方向和相关链条；"
+        "不要输出完整报道、股票价格流水、免责声明或投资建议。\n\n"
+        f"题材：{topic}\n新闻：{text}"
+    )
+    call_kwargs = apply_minimax_reasoning_params(
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 120,
+            "timeout": 8,
+        },
+        [model],
+        config.minimax_reasoning_effort,
+    )
     try:
+        if native_plan is not None:
+            from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
+
+            with attempt_scope_if_unbound(
+                ENTRY_ANALYSIS, "alphasift_hotspot_summary"
+            ):
+                content = native_completion_text(
+                    native_plan,
+                    call_kwargs,
+                    config=config,
+                    logger=logger,
+                )
+            return _clean_hotspot_llm_summary(content)
         import litellm
 
-        prompt = (
-            "请把下面新闻压缩成一句 A 股热点题材催化摘要。"
-            "要求：不超过 70 个中文字符，只保留事件、影响方向和相关链条；"
-            "不要输出完整报道、股票价格流水、免责声明或投资建议。\n\n"
-            f"题材：{topic}\n新闻：{text}"
-        )
-        call_kwargs = apply_minimax_reasoning_params(
-            {
-                "model": model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.2,
-                "max_tokens": 120,
-                "timeout": 8,
-            },
-            [model],
-            config.minimax_reasoning_effort,
-        )
         with _alphasift_litellm_headers(config):
             response = litellm.completion(**call_kwargs)
         return _clean_hotspot_llm_summary(_extract_litellm_message_content(response))
@@ -712,8 +778,8 @@ def _enrich_hotspot_rows_from_provider(
     return enriched
 
 
-def _write_alphasift_hotspot_cache(payload: Dict[str, Any]) -> None:
-    cache_path = _alphasift_hotspot_cache_path()
+def _write_alphasift_hotspot_cache(payload: Dict[str, Any], *, builtin: bool = False) -> None:
+    cache_path = _alphasift_hotspot_cache_path(builtin=builtin)
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cached_at = _utc_now_iso()
@@ -761,6 +827,7 @@ def _attach_cached_hotspot_details(
     *,
     provider: str,
     top: int,
+    builtin: bool = False,
 ) -> Dict[str, Any]:
     rows = payload.get("hotspots")
     if not isinstance(rows, list) or not rows:
@@ -775,7 +842,9 @@ def _attach_cached_hotspot_details(
         topic = _hotspot_topic_from_row(row)
         if not topic or topic in details:
             continue
-        cached = _load_alphasift_hotspot_detail_cache(provider=provider, topic=topic)
+        cached = _load_alphasift_hotspot_detail_cache(
+            provider=provider, topic=topic, builtin=builtin
+        )
         if cached is not None:
             details[topic] = cached
     if details:
@@ -912,9 +981,19 @@ class AlphaSiftService:
             payload["diagnostics"] = diagnostics
         return payload
 
+    def _compat_active(self) -> bool:
+        """热点入口的生效内置选择器：显式开关与旧配置兼容回退共用。
+
+        外部适配层可用（engine=external）时保持外部路径，已装外部包的
+        回退不受影响；判定复用共享解析，不重复导入探测。
+        """
+        from src.services.screening.compat import builtin_gate_active
+
+        return builtin_gate_active(self.config)
+
     def strategies(self) -> Dict[str, Any]:
         _ensure_alphasift_enabled(self.config)
-        _ensure_alphasift_available_for_use()
+        _ensure_alphasift_available_or_compat(self.config)
         strategies = _list_strategies()
         return {
             "enabled": True,
@@ -924,6 +1003,18 @@ class AlphaSiftService:
 
     def install(self, *, request: Request) -> Dict[str, Any]:
         _ensure_alphasift_install_access(request)
+        # 生效引擎为内置（显式开关或旧配置兼容）时不触发任何安装器调用：
+        # 内置引擎随部署在树，修复安装只对外部回退路径有意义；同一鉴权门
+        # 之后返回兼容安装状态。
+        from src.services.screening.compat import compat_install_allowed
+
+        if compat_install_allowed(self.config):
+            return _build_install_response(
+                already_installed=True,
+                install_spec_is_default=_is_default_alphasift_install_spec(
+                    self.config.alphasift_install_spec
+                ),
+            )
         _ensure_alphasift_enabled(self.config)
         return _install_alphasift(self.config)
 
@@ -935,18 +1026,19 @@ class AlphaSiftService:
         refresh: bool = False,
         include_details: bool = False,
     ) -> Dict[str, Any]:
-        _ensure_alphasift_enabled(self.config)
-        _ensure_alphasift_available_for_use()
+        builtin = self._compat_active()
+        _ensure_hotspot_entry_allowed(self.config)
+        _ensure_alphasift_available_or_compat(self.config)
         provider_name, provider_arg = _resolve_hotspot_provider(provider)
         top_count = max(1, min(int(top or 12), 50))
         if not refresh:
             cached = _load_alphasift_hotspot_cache(
-                provider=provider_name, top=top_count
+                provider=provider_name, top=top_count, builtin=builtin
             )
             if cached is not None:
                 return (
                     _attach_cached_hotspot_details(
-                        cached, provider=provider_name, top=top_count
+                        cached, provider=provider_name, top=top_count, builtin=builtin
                     )
                     if include_details
                     else cached
@@ -954,6 +1046,17 @@ class AlphaSiftService:
             return _empty_alphasift_hotspot_payload(
                 provider=provider_name,
                 message="No cached AlphaSift hotspot snapshot. Click refresh to fetch live hotspots.",
+            )
+        if builtin:
+            # 内置兼容路径：跳过外部 discover_hotspots 导入，直接复用现有
+            # DSA 东财热点 provider 与缓存助手（时间/归一化/回退语义不变）。
+            return self._compat_hotspots_refresh(
+                provider=provider_arg
+                if isinstance(provider_arg, DsaEastMoneyHotspotProvider)
+                else DsaEastMoneyHotspotProvider(),
+                provider_label=provider_name,
+                top=top_count,
+                include_details=include_details,
             )
 
         hotspot_module = _import_alphasift_hotspot()
@@ -1111,11 +1214,70 @@ class AlphaSiftService:
             attached["source_errors"] = source_errors
         return attached
 
+    def _compat_hotspots_refresh(
+        self,
+        *,
+        provider: DsaEastMoneyHotspotProvider,
+        provider_label: str,
+        top: int,
+        include_details: bool,
+    ) -> Dict[str, Any]:
+        """内置兼容路径的热点刷新：复用现有 DSA provider 与缓存语义。
+
+        跳过外部 discover_hotspots；连接失败按既有 unavailable 语义返回
+        空载荷并区分 source_errors，不吞掉非连接类异常。
+        """
+        try:
+            rows = provider.hotspot_rows(top=top)
+        except Exception as exc:
+            if _should_return_eastmoney_hotspot_unavailable(provider, exc):
+                logger.warning(
+                    "Compat hotspot live refresh failed without cache: %s", exc
+                )
+                return _empty_alphasift_hotspot_payload(
+                    provider=provider_label,
+                    provider_used=type(provider).__name__,
+                    source_errors=[DSA_ALPHASIFT_HOTSPOT_UNAVAILABLE_CODE],
+                    message=DSA_ALPHASIFT_HOTSPOT_UNAVAILABLE_MESSAGE,
+                )
+            diagnostics = _log_unexpected_alphasift_exception(
+                "compat_hotspot_refresh", exc
+            )
+            raise HTTPException(
+                status_code=424,
+                detail={
+                    "error": "alphasift_hotspot_refresh_failed",
+                    "message": f"AlphaSift hotspot refresh failed: {exc}",
+                    "diagnostics": diagnostics,
+                },
+            ) from exc
+        payload: Dict[str, Any] = {
+            "enabled": True,
+            "provider": provider_label,
+            "provider_used": "dsa_eastmoney_board_change",
+            "fallback_used": False,
+            "cache_used": False,
+            "cached_at": None,
+            "source_errors": [],
+            "stale": False,
+            "stale_age_hours": None,
+            "hotspots": rows,
+            "hotspot_count": len(rows),
+        }
+        if rows and include_details:
+            payload = self._prefetch_hotspot_details(
+                payload, provider=provider_label, refresh=False
+            )
+        if rows:
+            _write_alphasift_hotspot_cache(payload, builtin=True)
+        return payload
+
     def hotspot_detail(
         self, *, topic: str, provider: str = "", refresh: bool = False
     ) -> Dict[str, Any]:
-        _ensure_alphasift_enabled(self.config)
-        _ensure_alphasift_available_for_use()
+        builtin = self._compat_active()
+        _ensure_hotspot_entry_allowed(self.config)
+        _ensure_alphasift_available_or_compat(self.config)
         topic_text = _env_text(topic)
         if not topic_text:
             raise HTTPException(
@@ -1132,7 +1294,7 @@ class AlphaSiftService:
             None
             if refresh
             else _load_alphasift_hotspot_detail_cache(
-                provider=provider_name, topic=topic_text
+                provider=provider_name, topic=topic_text, builtin=builtin
             )
         )
         if cached is not None:
@@ -1141,8 +1303,16 @@ class AlphaSiftService:
         hotspot_helper_error: str = ""
         try:
             try:
-                hotspot_module = _import_alphasift_hotspot()
-                get_hotspot_detail = getattr(hotspot_module, "get_hotspot_detail", None)
+                hotspot_module = (
+                    None
+                    if builtin
+                    else _import_alphasift_hotspot()
+                )
+                get_hotspot_detail = (
+                    getattr(hotspot_module, "get_hotspot_detail", None)
+                    if hotspot_module is not None
+                    else None
+                )
             except Exception:
                 get_hotspot_detail = None
             with _alphasift_runtime_env(self.config):
@@ -1184,6 +1354,7 @@ class AlphaSiftService:
                 provider=provider_name,
                 topic=topic_text,
                 allow_stale=True,
+                builtin=builtin,
             )
             if stale_cached is not None:
                 source_errors = _list_text_values(stale_cached.get("source_errors"))
@@ -1215,11 +1386,24 @@ class AlphaSiftService:
                 normalized["route"] = search_routes + (
                     route if isinstance(route, list) else []
                 )
+        # 模型摘要回退披露（additive，Web 渲染 source_errors）：
+        # 任一事件摘要来自本地回退时如实标注，不伪装为模型生成结果。
+        local_summary_events = [
+            event
+            for event in (normalized.get("route") or [])
+            if isinstance(event, dict) and event.get("summary_source") == "local"
+        ]
+        if local_summary_events:
+            source_errors = _list_text_values(normalized.get("source_errors"))
+            source_errors.append(
+                "hotspot_summary_fallback: 模型摘要不可用或被拒绝，已使用本地摘要"
+            )
+            normalized["source_errors"] = source_errors
         normalized["enabled"] = True
         normalized["provider"] = provider_name
         cleaned = _remove_non_finite_json_values(normalized)
         _write_alphasift_hotspot_detail_cache(
-            provider=provider_name, topic=topic_text, payload=cleaned
+            provider=provider_name, topic=topic_text, payload=cleaned, builtin=builtin
         )
         return cast(Dict[str, Any], cleaned)
 
@@ -1620,6 +1804,51 @@ def _ensure_alphasift_available_for_use() -> None:
         "AlphaSift 已开启但当前运行时状态异常。已保留异常诊断，避免自动重装掩盖真实问题。",
         diagnostics=normalized_diagnostics,
     )
+
+
+def _ensure_hotspot_entry_allowed(config: Config) -> None:
+    """热点入口启用判定：外部启用或任何生效内置引擎均放行。
+
+    未启用任何引擎的部署保持旧 403 语义（alphasift_disabled）。
+    """
+    if bool(getattr(config, "alphasift_enabled", False)):
+        return
+    from src.services.screening.compat import builtin_gate_active
+
+    if builtin_gate_active(config):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "error": "alphasift_disabled",
+            "message": "ALPHASIFT_ENABLED is false.",
+        },
+    )
+
+
+def _ensure_alphasift_available_or_compat(config: Config) -> None:
+    """生效内置引擎直接放行（不要求外部包）；其余保持外部可用性行为。
+
+    只有「预期缺失」（``alphasift`` / ``alphasift.dsa_adapter`` 的
+    ModuleNotFoundError）视为包缺失并进入兼容路径；无关的
+    ImportError/RuntimeError 保持异常诊断，不吞成兼容可用。
+    """
+    from src.services.screening.compat import builtin_gate_active
+
+    if builtin_gate_active(config):
+        logger.info("热点入口按生效内置引擎承接（DSA provider 直连）")
+        return
+    _, available, diagnostics = _get_alphasift_status_snapshot()
+    if available:
+        return
+    if _is_missing_alphasift_module(diagnostics) and bool(
+        getattr(config, "alphasift_enabled", False)
+    ):
+        logger.info(
+            "AlphaSift 外部包未安装：ALPHASIFT_ENABLED 旧配置走内置兼容路径"
+        )
+        return
+    _ensure_alphasift_available_for_use()
 
 
 def _is_missing_alphasift_module(diagnostics: Optional[Dict[str, str]]) -> bool:

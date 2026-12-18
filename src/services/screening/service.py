@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """内置规则选股服务：快照获取、供应商会话判定、规则运行与持久化读回。
 
-本服务是显式启用的内置选股路径（``SCREENING_BUILTIN_ENABLED``），
-与外部 AlphaSift 路径互相独立；规则模式全程零模型生成调用。
-市场准入在取数前校验：部署未启用 cn 市场时不发起任何供应商工作。
+本服务是显式启用的内置选股路径（``SCREENING_BUILTIN_ENABLED`` 与旧
+AlphaSift 兼容路径共用），与外部 AlphaSift 路径互相独立；规则模式全程
+零模型生成调用。市场准入在取数前校验：部署未启用 cn 市场时不发起任何
+供应商工作。带日线硬过滤的 pinned 策略经 :class:`_CapturingDailyFetch`
+注入严格合格的已完成日线特征，实际消费的特征随运行持久化供零出站复算。
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -49,6 +51,40 @@ def _fetch_snapshot_frame() -> pd.DataFrame:
     return AkshareFetcher().get_market_snapshot()
 
 
+class _CapturingDailyFetch:
+    """包装 live 日线回调工厂，捕获引擎实际消费的特征供持久化。
+
+    引擎按会话日调用 ``factory`` 得到按代码取特征的回调；包装层记录每次
+    返回的特征映射（有界：仅临时入围队列），落库时作为 ``daily`` 段写入
+    规范快照载荷。
+    """
+
+    def __init__(
+        self,
+        inner: Optional[builtin_engine.DailyFeatureFetcherFactory],
+    ) -> None:
+        self._inner = inner
+        self.captured: Dict[str, Dict[str, Any]] = {}
+
+    @property
+    def factory(self) -> Optional[builtin_engine.DailyFeatureFetcherFactory]:
+        inner = self._inner
+        if inner is None:
+            return None
+
+        def make_fetcher(session_date: str) -> builtin_engine.DailyFeatureFetcher:
+            fetcher = inner(session_date)
+
+            def fetch_codes(codes: List[str]) -> Dict[str, Dict[str, Any]]:
+                features = fetcher(codes) or {}
+                self.captured.update(features)
+                return features
+
+            return fetch_codes
+
+        return make_fetcher
+
+
 class BuiltinScreeningService:
     def __init__(self, config: Config, db_manager: Optional[Any] = None):
         self.config = config
@@ -60,8 +96,22 @@ class BuiltinScreeningService:
             self._repo = ScreeningRunRepository()
         return self._repo
 
-    def screen(self, *, max_results: int) -> Dict[str, Any]:
-        if not bool(getattr(self.config, "screening_builtin_enabled", False)):
+    def screen(
+        self,
+        *,
+        max_results: int,
+        strategy: str = builtin_engine.STRATEGY_ID,
+        compat_allowed: bool = False,
+    ) -> Dict[str, Any]:
+        """运行一次 pinned 规则选股并持久化。
+
+        ``compat_allowed`` 由调用方传入一次共享的兼容判定结论（API 层在
+        resolved engine=builtin 时传 True）：显式开关关闭但旧配置回退生效
+        时放行执行，市场准入照常在取数前独立校验。直接调用方不传该参数
+        时保持 #180 的严格开关语义。
+        """
+        flag_enabled = bool(getattr(self.config, "screening_builtin_enabled", False))
+        if not flag_enabled and not compat_allowed:
             raise ScreeningDisabledError(
                 "内置选股未启用：设置 SCREENING_BUILTIN_ENABLED=true 后可用"
             )
@@ -72,11 +122,17 @@ class BuiltinScreeningService:
         session = resolve_snapshot_session()
         normalized = builtin_engine.normalize_snapshot(raw, source=SNAPSHOT_SOURCE)
         run_id = uuid.uuid4().hex[:12]
+        captured = _CapturingDailyFetch(self._daily_fetch_factory())
         result = builtin_engine.run_screen(
             normalized,
             max_results=max_results,
             snapshot_source=SNAPSHOT_SOURCE,
             snapshot_fetched_at=session["fetched_at"].isoformat(),
+            strategy=strategy,
+            daily_fetch_factory=captured.factory,
+            daily_enrich_max_candidates=int(
+                getattr(self.config, "screening_daily_enrich_max_candidates", 100)
+            ),
         )
         result["run_id"] = run_id
         result["requested_max_results"] = max_results
@@ -85,15 +141,68 @@ class BuiltinScreeningService:
         # 结果契约先于存储与成功：结构不合格的运行不落库、不返回成功，
         # 不得制造能经历史读回把 GET /runs 打挂的 completed 行。
         payload = BuiltinScreeningRunResultPayload(**result).model_dump()
-        payload["persisted"] = self._persist_run(payload, normalized)
+        payload["persisted"] = self._persist_run(payload, normalized, captured.captured)
         return payload
 
-    def _snapshot_store_payload(self, normalized: pd.DataFrame) -> Dict[str, Any]:
+    def _daily_fetch_factory(
+        self,
+    ) -> builtin_engine.DailyFeatureFetcherFactory:
+        """live 日线特征回调工厂：按会话日取严格合格的已完成日线特征。
+
+        只有带日线硬过滤的策略会被引擎调用该工厂；serial 获取与旧实现
+        单 worker 语义一致。单只证券的读取/特征失败按缺失处理并披露，
+        不拖垮整轮运行。
+        """
+        from src.services.screening import daily_features
+        from src.services.history_loader import load_history_df
+
+        def factory(session_date: str) -> builtin_engine.DailyFeatureFetcher:
+            def fetch_codes(codes: List[str]) -> Dict[str, Dict[str, Any]]:
+                out: Dict[str, Dict[str, Any]] = {}
+                for code in codes:
+                    try:
+                        frame, source = load_history_df(
+                            code,
+                            days=daily_features.DAILY_LOOKBACK_DAYS,
+                            target_date=date.fromisoformat(session_date),
+                        )
+                    except Exception as exc:  # noqa: BLE001 — 单源失败按缺失披露
+                        logger.warning("内置选股日线读取失败 %s: %s", code, exc)
+                        continue
+                    if frame is None or frame.empty:
+                        continue
+                    try:
+                        features = daily_features.compute_daily_features(
+                            frame, as_of_date=session_date
+                        )
+                    except Exception as exc:  # noqa: BLE001 — 特征失败按缺失披露
+                        logger.warning("内置选股日线特征失败 %s: %s", code, exc)
+                        continue
+                    if features:
+                        # 真实数据来源进入特征（持久化与降级披露消费），
+                        # 不得假装来源为空。
+                        features.setdefault("daily_source", "")
+                        if not features.get("daily_source") and source:
+                            features["daily_source"] = str(source)
+                        out[code] = features
+                return out
+
+            return fetch_codes
+
+        return factory
+
+    def _snapshot_store_payload(
+        self,
+        normalized: pd.DataFrame,
+        daily_features: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """实际用于本次运行的归一化输入（紧凑列式 JSON，供重启后复算）。
 
         列清单即引擎的规范快照定义（builtin_engine.SNAPSHOT_STORE_COLUMNS）：
         含硬过滤数值列的精确十进制文本伴随列、f13 市场标志、行业/名称、
         软因子可用性与行级观测时钟，保证重启复算与原始运行完全一致。
+        带日线硬过滤的策略附 ``daily`` 段（按代码索引的实际特征输入），
+        复算经存储特征零出站重放。
         """
         columns = [
             column
@@ -104,21 +213,35 @@ class BuiltinScreeningService:
         rows: List[List[Any]] = []
         for _, row in frame.iterrows():
             rows.append([builtin_engine._json_safe(row.get(column)) for column in columns])
-        return {"columns": columns, "rows": rows, "source": SNAPSHOT_SOURCE}
+        payload: Dict[str, Any] = {
+            "columns": columns,
+            "rows": rows,
+            "source": SNAPSHOT_SOURCE,
+        }
+        if daily_features:
+            payload["daily"] = {
+                "features": {
+                    code: builtin_engine._json_safe(dict(features))
+                    for code, features in daily_features.items()
+                }
+            }
+        return payload
 
     def _persist_run(
         self,
         result: Dict[str, Any],
         normalized: pd.DataFrame,
+        daily_features: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> bool:
         """持久化运行与归一化输入；失败如实返回 False，不伪装成功。
 
         ``snapshot_as_of`` 取引擎结果记录的评估时钟（live 与重放共用同一
         值）。persisted 状态先写入 result 再序列化，读回的 stored result
         含 persisted=true；落库失败时翻转内存对象的 persisted 并披露。
+        ``daily_features`` 是引擎本次实际消费的日线特征（快照策略为空）。
         """
         result["persisted"] = True
-        params = builtin_engine.effective_params()
+        params = builtin_engine.effective_params(result["strategy"])
         params["requested_max_results"] = result.get("requested_max_results")
         run = ScreeningRun(
             run_id=result["run_id"],
@@ -140,7 +263,10 @@ class BuiltinScreeningService:
             result_json=builtin_engine.snapshot_result_to_json(result),
         )
         try:
-            self._ensure_repo().save(run, snapshot_payload=self._snapshot_store_payload(normalized))
+            self._ensure_repo().save(
+                run,
+                snapshot_payload=self._snapshot_store_payload(normalized, daily_features),
+            )
         except Exception as exc:
             logger.warning("内置选股结果持久化失败 run_id=%s: %s", result["run_id"], exc)
             result["persisted"] = False
@@ -156,9 +282,10 @@ class BuiltinScreeningService:
 
         归一化输入经 ``builtin_engine.restore_snapshot_frame`` 按规范快照
         定义还原（含精确文本伴随列与时区还原），时钟取存储的
-        ``snapshot_as_of``——live 评估用的同一时钟。相位、会话日、排名与
-        资格计数全部来自同一纯函数；复算只作一致性验证，不回写存储，
-        也不通过 Web 暴露原始重放载荷。
+        ``snapshot_as_of``——live 评估用的同一时钟。带日线段的运行经存储
+        特征回调零出站重放（live 与重放共用同一纯函数与同一时钟）。相位、
+        会话日、排名与资格计数全部来自同一纯函数；复算只作一致性验证，
+        不回写存储，也不通过 Web 暴露原始重放载荷。
         """
         stored = self.get_run(run_id)
         if stored is None:
@@ -167,6 +294,23 @@ class BuiltinScreeningService:
         if snapshot_payload is None:
             return None
         frame = builtin_engine.restore_snapshot_frame(snapshot_payload)
+        daily_payload = snapshot_payload.get("daily")
+        stored_features = (
+            dict(daily_payload.get("features") or {})
+            if isinstance(daily_payload, dict)
+            else {}
+        )
+
+        def stored_fetch(session_date: str) -> builtin_engine.DailyFeatureFetcher:
+            def fetch_codes(codes: List[str]) -> Dict[str, Dict[str, Any]]:
+                return {
+                    code: dict(stored_features[code])
+                    for code in codes
+                    if code in stored_features
+                }
+
+            return fetch_codes
+
         return builtin_engine.run_screen(
             frame,
             max_results=stored["params"].get(
@@ -175,6 +319,8 @@ class BuiltinScreeningService:
             snapshot_source=stored["snapshot_source"],
             snapshot_fetched_at=stored["snapshot_as_of"],
             now=pd.Timestamp(stored["snapshot_as_of"]),
+            strategy=stored["strategy"],
+            daily_fetch_factory=stored_fetch,
         )
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:

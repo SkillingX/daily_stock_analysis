@@ -23,6 +23,11 @@ export type AlphaSiftStatus = {
   version?: string | null;
   strategyCount?: number | null;
   diagnostics?: Record<string, string>;
+  // 生效引擎与来源（additive，#182）：engine 为省略 engine 字段请求的
+  // 服务端默认；engineSource 区分显式开关/外部适配层/旧配置兼容回退。
+  engine?: ScreeningEngine;
+  engineSource?: string;
+  compatibilityNote?: string;
   builtin?: BuiltinScreeningStatusBlock | null;
 };
 
