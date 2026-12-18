@@ -170,6 +170,11 @@ class _LimitedStream(Iterator[Any]):
         # The chunk claims usage; adopt strictly from the raw SDK iterator
         # observation (never the synthesized outer chunk) through the shared
         # adoption boundary — same presence rule, same lock, same audit write.
+        # The opt-in ordinary entry does not claim an observed absence from a
+        # synthesized outer usage with no raw capture: a real tail may still
+        # be in flight, and the single close owner decides from the snapshot.
+        if self._attempt.entry == ENTRY_ANALYSIS and not self._raw_usage:
+            return
         adopt_raw_stream_usage(self._attempt, self._raw_usage, observed=True)
 
     def _wrap_raw_iterator(self) -> None:
@@ -260,11 +265,12 @@ class _LimitedStream(Iterator[Any]):
                 self._attempt.status = STATUS_OK
                 if finish:
                     self._attempt.finish_reason = finish
-            if self._attempt.usage_presence == "unset" and self._attempt.status == STATUS_OK:
-                # The stream was fully consumed with include_usage requested:
-                # a missing provider usage is an observed absence, not an
-                # unobserved transport.
-                self._attempt.usage_presence = "absent"
+            # The absent decision is NOT made here: the raw SDK observer may
+            # already hold a captured usage tail the outer chunk adoption
+            # never saw (litellm without include_usage drops the tail from
+            # its synthesized chunks). The single close owner decides from
+            # the raw snapshot after transport cleanup; STATUS_OK here means
+            # this method confirmed natural completion.
         self.close()
 
     def close(self) -> None:
@@ -297,17 +303,30 @@ class _LimitedStream(Iterator[Any]):
                 # has run. Already-persisted attempts and other entries are
                 # no-ops.
                 if self._attempt is not None:
-                    # A raw SDK observation may already hold a known usage
-                    # tail that the outer chunk adoption never reached (the
-                    # reader lost the race to a concurrent close): adopt the
-                    # captured payload before the unknown decision, or a
-                    # captured total is persisted as an unknown row the
-                    # ledger can no longer correct. An empty snapshot means
-                    # nothing was observed on this transport — no absent
-                    # claim, so error-body usage adoption stays available.
-                    snapshot = self._raw_usage
-                    if snapshot and self._attempt.usage_presence == "unset":
-                        adopt_raw_stream_usage(self._attempt, snapshot, observed=True)
+                    if self._attempt.usage_presence == "unset":
+                        # Single close owner for the known/absent decision,
+                        # after the transport cleanup/adoption point: the raw
+                        # SDK observer may hold a captured tail the outer
+                        # chunk adoption never reached (litellm drops it from
+                        # synthesized chunks without include_usage, or the
+                        # reader lost the race to a concurrent close). The
+                        # captured-total priority is scoped to the opt-in
+                        # ordinary entry; other successful entries keep their
+                        # preexisting observed-absence semantics even when
+                        # their captured raw is ignored here. STATUS_OK was
+                        # set by _close_normally on confirmed completion — a
+                        # fully consumed stream without a tail is an observed
+                        # absence, while an explicit close with nothing
+                        # observed stays unset so error-body usage adoption
+                        # remains available.
+                        raw_usage = (
+                            self._raw_usage if self._attempt.entry == ENTRY_ANALYSIS else None
+                        )
+                        adopt_raw_stream_usage(
+                            self._attempt,
+                            raw_usage,
+                            observed=bool(raw_usage) or self._attempt.status == STATUS_OK,
+                        )
                     _persist_attempt_audit(self._attempt)
 
     def __getattr__(self, name: str) -> Any:

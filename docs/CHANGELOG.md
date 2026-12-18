@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
-- [新功能] 原生 HTTPX/SSE 模型传输边界（issue #183，opt-in `LLM_NATIVE_TRANSPORT=native`）：普通个股分析报告与渠道测试对已验证形态的部署（wire 前缀 openai/ 且显式 api_base 的 OpenAI 兼容 Chat Completions）走内置原生传输，其余渠道保持 LiteLLM 并标注原因；opt-in 模式下普通分析入口每个物理请求恰好一条审计记录，供应商已报用量与缺报出站明确区分（已知用量行 vs normalized NULL 的未知行，并发流关闭不改变该记录），默认/留空行为完全不变。交付边界、配置与验收细节见 `docs/llm-native-transport.md`，回归 `python -m pytest tests/test_llm_native_transport.py`。
+- [新功能] 原生 HTTPX/SSE 模型传输边界（issue #183，opt-in `LLM_NATIVE_TRANSPORT=native`）：普通个股分析报告与渠道测试对已验证形态的部署（wire 前缀 openai/ 且显式 api_base 的 OpenAI 兼容 Chat Completions）走内置原生传输，其余渠道保持 LiteLLM 并标注原因；opt-in 模式下普通分析入口每个物理请求恰好一条审计记录，供应商已报用量与缺报出站明确区分（已知用量行 vs normalized NULL 的未知行，并发流关闭或自然流终结不改变该记录），默认/留空行为完全不变。交付边界、配置与验收细节见 `docs/llm-native-transport.md`，回归 `python -m pytest tests/test_llm_native_transport.py`。
 
 - [修复] 内置选股 provider 边界保精度：东财 clist 响应以 `response.json(parse_float=Decimal)` 解析——修复前默认 float 解析在供应商边界就把超精度字面量舍入（`f115=15.000000000000000001` 被舍为 15.0，越过 `pe_ttm_max=15` 硬阈值的行被误判合格），现在原始十进制在进入 DataFrame 前不丢精度，硬过滤精确文本判定、去重签名、持久化与重启重放全程一致（回归使用真实 `requests.Response` 原始未加引号字节经公共取数适配与服务链路，含精确最大值 15 与超精度 >15 对照）。
 - [修复] 内置选股 f13 市场标志三态分类：真缺失（null/缺键/pandas NaN/空串/"nan" 占位）跳过一致性判定不计数；数值等价（0/0.0/1/1.0、Decimal 与 "0"/"1"/"0.0"/"1.0" 文本，直接与 Decimal 0/1 精确比较）正常校验；显式畸形（2、"2"、略大于 1 的超精度字面量、false/true 布尔、±Inf）与域矛盾一并剔除并计入 `market_mismatch_rows` 披露——修复前显式 2/"2"/false 被当作缺失混过一致性检查、float 2.0 被当作域内深市标志；落库对未数值化列中的 Decimal 保留精确十进制文本（此前 float 舍入会让「略大于 1 的显式标志」原始运行拒绝、重启重放却合格）。

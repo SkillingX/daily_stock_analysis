@@ -2368,3 +2368,84 @@ print("USAGE-ROWS:" + _json.dumps(rows))
     assert len(usage_rows) == 1, usage_rows  # 一次物理请求 = 一行持久化记录
     assert usage_rows[0][:3] == ["analysis", "openai/fixture", 3], usage_rows
     assert usage_rows[0][3] == 3 and usage_rows[0][4] != "no_usage", usage_rows
+
+
+def test_ordinary_analyzer_natural_close_keeps_captured_raw_tail(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """真实 analyzer 自然耗尽：raw 捕获的尾帧不得被缺席标记覆盖成未知行。
+
+    native opt-in + legacy 直连端点（无 model_list）的真实
+    GeminiAnalyzer.analyze 消费 LiteLLM SDK 流到自然耗尽：网关按自身契约
+    发送 usage 尾帧（18 tokens），raw SDK 观察器在迭代层捕获，但 litellm
+    未被请求 include_usage，合成的外层 chunk 不携带 usage——修复前
+    ``_close_normally`` 在 close 之前把 presence 标成 absent，close 的
+    快照采纳被缺席守卫跳过，落一行 (0/NULL/no_usage) 覆盖已知值。现在
+    known/absent 决策归单一 close owner（经共享采纳边界）：自然完成时
+    先采纳已捕获快照（限定 opt-in 普通入口），无快照才是已观察缺席。
+    无时序 hook，同一真实 HTTP 请求恰一行已知用量记录。
+    """
+    base, observed = provider
+    report_text = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
+    half = len(report_text) // 2
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [
+                _content_frame(report_text[:half]),
+                _content_frame(report_text[half:]),
+                _finish_frame(),
+                _usage_frame(
+                    usage={"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+                ),
+            ],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+import json as _json, os, sqlite3
+from src.core.research_run import ResearchRun
+from src.analyzer import GeminiAnalyzer
+
+run = ResearchRun(60)
+with run.bind():
+    result = GeminiAnalyzer().analyze(
+        {"code": "600002", "stock_name": "候选验收样本"},
+        news_context=None,
+    )
+    assert result.success, result.error_message
+    attempts = [
+        [a.status, a.usage_presence, a.usage_record_id, dict(a.usage_provided)]
+        for a in run.attempts
+    ]
+print("ATTEMPTS2:" + _json.dumps(attempts))
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+rows = conn.execute(
+    "SELECT call_type, model, total_tokens, normalized_total_tokens, cache_observation"
+    " FROM llm_usage ORDER BY id"
+).fetchall()
+print("USAGE-ROWS:" + _json.dumps(rows))
+''',
+        legacy=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1  # 恰一次物理出站（同一真实 HTTP 请求）
+    attempts_line = [line for line in result.stdout.splitlines() if line.startswith("ATTEMPTS2:")]
+    assert attempts_line, result.stdout[-2000:]
+    attempts = json.loads(attempts_line[-1][len("ATTEMPTS2:"):])
+    assert attempts, attempts
+    status, presence, record_id, usage_provided = attempts[0]
+    assert status == "ok", attempts  # 自然耗尽终结语义
+    assert presence == "provided", attempts  # 已知 presence 保持，不被缺席覆盖
+    assert record_id is not None, attempts
+    assert usage_provided.get("total_tokens") == 18, attempts
+    usage_lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
+    assert usage_lines, result.stdout[-2000:]
+    usage_rows = json.loads(usage_lines[-1][len("USAGE-ROWS:"):])
+    assert len(usage_rows) == 1, usage_rows  # 一次物理请求 = 一行持久化记录
+    # 已知用量行而非未知行：normalized 列 18、cache_observation 非 no_usage。
+    assert usage_rows[0][:3] == ["analysis", "openai/fixture", 18], usage_rows
+    assert usage_rows[0][3] == 18 and usage_rows[0][4] != "no_usage", usage_rows
