@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [修复] API 手动触发定时自选保持 API 模型角色并如实落终态（issue #184）：共享 `.env` 中的 Scheduler 专用配置不再进入 API 进程，手动批次补齐 workers 缺省后真正执行并落库真实报告，任务锁保持到终态日志落库，队列状态与任务日志对无结果、无任何股票报告及失败一致记 failed；调度日志读取补 id 降序兜底，同一次运行的终态行稳定排在 running 之前。
+- [修复] API 手动触发终态成功以持久化为准（issue #184）：`run_full_analysis` 返回的逐股引用在 history 写入失败（返回 0）时仍非空，终态发布前现按 `(stock_code, query_id)` 双列精确复核至少一条已落库，否则队列与任务日志一致记 failed 且任务锁照常释放；Scheduler 真实批次测试子进程在任务执行前隔离与本用例无关的自动 Serenity 守护，不再触达真实公共域。
 - [新功能] 原生 HTTPX/SSE 模型传输边界（issue #183，opt-in `LLM_NATIVE_TRANSPORT=native`）：普通个股分析报告与渠道测试对已验证形态的部署（wire 前缀 openai/ 且显式 api_base 的 OpenAI 兼容 Chat Completions）走内置原生传输，其余渠道保持 LiteLLM 并标注原因；opt-in 模式下普通分析入口每个物理请求恰好一条审计记录，供应商已报用量与缺报出站明确区分（已知用量行 vs normalized NULL 的未知行，并发流关闭或自然流终结不改变该记录），默认/留空行为完全不变。交付边界、配置与验收细节见 `docs/llm-native-transport.md`，回归 `python -m pytest tests/test_llm_native_transport.py`。
 
 - [修复] 内置选股 provider 边界保精度：东财 clist 响应以 `response.json(parse_float=Decimal)` 解析——修复前默认 float 解析在供应商边界就把超精度字面量舍入（`f115=15.000000000000000001` 被舍为 15.0，越过 `pe_ttm_max=15` 硬阈值的行被误判合格），现在原始十进制在进入 DataFrame 前不丢精度，硬过滤精确文本判定、去重签名、持久化与重启重放全程一致（回归使用真实 `requests.Response` 原始未加引号字节经公共取数适配与服务链路，含精确最大值 15 与超精度 >15 对照）。
