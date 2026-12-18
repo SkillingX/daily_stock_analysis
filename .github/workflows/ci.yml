@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
-      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -33,13 +32,6 @@ jobs:
           filters: |
             frontend:
               - 'apps/dsa-web/**'
-            desktop:
-              - 'apps/dsa-desktop/**'
-              - 'scripts/build-backend.ps1'
-              - 'scripts/build-desktop.ps1'
-              - 'scripts/build-all.ps1'
-              - 'scripts/verify-desktop-updater-artifacts.ps1'
-              - 'templates/**'
 
   ai-governance:
     name: ai-governance
@@ -189,17 +181,15 @@ jobs:
           print('All Docker imports OK')
           "
 
-  # Issue #178：Windows 候选产物普通构建测试（不发 tag、不发布、不产生 Release 资产）。
+  # Windows 候选产物验证仅在手动选择 desktop_artifacts 时运行。
   # build-backend.ps1 内含打包模板目录存在性与数量校验，失败即构建失败。
   # 注意：手动运行（desktop_artifacts=true）取 github.sha；在候选分支验证产物时，
   # 必须把运行时的实际 SHA 与候选提交核对，不能只看 job 绿灯。
   desktop-windows-build:
     name: desktop-windows-build
     runs-on: windows-latest
-    needs: [changes, ai-governance]
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
-      || github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true'
+    needs: [ai-governance]
+    if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
     permissions:
       contents: read
     timeout-minutes: 90
@@ -208,8 +198,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
-          # PR 显式取 PR head SHA（避免 merge commit 偏移）；手动触发取 github.sha。
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
@@ -243,14 +232,12 @@ jobs:
       - name: Verify updater artifacts
         run: powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-updater-artifacts.ps1 -DistDir apps/dsa-desktop/dist
       - name: Checkout old baseline (5ec71aad) into sibling directory
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
         uses: actions/checkout@v5
         with:
           ref: 5ec71aadc83c88d12824f3211a8559ec0b52dae8
           path: old-baseline
           persist-credentials: false
       - name: Derive candidate metadata from latest.yml
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
         shell: pwsh
         id: candidate-meta
         run: |
@@ -265,7 +252,6 @@ jobs:
           "candidate-version=$candidateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "candidate-installer-name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Sanitize and build old baseline installer (sibling directory)
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
         run: |
           # 净化：旧样例整体替换为候选空白样例（不读取/不比较/不输出旧值）。
           Copy-Item .env.example old-baseline/.env.example -Force
@@ -284,7 +270,6 @@ jobs:
           if (!(Test-Path 'old-baseline/apps/dsa-desktop/dist')) { throw 'old baseline installer missing after build' }
           Write-Host 'old baseline installer built in sibling directory.'
       - name: Run real installer/portable/in-app-update acceptance
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
         shell: pwsh
         env:
           CANDIDATE_INSTALLER_NAME: ${{ steps.candidate-meta.outputs.candidate-installer-name }}
@@ -314,7 +299,6 @@ jobs:
             throw "acceptance failed (exit $LASTEXITCODE); full log in acceptance-stdout.log"
           }
       - name: Real three-route report rendering (ordinary CLI + fundamentals + deep SSE)
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
         shell: pwsh
         run: |
           # 真实三路（独立于更新场景 7 的空 profile 实例——该实例
@@ -413,7 +397,7 @@ jobs:
             }
           }
       - name: Collect scrubbed acceptance evidence
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        if: always()
         shell: pwsh
         run: |
           # 白名单证据：验收状态 JSON 与操作日志；绝不上传旧安装树、
@@ -427,7 +411,7 @@ jobs:
           }
           Get-ChildItem $evidenceDir | Select-Object -ExpandProperty Name
       - name: Upload acceptance evidence
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: desktop-acceptance-evidence

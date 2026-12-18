@@ -228,6 +228,8 @@ npm run build
 
 ### PR / CI 证据
 
+SkillingX 的日常改动先通过 PR 合入 `dev`，验收后再通过 `dev` 到 `main` 的 PR 发布。Windows 候选构建仅在维护者手动运行 `CI` 并勾选 `desktop_artifacts` 时执行。
+
 ```bash
 gh pr view <pr_number>
 gh pr checks <pr_number>

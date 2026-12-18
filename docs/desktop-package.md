@@ -82,6 +82,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 
 ## 发版前可复现验证（桌面更新链路）
 
+需要验证 Windows 候选安装包时，在 GitHub Actions 手动运行 `CI`，选中候选分支并勾选 `desktop_artifacts`。这个检查只生成候选产物。正式安装包仍通过 `desktop-release` 发布流程构建。
+
 桌面端自动更新链路依赖 Windows NSIS 安装产物、`latest.yml` 与 `*.blockmap` 元数据。当前桌面 CI 不覆盖 `desktop-release` 打包产物可发布链路，提交前建议补充如下本地验证：
 
 说明：该清单专注于 Windows NSIS 安装版与 `electron-updater` 发布元数据。当前 Linux 环境无法直接产出 Windows 安装包和 updater 元数据（`latest.yml` / `*.blockmap`），此类链路需在 Windows 发布执行器或 Windows 本机环境复核。
