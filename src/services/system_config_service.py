@@ -11,7 +11,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
@@ -106,6 +106,21 @@ class _LLMDiagnostic:
     message: str
     reason: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _ChannelTransportRoute:
+    """渠道测试的单一传输路由：实际路径一次解析并预绑定分发。
+
+    ``transport`` 是实际执行路径（"native" | "litellm"）；
+    ``compatibility_reason`` 仅在请求 native 而该草稿形态不被原生接管时
+    标注保持 LiteLLM 的原因（implicit 跟随配置的场景）。``dispatch`` 是
+    预绑定的传输分发可调用，能力探测与基础探测共用同一实例。
+    """
+
+    transport: str
+    compatibility_reason: Optional[str]
+    dispatch: Callable[[Dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
@@ -1055,17 +1070,25 @@ class SystemConfigService:
         ]
         selected_api_key = api_keys[0] if api_keys else ""
 
+        # 一次解析请求/实际路由：显式 transport=native 且形态不被原生接管时
+        # 保持零出站明确拒绝；省略（隐式跟随生效配置）时该草稿不被接管则
+        # 实际保持 LiteLLM 并标注兼容性原因——运行时行为与本探测一致。
+        transport_explicit = str(transport or "").strip().lower() in {
+            "litellm",
+            "native",
+        }
         native_deployment = None
+        native_reason: Optional[str] = None
         if requested_transport == "native":
             from src.llm.native_transport import (
                 build_draft_native_deployment,
                 native_draft_block_reason,
             )
 
-            native_block_reason = native_draft_block_reason(
+            native_reason = native_draft_block_reason(
                 model=resolved_model, base_url=base_url
             )
-            if native_block_reason is not None:
+            if native_reason is not None and transport_explicit:
                 # 原生传输明确拒绝接管：不留静默回退，标注保持 LiteLLM 的原因。
                 return self._build_llm_channel_result(
                     success=False,
@@ -1073,13 +1096,13 @@ class SystemConfigService:
                         "Native transport does not cover this channel shape; "
                         "the channel keeps the LiteLLM path"
                     ),
-                    error=native_block_reason,
+                    error=native_reason,
                     stage="chat_completion",
                     error_code="unsupported_transport",
                     retryable=False,
                     details={
                         "transport": "native",
-                        "reason": native_block_reason,
+                        "reason": native_reason,
                         "model": resolved_model,
                     },
                     resolved_protocol=resolved_protocol or None,
@@ -1091,11 +1114,12 @@ class SystemConfigService:
                         "Skipped because the base channel test did not pass",
                     ),
                 )
-            native_deployment = build_draft_native_deployment(
-                model=resolved_model,
-                base_url=base_url,
-                api_key=selected_api_key,
-            )
+            if native_reason is None:
+                native_deployment = build_draft_native_deployment(
+                    model=resolved_model,
+                    base_url=base_url,
+                    api_key=selected_api_key,
+                )
 
         call_kwargs: Dict[str, Any] = {
             "model": resolved_model,
@@ -1139,14 +1163,43 @@ class SystemConfigService:
                 )
             )
 
+            # 实际路由一次解析并预绑定分发：基础探测与能力探测共用同一实例，
+            # 实际路径/兼容性原因随结果标注。
+            effective_transport = (
+                "litellm"
+                if (requested_transport == "native" and native_reason is not None)
+                else requested_transport
+            )
+            compatibility_reason = (
+                native_reason
+                if requested_transport == "native" and native_reason is not None
+                else None
+            )
+            if native_deployment is not None:
+                from functools import partial
+
+                from src.llm.concurrency import limited_completion
+                from src.llm.native_transport import native_completion
+
+                def _dispatch(kwargs: Dict[str, Any]) -> Any:
+                    return limited_completion(
+                        partial(native_completion, native_deployment), **kwargs
+                    )
+
+            else:
+                from src.llm.concurrency import limited_completion
+
+                def _dispatch(kwargs: Dict[str, Any]) -> Any:
+                    return limited_completion(litellm.completion, **kwargs)
+
+            transport_route = _ChannelTransportRoute(
+                transport=effective_transport,
+                compatibility_reason=compatibility_reason,
+                dispatch=_dispatch,
+            )
             started_at = time.perf_counter()
             response = call_litellm_with_param_recovery(
-                lambda kwargs: self._dispatch_llm_channel_completion(
-                    litellm_module=litellm,
-                    call_kwargs=kwargs,
-                    transport=requested_transport,
-                    native_deployment=native_deployment,
-                ),
+                transport_route.dispatch,
                 model=resolved_model,
                 call_kwargs=call_kwargs,
                 logger=logger,
@@ -1182,18 +1235,24 @@ class SystemConfigService:
 
             capability_results = (
                 self._run_llm_capability_checks(
-                    litellm_module=litellm,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
                     capability_checks=requested_capabilities,
-                    transport=requested_transport,
-                    native_deployment=native_deployment,
+                    route=transport_route,
                 )
                 if requested_capabilities
                 else {}
             )
+            success_details: Dict[str, Any] = {
+                "response_preview": content[:80],
+                "transport": transport_route.transport,
+            }
+            if transport_route.compatibility_reason:
+                success_details["compatibility_reason"] = (
+                    transport_route.compatibility_reason
+                )
             return self._build_llm_channel_result(
                 success=True,
                 message="LLM channel test succeeded",
@@ -1201,10 +1260,7 @@ class SystemConfigService:
                 stage="chat_completion",
                 error_code=None,
                 retryable=False,
-                details={
-                    "response_preview": content[:80],
-                    "transport": requested_transport,
-                },
+                details=success_details,
                 resolved_protocol=resolved_protocol or None,
                 resolved_model=resolved_model,
                 latency_ms=latency_ms,
@@ -1263,82 +1319,50 @@ class SystemConfigService:
             for capability in capability_checks
         }
 
-    @staticmethod
-    def _dispatch_llm_channel_completion(
-        *,
-        litellm_module: Any,
-        call_kwargs: Dict[str, Any],
-        transport: str = "litellm",
-        native_deployment: Any = None,
-    ) -> Any:
-        """渠道测试（含能力探测）的统一传输分发：litellm 或原生边界。"""
-        if transport == "native" and native_deployment is not None:
-            from functools import partial
-
-            from src.llm.concurrency import limited_completion
-            from src.llm.native_transport import native_completion
-
-            return limited_completion(
-                partial(native_completion, native_deployment), **call_kwargs
-            )
-        from src.llm.concurrency import limited_completion
-
-        return limited_completion(litellm_module.completion, **call_kwargs)
-
     @classmethod
     def _run_llm_capability_checks(
         cls,
         *,
-        litellm_module: Any,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
         capability_checks: Sequence[str],
-        transport: str = "litellm",
-        native_deployment: Any = None,
+        route: _ChannelTransportRoute,
     ) -> Dict[str, Dict[str, Any]]:
         results: Dict[str, Dict[str, Any]] = {}
         for capability in capability_checks:
             if capability == "json":
                 results[capability] = cls._run_json_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
-                    transport=transport,
-                    native_deployment=native_deployment,
+                    route=route,
                 )
             elif capability == "tools":
                 results[capability] = cls._run_tools_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
-                    transport=transport,
-                    native_deployment=native_deployment,
+                    route=route,
                 )
             elif capability == "stream":
                 results[capability] = cls._run_stream_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
-                    transport=transport,
-                    native_deployment=native_deployment,
+                    route=route,
                 )
             elif capability == "vision":
                 results[capability] = cls._run_vision_capability_check(
-                    litellm_module=litellm_module,
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
-                    transport=transport,
-                    native_deployment=native_deployment,
+                    route=route,
                 )
         return results
 
@@ -1346,19 +1370,16 @@ class SystemConfigService:
     def _run_json_capability_check(
         cls,
         *,
-        litellm_module: Any,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        transport: str = "litellm",
-        native_deployment: Any = None,
+        route: _ChannelTransportRoute,
     ) -> Dict[str, Any]:
         try:
             started_at = time.perf_counter()
-            response = cls._dispatch_llm_channel_completion(
-                litellm_module=litellm_module,
-                call_kwargs=cls._build_llm_capability_completion_kwargs(
+            response = route.dispatch(
+                cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1371,9 +1392,7 @@ class SystemConfigService:
                     ],
                     max_tokens=64,
                     extra={"response_format": {"type": "json_object"}},
-                ),
-                transport=transport,
-                native_deployment=native_deployment,
+                )
             )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             content, parse_error_code, parse_error, parse_reason = (
@@ -1428,13 +1447,11 @@ class SystemConfigService:
     def _run_tools_capability_check(
         cls,
         *,
-        litellm_module: Any,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        transport: str = "litellm",
-        native_deployment: Any = None,
+        route: _ChannelTransportRoute,
     ) -> Dict[str, Any]:
         tools = [
             {
@@ -1452,9 +1469,8 @@ class SystemConfigService:
         ]
         try:
             started_at = time.perf_counter()
-            response = cls._dispatch_llm_channel_completion(
-                litellm_module=litellm_module,
-                call_kwargs=cls._build_llm_capability_completion_kwargs(
+            response = route.dispatch(
+                cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1473,9 +1489,7 @@ class SystemConfigService:
                             "function": {"name": "dsa_probe_echo"},
                         },
                     },
-                ),
-                transport=transport,
-                native_deployment=native_deployment,
+                )
             )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             tool_names = cls._extract_llm_tool_call_names(response)
@@ -1506,20 +1520,17 @@ class SystemConfigService:
     def _run_stream_capability_check(
         cls,
         *,
-        litellm_module: Any,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        transport: str = "litellm",
-        native_deployment: Any = None,
+        route: _ChannelTransportRoute,
     ) -> Dict[str, Any]:
         stream = None
         started_at = time.perf_counter()
         try:
-            stream = cls._dispatch_llm_channel_completion(
-                litellm_module=litellm_module,
-                call_kwargs=cls._build_llm_capability_completion_kwargs(
+            stream = route.dispatch(
+                cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1527,9 +1538,7 @@ class SystemConfigService:
                     messages=[{"role": "user", "content": "Reply with OK"}],
                     max_tokens=32,
                     extra={"stream": True},
-                ),
-                transport=transport,
-                native_deployment=native_deployment,
+                )
             )
             for index, chunk in enumerate(stream):
                 content = cls._extract_llm_stream_chunk_content(chunk)
@@ -1571,19 +1580,16 @@ class SystemConfigService:
     def _run_vision_capability_check(
         cls,
         *,
-        litellm_module: Any,
         resolved_model: str,
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        transport: str = "litellm",
-        native_deployment: Any = None,
+        route: _ChannelTransportRoute,
     ) -> Dict[str, Any]:
         try:
             started_at = time.perf_counter()
-            response = cls._dispatch_llm_channel_completion(
-                litellm_module=litellm_module,
-                call_kwargs=cls._build_llm_capability_completion_kwargs(
+            response = route.dispatch(
+                cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,
@@ -1606,9 +1612,7 @@ class SystemConfigService:
                         }
                     ],
                     max_tokens=32,
-                ),
-                transport=transport,
-                native_deployment=native_deployment,
+                )
             )
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             content, parse_error_code, parse_error, parse_reason = (

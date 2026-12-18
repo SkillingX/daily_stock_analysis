@@ -3329,7 +3329,27 @@ class GeminiAnalyzer:
                             or _stream_usage.get("total_tokens")
                         )
                     )
+                    # LiteLLM synthesizes an all-zero Usage object for
+                    # streams, so a zero estimate trigger alone cannot
+                    # distinguish "provider explicitly reported zero" from
+                    # "usage absent". The per-attempt raw observation
+                    # decides: a provided payload (even all-zero) is a
+                    # provider fact and must never be replaced by an
+                    # estimate; only a genuine absence stays on the legacy
+                    # estimator.
+                    stream_usage_observed = False
                     if not stream_had_usage:
+                        try:
+                            from src.llm.attempt import last_attempt as _last_attempt
+
+                            _stream_attempt = _last_attempt.get()
+                            stream_usage_observed = (
+                                _stream_attempt is not None
+                                and _stream_attempt.usage_presence == "provided"
+                            )
+                        except Exception:  # noqa: BLE001 - 观测失败按缺席处理
+                            stream_usage_observed = False
+                    if not stream_had_usage and not stream_usage_observed:
                         # P2 fix (2026-07-17): use tiktoken cl100k_base for
                         # accurate token estimation instead of the brittle
                         # chars/4 heuristic (which over-estimated Chinese +
@@ -3600,107 +3620,134 @@ class GeminiAnalyzer:
             logger.info(f"[LLM调用] 开始调用 {model_name}...")
             _emit_progress(68, f"{name}：LLM 已接收请求，等待响应")
 
-            # 使用 litellm 调用（支持完整性校验重试）
+            # 使用 litellm 调用（支持完整性校验重试）。普通报告入口仅在
+            # 显式 opt-in（LLM_NATIVE_TRANSPORT=native）时经既有 attempt/
+            # usage 机制逐物理请求记账（issue #183）：每个出站请求的已知
+            # 用量各写一行审计事实（含失败但供应商已报用量的尝试），winner
+            # 不再重复写第二行；默认/legacy 模式保持既有单 winner 持久化，
+            # 回滚行为不变。opt-in 模式下 scope 覆盖原生与 legacy 回退的
+            # 全部尝试，账目完整。
+            from contextlib import nullcontext
+
+            from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope, last_attempt
+
             current_prompt = prompt
             retry_count = 0
             max_retries = (
                 config.report_integrity_retry if config.report_integrity_enabled else 0
             )
 
-            while True:
-                start_time = time.time()
-                try:
-                    response_text, model_used, llm_usage = self._call_litellm(
-                        current_prompt,
-                        generation_config,
-                        system_prompt=system_prompt,
-                        stream=True,
-                        stream_progress_callback=stream_progress_callback,
-                        response_validator=self._validate_json_response,
-                    )
-                except _AllModelsFailedError as exc:
-                    if exc.last_response_text is not None:
-                        logger.warning(
-                            "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
-                            name,
-                            code,
+            if getattr(config, "llm_native_transport", "") == "native":
+                ledger_scope = attempt_scope(
+                    ENTRY_ANALYSIS, "ordinary_report", stock_code=code
+                )
+            else:
+                ledger_scope = nullcontext()
+
+            with ledger_scope:
+                while True:
+                    start_time = time.time()
+                    try:
+                        response_text, model_used, llm_usage = self._call_litellm(
+                            current_prompt,
+                            generation_config,
+                            system_prompt=system_prompt,
+                            stream=True,
+                            stream_progress_callback=stream_progress_callback,
+                            response_validator=self._validate_json_response,
                         )
-                        response_text = exc.last_response_text
-                        model_used = cast(str, exc.last_model)
-                        llm_usage = exc.last_usage
-                    else:
-                        raise
-                elapsed = time.time() - start_time
+                    except _AllModelsFailedError as exc:
+                        if exc.last_response_text is not None:
+                            logger.warning(
+                                "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
+                                name,
+                                code,
+                            )
+                            response_text = exc.last_response_text
+                            model_used = cast(str, exc.last_model)
+                            llm_usage = exc.last_usage
+                        else:
+                            raise
+                    elapsed = time.time() - start_time
 
-                # 记录响应信息
-                logger.info(
-                    f"[LLM返回] {model_name} 响应成功, 耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
-                )
-                response_preview = (
-                    response_text[:300] + "..."
-                    if len(response_text) > 300
-                    else response_text
-                )
-                logger.info(f"[LLM返回 预览]\n{response_preview}")
-                logger.debug(
-                    f"=== {model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
-                )
-                # Keep parser/retry progress monotonic so task progress/message never "goes backward".
-                parse_progress = min(99, 93 + retry_count * 2)
-                _emit_progress(parse_progress, f"{name}：LLM 返回完成，正在解析 JSON")
-
-                # 解析响应
-                result = self._parse_response(response_text, code, name)
-                result.raw_response = response_text
-                result.search_performed = bool(news_context)
-                result.market_snapshot = self._build_market_snapshot(context)
-                result.model_used = model_used
-                result.report_language = report_language
-
-                # 内容完整性校验（可选）
-                if not config.report_integrity_enabled:
-                    break
-                require_phase_decision = isinstance(
-                    context.get("market_phase_context"), dict
-                )
-                pass_integrity, missing_fields = self._check_content_integrity(
-                    result,
-                    require_phase_decision=require_phase_decision,
-                )
-                if pass_integrity:
-                    break
-                if retry_count < max_retries:
-                    current_prompt = self._build_integrity_retry_prompt(
-                        prompt,
-                        response_text,
-                        missing_fields,
-                        report_language=report_language,
-                    )
-                    retry_count += 1
+                    # 记录响应信息
                     logger.info(
-                        "[LLM完整性] 必填字段缺失 %s，第 %d 次补全重试",
-                        missing_fields,
-                        retry_count,
+                        f"[LLM返回] {model_name} 响应成功, 耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
                     )
-                    retry_progress = min(99, 92 + retry_count * 2)
-                    _emit_progress(
-                        retry_progress,
-                        f"{name}：报告字段不完整，正在补全重试（{retry_count}/{max_retries}）",
+                    response_preview = (
+                        response_text[:300] + "..."
+                        if len(response_text) > 300
+                        else response_text
                     )
-                else:
-                    self._apply_placeholder_fill(result, missing_fields)
-                    logger.warning(
-                        "[LLM完整性] 必填字段缺失 %s，已占位补全，不阻塞流程",
-                        missing_fields,
+                    logger.info(f"[LLM返回 预览]\n{response_preview}")
+                    logger.debug(
+                        f"=== {model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
                     )
-                    break
+                    # Keep parser/retry progress monotonic so task progress/message never "goes backward".
+                    parse_progress = min(99, 93 + retry_count * 2)
+                    _emit_progress(parse_progress, f"{name}：LLM 返回完成，正在解析 JSON")
 
-            persist_llm_usage(
-                llm_usage,
-                model_used or "unknown",
-                call_type="analysis",
-                stock_code=code,
+                    # 解析响应
+                    result = self._parse_response(response_text, code, name)
+                    result.raw_response = response_text
+                    result.search_performed = bool(news_context)
+                    result.market_snapshot = self._build_market_snapshot(context)
+                    result.model_used = model_used
+                    result.report_language = report_language
+
+                    # 内容完整性校验（可选）
+                    if not config.report_integrity_enabled:
+                        break
+                    require_phase_decision = isinstance(
+                        context.get("market_phase_context"), dict
+                    )
+                    pass_integrity, missing_fields = self._check_content_integrity(
+                        result,
+                        require_phase_decision=require_phase_decision,
+                    )
+                    if pass_integrity:
+                        break
+                    if retry_count < max_retries:
+                        current_prompt = self._build_integrity_retry_prompt(
+                            prompt,
+                            response_text,
+                            missing_fields,
+                            report_language=report_language,
+                        )
+                        retry_count += 1
+                        logger.info(
+                            "[LLM完整性] 必填字段缺失 %s，第 %d 次补全重试",
+                            missing_fields,
+                            retry_count,
+                        )
+                        retry_progress = min(99, 92 + retry_count * 2)
+                        _emit_progress(
+                            retry_progress,
+                            f"{name}：报告字段不完整，正在补全重试（{retry_count}/{max_retries}）",
+                        )
+                    else:
+                        self._apply_placeholder_fill(result, missing_fields)
+                        logger.warning(
+                            "[LLM完整性] 必填字段缺失 %s，已占位补全，不阻塞流程",
+                            missing_fields,
+                        )
+                        break
+
+            # Winner 用量防重复：winner 物理 attempt 的已知用量已由
+            # attempt/usage 机制写成审计行（含 stock_code 与消息指纹），
+            # 此时只有估计值等未链接事实才走本处 legacy 持久化。
+            _winner_attempt = last_attempt.get()
+            _winner_linked = (
+                _winner_attempt is not None
+                and _winner_attempt.usage_record_id is not None
             )
+            if not _winner_linked:
+                persist_llm_usage(
+                    llm_usage,
+                    model_used or "unknown",
+                    call_type="analysis",
+                    stock_code=code,
+                )
 
             logger.info(
                 f"[LLM解析] {name}({code}) 分析完成: {result.trend_prediction}, 评分 {result.sentiment_score}"
@@ -4227,7 +4274,7 @@ class GeminiAnalyzer:
 - **检查清单**：每项用 ✅/⚠️/❌ 标记
 - **消息面时间合规**：`latest_news`、`risk_alerts`、`positive_catalysts` 不得包含超出近{news_window_days}日或时间未知的信息
 - **技术面一致性**：严禁把“空头排列”和“多头排列”等互斥结论同时当作有效依据；若基本面/事件面与技术面冲突，必须明确写“事件先行、技术待确认”或“基本面偏多，但技术面尚未确认”
- 
+
 请输出完整的 JSON 格式决策仪表盘。"""
 
         if report_language == "en":

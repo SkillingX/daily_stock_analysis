@@ -18,6 +18,7 @@ from src.core.research_run import (
     research_dimension,
 )
 from src.llm.attempt import (
+    ENTRY_ANALYSIS,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
@@ -27,6 +28,7 @@ from src.llm.attempt import (
     STATUS_TRUNCATED,
     ModelAttempt,
     attempt_entry,
+    attempt_stock_code,
     classify_call_error,
     current_attempt,
 )
@@ -149,6 +151,12 @@ class _LimitedStream(Iterator[Any]):
             # in_flight attempt as truncated, which would mask the read error.
             if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
                 self._attempt.status = STATUS_CANCELLED_IN_FLIGHT if self._run is not None and self._run.stop_reason else classify_call_error(exc, stopped=False)
+                # The timeout window (e.g. response_total on a shared native
+                # budget) rides on the structured transport error; keep it on
+                # the attempt even when the status came out truncated.
+                phase = getattr(exc, "timeout_phase", "")
+                if phase and not self._attempt.timeout_phase:
+                    self._attempt.timeout_phase = phase
             self.close()
             raise
         self._adopt_chunk(chunk)
@@ -235,17 +243,29 @@ class _LimitedStream(Iterator[Any]):
 
     def _close_normally(self) -> None:
         if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
+            # Finish precedence: the raw SDK observer (litellm path) wins over
+            # a transport-level observation (native SSE frames) of the same
+            # chunk fact — both report what the provider actually sent.
+            finish = self._raw_finish or self._attempt.finish_reason
+            # A native stream exposes whether a terminal frame (finish_reason
+            # or [DONE]) actually arrived; other streams are fully consumed
+            # SDK iterators where natural exhaustion implies termination.
+            saw_terminal = getattr(self._stream, "terminal_seen", True)
             # Priority: cancellation, then an explicit provider truncation
-            # (finish_reason length/content_filter on a chunk), else ok.
+            # (finish_reason length/content_filter on a chunk), then a stream
+            # that ended without any terminal frame (unterminated response —
+            # not ok even with zero delivery), else ok.
             if self._run is not None and self._run.stop_reason:
                 self._attempt.status = STATUS_CANCELLED_IN_FLIGHT
-            elif self._raw_finish in {"length", "content_filter"}:
+            elif finish in {"length", "content_filter"}:
                 self._attempt.status = STATUS_TRUNCATED
-                self._attempt.finish_reason = self._raw_finish
+                self._attempt.finish_reason = finish
+            elif not saw_terminal:
+                self._attempt.status = STATUS_TRUNCATED
             else:
                 self._attempt.status = STATUS_OK
-                if self._raw_finish:
-                    self._attempt.finish_reason = self._raw_finish
+                if finish:
+                    self._attempt.finish_reason = finish
             if self._attempt.usage_presence == "unset" and self._attempt.status == STATUS_OK:
                 # The stream was fully consumed with include_usage requested:
                 # a missing provider usage is an observed absence, not an
@@ -322,12 +342,25 @@ def _start_request(slots: threading.BoundedSemaphore, kwargs: dict[str, Any], qu
 def _new_attempt(kwargs: dict[str, Any]) -> ModelAttempt:
     run = current_research.get()
     entry, purpose = attempt_entry.get()
+    # Message fingerprints are captured only for the ordinary report entry
+    # (#183): its per-attempt audit row replaces the legacy single-winner row
+    # and must keep the same metadata. Other entries' rows never carried
+    # fingerprints, so admission there stays free of extra hashing/key IO.
+    hmac_fields: dict[str, Any] = {}
+    if entry == ENTRY_ANALYSIS:
+        messages = kwargs.get("messages")
+        if isinstance(messages, list):
+            from src.llm.usage import build_message_hmacs
+
+            hmac_fields = build_message_hmacs(messages)
     return ModelAttempt(
         run_id=run.run_id if run is not None else "",
         entry=entry,
         purpose=purpose,
         dim=research_dimension.get(),
         target_model=str(kwargs.get("model") or ""),
+        stock_code=attempt_stock_code.get(),
+        usage_hmac_fields=hmac_fields,
     )
 
 
@@ -530,7 +563,15 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     if not model_for_usage or model_for_usage == "error":
         return
     usage = normalize_litellm_usage(attempt.usage_provided, model=model_for_usage)
-    row_id = persist_llm_usage(usage, model_for_usage, call_type=entry)
+    # Keep the message fingerprints and business stock attribution the legacy
+    # winner-only row carried; every observed attempt row stays equivalent.
+    usage.update(attempt.usage_hmac_fields)
+    row_id = persist_llm_usage(
+        usage,
+        model_for_usage,
+        call_type=entry,
+        stock_code=attempt.stock_code or None,
+    )
     if row_id is not None:
         attempt.usage_record_id = row_id
 

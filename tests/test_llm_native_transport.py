@@ -65,12 +65,23 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                 if key.lower() in {"authorization", "x-api-key", "content-type", "accept"}
                 or key.lower().startswith("x-fixture")
             }
+            # 重复同名 header 原样收集：Authorization 双发回归需要看到两笔。
+            auth_values = [
+                value
+                for key, value in self.headers.items()
+                if key.lower() == "authorization"
+            ]
             with lock:
                 state["count"] += 1
                 state["active"] += 1
                 state["peak"] = max(state["peak"], state["active"])
                 state["requests"].append(
-                    {"path": self.path, "headers": headers, "body": body}
+                    {
+                        "path": self.path,
+                        "headers": headers,
+                        "auth_values": auth_values,
+                        "body": body,
+                    }
                 )
 
         def _finish(self) -> None:
@@ -89,7 +100,7 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     time.sleep(float(behavior["sleep"]))
                 if mode == "status":
                     payload = behavior.get("payload", b'{"error":{"message":"boom"}}')
-                    if isinstance(payload, dict):
+                    if isinstance(payload, (dict, str)):
                         payload = json.dumps(payload).encode()
                     self.send_response(int(behavior.get("code", 500)))
                     self.send_header("Content-Type", "application/json")
@@ -149,6 +160,35 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
+                    return
+                if mode == "sse_then_drip":
+                    # 先发出给定帧，随后滴合法元数据帧、永不终结：
+                    # 已交付内容后的超时必须落在结构化部分交付语义上。
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    payload = sse_bytes(behavior.get("frames", []), done=False)
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    frame = (
+                        "data: "
+                        + json.dumps({
+                            "id": "drip",
+                            "object": "chat.completion.chunk",
+                            "model": request.get("model", "fixture"),
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                        })
+                        + "\n\n"
+                    ).encode()
+                    deadline = time.monotonic() + float(behavior.get("for_seconds", 30))
+                    try:
+                        while time.monotonic() < deadline:
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+                            time.sleep(float(behavior.get("interval", 0.03)))
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 if mode == "sse_then_drop":
                     # 发出给定帧后直接断开连接（无终结帧）。
@@ -1138,3 +1178,677 @@ def test_minimax_profile_semantics_preserved_through_native_build() -> None:
     assert body["thinking"] == {"type": "adaptive"}
     assert body["reasoning_effort"] == "low"
     assert body["temperature"] == 0.2
+
+
+# ---------------------------------------------------------------------------
+# 复核回归：结构化部分交付的完整覆盖（工具 delta / 超时 / 无 attempt 直通）。
+# ---------------------------------------------------------------------------
+
+
+def _tool_call_frame(name: str = "echo", arguments: str = '{"text":"ok"}') -> dict[str, Any]:
+    return {
+        "id": "fixture",
+        "object": "chat.completion.chunk",
+        "model": "fixture",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ]
+                },
+                "finish_reason": None,
+            }
+        ],
+    }
+
+
+def test_tool_only_delta_then_eof_signals_structured_partial(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """仅交付工具 delta 后断流：结构化部分交付 + truncated，零内部重试。
+
+    修复前只统计文本字符：tool-only 流 EOF 被当普通完成，调用方会重放已
+    交付的工具调用（#185 的 runner 迁移依赖该信号区分）。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {"mode": "sse_then_drop", "frames": [_tool_call_frame()]},
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    stream = analyzer._dispatch_litellm_completion(
+        "openai/fixture",
+        {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
+          "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
+        config=analyzer._get_runtime_config(),
+        use_channel_router=False,
+        router_model_names=set(),
+    )
+    first = next(iter(stream))
+    assert first["choices"][0]["delta"]["tool_calls"], first  # 调用方已收到工具 delta
+    try:
+        for _ in stream:
+            pass
+        raise SystemExit("expected partial delivery error")
+    except Exception as exc:
+        from src.llm.native_transport import NativePartialDeliveryError
+        assert isinstance(exc, NativePartialDeliveryError), (type(exc), exc)
+        assert exc.delivered_tool_calls is True
+        assert exc.delivered_chars == 0
+        # Connection: close 的服务器断开在 HTTP 层是干净 EOF。
+        assert exc.cause == "eof_without_terminal", exc.cause
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1  # 已交付调用零内部重试
+    rows = attempt_rows(result)
+    assert rows[0]["status"] == "truncated"
+    assert rows[0]["outbound"] is True
+
+
+def test_timeout_after_delivered_text_signals_partial_with_cause(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """已交付文本后共享预算耗尽：结构化 partial（cause=timeout），非普通超时。
+
+    修复前已交付文本后的超时以 plain timeout 抛出，交付事实丢失；现在
+    cause/phase/交付计数随异常携带，且预算耗尽后非流回退零出站。
+    """
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "sse_then_drip",
+            "frames": [_content_frame("VISIBLE-TEXT")],
+            "interval": 0.02,
+            "for_seconds": 30,
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    start = time.monotonic()
+    stream = analyzer._dispatch_litellm_completion(
+        "openai/fixture",
+        {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
+          "max_tokens": 64, "timeout": 3.0, "temperature": 0.7, "stream": True}},
+        config=analyzer._get_runtime_config(),
+        use_channel_router=False,
+        router_model_names=set(),
+    )
+    first = next(iter(stream))
+    assert first["choices"][0]["delta"]["content"] == "VISIBLE-TEXT", first
+    try:
+        for _ in stream:
+            pass
+        raise SystemExit("expected partial delivery error")
+    except Exception as exc:
+        from src.llm.native_transport import NativePartialDeliveryError
+        assert isinstance(exc, NativePartialDeliveryError), (type(exc), exc)
+        assert exc.delivered_chars > 0
+        assert exc.cause == "timeout", exc.cause
+        assert exc.timeout_phase == "response_total", exc.timeout_phase
+    assert time.monotonic() - start < 25
+{print_attempts_expr()}''',
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1  # 已交付后的预算耗尽不再开第二个物理请求
+    rows = attempt_rows(result)
+    assert rows[0]["status"] == "truncated"
+    assert rows[0]["timeout_phase"] == "response_total"
+    assert rows[0]["outbound"] is True
+
+
+def test_direct_native_stream_partial_independent_of_attempt(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """无关联 attempt 的直通消费：已交付内容的 abrupt EOF 同样结构化上报。"""
+    base, observed = provider
+    observed["script"] = [
+        {"mode": "sse_then_drop", "frames": [_content_frame("DIRECT-VISIBLE")]},
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+from src.llm.native_transport import (
+    NativeDeployment,
+    NativePartialDeliveryError,
+    native_completion,
+)
+deployment = NativeDeployment(
+    alias="openai/fixture",
+    wire_model="fixture",
+    api_base=base,
+    api_key="direct-key",
+)
+stream = native_completion(
+    deployment,
+    messages=[{"role": "user", "content": "hi"}],
+    max_tokens=32,
+    stream=True,
+    timeout=10.0,
+)
+first = next(iter(stream))
+assert first["choices"][0]["delta"]["content"] == "DIRECT-VISIBLE", first
+try:
+    for _ in stream:
+        pass
+    raise SystemExit("expected partial delivery error")
+except NativePartialDeliveryError as exc:
+    assert exc.delivered_chars > 0
+    assert exc.cause == "eof_without_terminal", exc.cause
+''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 复核回归：终结裁定收敛 _LimitedStream + 用量及时采纳与估算边界。
+# ---------------------------------------------------------------------------
+
+
+def test_finish_length_natural_end_marks_truncated_not_ok(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """finish_reason=length 的自然完成是供应商截断，不是 ok。"""
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [_content_frame("_" + "文" * 250), _finish_frame("length"), _usage_frame()],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    text, _model, usage = GeminiAnalyzer()._call_litellm(
+        "hello", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+    )
+    assert text, text
+    assert usage.get("total_tokens") == 8, usage
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = attempt_rows(result)
+    assert rows[0]["status"] == "truncated"
+    assert rows[0]["finish_reason"] == "length"
+    assert rows[0]["usage_presence"] == "provided"
+    assert rows[0]["usage_provided"]["total_tokens"] == 8
+
+
+def test_choice_level_usage_adopted_kimi_shape(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """usage 尾帧在 choice 上（当前 Kimi 形态）：attempt 采纳 + 不落估算。"""
+    base, observed = provider
+    kimi_usage_frame = {
+        "id": "fixture",
+        "object": "chat.completion.chunk",
+        "model": "fixture",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+            }
+        ],
+    }
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [_content_frame("_" + "数" * 250), kimi_usage_frame],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    _text, _model, usage = GeminiAnalyzer()._call_litellm(
+        "hello", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+    )
+    assert usage.get("total_tokens") == 18, usage
+    assert "usage_source" not in usage, usage  # 不允许估算覆盖
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = attempt_rows(result)
+    assert rows[0]["usage_presence"] == "provided"
+    assert rows[0]["usage_provided"]["total_tokens"] == 18
+
+
+def test_stream_explicit_zero_not_estimated_absent_estimated(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """流式：供应商显式零用量保持零；真缺席才走既有估算器。"""
+    base, observed = provider
+    zero_usage_frame = {
+        "id": "fixture",
+        "object": "chat.completion.chunk",
+        "model": "fixture",
+        "choices": [],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [_content_frame("_" + "零" * 250), _finish_frame(), zero_usage_frame],
+        },
+        {"mode": "sse", "frames": [_content_frame("_" + "缺" * 250), _finish_frame()]},
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    _t1, _m1, zero_usage = GeminiAnalyzer()._call_litellm(
+        "zero", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+    )
+    assert zero_usage.get("total_tokens") == 0, zero_usage
+    assert "usage_source" not in zero_usage, zero_usage  # 显式零不被估算覆盖
+    _t2, _m2, absent_usage = GeminiAnalyzer()._call_litellm(
+        "absent", {{"max_tokens": 64, "temperature": 0.7}}, stream=True
+    )
+    assert absent_usage.get("usage_source") == "estimated_from_chars", absent_usage
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = attempt_rows(result)
+    assert rows[0]["usage_presence"] == "provided"
+    assert rows[0]["usage_provided"]["total_tokens"] == 0
+    assert rows[1]["usage_presence"] == "absent"
+
+
+def test_native_cancellation_precedence_over_truncation(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """owning-run 取消优先于 finish_reason=length 的截断裁定。"""
+    base, observed = provider
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [_content_frame("_" + "裁" * 120), _finish_frame("length"), _usage_frame()],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+run = ResearchRun(60)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    stream = analyzer._dispatch_litellm_completion(
+        "openai/fixture",
+        {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
+          "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
+        config=analyzer._get_runtime_config(),
+        use_channel_router=False,
+        router_model_names=set(),
+    )
+    iterator = iter(stream)
+    first = next(iterator)
+    assert first is not None
+    run.stop("cancelled")  # 消费完成前 owning-run 显式取消
+    try:
+        for _ in iterator:
+            pass
+    except Exception:
+        pass
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = attempt_rows(result)
+    assert rows[0]["status"] == "cancelled_in_flight"
+    assert rows[0]["outbound"] is True
+    assert rows[0]["usage_presence"] == "provided"  # 取消不丢已观测用量
+
+
+# ---------------------------------------------------------------------------
+# 复核回归：网关 query 保留、单一 Authorization 与 httpx 日志脱敏。
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_query_base_keeps_query_and_single_override_auth(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """api_base 带 gateway query：path 正确拼接、query 保留、恰一个 Authorization。"""
+    base, observed = provider
+    observed["script"] = [{}]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+run = ResearchRun(60)
+with run.bind():
+    text = GeminiAnalyzer().generate_text("hello")
+    assert text == \'{"status":"ok"}\', text
+''',
+        deployments=[
+            {
+                "model_name": "openai/fixture",
+                "api_base": f"{base}?key=sentinel-cred",
+                "api_key": "canonical-key",
+                "extra_headers": "{authorization: 'Bearer override-key'}",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    request = observed["requests"][0]
+    # query 语义保留在请求上，path 正确接到 /chat/completions。
+    assert request["path"] == "/v1/chat/completions?key=sentinel-cred", request["path"]
+    # 大小写不敏感合并：小写 authorization 覆盖规范头，恰好一个有效值。
+    assert request["auth_values"] == ["Bearer override-key"], request["auth_values"]
+
+
+def test_httpx_info_log_redacts_configured_query(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """httpx INFO 请求行的配置网关 query 被脱敏，sentinel 不落服务日志。"""
+    base, observed = provider
+    observed["script"] = [{}]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+import logging
+records: list[str] = []
+
+class _Capture(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            records.append(record.getMessage())
+        except Exception:
+            pass
+
+httpx_logger = logging.getLogger("httpx")
+httpx_logger.setLevel(logging.INFO)
+httpx_logger.addHandler(_Capture(level=logging.INFO))
+run = ResearchRun(60)
+with run.bind():
+    text = GeminiAnalyzer().generate_text("hello")
+    assert text == \'{"status":"ok"}\', text
+body = "\\n".join(records)
+assert "HTTP Request" in body, body[:400]  # 真实请求行确实被记录
+assert "sentinel-cred" not in body, body[:400]  # 凭据 query 不落日志
+assert (
+    "<redacted-query>" in body or "REDACTED" in body
+), body[:400]  # 脱敏标记可见（自身标记或 httpx 内置脱敏）
+''',
+        deployments=[
+            {
+                "model_name": "openai/fixture",
+                "api_base": f"{base}?key=sentinel-cred",
+                "api_key": "fixture-key",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    assert observed["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 复核回归：普通分析入口逐物理请求记账（失败主用量不丢、winner 不重复）。
+# ---------------------------------------------------------------------------
+
+
+_ORDINARY_REPORT_PAYLOAD = {
+    "stock_name": "候选验收样本",
+    "sentiment_score": 53,
+    "trend_prediction": "震荡",
+    "operation_advice": "观望",
+    "decision_type": "hold",
+    "confidence_level": "中",
+    "analysis_summary": "候选联动的本机验收报告。数据为确定性合成回放。",
+    "risk_warning": "合成回放，不用于投资。",
+    "dashboard": {
+        "core_conclusion": {
+            "one_sentence": "候选联动的本机验收报告",
+            "time_sensitivity": "本机回放",
+        },
+        "battle_plan": {"sniper_points": {"stop_loss": "仅作验收演示"}},
+        "intelligence": {"risk_alerts": ["数据为合成样本"]},
+    },
+}
+
+
+def test_ordinary_report_entry_persists_failed_primary_and_backup_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """正常 analyze 入口：503 主(已知5) + SSE 备(已知18) 各一行，winner 不重复。
+
+    修复前普通入口只持久化 winner（备用 18），失败主已报的 5 完全丢失；
+    现在每个物理 attempt 的已知用量各写一行审计事实（含 stock_code 与
+    消息指纹），winner 不再写第二行。
+    """
+    base, observed = provider
+    rejection = {
+        "error": {"message": "Controlled primary rejection"},
+        "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+    }
+    report_text = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
+    half = len(report_text) // 2
+    observed["script"] = [
+        {"mode": "status", "code": 503, "payload": rejection},
+        {
+            "mode": "sse",
+            "frames": [
+                _content_frame(report_text[:half]),
+                _content_frame(report_text[half:]),
+                _finish_frame(),
+                _usage_frame(),
+            ],
+        },
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+run = ResearchRun(60)
+with run.bind():
+    result = GeminiAnalyzer().analyze(
+        {"code": "600002", "stock_name": "候选验收样本"},
+        news_context=None,
+    )
+    assert result.success, result.error_message
+import sqlite3, os
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+rows = conn.execute(
+    "SELECT call_type, model, stock_code, prompt_tokens, completion_tokens,"
+    " total_tokens, messages_hmac FROM llm_usage ORDER BY id"
+).fetchall()
+print("USAGE-ROWS:" + json.dumps(rows))
+''',
+        deployments=[
+            {"model_name": "openai/primary", "api_base": base, "api_key": "k1"},
+            {"model_name": "openai/backup", "api_base": base, "api_key": "k2"},
+        ],
+        extra_env={
+            "LITELLM_MODEL": "openai/primary",
+            "LITELLM_FALLBACK_MODELS": "openai/backup",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    assert observed["count"] == 2  # 两个物理出站：503 主 + SSE 备
+    lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
+    assert lines, result.stdout[-2000:]
+    usage_rows = json.loads(lines[-1][len("USAGE-ROWS:"):])
+    assert len(usage_rows) == 2, usage_rows  # 恰两行：失败主 + winner，无重复
+    primary_row, backup_row = usage_rows
+    assert primary_row[0] == "analysis" and primary_row[1] == "openai/primary"
+    assert primary_row[2] == "600002"  # 失败 attempt 也保留 stock 归属
+    assert primary_row[3:6] == [5, 0, 5]
+    assert primary_row[6]  # 消息指纹与 legacy winner 行一致地保留
+    assert backup_row[0] == "analysis" and backup_row[1] == "openai/backup"
+    assert backup_row[2] == "600002"
+    assert backup_row[3:6] == [5, 3, 8]  # SSE 尾帧 _usage_frame 的用量
+    assert backup_row[6]
+
+
+def test_queued_explicit_cancel_zero_outbound(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """排队等待中 owning-run 显式取消：零出站 + stopped_pre_outbound。"""
+    base, observed = provider
+    observed["script"] = [{"sleep": 1.2}, {}]
+    result = run_native(
+        tmp_path,
+        base,
+        f'''
+import concurrent.futures, contextvars, threading
+run = ResearchRun(60)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    ctx = contextvars.copy_context()  # 池线程不继承 contextvar，显式带入账本
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(ctx.run, analyzer._call_litellm, "hold",
+                             {{"max_tokens": 64, "temperature": 0.7, "timeout_seconds": 20}})
+        deadline = time.monotonic() + 10
+        while json.load(urllib.request.urlopen(base + "/state"))["count"] < 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        def cancel_once():
+            time.sleep(0.3)
+            run.stop("cancelled")
+        threading.Thread(target=cancel_once, daemon=True).start()
+        try:
+            analyzer._call_litellm("hello", {{"max_tokens": 64, "temperature": 0.7,
+                                              "timeout_seconds": 10}})
+            raise SystemExit("expected user cancel")
+        except Exception as exc:
+            # 模型循环把取消并入 fallback 汇总；取消语义必须保留在错误链上。
+            assert "用户已取消" in str(exc), (type(exc), exc)
+        holder.result(timeout=30)
+{print_attempts_expr()}''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1  # 排队方零出站
+    rows = attempt_rows(result)
+    # holder 出站后在取消生效前完成：captured-run 取消语义优先于 ok。
+    assert rows[0]["status"] == "cancelled_in_flight"
+    assert rows[0]["outbound"] is True
+    assert rows[1]["status"] == "stopped_pre_outbound"
+    assert rows[1]["outbound"] is False
+
+
+# ---------------------------------------------------------------------------
+# 复核回归：隐式跟随生效配置的渠道探测走真实有效路由并标注。
+# ---------------------------------------------------------------------------
+
+
+def test_implicit_native_settings_unsupported_draft_runs_litellm_with_label(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """全局 native 但草稿形态不被原生接管：实际走 LiteLLM 并标注原因。"""
+    base, observed = provider
+    observed["script"] = [{}]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+from src.services.system_config_service import SystemConfigService
+result = SystemConfigService().test_llm_channel(
+    name="fixture", protocol="openai", base_url=base, api_key="k-implicit",
+    models=["deepseek/deepseek-chat"], transport=None,
+)
+assert result["success"], result
+details = result["details"]
+assert details["transport"] == "litellm", details  # 实际路由，非请求值
+assert "deepseek/" in details.get("compatibility_reason", ""), details
+''',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_native_active(result)
+    assert observed["count"] == 1  # 实际出站恰一次（LiteLLM 直连路径）
+
+
+def test_explicit_native_transport_native_deployment_repr_safe() -> None:
+    """凭据与可能携带凭据头的字段不在 dataclass repr 中暴露。"""
+    from src.llm.native_transport import NativeDeployment
+
+    deployment = NativeDeployment(
+        alias="openai/fixture",
+        wire_model="fixture",
+        api_base="https://gw.example/v1",
+        api_key="secret-value",
+        extra_headers={"Authorization": "Bearer secret-value"},
+        entry_params={"api_key": "secret-value"},
+    )
+    rendered = repr(deployment)
+    assert "secret-value" not in rendered, rendered
+
+
+def test_default_mode_ordinary_entry_keeps_single_winner_row(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """默认（非 opt-in）模式：普通入口持久化行为与修复前完全一致。"""
+    base, observed = provider
+    report_text = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
+    half = len(report_text) // 2
+    observed["script"] = [
+        {
+            "mode": "sse",
+            "frames": [
+                _content_frame(report_text[:half]),
+                _content_frame(report_text[half:]),
+                _finish_frame(),
+                _usage_frame(),
+            ],
+        }
+    ]
+    result = run_native(
+        tmp_path,
+        base,
+        '''
+run = ResearchRun(60)
+with run.bind():
+    result = GeminiAnalyzer().analyze(
+        {"code": "600002", "stock_name": "候选验收样本"},
+        news_context=None,
+    )
+    assert result.success, result.error_message
+import sqlite3, os
+conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+rows = conn.execute(
+    "SELECT call_type, model, stock_code, prompt_tokens, completion_tokens,"
+    " total_tokens FROM llm_usage ORDER BY id"
+).fetchall()
+print("USAGE-ROWS:" + json.dumps(rows))
+''',
+        native=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 1
+    lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
+    assert lines, result.stdout[-2000:]
+    usage_rows = json.loads(lines[-1][len("USAGE-ROWS:"):])
+    # 默认模式恰一行 legacy winner 持久化：无逐 attempt 审计行。
+    assert len(usage_rows) == 1, usage_rows
+    assert usage_rows[0][0] == "analysis"
+    assert usage_rows[0][2] == "600002"

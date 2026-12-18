@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
@@ -123,14 +124,41 @@ class NativeProviderError(NativeTransportError):
 
 
 class NativePartialDeliveryError(NativeProviderError):
-    """流已向调用方交付内容后断流；重试决策属于调用方适配层。
+    """流已向调用方交付有意义内容后中断；重试决策属于调用方适配层。
 
-    ``delivered_chars`` 是已交付给调用方的内容字符数（结构化部分交付事实）。
+    结构化部分交付事实（#185 依赖，不需猜测）：
+
+    - ``delivered_chars``：已交付给调用方的内容字符数；
+    - ``delivered_tool_calls``：是否已交付过工具调用 delta（调用方不得重放）；
+    - ``cause``：``"eof_without_terminal"``（干净 EOF 无终结帧）、
+      ``"timeout"``（共享预算耗尽）或 ``"transport_error"``（底层传输异常）；
+    - ``timeout_phase``：cause 为 timeout 时的预算窗口。
+
+    信号独立于 attempt 捕获：即使本次调用没有关联审计 attempt（嵌套
+    admitted 直通路径），只要交付过内容就照常抛出。
+
+    ``failoverable`` 固定 False：已有意义的交付（文本或工具 delta）之后
+    不存在"跨部署安全重试"的默认语义——工具 delta 绝不可被下游当作可
+    重放。知道文本仅进了私有缓冲的普通适配层仍可有意识地走自己的恢复
+    路径，但这是显式决策而非共享默认提示。
     """
 
-    def __init__(self, message: str, *, delivered_chars: int) -> None:
-        super().__init__(message, failoverable=True)
+    partial_delivery = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        delivered_chars: int,
+        delivered_tool_calls: bool = False,
+        cause: str = "transport_error",
+        timeout_phase: str = "",
+    ) -> None:
+        super().__init__(message, failoverable=False)
         self.delivered_chars = delivered_chars
+        self.delivered_tool_calls = delivered_tool_calls
+        self.cause = cause
+        self.timeout_phase = timeout_phase
 
 
 # ---------------------------------------------------------------------------
@@ -140,14 +168,19 @@ class NativePartialDeliveryError(NativeProviderError):
 
 @dataclass(frozen=True)
 class NativeDeployment:
-    """一个原生可接管的物理部署。``api_key`` 永不入日志。"""
+    """一个原生可接管的物理部署。
+
+    凭据与可能携带凭据头的映射字段（``api_key``/``extra_headers``/
+    ``entry_params``）一律 ``repr=False``：诊断、日志或崩溃转储里的
+    dataclass 表示不暴露供应商密钥材料。
+    """
 
     alias: str
     wire_model: str
     api_base: str
-    api_key: str
-    extra_headers: Mapping[str, str] = field(default_factory=dict)
-    entry_params: Mapping[str, Any] = field(default_factory=dict)
+    api_key: str = field(repr=False)
+    extra_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    entry_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -265,18 +298,51 @@ def build_draft_native_deployment(
 # ---------------------------------------------------------------------------
 
 
+def build_chat_completions_url(api_base: str) -> str:
+    """把 Chat Completions 路径接在配置网关的路径上，保留其 query。
+
+    网关把凭据放在 query（``https://gw/v1?key=...``）是已验证形态：请求
+    URL 必须保持 path 与 query 各自的语义——路径接在 path 尾部，query
+    原样保留，而不是把 ``/chat/completions`` 拼进 query 字符串。
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(api_base.strip())
+    path = parts.path or ""
+    if not path.endswith("/chat/completions"):
+        path = path.rstrip("/") + "/chat/completions"
+    if not path.startswith("/"):
+        path = "/" + path
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
 def build_chat_completions_request(
     deployment: NativeDeployment,
     call_kwargs: Mapping[str, Any],
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """返回 (url, headers, body)；headers 含凭据，调用方不得记录。"""
-    base = deployment.api_base.rstrip("/")
-    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    headers = {"Content-Type": "application/json"}
+    """返回 (url, headers, body)；headers 含凭据，调用方不得记录。
+
+    最终 header 大小写不敏感合并：同名（任意大小写）配置头覆盖规范头，
+    每个端点恰好一个有效 ``Authorization``。
+    """
+    url = build_chat_completions_url(deployment.api_base)
+    final_headers: dict[str, str] = {}
+    header_keys: dict[str, str] = {}
+
+    def _set_header(name: str, value: str) -> None:
+        lowered = name.lower()
+        existing = header_keys.get(lowered)
+        if existing is not None:
+            final_headers[existing] = value
+            return
+        header_keys[lowered] = name
+        final_headers[name] = value
+
+    _set_header("Content-Type", "application/json")
     if deployment.api_key:
-        headers["Authorization"] = f"Bearer {deployment.api_key}"
+        _set_header("Authorization", f"Bearer {deployment.api_key}")
     for key, value in deployment.extra_headers.items():
-        headers[str(key)] = str(value)
+        _set_header(str(key), str(value))
 
     body: dict[str, Any] = {
         "model": deployment.wire_model,
@@ -305,7 +371,7 @@ def build_chat_completions_request(
         or "reasoning_effort" in (entry.get("allowed_openai_params") or [])
     ):
         body["reasoning_effort"] = effort
-    return url, headers, body
+    return url, final_headers, body
 
 
 def _httpx_timeout(remaining: float | None) -> httpx.Timeout | None:
@@ -343,6 +409,83 @@ def _safe_url_for_log(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# httpx 请求行日志脱敏：只覆盖本模块 client.send 期间，不改全局日志行为。
+#
+# httpx 在 ``client.send`` 内同步记录 INFO 请求行（含完整 URL）——网关把
+# 凭据放 query/userinfo 时会落进服务日志。request-local ContextVar 在
+# send 期间持有敏感标记，logger filter 只重写命中标记的记录：无全局
+# 注册表、无引用计数、同 query 并发互不干扰，send 返回即失效。
+# ---------------------------------------------------------------------------
+
+_REDACTED_QUERY_MARK = "<redacted-query>"
+_native_send_redact: ContextVar[str] = ContextVar(
+    "native_transport_send_redact", default=""
+)
+_redact_filter_installed = False
+
+
+def _sensitive_url_marker(url: str) -> str:
+    """返回该请求 URL 中需要在日志里隐去的敏感子串；无则空串。"""
+    parsed = urlparse(url)
+    if parsed.query:
+        return parsed.query
+    if parsed.username:
+        userinfo = parsed.username
+        if parsed.password:
+            userinfo = f"{userinfo}:{parsed.password}"
+        return f"{userinfo}@{parsed.hostname or ''}"
+    return ""
+
+
+def _redact_url_text(text: str) -> str:
+    """去掉 URL 文本中的 query 与 userinfo，保留 scheme/host/port/path。"""
+    parsed = urlparse(text)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    base = f"{parsed.scheme or 'https'}://{host}{port}{parsed.path or ''}"
+    return f"{base}?{_REDACTED_QUERY_MARK}" if parsed.query else base
+
+
+class _SensitiveUrlLogFilter(logging.Filter):
+    """重写 httpx INFO 请求行里本模块在途 send 的敏感 URL 段。
+
+    只影响 native send 作用域内的记录；进程内其他 httpx 用途的日志行为
+    保持不变（ContextVar 缺省为空，filter 直接放行）。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
+        sensitive = _native_send_redact.get()
+        if not sensitive:
+            return True
+        args = record.args
+        if not args:
+            return True
+        new_args = list(args)
+        for index, arg in enumerate(args):
+            if isinstance(arg, str):
+                text = arg
+            else:
+                try:
+                    text = str(arg)  # httpx.URL 等请求行参数
+                except Exception:  # noqa: BLE001 - 无法字符串化的参数不处理
+                    continue
+            if sensitive in text:
+                new_args[index] = _redact_url_text(text)
+        record.args = tuple(new_args)
+        return True
+
+
+def _install_sensitive_url_filter() -> None:
+    global _redact_filter_installed
+    if _redact_filter_installed:
+        return
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(f, _SensitiveUrlLogFilter) for f in httpx_logger.filters):
+        httpx_logger.addFilter(_SensitiveUrlLogFilter())
+    _redact_filter_installed = True
+
+
+# ---------------------------------------------------------------------------
 # 一次物理请求（非流式 JSON 或 SSE 流），作为 limited_completion 的调用目标。
 # ---------------------------------------------------------------------------
 
@@ -360,6 +503,8 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
     if attempt is not None:
         attempt.wire_model = deployment.wire_model
     url, headers, body = build_chat_completions_request(deployment, call_kwargs)
+    _install_sensitive_url_filter()
+    redact_marker = _sensitive_url_marker(url)
     logger.debug(
         "[NativeTransport] POST %s model=%s stream=%s",
         _safe_url_for_log(url),
@@ -369,6 +514,8 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
     client = httpx.Client(timeout=_httpx_timeout(remaining))
     request = client.build_request("POST", url, json=body, headers=headers)
     try:
+        # 请求行日志在 send 内同步记录：脱敏标记只需覆盖 send 作用域。
+        redact_token = _native_send_redact.set(redact_marker)
         try:
             response = client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
@@ -398,6 +545,8 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             raise NativeProviderError(
                 f"native transport request failed: {type(exc).__name__}"
             ) from exc
+        finally:
+            _native_send_redact.reset(redact_token)
     except BaseException:
         client.close()
         raise
@@ -592,6 +741,17 @@ def _adopt_non_stream_response(attempt: Any, payload: Mapping[str, Any]) -> None
 class NativeStreamIterator:
     """消费 openai 兼容 SSE 流；由 ``_LimitedStream`` 包裹并持有名额。
 
+    本类只做观测与传输生命周期，终结状态裁定集中在 ``_LimitedStream``
+    （owning-run 取消 > 供应商截断 > 正常完成）：
+
+    - 观测：usage 尾帧（顶层优先、choice 级兜底——当前 Kimi 形态）、
+      finish_reason、交付事实（内容字符数与工具 delta）；
+    - 及时采纳：provider 已报的用量（含显式零值）一经观测立即写入本次
+      attempt，早关或后续失败都不丢；
+    - 部分交付：已交付有意义内容（文本或工具 delta）后遭遇 abrupt
+      EOF/超时/传输错误，抛 :class:`NativePartialDeliveryError`（结构化
+      cause/phase/delivery 事实），独立于 attempt 捕获。
+
     字节经 :class:`_PumpedByteStream` 泵入，绝对共享预算在每次取块时执行，
     不依赖逐行返回（未完成行的滴流同样受限）。
     """
@@ -611,6 +771,7 @@ class NativeStreamIterator:
         self._deadline = deadline
         self._wire_model = wire_model
         self._delivered_chars = 0
+        self._delivered_tool_calls = False
         self._usage: dict[str, Any] | None = None
         self._finish: str | None = None
         self._terminal_seen = False
@@ -628,6 +789,15 @@ class NativeStreamIterator:
             return None
         return max(self._deadline - monotonic(), 0.0)
 
+    @property
+    def terminal_seen(self) -> bool:
+        """观测事实：是否见到终结帧（finish_reason 或 [DONE]）。
+
+        供 ``_LimitedStream`` 裁定：自然耗尽但未见终结帧的流是未完成响应
+        （即使零交付也不是 ok）。
+        """
+        return self._terminal_seen
+
     def __next__(self) -> dict[str, Any]:
         if self._exhausted:
             raise StopIteration
@@ -635,51 +805,81 @@ class NativeStreamIterator:
             return next(self._frame_iter)
         except StopIteration:
             self._exhausted = True
-            self._finalize_natural_end()
+            self._finalize_stop(None)
             raise
         except BaseException as exc:
-            self._finalize_error(exc)
+            # _finalize_stop 只在有交付事实时把原异常转换为结构化部分交付
+            # 错误；无交付时原样返回，此处继续传播。
+            self._finalize_stop(exc)
             raise
 
     # -- 内部 ------------------------------------------------------------
 
     def _produce_chunks(self) -> Iterator[dict[str, Any]]:
-        try:
-            for raw in self._pump.chunks(self._deadline):
-                self._line_buffer += raw
-                while True:
-                    newline = self._line_buffer.find(b"\n")
-                    if newline < 0:
-                        break
-                    line = self._line_buffer[:newline].decode(
-                        "utf-8", errors="replace"
-                    )
-                    self._line_buffer = self._line_buffer[newline + 1 :]
-                    chunk = self._handle_line(line)
-                    if chunk is not None:
-                        yield chunk
-                    elif chunk is None and self._exhausted:
-                        # _handle_line 遇到 [DONE] 时置位：立即结束。
-                        return
-            # 供应商干净关闭但未见终结帧：按截断处理（部分结果语义）。
-        except NativeTimeoutError:
-            self._mark_timeout("response_total")
-            raise
-        except BaseException as exc:  # noqa: BLE001
-            if self._delivered_chars > 0:
-                raise NativePartialDeliveryError(
-                    "native stream dropped after delivering "
-                    f"{self._delivered_chars} chars: {type(exc).__name__}",
-                    delivered_chars=self._delivered_chars,
-                ) from exc
-            raise
+        for raw in self._pump.chunks(self._deadline):
+            self._line_buffer += raw
+            while True:
+                newline = self._line_buffer.find(b"\n")
+                if newline < 0:
+                    break
+                line = self._line_buffer[:newline].decode(
+                    "utf-8", errors="replace"
+                )
+                self._line_buffer = self._line_buffer[newline + 1 :]
+                chunk = self._handle_line(line)
+                if chunk is not None:
+                    yield chunk
+                elif self._exhausted:
+                    # _handle_line 遇到 [DONE] 时置位：立即结束。
+                    return
+        # 干净 EOF 无终结帧的终结判定在 _finalize_stop 统一执行。
 
-    def _mark_timeout(self, phase: str) -> None:
-        from src.llm.attempt import STATUS_TIMEOUT
+    def _finalize_stop(self, exc: BaseException | None) -> None:
+        """统一流终结出口：采纳观测、释放传输、判定部分交付。
 
-        if self._attempt is not None and self._attempt.status == "in_flight":
-            self._attempt.status = STATUS_TIMEOUT
-            self._attempt.timeout_phase = phase
+        独立于 attempt：即使本次调用没有关联审计 attempt（嵌套 admitted
+        直通路径），已交付内容的 abrupt 终结同样上报结构化部分交付错误，
+        调用方得以保留输出且永不重放已交付的工具调用或可见文本。
+        """
+        natural = exc is None and self._terminal_seen
+        self._adopt_observed_usage(natural=natural)
+        self._shutdown_transport()
+        if natural:
+            return
+        if self._delivered_chars > 0 or self._delivered_tool_calls:
+            if isinstance(exc, NativeTimeoutError):
+                cause, phase = "timeout", exc.timeout_phase
+            elif exc is None:
+                cause, phase = "eof_without_terminal", ""
+            else:
+                cause, phase = "transport_error", ""
+            raise NativePartialDeliveryError(
+                "native stream interrupted after delivering "
+                f"{self._delivered_chars} chars"
+                + (" with tool deltas" if self._delivered_tool_calls else "")
+                + f" ({cause})",
+                delivered_chars=self._delivered_chars,
+                delivered_tool_calls=self._delivered_tool_calls,
+                cause=cause,
+                timeout_phase=phase,
+            ) from exc
+
+    def _adopt_observed_usage(self, *, natural: bool) -> None:
+        """及时采纳 provider 已报用量；仅在自然完成时判观测缺席。
+
+        ``adopt_raw_stream_usage`` 自带首写守卫：流中已及时采纳后，终结
+        调用不覆盖。异常终结不设 absent——错误响应体的用量仍可由既有
+        失败路径采纳。
+        """
+        if self._attempt is None:
+            return
+        from src.llm.concurrency import adopt_raw_stream_usage
+
+        if self._usage is not None:
+            adopt_raw_stream_usage(self._attempt, self._usage, observed=True)
+        elif natural:
+            # include_usage 已请求且流完整耗尽而无 usage 帧：观测到的缺席。
+            adopt_raw_stream_usage(self._attempt, None, observed=True)
 
     def _handle_line(self, line: str) -> dict[str, Any] | None:
         stripped = line.strip().lstrip("\ufeff")
@@ -699,8 +899,17 @@ class NativeStreamIterator:
 
     def _chunk_from_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
         raw_usage = frame.get("usage")
-        if isinstance(raw_usage, Mapping):
-            self._usage = dict(raw_usage)
+        if not isinstance(raw_usage, Mapping):
+            # 部分供应商把 usage 尾帧放在 choice 上（当前 Kimi 形态）；
+            # 顶层保持优先，与 legacy raw 观察器同一规则。
+            probe = frame.get("choices") or []
+            candidate = (
+                probe[0].get("usage")
+                if probe and isinstance(probe[0], Mapping)
+                else None
+            )
+            if isinstance(candidate, Mapping):
+                raw_usage = candidate
         choices = frame.get("choices") or []
         chunk: dict[str, Any] = {
             "id": frame.get("id"),
@@ -709,78 +918,27 @@ class NativeStreamIterator:
             "choices": choices,
         }
         if isinstance(raw_usage, Mapping):
+            # 只捕获，不在帧上采纳：终结清理（自然完成/早关/错误）统一采纳
+            # 最后一次捕获的 payload，供应商分帧修正的总量不会被中间快照
+            # 首写守卫锁死；chunk 仍携带原始 usage 供消费方可见。
+            self._usage = dict(raw_usage)
             chunk["usage"] = dict(raw_usage)
         if choices and isinstance(choices[0], Mapping):
             finish = choices[0].get("finish_reason")
             if finish:
                 self._finish = str(finish)
                 self._terminal_seen = True
+                # 观测事实先写 attempt：截断优先级由 _LimitedStream 裁定。
+                if self._attempt is not None:
+                    self._attempt.finish_reason = str(finish)
             delta = choices[0].get("delta")
             content = delta.get("content") if isinstance(delta, Mapping) else None
             if isinstance(content, str) and content:
                 self._delivered_chars += len(content)
+            tool_deltas = delta.get("tool_calls") if isinstance(delta, Mapping) else None
+            if tool_deltas:
+                self._delivered_tool_calls = True
         return chunk
-
-    def _mark_truncated(self) -> None:
-        from src.llm.attempt import STATUS_TRUNCATED
-
-        if self._attempt is not None and self._attempt.status == "in_flight":
-            self._attempt.status = STATUS_TRUNCATED
-
-    def _finalize_natural_end(self) -> None:
-        """流自然耗尽（[DONE] 或干净 EOF）：采纳用量并落终结状态。
-
-        干净 EOF 但未见终结帧（finish_reason/[DONE] 都没到）时，已交付内容
-        的流按结构化部分交付错误上报（调用方不得静默当作完成）；未交付内容
-        的流保持静默耗尽，由消费方按"零块"语义处理。
-        """
-        from src.llm.concurrency import adopt_raw_stream_usage
-        from src.llm.attempt import STATUS_OK
-
-        if self._attempt is None:
-            self._shutdown_transport()
-            return
-        adopt_raw_stream_usage(self._attempt, self._usage, observed=True)
-        partial_without_terminal = (
-            not self._terminal_seen and self._delivered_chars > 0
-        )
-        if self._attempt.status == "in_flight":
-            if self._terminal_seen:
-                self._attempt.status = STATUS_OK
-                self._attempt.finish_reason = self._finish
-            else:
-                self._mark_truncated()
-        self._shutdown_transport()
-        if partial_without_terminal:
-            raise NativePartialDeliveryError(
-                "native stream ended without a terminal frame after delivering "
-                f"{self._delivered_chars} chars",
-                delivered_chars=self._delivered_chars,
-            )
-
-    def _finalize_error(self, exc: BaseException) -> None:
-        from src.llm.attempt import (
-            STATUS_CANCELLED_IN_FLIGHT,
-            classify_call_error,
-        )
-
-        if self._attempt is None:
-            self._shutdown_transport()
-            return
-        if not isinstance(exc, NativeTimeoutError) and self._attempt.status == "in_flight":
-            if self._captured_run_stop():
-                self._attempt.status = STATUS_CANCELLED_IN_FLIGHT
-            elif self._delivered_chars > 0:
-                self._mark_truncated()
-            else:
-                self._attempt.status = classify_call_error(exc, stopped=False)
-        self._shutdown_transport()
-
-    def _captured_run_stop(self) -> bool:
-        from src.core.research_run import current_research
-
-        run = current_research.get()
-        return bool(run is not None and run.stop_reason)
 
     def _shutdown_transport(self) -> None:
         try:
@@ -789,8 +947,9 @@ class NativeStreamIterator:
             self._client.close()
 
     def close(self) -> None:
-        """早关：状态由外层 ``_LimitedStream`` 裁定，这里只负责释放传输。"""
+        """早关：终结状态由外层 ``_LimitedStream`` 裁定；采纳观测并释放传输。"""
         self._exhausted = True
+        self._adopt_observed_usage(natural=False)
         self._shutdown_transport()
 
 
