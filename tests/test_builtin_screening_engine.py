@@ -191,17 +191,91 @@ class SnapshotClockQualificationTest(unittest.TestCase):
         self.assertEqual("intraday", result["snapshot_phase"])
         self.assertEqual("2026-12-18", result["session_date"])
 
-    def test_non_trading_observation_maps_to_recent_session(self) -> None:
-        weekend_observed = pd.Timestamp("2026-12-19 10:30:00 +08:00")  # 周六
+    def test_weekend_observation_never_masquerades_as_prior_session(self) -> None:
+        """周六抓取时钟 + 周六观测：非交易日观测不得冒充上一会话数据。"""
+        saturday_clock = pd.Timestamp("2026-12-19 10:31:00 +08:00")  # 周六
+        rows = [
+            _snapshot_row("600050", "周六观测", observed_at=saturday_clock - pd.Timedelta(minutes=1))
+        ]
+        with self.assertRaises(builtin_engine.SnapshotClockUnqualifiedError) as ctx:
+            builtin_engine.run_screen(
+                _snapshot(rows),
+                max_results=20,
+                snapshot_source="eastmoney_clist",
+                snapshot_fetched_at="2026-12-19T10:31:00+08:00",
+                now=saturday_clock,
+            )
+        self.assertIn("snapshot_stale_unavailable", str(ctx.exception))
+
+    def test_weekend_capture_consumes_last_completed_session_rows(self) -> None:
+        """周六抓取时钟归属上一已完成会话（周五）；周五观测仍合格并按会话日披露。"""
+        saturday_clock = pd.Timestamp("2026-12-19 10:31:00 +08:00")  # 周六
+        friday_observed = pd.Timestamp("2026-12-18 10:30:00 +08:00")  # 周五盘中
+        rows = [_snapshot_row("600050", "周五观测", observed_at=friday_observed)]
         result = builtin_engine.run_screen(
-            _snapshot([_snapshot_row("600050", "正常股份", observed_at=weekend_observed)]),
+            _snapshot(rows),
             max_results=20,
             snapshot_source="eastmoney_clist",
             snapshot_fetched_at="2026-12-19T10:31:00+08:00",
-            now=weekend_observed,
+            now=saturday_clock,
         )
-        self.assertIn(result["snapshot_phase"], ("non_trading", "unknown"))
-        self.assertNotEqual("2026-12-19", result["session_date"])
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+        self.assertEqual("2026-12-18", result["session_date"])
+
+    def test_premarket_capture_cannot_qualify_same_morning_rows(self) -> None:
+        """盘前抓取时钟归属上一已完成会话；当日盘前观测不得冒充前一日数据。"""
+        premarket_clock = pd.Timestamp("2026-12-18 09:01:00 +08:00")
+        rows = [
+            _snapshot_row(
+                "600050",
+                "昨收后观测",
+                observed_at=pd.Timestamp("2026-12-17 15:00:00 +08:00"),
+            ),
+            _snapshot_row(
+                "600051",
+                "当日盘前观测",
+                observed_at=pd.Timestamp("2026-12-18 09:00:00 +08:00"),
+            ),
+        ]
+        result = builtin_engine.run_screen(
+            _snapshot(rows),
+            max_results=20,
+            snapshot_source="eastmoney_clist",
+            snapshot_fetched_at="2026-12-18T09:01:00+08:00",
+            now=premarket_clock,
+        )
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+        self.assertEqual(1, result["qualification_counts"].get("stale_session_rows"))
+        self.assertEqual("2026-12-17", result["session_date"])
+
+    def test_post_close_publication_within_session_date_qualifies(self) -> None:
+        """交易所日盘后发布（晚于收盘）仍属于当日会话，不得被窗口误剔除。"""
+        post_close_clock = pd.Timestamp("2026-12-18 18:00:00 +08:00")
+        rows = [
+            _snapshot_row(
+                "600050",
+                "盘后发布观测",
+                observed_at=pd.Timestamp("2026-12-18 15:30:00 +08:00"),
+            )
+        ]
+        result = builtin_engine.run_screen(
+            _snapshot(rows),
+            max_results=20,
+            snapshot_source="eastmoney_clist",
+            snapshot_fetched_at="2026-12-18T18:00:00+08:00",
+            now=post_close_clock,
+        )
+        codes = [item["code"] for item in result["candidates"]]
+        self.assertEqual(["600050"], codes)
+        self.assertEqual("2026-12-18", result["session_date"])
+
+    def test_result_records_assessment_clock(self) -> None:
+        """未显式传 now 时，评估时钟取 snapshot_fetched_at 并记录于结果。"""
+        result = _run(_snapshot([_snapshot_row("600050", "正常股份")]))
+        self.assertEqual("2026-12-18T10:31:00+08:00", result["snapshot_as_of"])
+        self.assertEqual("2026-12-18T10:30:00+08:00", result["snapshot_observed_at"])
 
 
 class HardFilterTest(unittest.TestCase):
@@ -615,7 +689,114 @@ class SessionWindowTest(unittest.TestCase):
         self.assertEqual(["600050"], codes)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class PrecisionAndCanonicalSnapshotTest(unittest.TestCase):
+    """精确十进制文本同时驱动硬过滤与去重签名；规范快照定义贯穿存取。"""
 
+    def _precision_duplicate_rows(self, reverse: bool) -> pd.DataFrame:
+        def raw_row(pe_text: str) -> Dict[str, Any]:
+            return {
+                "f12": "600060", "f13": 1, "f14": "重复行", "f2": 10.0, "f3": 0.5,
+                "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                "f100": "银行", "f115": pe_text, "f124": 1797561000,
+            }
+
+        rows = [raw_row("15.000000000000000001"), raw_row("15")]
+        if reverse:
+            rows.reverse()
+        return builtin_engine.normalize_snapshot(pd.DataFrame(rows), source="eastmoney_clist")
+
+    def test_decimal_precision_duplicates_conflict_regardless_of_order(self) -> None:
+        """仅精确文本不同的同码重复行整组排除，行序反转结果不变。"""
+        for reverse in (False, True):
+            result = _run(self._precision_duplicate_rows(reverse))
+            self.assertEqual([], result["candidates"])
+            self.assertEqual(
+                2, result["qualification_counts"].get("duplicate_conflict_rows")
+            )
+
+    def test_snapshot_store_columns_cover_all_eligibility_fields(self) -> None:
+        """规范快照定义包含精确文本伴随列、市场标志、软因子与观测时钟。"""
+        columns = builtin_engine.SNAPSHOT_STORE_COLUMNS
+        for column in (
+            "code",
+            "name",
+            "market_flag",
+            "industry",
+            "observed_at",
+            "volume_ratio",
+            "turnover_rate",
+            "price__text",
+            "change_pct__text",
+            "amount__text",
+            "total_mv__text",
+            "pe_ttm__text",
+            "pb_ratio__text",
+        ):
+            self.assertIn(column, columns)
+
+    def test_restore_snapshot_frame_round_trips_precision_and_timezone(self) -> None:
+        """存取往返：精确文本保留为文本，observed_at 还原为上海时区。"""
+        raw = pd.DataFrame(
+            [
+                {"f12": "600001", "f13": 1, "f14": "超精度PE", "f2": 10.0, "f3": 0.5,
+                 "f6": 200_000_000.0, "f20": 20_000_000_000.0, "f23": 1.0,
+                 "f115": "15.000000000000000001", "f124": 1797561000},
+            ]
+        )
+        normalized = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        columns = [
+            column for column in builtin_engine.SNAPSHOT_STORE_COLUMNS
+            if column in normalized.columns
+        ]
+        frame = normalized[columns]
+        payload = {
+            "columns": columns,
+            "rows": [
+                [builtin_engine._json_safe(row.get(column)) for column in columns]
+                for _, row in frame.iterrows()
+            ],
+            "source": "eastmoney_clist",
+        }
+        restored = builtin_engine.restore_snapshot_frame(payload)
+        self.assertEqual(
+            "15.000000000000000001", restored.iloc[0]["pe_ttm__text"]
+        )
+        observed = restored.iloc[0]["observed_at"]
+        self.assertEqual("Asia/Shanghai", str(observed.tz))
+        self.assertEqual("2026-12-18T10:30:00+08:00", observed.isoformat())
+
+
+class NonFiniteAndCoverageTest(unittest.TestCase):
+    """非有限因子按缺失处理；覆盖按因子输入的联合可用行数计数。"""
+
+    def test_infinite_volume_ratio_treated_as_missing(self) -> None:
+        """+Inf 量比不进入评分、风控与覆盖，按缺失披露。"""
+        rows = [
+            _snapshot_row("600050", "Inf 量比", volume_ratio=float("inf")),
+            _snapshot_row("600051", "正常行"),
+        ]
+        result = _run(_snapshot(rows))
+        by_code = {item["code"]: item for item in result["candidates"]}
+        self.assertIn("activity", by_code["600050"]["missing_factors"])
+        self.assertNotIn("abnormal_volume_ratio", by_code["600050"]["risk_flags"])
+        self.assertEqual(
+            1,
+            result["factor_data_coverage"].get("activity"),
+            "联合可用行数只应计入完整行",
+        )
+
+    def test_joint_factor_coverage_counts_rows_usable_for_factor(self) -> None:
+        """覆盖按行联合判定：pe 与 pb 缺失行错开时取交集而非各自计数取 min。"""
+        rows = [
+            _snapshot_row("600110", "pe 缺失甲", pe_ttm=None),
+            _snapshot_row("600111", "pe 缺失乙", pe_ttm=None),
+            _snapshot_row("600112", "pb 缺失甲", pb_ratio=None),
+            _snapshot_row("600113", "pb 缺失乙", pb_ratio=None),
+            _snapshot_row("600114", "完整行"),
+        ]
+        result = _run(_snapshot(rows))
+        self.assertEqual(1, result["factor_data_coverage"].get("value"))
+
+
+if __name__ == "__main__":
     unittest.main()

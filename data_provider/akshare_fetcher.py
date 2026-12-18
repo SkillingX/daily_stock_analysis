@@ -30,7 +30,7 @@ import random
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Optional, Dict, Any, List, Tuple, cast
+from typing import Optional, Dict, Any, List, Set, Tuple, cast
 
 import pandas as pd
 import requests
@@ -497,9 +497,12 @@ def fetch_full_market_spot_frame() -> pd.DataFrame:
 
     返回的列保持供应商原始字段名（f12/f13/f14/f2/f3/f6/f8/f10/f20/f21/
     f100/f115/f124），由调用方（内置选股 normalize_snapshot）绑定解析与
-    单位换算。分页按首页 total 收敛；页数超限或行数不足明确报错。
+    单位换算。分页完整性契约：首页与后续页都声明正数且一致的 total；
+    跨页行以 f12 稳定标识校验唯一性，重复/重叠页不能补足 total；总预算
+    在每页响应处理完成后（含最后一页）检查，超预算的部分数据明确失败。
     """
     rows: List[Dict[str, Any]] = []
+    seen_identities: Set[str] = set()
     declared_total: Optional[int] = None
     page = 1
     deadline = time.monotonic() + _EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS
@@ -507,21 +510,50 @@ def fetch_full_market_spot_frame() -> pd.DataFrame:
         payload = _fetch_eastmoney_clist_page(page, deadline=deadline)
         data = payload.get("data") or {}
         diff = data.get("diff") or []
+        raw_total = data.get("total")
+        try:
+            page_total = int(raw_total)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                f"eastmoney clist 页 {page} 缺少有效 total（got {raw_total!r}），分页收敛不可靠"
+            ) from None
+        if page_total <= 0:
+            raise RuntimeError(
+                f"eastmoney clist 返回空 A 股快照（页 {page} 声明 total={page_total}）"
+            )
         if declared_total is None:
-            raw_total = data.get("total")
-            try:
-                declared_total = int(raw_total)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
+            declared_total = page_total
+        elif page_total != declared_total:
+            raise RuntimeError(
+                f"eastmoney clist total 跨页不一致：首页声明 {declared_total}，页 {page} 声明 {page_total}"
+            )
+        for item in diff:
+            if not isinstance(item, dict):
+                continue
+            identity = item.get("f12")
+            key = str(identity) if identity is not None else ""
+            if not key:
                 raise RuntimeError(
-                    f"eastmoney clist 首页缺少有效 total（got {raw_total!r}），分页收敛不可靠"
-                ) from None
+                    f"eastmoney clist 页 {page} 存在缺少 f12 稳定标识的行，分页完整性不可验证"
+                )
+            if key in seen_identities:
+                raise RuntimeError(
+                    f"eastmoney clist 页 {page} 出现重复/重叠行（f12={key}），重复页不能补足 total"
+                )
+            seen_identities.add(key)
+            rows.append(item)
+        # 每页成功处理完成后即检查总预算（含最后一页），杜绝超预算的
+        # "最后一页成功"部分结果。
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"eastmoney clist 快照总预算耗尽（页 {page} 后）：预算 {_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS:g}s"
+            )
+        if len(rows) >= declared_total:
+            break
         if not diff:
             break
-        rows.extend(item for item in diff if isinstance(item, dict))
-        if declared_total and len(rows) >= declared_total:
-            break
         page += 1
-    if declared_total and rows and len(rows) != declared_total:
+    if declared_total is not None and len(rows) != declared_total:
         raise RuntimeError(
             f"eastmoney clist 行数不一致：预期 {declared_total} 行，实得 {len(rows)} 行"
         )

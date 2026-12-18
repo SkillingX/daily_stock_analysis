@@ -7,7 +7,7 @@ import uuid
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, model_validator
 
 from api.deps import get_config_dep
 from api.v1.errors import api_error
@@ -20,6 +20,11 @@ from src.services.screening.builtin_engine import (
     STRATEGY_MARKET,
     STRATEGY_VERSION,
     SnapshotClockUnqualifiedError,
+)
+from src.services.screening.contract import (
+    BuiltinScreeningRunListResponse,
+    BuiltinScreeningRunPayload,
+    BuiltinScreeningRunResultPayload,
 )
 from src.services.screening.service import (
     BuiltinScreeningService,
@@ -38,10 +43,20 @@ _EXTERNAL_SCREEN_TASK_TYPE = "alphasift_screen"
 class AlphaSiftScreenRequest(BaseModel):
     market: str = Field("cn", min_length=1, max_length=16)
     strategy: str = Field("dual_low", min_length=1, max_length=64)
-    # strict=True：拒绝 true/字符串等 lax 数字转换；JSON 整数不受影响。
-    max_results: Annotated[int, Field(strict=True, ge=1, le=100)] = 20
+    # 外部路径保留旧的 lax 收敛行为（字符串 "1" 等可转换值收敛为整数）；
+    # engine=builtin 时经 model_validator 强制严格 JSON 整数（bool 一并拒绝）。
+    max_results: Annotated[int, Field(ge=1, le=100)] = 20
     # engine=builtin 时走内置规则选股（显式启用路径）；默认保留外部 AlphaSift 行为。
     engine: ScreeningEngine = "external"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _builtin_requires_strict_max_results(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("engine") == "builtin":
+            value = data.get("max_results", 20)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("engine=builtin 要求 max_results 为严格 JSON 整数")
+        return data
 
 
 class AlphaSiftStrategyResponse(BaseModel):
@@ -76,105 +91,6 @@ class AlphaSiftScreenTaskStatus(BaseModel):
     error: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
     engine: Optional[ScreeningEngine] = None
-
-
-# 内置选股载荷：新增路径采用严格 Pydantic 契约（三层防御 Layer 3），
-# 不沿袭外部 AlphaSift 路由的宽松风格；旧外部 payload 保持不变。
-# 候选形状由 sync、background 与 persisted runs 三个入口共享。
-class BuiltinScreeningCandidate(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
-
-    rank: Annotated[int, Field(ge=1)]
-    code: Annotated[str, Field(pattern=r"^\d{6}$")]
-    name: Annotated[str, Field(max_length=80)]
-    screen_score: Annotated[float, Field(ge=0.0, le=100.0)]
-    final_score: Annotated[float, Field(ge=0.0, le=100.0)]
-    price: Optional[float] = None
-    change_pct: Optional[float] = None
-    amount: Optional[float] = None
-    total_mv: Optional[float] = None
-    turnover_rate: Optional[float] = None
-    volume_ratio: Optional[float] = None
-    pe_ttm: Optional[float] = None
-    pb_ratio: Optional[float] = None
-    industry: Annotated[str, Field(max_length=80)] = ""
-    factor_scores: Dict[str, float]
-    missing_factors: List[str] = Field(default_factory=list)
-    reason: Annotated[str, Field(max_length=500)] = ""
-    risk_level: Literal["low", "medium", "high", ""]
-    risk_score: Annotated[float, Field(ge=0.0, le=100.0)]
-    risk_penalty: Annotated[float, Field(ge=0.0)]
-    risk_flags: List[str] = Field(default_factory=list)
-    portfolio_penalty: Annotated[float, Field(ge=0.0)]
-    portfolio_flags: List[str] = Field(default_factory=list)
-    llm_ranked: Literal[False]
-
-
-class BuiltinScreeningRunResultPayload(BaseModel):
-    """内置选股一次运行的结果（同步响应 / 后台任务 result / 持久化 result 同形）。"""
-
-    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
-
-    engine: Literal["builtin"]
-    run_id: Annotated[str, Field(min_length=6, max_length=32)]
-    strategy: Literal["dual_low"]
-    strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
-    market: Literal["cn"]
-    requested_max_results: Annotated[int, Field(strict=True, ge=1, le=100)]
-    persisted: bool
-    snapshot_count: Annotated[int, Field(ge=0)]
-    eligible_count: Annotated[int, Field(ge=0)]
-    after_filter_count: Annotated[int, Field(ge=0)]
-    returned_count: Annotated[int, Field(ge=0)]
-    funnel: List[Dict[str, Any]]
-    filter_waterfall: List[Dict[str, Any]]
-    qualification_counts: Dict[str, int]
-    candidates: List[BuiltinScreeningCandidate]
-    candidate_count: Annotated[int, Field(ge=0)]
-    factor_data_coverage: Dict[str, int]
-    snapshot_source: Annotated[str, Field(min_length=1, max_length=32)]
-    snapshot_observed_at: Annotated[str, Field(max_length=64)]
-    snapshot_fetched_at: Annotated[str, Field(min_length=10, max_length=64)]
-    snapshot_phase: Annotated[str, Field(min_length=1, max_length=16)]
-    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
-    data_scope: Annotated[str, Field(min_length=1, max_length=1000)]
-    effective_factor_weights: Dict[str, float]
-    llm_ranked: Literal[False]
-    ranking_mode: Literal["factor"]
-    degradation: List[str]
-    risk_enabled: bool
-    portfolio_diversity_enabled: bool
-    portfolio_concentration_notes: List[str]
-
-
-class BuiltinScreeningRunPayload(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
-
-    run_id: Annotated[str, Field(min_length=6, max_length=32)]
-    engine: Literal["builtin"]
-    market: Literal["cn"]
-    strategy: Annotated[str, Field(min_length=1, max_length=64)]
-    strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
-    status: Literal["completed"]
-    snapshot_source: Annotated[str, Field(min_length=1, max_length=32)]
-    snapshot_as_of: Annotated[str, Field(min_length=10, max_length=64)]
-    snapshot_phase: Annotated[str, Field(min_length=1, max_length=16)]
-    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
-    snapshot_count: Annotated[int, Field(ge=0)]
-    eligible_count: Annotated[int, Field(ge=0)]
-    after_filter_count: Annotated[int, Field(ge=0)]
-    candidate_count: Annotated[int, Field(ge=0)]
-    params: Dict[str, Any]
-    result: BuiltinScreeningRunResultPayload
-    created_at: Annotated[str, Field(min_length=10, max_length=64)]
-
-
-class BuiltinScreeningRunListResponse(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
-
-    engine: Literal["builtin"]
-    total: Annotated[int, Field(ge=0)]
-    runs: List[BuiltinScreeningRunPayload]
 
 
 def _service(config: Config) -> AlphaSiftService:

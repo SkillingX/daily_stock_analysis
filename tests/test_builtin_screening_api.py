@@ -7,10 +7,12 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fastapi import FastAPI
@@ -73,6 +75,7 @@ _BUILTIN_RESULT: Dict[str, Any] = {
     "snapshot_source": "eastmoney_clist",
     "snapshot_observed_at": "2026-12-18T10:30:00+08:00",
     "snapshot_fetched_at": "2026-12-18T10:31:00+08:00",
+    "snapshot_as_of": "2026-12-18T10:31:00+08:00",
     "snapshot_phase": "intraday",
     "session_date": "2026-12-18",
     "data_scope": "因子数据全部来自快照时点字段",
@@ -160,15 +163,45 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertEqual("screening_builtin_disabled", response.json()["detail"]["error"])
 
     def test_builtin_strict_numbers_rejected(self) -> None:
-        """max_results 的 true/字符串在严格模式下 422，不被 lax 转换接受。"""
+        """max_results 的 true/字符串在 builtin 路径严格拒绝，不被 lax 转换接受。"""
         client = self._client(self._config())
-        for bad_value in (True, "5"):
+        for bad_value in (True, "5", "1"):
             response = client.post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": bad_value, "engine": "builtin"},
             )
             self.assertEqual(response.status_code, 422, bad_value)
         self.mock_service.screen.assert_not_called()
+
+    def test_external_legacy_max_results_string_coerced(self) -> None:
+        """engine 省略的外部路径保留旧 lax 行为：字符串 "1" 收敛为整数 1。"""
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        client = self._client(self._config(builtin_enabled=True))
+        with patch.object(
+            alphasift_endpoint,
+            "_service",
+            side_effect=lambda _cfg: _external_service_stub(_cfg),
+        ):
+            response = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": "1"},
+            )
+        self.assertEqual(response.status_code, 200)
+
+    def test_external_legacy_bool_max_results_coerced_like_old_model(self) -> None:
+        """外部路径保留旧 lax 模型行为：True 按旧契约收敛为 1（builtin 拒绝）。"""
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        client = self._client(self._config(builtin_enabled=True))
+        with patch.object(
+            alphasift_endpoint,
+            "_service",
+            side_effect=lambda _cfg: _external_service_stub(_cfg),
+        ):
+            response = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": True},
+            )
+        self.assertEqual(response.status_code, 200)
 
     def test_engine_default_stays_external(self) -> None:
         """默认（未传 engine）仍走外部 AlphaSift，不触碰内置服务。"""
@@ -418,6 +451,23 @@ def _external_status_stub(_cfg: Any) -> Any:
     return stub
 
 
+# 冻结评估时钟：与 E2E fixture 的 f124（2026-12-18 周五 10:30）同会话，
+# 会话窗口判定与运行日期解耦。
+_FROZEN_SESSION = {
+    "fetched_at": datetime(2026, 12, 18, 10, 31, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+}
+
+
+def _frozen_clock_patch() -> Any:
+    from src.services.screening import service as screening_service
+
+    return patch.object(
+        screening_service,
+        "resolve_snapshot_session",
+        return_value=dict(_FROZEN_SESSION),
+    )
+
+
 _EASTMONEY_FIXTURE_ROWS: List[Dict[str, Any]] = [
     {
         "f12": "600000",
@@ -486,7 +536,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         import litellm
 
         completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
-        with patch(
+        with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
         ), patch.object(litellm, "completion", completion_sentinel):
@@ -522,7 +572,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         import litellm
 
         completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
-        with patch(
+        with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
         ), patch.object(litellm, "completion", completion_sentinel):
@@ -587,7 +637,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
             self.config.llm_api_key = "sk-loopback"
             self.config.openai_base_url = f"http://127.0.0.1:{server.server_port}/v1"
             completion_sentinel = MagicMock(side_effect=AssertionError("litellm 不得被触达"))
-            with patch(
+            with _frozen_clock_patch(), patch(
                 "src.services.screening.service._fetch_snapshot_frame",
                 return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
             ), patch.object(litellm, "completion", completion_sentinel):
@@ -631,7 +681,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
             {"f12": "600000", "f13": 1, "f14": "缺失估值", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": "-", "f124": 1797561000},
             {"f12": "000001", "f13": 0, "f14": "越界价格", "f2": 100.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": 9.0, "f124": 1797561000},
         ]
-        with patch(
+        with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
         ), patch.object(litellm, "completion", MagicMock()):
@@ -669,7 +719,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
                 "f124": 9999999999,
             }
         ]
-        with patch(
+        with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
         ), patch.object(litellm, "completion", MagicMock()):
@@ -682,6 +732,90 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         self.assertEqual("snapshot_clock_unqualified", detail["error"])
         self.assertIn("snapshot_clock_unavailable", detail["message"])
 
+
+
+    def test_malformed_provider_field_never_poisons_history(self) -> None:
+        """81 字符行业字段：归一化截断到契约长度，运行成功且历史读回不挂。
+
+        对应独立复审反例：此前超长行业产生 completed 行后把 GET /runs
+        打成 500，且同步 500 / 后台 failed 仍各存一行 completed。
+        """
+        import litellm
+
+        rows = [
+            {"f12": "600000", "f13": 1, "f14": "超长行业行", "f2": 10.0, "f3": 0.5,
+             "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0,
+             "f21": 18_000_000_000.0, "f23": 1.0, "f100": "行" * 81, "f115": 6.0,
+             "f124": 1797561000},
+        ]
+        client = self._client()
+        with _frozen_clock_patch(), patch(
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(rows),
+        ), patch.object(litellm, "completion", MagicMock()):
+            sync = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
+            )
+            self.assertEqual(200, sync.status_code, sync.text)
+            payload = sync.json()
+            self.assertEqual(80, len(payload["candidates"][0]["industry"]))
+
+            queued = client.post(
+                "/api/v1/alphasift/screen/tasks",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
+            )
+            self.assertEqual(202, queued.status_code)
+            task_id = queued.json()["task_id"]
+            from src.services.task_queue import get_task_queue
+
+            waited = 0.0
+            while waited < 5.0:
+                task = get_task_queue().get_task(task_id)
+                if task is not None and task.status in (
+                    QueueTaskStatus.COMPLETED,
+                    QueueTaskStatus.FAILED,
+                ):
+                    break
+                time.sleep(0.05)
+                waited += 0.05
+            task_status = client.get(f"/api/v1/alphasift/screen/tasks/{task_id}")
+
+            history = client.get("/api/v1/alphasift/screen/runs")
+        self.assertEqual(200, task_status.status_code)
+        self.assertEqual("completed", task_status.json()["status"], task_status.json())
+        self.assertEqual(200, history.status_code, history.text)
+        runs = history.json()["runs"]
+        self.assertEqual(2, len(runs))
+        for run in runs:
+            self.assertEqual("completed", run["status"])
+            for candidate in run["result"]["candidates"]:
+                self.assertLessEqual(len(candidate["industry"]), 80)
+
+    def test_run_payload_distinguishes_observed_fetched_and_assessment_clocks(self) -> None:
+        """运行载荷分开披露供应商观测、抓取与评估时钟，且读回保持时区。"""
+        import litellm
+
+        client = self._client()
+        with _frozen_clock_patch(), patch(
+            "src.services.screening.service._fetch_snapshot_frame",
+            return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
+        ), patch.object(litellm, "completion", MagicMock()):
+            sync = client.post(
+                "/api/v1/alphasift/screen",
+                json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
+            )
+            self.assertEqual(200, sync.status_code, sync.text)
+            run_id = sync.json()["run_id"]
+            detail = client.get(f"/api/v1/alphasift/screen/runs/{run_id}")
+        self.assertEqual(200, detail.status_code, detail.text)
+        run = detail.json()
+        self.assertEqual("2026-12-18T10:31:00+08:00", run["snapshot_as_of"])
+        self.assertEqual("2026-12-18T10:30:00+08:00", run["snapshot_observed_at"])
+        self.assertIn("+08:00", run["snapshot_as_of"])
+        self.assertIn("+08:00", run["result"]["snapshot_fetched_at"])
+        self.assertEqual(run["snapshot_as_of"], run["result"]["snapshot_as_of"])
+        self.assertEqual("2026-12-18", run["session_date"])
 
 
 if __name__ == "__main__":

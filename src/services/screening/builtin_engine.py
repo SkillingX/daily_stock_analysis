@@ -177,6 +177,11 @@ _EASTMONEY_CLIST_COLUMN_MAP: Dict[str, Tuple[str, ...]] = {
 PE_TTM_CALIBER = "eastmoney_clist_f115_pe_ttm"
 PE_TTM_CALIBER_NOTE = "pe_ttm 为东方财富 clist f115 市盈率 TTM 口径"
 
+# 供应商文本字段（name/industry）的规范长度上限，与内置选股结果契约
+# （BuiltinScreeningCandidate.name/industry max_length=80）一致；超出部分
+# 在归一化边界一次性截断，超长供应商字段不得制造落库后崩溃历史的运行。
+PROVIDER_TEXT_MAX_LENGTH = 80
+
 
 def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") -> pd.DataFrame:
     """把供应商快照原始列归一化为引擎标准列。
@@ -185,6 +190,9 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") ->
       pe_ttm 取 f115（TTM 口径），observed_at 取 f124（Unix 秒）。
     - 代码只接受整体为 6 位数字的值（拒绝内嵌/混合标识符）；
       f13 市场标志与代码前缀矛盾时该行判为不匹配。
+    - 归一化输出即规范快照定义（``SNAPSHOT_STORE_COLUMNS``）：硬过滤数值
+      列带原始十进制文本伴随列，非有限数值按缺失处理，文本字段截断到
+      契约长度。评分、持久化与重启复算消费同一份规范定义。
     """
     if source != "eastmoney_clist":
         raise ValueError(f"unsupported snapshot source: {source}")
@@ -202,7 +210,11 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") ->
                 # 会丢超精度字面量（如 15.000000000000000001 被舍入为 15.0），
                 # 阈值判定必须用原始精度，float 转换推迟到资格判定之后。
                 df[f"{column}__text"] = df[column].map(_raw_decimal_text)
-            df[column] = pd.to_numeric(df[column], errors="coerce")
+            numeric = pd.to_numeric(df[column], errors="coerce")
+            assert isinstance(numeric, pd.Series), "Series 输入的 to_numeric 返回 Series"
+            # 非有限值（±Inf）在归一化边界按缺失处理，评分、风控与覆盖
+            # 不再各自兜底。
+            df[column] = numeric.replace([np.inf, -np.inf], np.nan)
     if "code" in df.columns:
         df["code"] = df["code"].map(_normalize_a_share_code)
     if "name" in df.columns:
@@ -212,6 +224,39 @@ def normalize_snapshot(raw: pd.DataFrame, *, source: str = "eastmoney_clist") ->
     if "industry" not in df.columns:
         df["industry"] = ""
     return df.reset_index(drop=True)
+
+
+def _snapshot_store_columns() -> Tuple[str, ...]:
+    """规范快照定义：归一化输出、评分输入与持久化载荷共用的列清单。
+
+    包含全部资格相关字段：身份（code/name/market_flag）、硬过滤数值列及
+    其精确十进制文本伴随列、软因子可用性（volume_ratio/turnover_rate）、
+    circ_mv、industry 与行级观测时钟（observed_at）。
+    """
+    columns: List[str] = ["code", "name", "market_flag"]
+    for column in _SNAPSHOT_NUMERIC_COLUMNS:
+        columns.append(column)
+        if column in _HARD_FILTER_NUMERIC_COLUMNS:
+            columns.append(f"{column}__text")
+    columns.extend(("industry", "observed_at"))
+    return tuple(columns)
+
+
+SNAPSHOT_STORE_COLUMNS: Tuple[str, ...] = _snapshot_store_columns()
+
+
+def restore_snapshot_frame(payload: Dict[str, Any]) -> pd.DataFrame:
+    """存储的列式快照 JSON → 归一化输入帧（与 normalize_snapshot 同一定义）。
+
+    observed_at 统一还原为 Asia/Shanghai 时区时间戳，保证重启复算与原始
+    运行的行级时钟、去重签名、会话窗口判定完全一致。
+    """
+    frame = pd.DataFrame(payload["rows"], columns=payload["columns"])
+    if "observed_at" in frame.columns:
+        parsed = pd.to_datetime(frame["observed_at"], utc=True, errors="coerce")
+        assert isinstance(parsed, pd.Series), "Series 输入的 to_datetime 返回 Series"
+        frame["observed_at"] = parsed.dt.tz_convert(ZoneInfo("Asia/Shanghai"))
+    return frame
 
 
 def _raw_decimal_text(value: Any) -> Optional[str]:
@@ -302,10 +347,13 @@ def _normalize_a_share_code(value: Any) -> str:
 
 
 def _safe_name(value: Any) -> str:
+    """供应商文本字段归一化：strip、哨兵值置空、截断到契约长度。"""
     if value is None:
         return ""
     text = str(value).strip()
-    return "" if text.lower() in {"nan", "none", "<na>"} else text
+    if text.lower() in {"nan", "none", "<na>"}:
+        return ""
+    return text[:PROVIDER_TEXT_MAX_LENGTH]
 
 
 # 沪/深普通 A 股代码段（沪主板 600/601/603/605、科创板 688 与存托凭证 689、
@@ -508,16 +556,17 @@ def _scoring_profile() -> Dict[str, float]:
 
 
 def _numeric_column(df: pd.DataFrame, column: str) -> pd.Series:
-    """类型化边界：把快照列收窄为数值 Series（缺失 coerce 为 NaN）。
+    """类型化边界：把快照列收窄为数值 Series（缺失与非有限 coerce 为 NaN）。
 
     pandas-stubs 对 ``pd.to_numeric`` 的返回推断过宽；在边界处收窄一次，
-    评分表达式内部保持 ``pd.Series`` 类型，无需行级忽略。
+    评分表达式内部保持 ``pd.Series`` 类型，无需行级忽略。非有限值在此
+    统一按缺失处理，评分、风控与覆盖共用同一语义。
     """
     if column not in df.columns:
         return pd.Series(float("nan"), index=df.index)
     numeric = pd.to_numeric(df[column], errors="coerce")
     assert isinstance(numeric, pd.Series), "Series 输入的 to_numeric 返回 Series"
-    return numeric
+    return numeric.replace([np.inf, -np.inf], np.nan)
 
 
 def _log10_series(values: pd.Series) -> pd.Series:
@@ -697,28 +746,28 @@ def assess_pick_risk(row: pd.Series) -> Tuple[float, List[str]]:
     profile = _risk_profile()
     points = 0.0
     flags: List[str] = []
-    change = pd.to_numeric(pd.Series([row.get("change_pct")]), errors="coerce").iloc[0]
-    change = float(change) if pd.notna(change) else 0.0
+    change = _finite_or_none(row.get("change_pct"))
+    change = change if change is not None else 0.0
     if change >= profile["chase_change_pct"]:
         points += profile["chase_points"]
         flags.append("single_day_chase_risk")
     elif change <= profile["breakdown_change_pct"]:
         points += profile["breakdown_points"]
         flags.append("single_day_breakdown_risk")
-    volume_ratio = row.get("volume_ratio")
-    if volume_ratio is not None and pd.notna(volume_ratio) and float(volume_ratio) >= profile["abnormal_volume_ratio"]:
+    volume_ratio = _finite_or_none(row.get("volume_ratio"))
+    if volume_ratio is not None and volume_ratio >= profile["abnormal_volume_ratio"]:
         points += profile["abnormal_volume_ratio_points"]
         flags.append("abnormal_volume_ratio")
-    turnover = row.get("turnover_rate")
-    if turnover is not None and pd.notna(turnover) and float(turnover) >= profile["high_turnover_rate"]:
+    turnover = _finite_or_none(row.get("turnover_rate"))
+    if turnover is not None and turnover >= profile["high_turnover_rate"]:
         points += profile["high_turnover_points"]
         flags.append("high_turnover")
-    pe = row.get("pe_ttm")
-    if pe is not None and pd.notna(pe) and float(pe) <= 0:
+    pe = _finite_or_none(row.get("pe_ttm"))
+    if pe is not None and pe <= 0:
         points += profile["invalid_pe_points"]
         flags.append("negative_or_invalid_pe")
-    pb = row.get("pb_ratio")
-    if pb is not None and pd.notna(pb) and float(pb) >= profile["high_pb"]:
+    pb = _finite_or_none(row.get("pb_ratio"))
+    if pb is not None and pb >= profile["high_pb"]:
         points += profile["high_pb_points"]
         flags.append("high_pb")
     return points, flags
@@ -841,12 +890,37 @@ def _qualification_counts() -> Dict[str, int]:
     }
 
 
-def _valid_session_window(now: pd.Timestamp) -> Tuple[pd.Timestamp, pd.Timestamp, str]:
+def _assessment_clock(snapshot_fetched_at: str, now: Optional[pd.Timestamp]) -> pd.Timestamp:
+    """本次评估的冻结时钟：显式 ``now`` 优先，否则取抓取时点，最后回退墙钟。
+
+    服务流程只传 ``snapshot_fetched_at``（取数后固定一次），时钟资格判定、
+    会话窗口、结果披露、持久化与重启复算共用同一时钟；结果中的
+    ``snapshot_as_of`` 记录实际参与评估的时钟，重放不得暗示另一个 now。
+    时区缺失时按 Asia/Shanghai 归位（结果时点必须带偏移）。
+    """
+    if now is not None:
+        clock = now
+    else:
+        try:
+            clock = pd.Timestamp(snapshot_fetched_at)
+        except (ValueError, TypeError):
+            clock = pd.NaT
+        if clock is pd.NaT:
+            clock = pd.Timestamp.now(tz=ZoneInfo("Asia/Shanghai"))
+    if clock.tzinfo is None:
+        clock = clock.tz_localize(ZoneInfo("Asia/Shanghai"))
+    assert isinstance(clock, pd.Timestamp), "评估时钟必须为带时区的 Timestamp"
+    return clock
+
+
+def _valid_session_window(now: pd.Timestamp) -> Tuple[pd.Timestamp, str]:
     """now 时刻的权威快照会话窗口（真实交易日历）。
 
-    盘中与收盘后使用当日 session；开盘前与非交易日使用上一已完成 session。
-    返回 (窗口开盘, 窗口收盘, 会话日)。本引擎消费观测 spot，不引入当日
-    未完成日线概念。
+    盘中与收盘后使用当日 session；开盘前与非交易日（周末/假日）使用上一
+    已完成 session。返回（窗口开盘, 会话日）。会话日是行级观测时点资格的
+    归属交易日：交易所日盘后发布（晚于收盘）的观测仍属于当日会话，而
+    周末/假日/盘前抓取时钟一律归属上一已完成会话，绝不把非交易日或盘前
+    时钟当作"前一日"数据。
     """
     import exchange_calendars as xcals
 
@@ -857,20 +931,16 @@ def _valid_session_window(now: pd.Timestamp) -> Tuple[pd.Timestamp, pd.Timestamp
     if calendar.is_session(local_date):
         session = calendar.date_to_session(local_date, direction="previous")
         session_open = pd.Timestamp(calendar.session_open(session)).tz_convert(now.tz)
-        session_close = pd.Timestamp(calendar.session_close(session)).tz_convert(now.tz)
         assert isinstance(session_open, pd.Timestamp)
-        assert isinstance(session_close, pd.Timestamp)
         if now >= session_open:
-            return session_open, session_close, str(session.date())
+            return session_open, str(session.date())
         # 开盘前：上一已完成会话
         session = calendar.previous_session(session)
     else:
         session = calendar.date_to_session(local_date, direction="previous")
     session_open = pd.Timestamp(calendar.session_open(session)).tz_convert(now.tz)
-    session_close = pd.Timestamp(calendar.session_close(session)).tz_convert(now.tz)
     assert isinstance(session_open, pd.Timestamp)
-    assert isinstance(session_close, pd.Timestamp)
-    return session_open, session_close, str(session.date())
+    return session_open, str(session.date())
 
 
 def _qualify_session_window(
@@ -879,23 +949,33 @@ def _qualify_session_window(
     now: pd.Timestamp,
     counts: Dict[str, int],
     degradation: List[str],
-) -> pd.DataFrame:
-    """会话窗口资格：早于当前有效会话的旧行不得参与本次规则与排名。"""
-    window_open, _window_close, session_date = _valid_session_window(now)
+) -> Tuple[pd.DataFrame, str]:
+    """会话窗口资格：观测必须落在当前有效会话内（不早于开盘且属于会话日）。
+
+    仅比较"不早于开盘"会让周六观测或盘前观测冒充上一会话数据；这里同时
+    要求观测本地日期等于会话日，供应商收盘后的当日发布不受影响。
+    """
+    window_open, session_date = _valid_session_window(now)
     observed = clocked["observed_at"]
-    in_window = cast(pd.Series, observed >= window_open)
+    session_day = pd.Timestamp(session_date).date()
+    in_window = cast(
+        pd.Series, (observed >= window_open) & (observed.dt.date == session_day)
+    )
     stale_rows = int((~in_window).sum())
     if stale_rows:
         counts["stale_session_rows"] = stale_rows
         degradation.append(
-            f"snapshot_stale_session_rows={stale_rows}: 早于当前有效会话（{session_date} 开盘）的观测已剔除，"
+            f"snapshot_stale_session_rows={stale_rows}: 不属于当前有效会话（{session_date}）的观测已剔除，"
             "不参与规则与排名"
         )
     if int(in_window.sum()) == 0:
         raise SnapshotClockUnqualifiedError(
-            f"snapshot_stale_unavailable: 快照全部观测早于当前有效会话（{session_date}），上游数据过期不可用"
+            f"snapshot_stale_unavailable: 快照无任何观测属于当前有效会话（{session_date}），上游数据过期不可用"
         )
-    return clocked.loc[in_window.to_numpy(dtype=bool)].reset_index(drop=True)
+    return (
+        clocked.loc[in_window.to_numpy(dtype=bool)].reset_index(drop=True),
+        session_date,
+    )
 
 
 def _qualify_snapshot_clock(
@@ -972,8 +1052,15 @@ def _deduplicate_rows(df: pd.DataFrame, counts: Dict[str, int]) -> pd.DataFrame:
             elif column in text_columns:
                 signature.append(_safe_name(row.get(column)))
             else:
-                # 非有限原始值按缺失归一，保证重复判定一致
-                signature.append(_finite_or_none(row.get(column)))
+                # 硬过滤数值列优先使用规范精确十进制文本：float64 舍入会让
+                # "15.000000000000000001" 与 "15" 误判为同一重复，行序反转时
+                # 保留行不同导致结果不确定。文本伴随列缺失（软因子列）回退
+                # 有限浮点，非有限原始值按缺失归一。
+                exact_text = row.get(f"{column}__text") if hasattr(row, "get") else None
+                if isinstance(exact_text, str) and exact_text:
+                    signature.append(exact_text)
+                else:
+                    signature.append(_finite_or_none(row.get(column)))
         return tuple(signature)
 
     group_indexes: Dict[str, List[int]] = {}
@@ -1006,21 +1093,31 @@ _SOFT_FACTOR_INPUTS: Dict[str, Tuple[str, ...]] = {
 
 
 def _factor_data_coverage(df: pd.DataFrame) -> Dict[str, int]:
-    """软因子输入列在合格队列上的非缺失计数（可见披露，替代沉默中性兜底）。"""
+    """软因子在合格队列上可联合使用的行数（该因子全部输入齐备）。
+
+    各输入列非缺失计数取 min 会高估联合可用性（缺失行可能错开）；这里
+    按行联合判定，非有限值视为缺失。
+    """
     coverage: Dict[str, int] = {}
     for factor, columns in _SOFT_FACTOR_INPUTS.items():
-        non_missing = [
-            int(pd.notna(df[column]).sum()) if column in df.columns else 0
-            for column in columns
-        ]
-        coverage[factor] = min(non_missing) if non_missing else 0
+        available_columns = [column for column in columns if column in df.columns]
+        if not available_columns:
+            coverage[factor] = 0
+            continue
+        joint_mask = pd.Series(True, index=df.index)
+        for column in available_columns:
+            joint_mask &= _numeric_column(df, column).notna()
+        coverage[factor] = int(joint_mask.sum())
     return coverage
 
 
 def _candidate_missing_factors(row: pd.Series) -> List[str]:
     missing: List[str] = []
     for factor, columns in _SOFT_FACTOR_INPUTS.items():
-        if any(column not in row.index or pd.isna(row.get(column)) for column in columns):
+        if any(
+            column not in row.index or _finite_or_none(row.get(column)) is None
+            for column in columns
+        ):
             missing.append(factor)
     return missing
 
@@ -1043,18 +1140,19 @@ def run_screen(
 ) -> Dict[str, Any]:
     """对一份合格快照运行双低规则引擎（纯函数，无 IO、无模型调用）。
 
-    时钟资格：仅接受可确认且不晚于抓取时刻的供应商观测（f124）；整体
-    时钟不可确认时抛出 :class:`SnapshotClockUnqualifiedError`，而不是
-    表现为空候选或成功。观测时点（供应商时钟）与会话日（交易日历）分开
-    披露。风险与组合约束应用于全部合格队列后再截取返回 N，使封顶运行
-    保持完整最终排序的前缀。
+    时钟资格：仅接受可确认、不晚于评估时钟且属于当前有效会话的供应商
+    观测（f124）；整体时钟不可确认时抛出 :class:`SnapshotClockUnqualifiedError`，
+    而不是表现为空候选或成功。评估时钟 = 显式 ``now``，否则取
+    ``snapshot_fetched_at``（服务流程在取数后固定一次），并记录在结果的
+    ``snapshot_as_of`` 中供持久化与重启复算使用。观测时点（供应商时钟）、
+    会话日（交易日历）与评估时钟分开披露。风险与组合约束应用于全部合格
+    队列后再截取返回 N，使封顶运行保持完整最终排序的前缀。
     """
     require_market(STRATEGY_MARKET, enabled_markets)
 
-    effective_now = now or pd.Timestamp.now(tz=ZoneInfo("Asia/Shanghai"))
+    effective_now = _assessment_clock(snapshot_fetched_at, now)
     degradation: List[str] = []
     snapshot_phase = ""
-    session_date = ""
 
     df = snapshot if isinstance(snapshot, pd.DataFrame) else pd.DataFrame(snapshot)
     snapshot_count = len(df)
@@ -1062,7 +1160,9 @@ def run_screen(
     # 1. 供应商时钟与会话窗口资格（未知/未来/过期会话行不得进入筛选）
     clocked, counts, clock_degradation = _qualify_snapshot_clock(df, now=effective_now)
     degradation.extend(clock_degradation)
-    clocked = _qualify_session_window(clocked, now=effective_now, counts=counts, degradation=degradation)
+    clocked, session_date = _qualify_session_window(
+        clocked, now=effective_now, counts=counts, degradation=degradation
+    )
     clocked_count = len(clocked)
     observed_max = clocked["observed_at"].max()
     observed_min = clocked["observed_at"].min()
@@ -1077,7 +1177,6 @@ def run_screen(
     )
     if observed_max is not pd.NaT:
         snapshot_phase = _infer_phase_at(observed_max)
-        session_date = _session_date_for_observation(observed_max, degradation)
     vendor_age_hours = (effective_now - observed_max).total_seconds() / 3600.0
     if observed_max is not pd.NaT and vendor_age_hours >= 1.0:
         degradation.append(
@@ -1146,6 +1245,7 @@ def run_screen(
             "snapshot_source": snapshot_source,
             "snapshot_observed_at": snapshot_observed_at,
             "snapshot_fetched_at": snapshot_fetched_at,
+            "snapshot_as_of": effective_now.isoformat(),
             "snapshot_phase": snapshot_phase,
             "session_date": session_date,
             "data_scope": _data_scope_note(
@@ -1233,6 +1333,7 @@ def run_screen(
         "snapshot_source": snapshot_source,
         "snapshot_observed_at": snapshot_observed_at,
         "snapshot_fetched_at": snapshot_fetched_at,
+        "snapshot_as_of": effective_now.isoformat(),
         "snapshot_phase": snapshot_phase,
         "session_date": session_date,
         "data_scope": _data_scope_note(
@@ -1258,29 +1359,6 @@ def _infer_phase_at(observed_at: pd.Timestamp) -> str:
     phase_value = infer_market_phase(STRATEGY_MARKET, current_time=observed_at.to_pydatetime())
     phase = phase_value.value if isinstance(phase_value, MarketPhase) else str(phase_value)
     return phase
-
-
-def _session_date_for_observation(observed_at: pd.Timestamp, degradation: List[str]) -> str:
-    """供应商观测时刻所在交易日：当日为 session 用当日，否则最近 session。
-
-    日历不可用时 fail-open 到观测本地日期并披露，不静默。
-    """
-    try:
-        import exchange_calendars as xcals
-
-        from src.core.trading_calendar import MARKET_EXCHANGE
-
-        calendar = xcals.get_calendar(MARKET_EXCHANGE[STRATEGY_MARKET])
-        local_date = observed_at.date()
-        if calendar.is_session(local_date):
-            return local_date.isoformat()
-        return cast(str, calendar.date_to_session(local_date, direction="previous").date().isoformat())
-    except Exception as exc:
-        logger.warning("快照会话日判定回退到观测本地日期: %s", exc)
-        degradation.append(
-            "snapshot_session_calendar_unavailable: 交易日历不可用，会话日按观测本地日期披露"
-        )
-        return observed_at.date().isoformat()
 
 
 def _data_scope_note(

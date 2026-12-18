@@ -1,0 +1,122 @@
+# -*- coding: utf-8 -*-
+"""内置选股结果契约（三层防御 Layer 3）：同步响应、后台任务、持久化与
+历史读回共用同一严格 Pydantic 模型；服务在存储与返回成功前先经本契约
+验证，结构不合格的运行不落库、不表现为成功。
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+# 抓取/评估时点必须为带时区偏移的 ISO 8601 文本（读回保持时区）。
+ISO_OFFSET_DATETIME_PATTERN = (
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)$"
+)
+
+_ISO_OFFSET_DATETIME = Annotated[str, Field(pattern=ISO_OFFSET_DATETIME_PATTERN)]
+
+
+class BuiltinScreeningCandidate(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    rank: Annotated[int, Field(ge=1)]
+    code: Annotated[str, Field(pattern=r"^\d{6}$")]
+    name: Annotated[str, Field(max_length=80)]
+    screen_score: Annotated[float, Field(ge=0.0, le=100.0)]
+    final_score: Annotated[float, Field(ge=0.0, le=100.0)]
+    price: Optional[float] = None
+    change_pct: Optional[float] = None
+    amount: Optional[float] = None
+    total_mv: Optional[float] = None
+    turnover_rate: Optional[float] = None
+    volume_ratio: Optional[float] = None
+    pe_ttm: Optional[float] = None
+    pb_ratio: Optional[float] = None
+    industry: Annotated[str, Field(max_length=80)] = ""
+    factor_scores: Dict[str, float]
+    missing_factors: List[str] = Field(default_factory=list)
+    reason: Annotated[str, Field(max_length=500)] = ""
+    risk_level: Literal["low", "medium", "high", ""]
+    risk_score: Annotated[float, Field(ge=0.0, le=100.0)]
+    risk_penalty: Annotated[float, Field(ge=0.0)]
+    risk_flags: List[str] = Field(default_factory=list)
+    portfolio_penalty: Annotated[float, Field(ge=0.0)]
+    portfolio_flags: List[str] = Field(default_factory=list)
+    llm_ranked: Literal[False]
+
+
+class BuiltinScreeningRunResultPayload(BaseModel):
+    """内置选股一次运行的结果（同步响应 / 后台任务 result / 持久化 result 同形）。
+
+    ``snapshot_fetched_at`` 是抓取墙钟标签；``snapshot_as_of`` 是实际参与
+    评估的冻结时钟（默认与抓取时点一致），持久化与重启复算以它为准，
+    重放不得暗示另一个 now；``snapshot_observed_at`` 是供应商行级观测
+    时钟，三者分开披露且都带时区偏移。
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    engine: Literal["builtin"]
+    run_id: Annotated[str, Field(min_length=6, max_length=32)]
+    strategy: Literal["dual_low"]
+    strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
+    market: Literal["cn"]
+    requested_max_results: Annotated[int, Field(strict=True, ge=1, le=100)]
+    persisted: bool
+    snapshot_count: Annotated[int, Field(ge=0)]
+    eligible_count: Annotated[int, Field(ge=0)]
+    after_filter_count: Annotated[int, Field(ge=0)]
+    returned_count: Annotated[int, Field(ge=0)]
+    funnel: List[Dict[str, Any]]
+    filter_waterfall: List[Dict[str, Any]]
+    qualification_counts: Dict[str, int]
+    candidates: List[BuiltinScreeningCandidate]
+    candidate_count: Annotated[int, Field(ge=0)]
+    factor_data_coverage: Dict[str, int]
+    snapshot_source: Annotated[str, Field(min_length=1, max_length=32)]
+    snapshot_observed_at: Annotated[str, Field(max_length=64)]
+    snapshot_fetched_at: _ISO_OFFSET_DATETIME
+    snapshot_as_of: _ISO_OFFSET_DATETIME
+    snapshot_phase: Annotated[str, Field(min_length=1, max_length=16)]
+    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    data_scope: Annotated[str, Field(min_length=1, max_length=1000)]
+    effective_factor_weights: Dict[str, float]
+    llm_ranked: Literal[False]
+    ranking_mode: Literal["factor"]
+    degradation: List[str]
+    risk_enabled: bool
+    portfolio_diversity_enabled: bool
+    portfolio_concentration_notes: List[str]
+
+
+class BuiltinScreeningRunPayload(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    run_id: Annotated[str, Field(min_length=6, max_length=32)]
+    engine: Literal["builtin"]
+    market: Literal["cn"]
+    strategy: Annotated[str, Field(min_length=1, max_length=64)]
+    strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
+    status: Literal["completed"]
+    snapshot_source: Annotated[str, Field(min_length=1, max_length=32)]
+    snapshot_as_of: _ISO_OFFSET_DATETIME
+    snapshot_observed_at: Annotated[str, Field(max_length=64)]
+    snapshot_phase: Annotated[str, Field(min_length=1, max_length=16)]
+    session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    snapshot_count: Annotated[int, Field(ge=0)]
+    eligible_count: Annotated[int, Field(ge=0)]
+    after_filter_count: Annotated[int, Field(ge=0)]
+    candidate_count: Annotated[int, Field(ge=0)]
+    params: Dict[str, Any]
+    result: BuiltinScreeningRunResultPayload
+    created_at: Annotated[str, Field(min_length=10, max_length=64)]
+
+
+class BuiltinScreeningRunListResponse(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    engine: Literal["builtin"]
+    total: Annotated[int, Field(ge=0)]
+    runs: List[BuiltinScreeningRunPayload]

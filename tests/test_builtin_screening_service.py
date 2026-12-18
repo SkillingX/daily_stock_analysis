@@ -7,10 +7,19 @@ import unittest
 from datetime import datetime
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from src.storage import DatabaseManager
 from src.services.screening import builtin_engine
 from src.services.screening import service as screening_service
+
+# 冻结评估时钟：固定在 2026-12-18（周五）10:31，fixture f124 观测为
+# 同日 10:30，会话窗口判定与运行日期解耦。
+_FROZEN_SESSION = {
+    "fetched_at": datetime(2026, 12, 18, 10, 31, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+}
 
 
 def _raw_fixture_rows() -> List[Dict[str, Any]]:
@@ -165,7 +174,9 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
     def _screen(self, **kwargs: Any) -> Dict[str, Any]:
         svc = _service_with_db(self.db)
         with patch.object(
-            screening_service, "_fetch_snapshot_frame", return_value=__import__("pandas").DataFrame(_raw_fixture_rows())
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(_raw_fixture_rows())
         ):
             return svc.screen(max_results=5, **kwargs)
 
@@ -231,6 +242,8 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         ]
         svc = _service_with_db(self.db)
         with patch.object(
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
             screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(rows)
         ):
             original = svc.screen(max_results=5)
@@ -275,7 +288,9 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         broken_repo.save.side_effect = RuntimeError("db down")
         svc._repo = broken_repo
         with patch.object(
-            screening_service, "_fetch_snapshot_frame", return_value=__import__("pandas").DataFrame(_raw_fixture_rows()[:2])
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(_raw_fixture_rows()[:2])
         ):
             result = svc.screen(max_results=5)
         self.assertFalse(result["persisted"])
@@ -306,7 +321,200 @@ class BuiltinScreeningServiceTest(unittest.TestCase):
         fetch_sentinel.assert_not_called()
 
 
-import pandas as pd  # noqa: E402  (用于上面的 observed_at 解析)
+class PrecisionReplayContractTest(unittest.TestCase):
+    """精确资格输入经持久化与重启后，完整结果（含排除码、排名、计数）一致。"""
+
+    def setUp(self) -> None:
+        DatabaseManager.reset_instance()
+        import tempfile
+        from pathlib import Path
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'precision_replay.db'}"
+        self.db = DatabaseManager(db_url=db_url)
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        self._tmpdir.cleanup()
+
+    def _restarted_service(self) -> screening_service.BuiltinScreeningService:
+        from pathlib import Path
+
+        DatabaseManager.reset_instance()
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'precision_replay.db'}"
+        restarted_db = DatabaseManager(db_url=db_url)
+        return _service_with_db(restarted_db)
+
+    def _rows(self) -> List[Dict[str, Any]]:
+        base = {
+            "f14": "样本股份", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0,
+            "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f21": 18_000_000_000.0,
+            "f23": 1.0, "f100": "银行", "f124": 1797561000,
+        }
+        return [
+            # 超精度 PE(TTM)（float64 舍入后越过阈值的字面量）
+            dict(base, f12="600001", f13=1, f115="15.000000000000000001"),
+            # 显式错误市场标志（沪码带深标）
+            dict(base, f12="600002", f13=0, f115=6.0),
+            # 市场标志缺失（不猜，保留）
+            dict(base, f12="000003", f115=6.0),
+            # 合格对照行
+            dict(base, f12="600004", f13=1, f115=6.0),
+        ]
+
+    def test_precision_replay_matches_original_after_restart(self) -> None:
+        svc = _service_with_db(self.db)
+        with patch.object(
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(self._rows())
+        ):
+            original = svc.screen(max_results=10)
+
+        self.assertIn("600004", [item["code"] for item in original["candidates"]])
+        self.assertNotIn("600001", [item["code"] for item in original["candidates"]])
+        self.assertNotIn("600002", [item["code"] for item in original["candidates"]])
+
+        replay = self._restarted_service().recompute_run(original["run_id"])
+        self.assertIsNotNone(replay)
+        self.assertEqual(
+            [(item["code"], item["rank"]) for item in original["candidates"]],
+            [(item["code"], item["rank"]) for item in replay["candidates"]],
+        )
+        self.assertEqual(
+            original["qualification_counts"],
+            replay["qualification_counts"],
+        )
+        self.assertEqual(
+            original["filter_waterfall"],
+            replay["filter_waterfall"],
+        )
+        self.assertEqual(original["after_filter_count"], replay["after_filter_count"])
+
+    def test_stored_snapshot_keeps_exact_text_companions(self) -> None:
+        svc = _service_with_db(self.db)
+        with patch.object(
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(self._rows())
+        ):
+            original = svc.screen(max_results=10)
+        payload = svc._ensure_repo().get_snapshot_payload(original["run_id"])
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertIn("pe_ttm__text", payload["columns"])
+        self.assertIn("market_flag", payload["columns"])
+        self.assertIn("15.000000000000000001", payload["rows"][0])
+
+    def test_assessment_clock_recorded_and_used_for_replay(self) -> None:
+        """live 评估时钟与重启复算时钟同源：跨开盘时刻强制覆写后仍一致。"""
+        pre_open = datetime(2026, 12, 18, 9, 29, 58, tzinfo=ZoneInfo("Asia/Shanghai"))
+        assessment = pd.Timestamp("2026-12-18 09:30:01 +08:00")
+        rows = [
+            {"f12": "600001", "f13": 1, "f14": "昨收观测", "f2": 10.0, "f3": 0.5,
+             "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0,
+             "f21": 18_000_000_000.0, "f23": 1.0, "f100": "银行", "f115": 6.0,
+             "f124": 1797490800},  # 2026-12-17 15:00 +08:00
+            {"f12": "600002", "f13": 1, "f14": "开盘观测", "f2": 10.0, "f3": 0.5,
+             "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0,
+             "f21": 18_000_000_000.0, "f23": 1.0, "f100": "银行", "f115": 6.0,
+             "f124": 1797557401},  # 2026-12-18 09:30:01 +08:00
+        ]
+        svc = _service_with_db(self.db)
+        real_run = builtin_engine.run_screen
+        with patch.object(
+            screening_service, "resolve_snapshot_session", return_value={"fetched_at": pre_open}
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(rows)
+        ), patch.object(
+            builtin_engine,
+            "run_screen",
+            side_effect=lambda *args, **kwargs: real_run(*args, now=assessment, **kwargs),
+        ):
+            across = svc.screen(max_results=10)
+        self.assertEqual(["600002"], [item["code"] for item in across["candidates"]])
+        self.assertEqual("2026-12-18T09:30:01+08:00", across["snapshot_as_of"])
+
+        replay = self._restarted_service().recompute_run(across["run_id"])
+        self.assertIsNotNone(replay)
+        self.assertEqual(
+            [item["code"] for item in across["candidates"]],
+            [item["code"] for item in replay["candidates"]],
+        )
+
+    def test_contract_violation_before_storage_keeps_history_clean(self) -> None:
+        """结果契约先于存储：结构不合格的运行不落库，历史保持可读。"""
+        from pydantic import ValidationError
+
+        svc = _service_with_db(self.db)
+        real_run = builtin_engine.run_screen
+
+        def broken_run(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            result = real_run(*args, **kwargs)
+            result["candidates"] = [dict(result["candidates"][0], industry="行" * 81)]
+            result["candidate_count"] = len(result["candidates"])
+            result["returned_count"] = len(result["candidates"])
+            return result
+
+        with patch.object(
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), patch.object(
+            screening_service, "_fetch_snapshot_frame", return_value=pd.DataFrame(_raw_fixture_rows()[:2])
+        ), patch.object(
+            builtin_engine, "run_screen", side_effect=broken_run
+        ):
+            with self.assertRaises(ValidationError):
+                svc.screen(max_results=5)
+        self.assertEqual([], _service_with_db(self.db).list_runs(limit=10))
+
+
+class FetcherPaginationContractTest(unittest.TestCase):
+    """东财 clist 分页完整性：total 一致、行身份唯一、重复页不能补足 total。"""
+
+    def _fetch(self, pages: List[Dict[str, Any]]) -> pd.DataFrame:
+        from data_provider.akshare_fetcher import AkshareFetcher
+
+        fetcher = AkshareFetcher()
+        with patch(
+            "data_provider.akshare_fetcher._fetch_eastmoney_clist_page",
+            side_effect=pages,
+        ):
+            return fetcher.get_market_snapshot()
+
+    def test_repeated_page_cannot_satisfy_total(self) -> None:
+        pages = [
+            {"data": {"total": 2, "diff": [{"f12": "600001"}]}},
+            {"data": {"total": 2, "diff": [{"f12": "600001"}]}},
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(pages)
+        self.assertIn("重复", str(ctx.exception))
+
+    def test_changing_totals_rejected(self) -> None:
+        pages = [
+            {"data": {"total": 2, "diff": [{"f12": "600001"}]}},
+            {"data": {"total": 3, "diff": [{"f12": "600002"}]}},
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(pages)
+        self.assertIn("跨页不一致", str(ctx.exception))
+
+    def test_missing_total_on_later_page_rejected(self) -> None:
+        pages = [
+            {"data": {"total": 2, "diff": [{"f12": "600001"}]}},
+            {"data": {"diff": [{"f12": "600002"}]}},
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            self._fetch(pages)
+        self.assertIn("total", str(ctx.exception))
+
+    def test_two_distinct_pages_converge(self) -> None:
+        pages = [
+            {"data": {"total": 3, "diff": [{"f12": "600001"}, {"f12": "600002"}]}},
+            {"data": {"total": 3, "diff": [{"f12": "600003"}]}},
+        ]
+        df = self._fetch(pages)
+        self.assertEqual(["600001", "600002", "600003"], df["f12"].tolist())
 
 
 if __name__ == "__main__":
