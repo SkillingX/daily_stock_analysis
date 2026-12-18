@@ -108,3 +108,56 @@ class TestCapitalFlowFailureNote:
             r = _handle_get_capital_flow("600176")
         assert r["status"] == "error"
         assert "capital flow fetch failed" in r["error"]
+
+
+class TestChoiceCapitalFlowBlockStatus:
+    """Choice 资金流块状态必须按实际窗口成败分类（issue #174 复审）。"""
+
+    def _context(self, monkeypatch: pytest.MonkeyPatch, flow: dict) -> dict:
+        from data_provider.base import DataFetcherManager
+        from src.config import Config
+
+        mgr = DataFetcherManager(fetchers=[])
+        monkeypatch.setattr(
+            "src.config.get_config", lambda: Config(data_source_profile="choice")
+        )
+        monkeypatch.setattr(
+            "data_provider.capital_flow_provider.get_main_inflow_cumulative",
+            lambda code, **kwargs: flow,
+        )
+        monkeypatch.setattr(
+            "data_provider.base.ifind_deep_research_scope_active",
+            lambda include: False,
+        )
+        return mgr.get_capital_flow_context("600519", include_sector_flows=False)
+
+    def test_all_source_windows_failed_is_failed_not_partial(self, monkeypatch):
+        """三个窗口全部失败且无任何事实 → 顶层 failed，不得伪装 partial。"""
+        ctx = self._context(
+            monkeypatch,
+            {
+                "status": "failed",
+                "source": "choice",
+                "main_net_inflow": None,
+                "inflow_5d": None,
+                "inflow_10d": None,
+                "errors": ["choice:login_limited"],
+            },
+        )
+        assert ctx["status"] == "failed"
+
+    def test_genuine_partial_with_valid_zero_stays_partial(self, monkeypatch):
+        """真实 partial（单日 0.0 合法、其余窗口缺）保持 partial。"""
+        ctx = self._context(
+            monkeypatch,
+            {
+                "status": "partial",
+                "source": "choice",
+                "main_net_inflow": 0.0,
+                "inflow_5d": None,
+                "inflow_10d": None,
+                "errors": ["choice:window_5_incomplete"],
+            },
+        )
+        assert ctx["status"] == "partial"
+        assert ctx["data"]["stock_flow"]["main_net_inflow"] == 0.0

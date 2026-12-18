@@ -8,7 +8,7 @@
 
 1. Windows 或 macOS 电脑。
 2. 一个模型服务密钥（Key），推荐从下面任选一个：
-   - [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)：支持全球主流模型，一个 Key 可同时用于模型和新闻搜索，第一次配置最省事。
+   - [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)：支持全球主流模型，一个 Key 即可开始，第一次配置最省事。
    - [AIHubMix](https://aihubmix.com/?aff=CfMq)：支持全球主流模型，适合想在一个平台切换多种模型的用户。
 3. 想分析的股票代码，例如 `600519,hk00700,AAPL`。
 
@@ -37,11 +37,11 @@
 - Windows 免安装包：解压 `.zip`，双击 `Daily Stock Analysis.exe`。
 - macOS：双击 `.dmg`，把应用拖到 `Applications`。如果提示来自未验证开发者，在系统设置的隐私与安全性里允许打开。
 
-macOS 用户升级前建议先在客户端设置里导出一次配置备份。
+macOS 用户升级前建议先导出一次配置备份：基础配置未完成时可在首页「去配置」进入系统设置导出；已配置的桌面端可直接备份运行时 `.env` 文件（见 `docs/desktop-package.md`）。
 
 ## 3. 配置 AI 模型
 
-打开客户端，进入：
+打开客户端，首次使用时基础配置未完成，首页会出现「基础配置未完成」提示，点击「去配置」进入系统设置（新版导航默认不再显示「设置」入口）：
 
 `系统设置 -> AI 模型`
 
@@ -93,10 +93,12 @@ macOS 用户升级前建议先在客户端设置里导出一次配置备份。
 
 `系统设置 -> 数据源`
 
-按你的模型服务选择：
+新闻搜索需要单独选择服务商（默认 MiniMax）；已在用智谱的，可复用现有智谱 Key：
 
-1. 用 Anspire Open：找到 `Anspire API Keys`，填入同一个 Anspire Key，保存成功后即可。
-2. 用 AIHubMix：可申请 [SerpAPI](https://serpapi.com/baidu-search-api?utm_source=github_daily_stock_analysis) 的 Key，填到 `SerpAPI API Keys` 并保存。Tavily 已停用；使用智谱套餐替代 MiniMax 搜索时，见[套餐搜索配置](coding-plan-search.md)。
+1. 默认用 MiniMax：找到 `MiniMax API Keys`，填入 MiniMax Coding Plan 的 Key，保存成功后即可。
+2. 已有智谱 Coding Plan：在 `.env` 或部署配置中设置 `CODING_PLAN_SEARCH_PROVIDER=zhipu` 并复用 `LLM_ZHIPU_API_KEY`（此项不从设置页修改），详见[套餐搜索配置](coding-plan-search.md)。
+
+Anspire Open、SerpAPI、Bocha、Brave、SearXNG 等旧搜索渠道已停用，残留配置仅兼容读取，不触发请求。
 
 想先试用也可以跳过新闻源，客户端仍然能生成基础分析。
 
@@ -126,4 +128,4 @@ macOS 用户升级前建议先在客户端设置里导出一次配置备份。
 
 ### 配置乱了怎么办？
 
-在客户端设置里导出配置备份。出问题时可以导入之前的备份，或者只保留这三项重新配置：AI 模型、自选股、新闻源。
+基础配置未完成时，首页的「去配置」可以进入系统设置，导出配置备份。出问题时可以导入之前的备份；桌面端也可以直接备份/恢复运行时 `.env` 文件（见 `docs/desktop-package.md`）。重新配置时，尽量在一次设置访问里完成 AI 模型、自选股、新闻源这三项。

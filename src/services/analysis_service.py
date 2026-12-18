@@ -15,7 +15,6 @@ import copy
 import uuid
 from typing import Optional, Dict, Any, Callable, List
 
-from src.repositories.analysis_repo import AnalysisRepository
 from src.report_language import (
     get_sentiment_label,
     get_localized_stock_name,
@@ -44,7 +43,6 @@ class AnalysisService:
 
     def __init__(self) -> None:
         """初始化分析服务"""
-        self.repo = AnalysisRepository()
         self.last_error: Optional[str] = None
 
     def analyze_stock(
@@ -215,6 +213,7 @@ class AnalysisService:
         diagnostic_summary = build_run_diagnostic_summary(
             context_snapshot=context_snapshot,
             raw_result=result.to_dict() if hasattr(result, "to_dict") else None,
+            run_metadata=getattr(result, "report_run_metadata", None),
             report_saved=True,
             query_id=query_id,
             stock_code=result.code,

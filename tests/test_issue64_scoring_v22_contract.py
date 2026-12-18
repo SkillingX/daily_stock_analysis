@@ -254,8 +254,16 @@ def test_contract_follows_existing_rounding_context() -> None:
     assert basic["score"] == 0.01, "HALF_UP 上下文：0.005 合法取整为 0.01"
 
 
-def test_build_six_dim_end_to_end_v22() -> None:
+@pytest.mark.usefixtures("offline_egress_guard")
+def test_build_six_dim_end_to_end_v22(monkeypatch: pytest.MonkeyPatch) -> None:
     """端到端：LLM adapter=None（纪律缺口），产出框架版本 v2.2 且无退役指标。"""
+    # 六维周线补取注入空样本（走既有"快照不足→保留共享快照"回退），离线确定性。
+    import pandas as pd
+
+    monkeypatch.setattr(
+        "src.services.history_loader.load_history_df",
+        lambda stock_code, *, days, min_records: (pd.DataFrame(), "fixture"),
+    )
     from src.deep_research_dims.context import SharedContext
     from src.deep_research_dims.six_dim import build_six_dim
 

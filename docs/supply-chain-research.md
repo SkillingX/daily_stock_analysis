@@ -66,7 +66,7 @@
 
 **报告端点**（`/api/v1/supply-chain/...`，与旧 chat 同前缀、路径不冲突）：
 
-- `POST /generate/stream` —— SSE 流式生成（事件 `thinking` / `tool_start` / `tool_done` / `generating` / `heartbeat` / `done` / `error`，30s 心跳）。`done` 携带 `report_id` / `markdown` / `status` / `total_steps` / `total_tokens` / `provider`。
+- `POST /generate/stream` —— SSE 流式生成（事件 `thinking` / `tool_start` / `tool_done` / `generating` / `heartbeat` / `done` / `error`，30s 心跳）。`done` 携带 `report_id` / `markdown` / `status` / `total_steps` / `total_tokens` / `provider`；`tool_start`/`tool_done` 携带 `call_id`，`tool_done` 另有 `status`（success/partial/failed/timeout/cancelled）与脱敏 `message`（issue #174）。
 - `GET /reports` / `GET /reports/{id}` / `DELETE /reports/{id}` —— 历史报告列表（按时间倒序）/ 详情（含 Markdown 正文）/ 删除（元数据 + `.md` + `.pdf`）。
 - `GET /reports/{id}/pdf` —— PDF 惰性下载（首次请求触发渲染，后续直接发文件）。
 
@@ -82,7 +82,7 @@
 
 - `max_steps=40`（问股/郑希 10），9 步 pipeline 多次工具调用
 - `wall_clock=1200s`（20 分钟上限），单次问答通常 5–15 分钟
-- SSE event 间隔 timeout **1200s**（问股/郑希 300s）
+- SSE：现行 `POST /generate/stream` 走共享事件流，**每 30s 心跳保活**（`api/sse.py`）；历史 `/chat/stream` 的 1200s event 间隔 timeout 仅存在于旧聊天入口，现行流式生成不依赖该长间隔
 - 前端空态/副标题提示"深度调研模式，预计 5–10 分钟"
 - SSE 进度事件（thinking/tool_start/tool_done）实时显示调研过程，是天然进度条
 - `max_steps` 硬编码在 `build_supply_chain_executor`（方案 A），**不碰 `config.agent_max_steps`**，问股/郑希零影响
@@ -111,19 +111,17 @@ Serenity 要求 ≥25 源含公告/招投标/环评/专利等深度源；项目 
 
 ## 部署提示（nginx / 反向代理超时分层）
 
-**分层原则：外层（nginx/proxy）超时必须 ≥ 内层（app）超时**，否则代理会在 app 仍在合法处理时先掐断连接。app 侧上限 = SSE event 间隔 timeout `1200s` = executor `wall_clock=1200s`，因此 nginx `proxy_read_timeout` 必须 **≥ 1200s**（建议留余量 `1300s`）。
+**部署调优**：[`proxy_read_timeout`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout) 计时的是**两次成功读操作之间**的空闲间隔，不是总生成时长；只要在配置间隔内收到下一个 SSE event（含心跳）即重置，不会触发空闲超时。共享部署保留现有 1200/1300s 读超时调优即可，运维只需确保允许当前报告心跳间隔（`/generate/stream` 每 30s 一条）通过；历史 `/chat/stream` 聊天入口的 1200s event 间隔时序另见上文「长任务特性」。
 
-项目自带链路（FastAPI + uvicorn）**不会截断** 1200s 长任务。但若部署在 nginx/反向代理后，默认 `proxy_read_timeout 60s` **会截断** SSE 流，必须按上面的分层原则配置：
+项目自带链路（FastAPI + uvicorn）**不会截断** 1200s 长任务。若部署在 nginx/反向代理后，按下述配置：
 
 ```nginx
 location /api/ {
-    proxy_read_timeout 1200s;     # ≥ app SSE/executor 上限 1200s（建议 1300s 留余量）
+    proxy_read_timeout 1200s;     # 共享部署沿用 1200/1300s 读超时调优
     proxy_send_timeout 1200s;
     proxy_buffering off;          # 或依赖响应头 X-Accel-Buffering: no（后端已设）
 }
 ```
-
-> `proxy_read_timeout` 在 nginx **每收到一个 SSE event 就重置**，所以只要调研过程中事件间隔远小于此值（通常每几秒一条 thinking/tool 事件），连接就不会被掐；该上限只在"长时间无任何事件"的极端静默（如单次 LLM 调用 >1200s）时触发。
 
 **客户端断连的孤儿线程成本（已知边界）**：SSE 端点把 executor 跑在线程池里，Python 线程无法强制取消。若客户端中途断开或代理提前掐断，后端 executor 仍会跑到自身 `wall_clock=1200s` 上限才结束——最坏情况会多消耗约一次深度调研的 token（50–200K）。当前不做协同取消（避免改动共享 `run_agent_loop`，保持问股/郑希零影响）；二期可给 `run_agent_loop` 加可选取消信号。
 

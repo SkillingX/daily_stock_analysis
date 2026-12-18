@@ -13,7 +13,12 @@ from __future__ import annotations
 import pytest
 
 
-pytestmark = pytest.mark.xfail(reason="pre-existing test debt; tracked for follow-up PR (see PR #42 comment)", strict=False)
+# yfinance fundamental adapter 仅服务海外市场（_build_offshore_fundamental_context），
+# 默认门禁排除（策略见 setup.cfg markers）。
+pytestmark = [
+    pytest.mark.non_a_share,
+    pytest.mark.xfail(reason="pre-existing test debt; tracked for follow-up PR (see PR #42 comment)", strict=False),
+]
 
 import pytest
 import unittest

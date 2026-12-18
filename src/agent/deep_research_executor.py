@@ -337,6 +337,8 @@ class DeepResearchExecutor:
     def _summarize_collected_data(loop_result: "RunLoopResult") -> str:
         """从 messages 中 role=tool 的内容提取摘要（每个截断防爆）。"""
         import json
+        from src.agent.tools.registry import is_structured_tool_failure
+
         chunks: List[str] = []
         from src.core.research_run import current_research
         if run := current_research.get():
@@ -353,7 +355,10 @@ class DeepResearchExecutor:
                 payload = json.loads(str(msg.get("content") or ""))
             except (ValueError, TypeError):
                 continue
-            if not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False:
+            # issue #174 复审：与共享终态分类器同源——结构化失败
+            # （顶层 error / success=False / 失败 status）携带的
+            # source/summary 等字段不进入汇总；部分成功保留合格字段。
+            if not isinstance(payload, dict) or is_structured_tool_failure(payload):
                 continue
             facts = {key: payload[key] for key in ("name", "stock_name", "price", "source", "summary")
                      if isinstance(payload.get(key), (str, int, float))}

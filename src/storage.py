@@ -16,9 +16,13 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
+
+from src.utils.data_processing import finite_price_change_ratio, finite_volume_change_ratio
 from datetime import date as date_type, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import (
     Optional,
     List,
@@ -27,6 +31,7 @@ from typing import (
     TYPE_CHECKING,
     Tuple,
     Callable,
+    Sequence,
     TypeVar,
     Union,
     cast,
@@ -34,6 +39,7 @@ from typing import (
 
 import pandas as pd
 from sqlalchemy import (
+    cast as sa_cast,
     create_engine,
     Column,
     String,
@@ -95,6 +101,19 @@ def to_utc_naive_datetime(value: datetime) -> datetime:
     if value.tzinfo is not None and value.utcoffset() is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
+
+
+SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_report_day(now: datetime) -> date_type:
+    """issue #176：取同一真实瞬时的 Asia/Shanghai 日历日。
+
+    ``now`` 与 ``created_at`` 同源（宿主本地 naive 时刻）；``astimezone``
+    先按宿主时区还原真实瞬时再换算上海日，因此跨宿主时区（如上海宿主与
+    洛杉矶宿主）对同一 UTC 瞬时得到同一报告日。
+    """
+    return now.astimezone(SHANGHAI_TIMEZONE).date()
 
 
 # === 数据模型定义 ===
@@ -168,20 +187,27 @@ class StockDaily(Base):
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
+        # 遗留日线行可能已持久化 ±inf 数值（issue #170）：读取时统一视为不可用，
+        # 不改写历史数据；真实零值与 NULL（不可计算）保持原样。
+        def _finite(value: Any) -> Any:
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            return value
+
         return {
             "code": self.code,
             "date": self.date,
-            "open": self.open,
-            "high": self.high,
-            "low": self.low,
-            "close": self.close,
-            "volume": self.volume,
-            "amount": self.amount,
-            "pct_chg": self.pct_chg,
-            "ma5": self.ma5,
-            "ma10": self.ma10,
-            "ma20": self.ma20,
-            "volume_ratio": self.volume_ratio,
+            "open": _finite(self.open),
+            "high": _finite(self.high),
+            "low": _finite(self.low),
+            "close": _finite(self.close),
+            "volume": _finite(self.volume),
+            "amount": _finite(self.amount),
+            "pct_chg": _finite(self.pct_chg),
+            "ma5": _finite(self.ma5),
+            "ma10": _finite(self.ma10),
+            "ma20": _finite(self.ma20),
+            "volume_ratio": _finite(self.volume_ratio),
             "data_source": self.data_source,
         }
 
@@ -311,6 +337,9 @@ class AnalysisHistory(Base):
     raw_result: Mapped[Optional[str]] = mapped_column(Text)
     news_content: Mapped[Optional[str]] = mapped_column(Text)
     context_snapshot: Mapped[Optional[str]] = mapped_column(Text)
+    # issue #173：按次运行/每只证券的最小输入状态（新闻检索结果 + 已采用行情
+    # 字段溯源），独立于 SAVE_CONTEXT_SNAPSHOT 持久化；旧记录 NULL。
+    run_metadata: Mapped[Optional[str]] = mapped_column(Text)
 
     # 狙击点位（用于回测）
     ideal_buy: Mapped[Optional[float]] = mapped_column(Float)
@@ -331,6 +360,18 @@ class AnalysisHistory(Base):
         DateTime, default=datetime.now, index=True
     )
 
+    # issue #176：同一真实瞬时的时区可证锚点与上海归档日。
+    # created_at 保持既有 naive 宿主本地口径（旧契约不变）；新记录写入时
+    # 取同一 now 派生 created_at_utc（UTC naive，时刻本身可证时区）与
+    # report_day（Asia/Shanghai 日历日，SQL 可筛）。旧 naive 记录两列均为
+    # NULL（原时区未知），查询按原 naive 日期回退兼容，不做迁移主机回填。
+    created_at_utc: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    report_day: Mapped[Optional[date_type]] = mapped_column(
+        Date, nullable=True, index=True
+    )
+
     __table_args__ = (Index("ix_analysis_code_time", "code", "created_at"),)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -348,6 +389,7 @@ class AnalysisHistory(Base):
             "raw_result": self.raw_result,
             "news_content": self.news_content,
             "context_snapshot": self.context_snapshot,
+            "run_metadata": self.run_metadata,
             "ideal_buy": self.ideal_buy,
             "secondary_buy": self.secondary_buy,
             "stop_loss": self.stop_loss,
@@ -359,6 +401,23 @@ class AnalysisHistory(Base):
             "investment_conclusion": self.investment_conclusion,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class AnalysisHistoryIdSeq(Base):
+    """分析报告主键高水位（issue #176）。
+
+    SQLite INTEGER PRIMARY KEY 默认按 ``max(rowid)+1`` 分配，删除最高 ID
+    的报告后新写入会复用旧号，旧深链会被静默劫持到无关报告。本表在
+    ``save_analysis_history`` 的同一写入事务（``BEGIN IMMEDIATE`` 写锁内）
+    维护仅供 analysis_history 主键使用的持久高水位，使编号单调不回收。
+    全新库经 ``create_all`` 建表；升级库的缺失表同样由 ``create_all``
+    补建，存量行不受影响。
+    """
+
+    __tablename__ = "analysis_history_id_seq"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    high_watermark: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class FundamentalsReport(Base):
@@ -1043,6 +1102,10 @@ class ConversationMessage(Base):
         String(20), nullable=False
     )  # user, assistant, system
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # issue #174：挂在本条 assistant 消息上的用户可见工具步骤摘要（JSON 文本，
+    # 只含工具名/调用标识/终态/时长与脱敏原因）。NULL 表示旧消息或无工具轮次；
+    # 模型上下文（get_conversation_history）不读取此列。
+    steps_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, index=True
     )
@@ -1568,12 +1631,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_supply_chain_deep_dive_column()  # [v3 PR-C]
             self._ensure_supply_chain_trace_id_column()  # 方案 C：Serenity 报告关联分析 query_id
             self._ensure_news_intel_source_columns()  # P3
+            self._ensure_analysis_history_run_metadata_column()  # issue #173
+            self._ensure_analysis_history_time_identity_columns()  # issue #176
+            self._ensure_conversation_message_steps_column()  # issue #174
             self._ensure_fundamental_snapshot_columns()  # issue #71：旧库缺 as_of_date 时读取必然失败
             self._ensure_schema_migration_record()
             self._ensure_knowledge_base_fts()
 
             self._initialized = True
             logger.info(f"数据库初始化完成: {db_url}")
+
+            # issue #176：高水位种子依赖 get_session（_initialized 门禁），
+            # 放在初始化标志置位后执行，保证升级库在承接任何删除之前先把
+            # 存量最大主键固化为高水位。
+            self._seed_analysis_history_id_seq()
 
             # 注册退出钩子，确保程序退出时关闭数据库连接
             atexit.register(DatabaseManager._cleanup_engine, self._engine)
@@ -1855,6 +1926,166 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     exc,
                 )
 
+    def _ensure_analysis_history_run_metadata_column(self) -> None:
+        """issue #173：兼容缺 ``run_metadata`` 列的旧 ``analysis_history`` 表。
+
+        nullable TEXT 列，老记录保持 NULL（读回按无元数据处理）；新装用户走
+        ``Base.metadata.create_all`` 自动建列，已有用户走 best-effort ALTER，
+        幂等、不做任何数据回填。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns("analysis_history")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] failed to inspect columns; "
+                "skipping best-effort run_metadata column backfill: %s",
+                exc,
+            )
+            return
+        if "run_metadata" in existing:
+            return
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE analysis_history ADD COLUMN run_metadata TEXT"
+                )
+            logger.info(
+                "[AnalysisHistory] best-effort ADD COLUMN run_metadata TEXT OK"
+            )
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] best-effort ADD COLUMN run_metadata failed: %s",
+                exc,
+            )
+
+    def _ensure_analysis_history_time_identity_columns(self) -> None:
+        """issue #176：兼容缺 ``created_at_utc`` / ``report_day`` 列的旧表。
+
+        沿用既有 startup ensure-column 惯例：两列均 nullable，旧记录保持
+        NULL（原时区未知），不做任何按迁移主机时区的日期回填；同时给
+        ``report_day`` 建 best-effort 索引，保持升级库与新装库查询路径一致。
+        新装用户走 ``create_all`` 自动建列与索引。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns("analysis_history")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] failed to inspect columns; "
+                "skipping best-effort time identity column backfill: %s",
+                exc,
+            )
+            return
+        for column_name, column_ddl in (
+            ("created_at_utc", "DATETIME"),
+            ("report_day", "DATE"),
+        ):
+            if column_name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE analysis_history ADD COLUMN {column_name} {column_ddl}"
+                    )
+                logger.info(
+                    "[AnalysisHistory] best-effort ADD COLUMN %s %s OK",
+                    column_name,
+                    column_ddl,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[AnalysisHistory] best-effort ADD COLUMN %s failed: %s",
+                    column_name,
+                    exc,
+                )
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_analysis_history_report_day "
+                    "ON analysis_history (report_day)"
+                )
+        except Exception as exc:
+            logger.warning(
+                "[AnalysisHistory] best-effort CREATE INDEX report_day failed: %s",
+                exc,
+            )
+
+    def _seed_analysis_history_id_seq(self) -> None:
+        """issue #176：启动时把存量最大报告主键固化为高水位种子。
+
+        升级库可能在补建空 seq 表后、写入第一份新报告之前先执行删除（例如
+        清理最高 ID 报告）；若高水位不在删除前落库，下一次分配会按
+        ``max(rowid)+1`` 复用刚删除的编号。这里在 ``BEGIN IMMEDIATE`` 事务
+        内取 ``MAX(analysis_history.id)`` 并写种子行，使任何删除都发生在
+        水位已固化的前提之下。新装库空表种子为 0，与首写分配语义一致。
+        """
+        if self._SessionLocal is None:
+            raise RuntimeError("DatabaseManager 未正确初始化")
+
+        def _seed(session: Session) -> None:
+            max_existing = session.execute(
+                select(func.max(AnalysisHistory.id))
+            ).scalar()
+            seq_row = session.get(AnalysisHistoryIdSeq, 1)
+            if seq_row is None:
+                session.add(
+                    AnalysisHistoryIdSeq(
+                        id=1, high_watermark=int(max_existing or 0)
+                    )
+                )
+            elif int(seq_row.high_watermark) < int(max_existing or 0):
+                # 外部写入（如旧脚本显式主键插入）抬高过存量行时对齐水位。
+                seq_row.high_watermark = int(max_existing)
+
+        self._run_write_transaction("seed_analysis_history_id_seq", _seed)
+
+    def _ensure_conversation_message_steps_column(self) -> None:
+        """issue #174：兼容缺 ``steps_summary`` 列的旧 ``conversation_messages`` 表。
+
+        沿用既有 startup ensure-column 惯例：nullable TEXT 列，幂等；历史行
+        保持 NULL（旧消息继续可读，恢复摘要只对新生成的 assistant 消息存在）。
+        新装用户走 create_all 自动建列。
+        """
+        if not self._is_sqlite_engine or self._engine is None:
+            return
+        try:
+            inspector = inspect(self._engine)
+            existing_columns = {
+                column["name"]
+                for column in inspector.get_columns("conversation_messages")
+            }
+        except Exception as exc:
+            logger.warning(
+                "[ConversationMessage] failed to inspect columns; "
+                "skipping best-effort steps_summary column backfill: %s",
+                exc,
+            )
+            return
+        if "steps_summary" in existing_columns:
+            return
+        try:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE conversation_messages ADD COLUMN steps_summary TEXT"
+                )
+            logger.info(
+                "[ConversationMessage] best-effort ADD COLUMN steps_summary TEXT OK"
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ConversationMessage] best-effort ADD COLUMN steps_summary failed: %s",
+                exc,
+            )
+
     def _ensure_fundamental_snapshot_columns(self) -> None:
         """issue #71：兼容缺 ``as_of_date`` 列的旧 ``fundamental_snapshot`` 表。
 
@@ -2050,7 +2281,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     @staticmethod
     def _normalize_sql_value(value: Any) -> Any:
-        return None if pd.isna(value) else value
+        # 缺失（NaN/None）与非有限（±inf，issue #170）都不是可存储的测量值：
+        # 统一落 NULL，保留真实零值。
+        if pd.isna(value):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
 
     def get_session(self) -> Session:
         """
@@ -2193,45 +2430,89 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ).scalar_one_or_none()
 
                 if existing:
-                    existing.name = name or existing.name
-                    existing.dimension = dimension or existing.dimension
-                    existing.query = query or existing.query
-                    existing.provider = response.provider or existing.provider
-                    existing.snippet = snippet or existing.snippet
-                    existing.source = source or existing.source
-                    existing.published_date = published_date or existing.published_date
+                    # issue #175 复审：code 随本次写入者更新（name 同语义）。
+                    # 全局 URL 唯一约束下行内容被本次证券改写，归属若停在
+                    # 首写证券，会出现 A 报告读到 B 的修正、B 反而看不到的
+                    # 误归属；恢复"内容与归属同行"的最小持久化同证券溯源。
+                    # 部署前已存在的旧行不做回填（不重新归属既有内容）。
+                    same_security = existing.code == code
+                    existing.code = code
                     existing.fetched_at = datetime.now()
-
-                    if query_context:
-                        if not existing.query_id and current_query_id:
+                    if same_security:
+                        # 同证券重写：内容字段随本次观测（本次为空保留上次
+                        # 观测值），查询归属跟随本次写入的查询，脱开已变化
+                        # 内容的旧关联；无本次查询上下文时保留既有关联。
+                        existing.name = name or existing.name
+                        existing.title = title or existing.title
+                        existing.dimension = dimension or existing.dimension
+                        existing.query = query or existing.query
+                        existing.provider = response.provider or existing.provider
+                        existing.snippet = snippet or existing.snippet
+                        existing.source = source or existing.source
+                        existing.published_date = (
+                            published_date or existing.published_date
+                        )
+                        if current_query_id:
                             existing.query_id = current_query_id
-                        existing.query_source = (
-                            query_context.get("query_source") or existing.query_source
+                        if query_context:
+                            existing.query_source = (
+                                query_context.get("query_source")
+                                or existing.query_source
+                            )
+                            existing.requester_platform = (
+                                query_context.get("requester_platform")
+                                or existing.requester_platform
+                            )
+                            existing.requester_user_id = (
+                                query_context.get("requester_user_id")
+                                or existing.requester_user_id
+                            )
+                            existing.requester_user_name = (
+                                query_context.get("requester_user_name")
+                                or existing.requester_user_name
+                            )
+                            existing.requester_chat_id = (
+                                query_context.get("requester_chat_id")
+                                or existing.requester_chat_id
+                            )
+                            existing.requester_message_id = (
+                                query_context.get("requester_message_id")
+                                or existing.requester_message_id
+                            )
+                            existing.requester_query = (
+                                query_context.get("requester_query")
+                                or existing.requester_query
+                            )
+                    else:
+                        # 跨证券改写（#175 复审 v4）：上一证券的字段与查询/
+                        # 请求者上下文都不可用于补空——行整体重置为本次观测
+                        # 的连贯投影；本次没有的字段如实为空（无日期就未知，
+                        # 不继承 A 的摘要/来源/日期来通过 B 的窗口过滤），
+                        # 本次无查询则不保留上一查询关联。
+                        existing.name = name or None
+                        existing.title = title or ""
+                        existing.dimension = dimension
+                        existing.source_type = source_type
+                        existing.reliability_hint = reliability_hint
+                        existing.query = query
+                        existing.provider = response.provider
+                        existing.snippet = snippet or None
+                        existing.source = source or None
+                        existing.published_date = published_date
+                        existing.query_id = current_query_id or None
+                        existing.query_source = query_ctx.get("query_source")
+                        existing.requester_platform = query_ctx.get(
+                            "requester_platform"
                         )
-                        existing.requester_platform = (
-                            query_context.get("requester_platform")
-                            or existing.requester_platform
+                        existing.requester_user_id = query_ctx.get("requester_user_id")
+                        existing.requester_user_name = query_ctx.get(
+                            "requester_user_name"
                         )
-                        existing.requester_user_id = (
-                            query_context.get("requester_user_id")
-                            or existing.requester_user_id
+                        existing.requester_chat_id = query_ctx.get("requester_chat_id")
+                        existing.requester_message_id = query_ctx.get(
+                            "requester_message_id"
                         )
-                        existing.requester_user_name = (
-                            query_context.get("requester_user_name")
-                            or existing.requester_user_name
-                        )
-                        existing.requester_chat_id = (
-                            query_context.get("requester_chat_id")
-                            or existing.requester_chat_id
-                        )
-                        existing.requester_message_id = (
-                            query_context.get("requester_message_id")
-                            or existing.requester_message_id
-                        )
-                        existing.requester_query = (
-                            query_context.get("requester_query")
-                            or existing.requester_query
-                        )
+                        existing.requester_query = query_ctx.get("requester_query")
                     continue
 
                 try:
@@ -2395,8 +2676,59 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             return list(results)
 
+    def get_news_intel_in_window(
+        self,
+        code: str,
+        *,
+        fetched_start: datetime,
+        fetched_end: datetime,
+        published_start: Optional[datetime] = None,
+        published_end: Optional[datetime] = None,
+        limit: int = 20,
+    ) -> List[NewsIntel]:
+        """
+        按证券 + 抓取时间窗口（可选发布日期窗口）有界查询（issue #175 复审）。
+
+        抓取与发布日期窗口条件都在 SQL 选择前生效：窗外行不得挤占 limit
+        名额（此前"先取 N 条最新再 Python 过滤"会把窗口内有效条目挤出）。
+        发布窗口提供时未知发布日期的行一并排除（窗口化集合语义，与
+        #697 一致）；``published_end`` 为排他上界。
+        """
+        with self.get_session() as session:
+            conditions = [
+                NewsIntel.code == code,
+                NewsIntel.fetched_at >= fetched_start,
+                NewsIntel.fetched_at <= fetched_end,
+            ]
+            if published_start is not None and published_end is not None:
+                conditions.extend(
+                    [
+                        NewsIntel.published_date.is_not(None),
+                        NewsIntel.published_date >= published_start,
+                        NewsIntel.published_date < published_end,
+                    ]
+                )
+            results = (
+                session.execute(
+                    select(NewsIntel)
+                    .where(and_(*conditions))
+                    .order_by(desc(NewsIntel.fetched_at))
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+
+            return list(results)
+
     def get_news_intel_by_query_id(
-        self, query_id: str, limit: int = 20
+        self,
+        query_id: str,
+        limit: int = 20,
+        code: Optional[str] = None,
+        *,
+        published_start: Optional[datetime] = None,
+        published_end: Optional[datetime] = None,
     ) -> List[NewsIntel]:
         """
         根据 query_id 获取新闻情报列表
@@ -2404,17 +2736,36 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         Args:
             query_id: 分析记录唯一标识
             limit: 返回数量限制
+            code: 证券代码限定（issue #175）。批次共享 query_id 时在查询内
+                先按证券过滤再截 limit，避免本证券行被其他证券挤出窗口。
+            published_start/published_end: 发布日期窗口边界（issue #175
+                最终复审 3，在 SQL limit 之前生效——过期行不挤占限额）。
+                legacy 直读语义：未知发布日期保留（``IS NULL OR in bounds``），
+                ``published_end`` 为排他上界。
 
         Returns:
             NewsIntel 列表（按发布时间或抓取时间倒序）
         """
-        from sqlalchemy import func
+        from sqlalchemy import func, or_
 
         with self.get_session() as session:
+            conditions = [NewsIntel.query_id == query_id]
+            if code:
+                conditions.append(NewsIntel.code == code)
+            if published_start is not None and published_end is not None:
+                conditions.append(
+                    or_(
+                        NewsIntel.published_date.is_(None),
+                        and_(
+                            NewsIntel.published_date >= published_start,
+                            NewsIntel.published_date < published_end,
+                        ),
+                    )
+                )
             results = (
                 session.execute(
                     select(NewsIntel)
-                    .where(NewsIntel.query_id == query_id)
+                    .where(*conditions)
                     .order_by(
                         desc(
                             func.coalesce(
@@ -2439,9 +2790,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         news_content: Optional[str],
         context_snapshot: Optional[Dict[str, Any]] = None,
         save_snapshot: bool = True,
+        run_metadata: Optional[Dict[str, Any]] = None,
     ) -> int:
         """
         保存分析结果历史记录。
+
+        ``run_metadata``（issue #173：按次运行/每只证券的新闻检索结果与已采用
+        行情字段溯源）独立于 ``save_snapshot`` 持久化——快照关闭时元数据仍落库。
 
         Returns:
             新保存的 AnalysisHistory.id；保存失败返回 0。
@@ -2454,6 +2809,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         context_text = None
         if save_snapshot and context_snapshot is not None:
             context_text = self._safe_json_dumps(context_snapshot)
+        run_metadata_text = None
+        if run_metadata is not None:
+            run_metadata_text = self._safe_json_dumps(run_metadata)
 
         try:
             research_framework_text = None
@@ -2486,7 +2844,22 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
 
             def _write(session: Session) -> int:
+                # issue #176：显式分配永不复用的报告主键。SQLite 写锁
+                # （BEGIN IMMEDIATE）内先取高水位与现存最大号的较大者再 +1，
+                # 报告行与高水位同事务落库；删除最高 ID 不会回退水位。
+                # created_at 保持既有 naive 宿主本地口径，report_day 与
+                # created_at_utc 取同一真实瞬时派生（旧记录两列保持 NULL）。
+                now = datetime.now()
+                seq_row = session.get(AnalysisHistoryIdSeq, 1)
+                current_high = (
+                    int(seq_row.high_watermark) if seq_row is not None else 0
+                )
+                max_existing = session.execute(
+                    select(func.max(AnalysisHistory.id))
+                ).scalar()
+                next_id = max(current_high, int(max_existing or 0)) + 1
                 history = AnalysisHistory(
+                    id=next_id,
                     query_id=query_id,
                     code=result.code,
                     name=result.name,
@@ -2498,6 +2871,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     raw_result=self._safe_json_dumps(raw_result),
                     news_content=news_content,
                     context_snapshot=context_text,
+                    run_metadata=run_metadata_text,
                     ideal_buy=sniper_points.get("ideal_buy"),
                     secondary_buy=sniper_points.get("secondary_buy"),
                     stop_loss=sniper_points.get("stop_loss"),
@@ -2507,11 +2881,21 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     supply_chain=supply_chain_text,
                     value_scenarios=value_scenarios_text,
                     investment_conclusion=investment_conclusion_text,
-                    created_at=datetime.now(),
+                    created_at=now,
+                    created_at_utc=now.astimezone(timezone.utc).replace(
+                        tzinfo=None
+                    ),
+                    report_day=shanghai_report_day(now),
                 )
                 session.add(history)
+                if seq_row is None:
+                    session.add(
+                        AnalysisHistoryIdSeq(id=1, high_watermark=next_id)
+                    )
+                else:
+                    seq_row.high_watermark = next_id
                 session.flush()
-                return int(history.id or 0)
+                return next_id
 
             return self._run_write_transaction(
                 f"save_analysis_history[{result.code}]",
@@ -2736,6 +3120,132 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(1)
             ).scalar_one_or_none()
 
+    def _analysis_history_filter_conditions(
+        self,
+        *,
+        code: Optional[Union[str, List[str]]] = None,
+        report_type: Optional[str] = None,
+        report_types: Optional[Sequence[str]] = None,
+        start_date: Optional[date_type] = None,
+        end_date: Optional[date_type] = None,
+        report_day: Optional[date_type] = None,
+    ) -> List[Any]:
+        """issue #176：列表/水位共用的分析历史筛选条件。
+
+        ``report_day`` 按 Asia/Shanghai 归档日匹配；旧记录该列为 NULL，
+        回退按其原 naive ``date(created_at)``（写入宿主的原始日历日）匹配，
+        不按迁移主机时区改天。
+        """
+        from sqlalchemy import func
+
+        conditions: List[Any] = []
+
+        if code:
+            if isinstance(code, list):
+                codes = [c for c in code if c]
+                if codes:
+                    conditions.append(AnalysisHistory.code.in_(codes))
+            else:
+                conditions.append(AnalysisHistory.code == code)
+        if report_type:
+            conditions.append(AnalysisHistory.report_type == report_type)
+        if report_types:
+            conditions.append(AnalysisHistory.report_type.in_(list(report_types)))
+        if start_date:
+            # created_at >= start_date 00:00:00
+            conditions.append(
+                AnalysisHistory.created_at
+                >= datetime.combine(start_date, datetime.min.time())
+            )
+        if end_date:
+            # created_at < end_date+1 00:00:00 (即 <= end_date 23:59:59)
+            conditions.append(
+                AnalysisHistory.created_at
+                < datetime.combine(
+                    end_date + timedelta(days=1), datetime.min.time()
+                )
+            )
+        if report_day is not None:
+            conditions.append(
+                or_(
+                    AnalysisHistory.report_day == report_day,
+                    and_(
+                        AnalysisHistory.report_day.is_(None),
+                        func.date(AnalysisHistory.created_at)
+                        == report_day.isoformat(),
+                    ),
+                )
+            )
+        return conditions
+
+    def get_analysis_history_max_id(
+        self,
+        *,
+        code: Optional[Union[str, List[str]]] = None,
+        report_type: Optional[str] = None,
+        report_types: Optional[Sequence[str]] = None,
+        start_date: Optional[date_type] = None,
+        end_date: Optional[date_type] = None,
+        report_day: Optional[date_type] = None,
+    ) -> int:
+        """返回筛选命中的最大报告主键（issue #176 快照水位）。
+
+        无命中返回 0；读取失败由调用方按既有错误契约处理。
+        """
+        from sqlalchemy import func
+
+        conditions = self._analysis_history_filter_conditions(
+            code=code,
+            report_type=report_type,
+            report_types=report_types,
+            start_date=start_date,
+            end_date=end_date,
+            report_day=report_day,
+        )
+        with self.get_session() as session:
+            return int(
+                session.execute(
+                    select(func.max(AnalysisHistory.id)).where(
+                        and_(*conditions) if conditions else True
+                    )
+                ).scalar()
+                or 0
+            )
+
+    @staticmethod
+    def _analysis_history_snapshot_key() -> Any:
+        """issue #176 R1：首页快照的单一精确时间键（整型微秒，固定表示）。
+
+        取 ``COALESCE(created_at_utc, created_at)`` 的存储文本：秒部分经
+        ``strftime('%s', SUBSTR(...,1,19))``（按 UTC 语义解释该墙钟值），
+        小数部分定点补零到 6 位后整数化，合成固定微秒整型。旧记录原值
+        参与排序、时区来源未知（不引入分层、不做任何改写）；新写入已知
+        UTC 记录按真实瞬时排序，与写入宿主墙钟无关。文本精度差异
+        （缺省秒精度 / 全微秒 / 同秒异微秒逆插入）在整型域中消失：Python
+        datetime 绑定补出的小数位不再产生幽灵游标。同键并列由单调 id
+        决胜（id 即写入时序）。
+
+        仅首页快照路径使用（ORDER BY / keyset 比较 / 游标投影共用本键）；
+        旧偏移、个股栏等内部调用方保持原生 ``created_at`` 排序。
+        """
+        key_src = func.coalesce(
+            AnalysisHistory.created_at_utc, AnalysisHistory.created_at
+        )
+        seconds = func.coalesce(
+            sa_cast(
+                func.strftime("%s", func.substr(key_src, 1, 19)),
+                Integer,
+            ),
+            0,
+        )
+        fraction_us = sa_cast(
+            # 点后起始（第 21 字符）定点补零：'.1' → '100000'、'.01' →
+            # '010000'、缺省 → '000000'，部分旧分数不被整型截断错值。
+            func.substr(func.substr(key_src, 21).op("||")("000000"), 1, 6),
+            Integer,
+        )
+        return seconds * 1_000_000 + fraction_us
+
     def get_analysis_history_paginated(
         self,
         code: Optional[Union[str, List[str]]] = None,
@@ -2744,6 +3254,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         end_date: Optional[date_type] = None,
         offset: int = 0,
         limit: int = 20,
+        *,
+        report_types: Optional[Sequence[str]] = None,
+        report_day: Optional[date_type] = None,
+        max_id: Optional[int] = None,
+        keyset: Optional[Tuple[int, int]] = None,
+        snapshot_order: bool = False,
     ) -> Tuple[List[AnalysisHistory], int]:
         """
         分页查询分析历史记录（带总数）
@@ -2755,6 +3271,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             end_date: 结束日期（含）
             offset: 偏移量（跳过前 N 条）
             limit: 每页数量
+            report_types: 报告类型集合筛选（issue #176 首页普通报告）
+            report_day: Asia/Shanghai 归档日筛选（旧记录回退原 naive 日期）
+            max_id: 主键上界（快照水位；issue #176 首页快照分页）
+            keyset: (snapshot_us, id) 边界，与
+                ``_analysis_history_snapshot_key`` 完全同一口径；给定时忽略
+                offset 走 keyset 续页，已消费边界行被删除也能凭边界值续页
+            snapshot_order: 使用快照微秒键排序（仅首页路径）；缺省 False
+                保持原生 ``created_at DESC, id DESC``，旧偏移与内部调用方
+                顺序契约不变
 
         Returns:
             Tuple[List[AnalysisHistory], int]: (记录列表, 总数)
@@ -2762,31 +3287,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from sqlalchemy import func
 
         with self.get_session() as session:
-            conditions: List[Any] = []
-
-            if code:
-                if isinstance(code, list):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
-                    conditions.append(AnalysisHistory.code == code)
-            if report_type:
-                conditions.append(AnalysisHistory.report_type == report_type)
-            if start_date:
-                # created_at >= start_date 00:00:00
-                conditions.append(
-                    AnalysisHistory.created_at
-                    >= datetime.combine(start_date, datetime.min.time())
-                )
-            if end_date:
-                # created_at < end_date+1 00:00:00 (即 <= end_date 23:59:59)
-                conditions.append(
-                    AnalysisHistory.created_at
-                    < datetime.combine(
-                        end_date + timedelta(days=1), datetime.min.time()
-                    )
-                )
+            conditions: List[Any] = self._analysis_history_filter_conditions(
+                code=code,
+                report_type=report_type,
+                report_types=report_types,
+                start_date=start_date,
+                end_date=end_date,
+                report_day=report_day,
+            )
+            if max_id is not None:
+                conditions.append(AnalysisHistory.id <= max_id)
 
             # 构建 where 子句
             where_clause: Any = and_(*conditions) if conditions else True
@@ -2795,14 +3305,38 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             total_query = select(func.count(AnalysisHistory.id)).where(where_clause)
             total = session.execute(total_query).scalar() or 0
 
-            # 查询分页数据
-            data_query = (
-                select(AnalysisHistory)
-                .where(where_clause)
-                .order_by(desc(AnalysisHistory.created_at))
-                .offset(offset)
-                .limit(limit)
-            )
+            data_query = select(AnalysisHistory).where(where_clause)
+            if keyset is not None or snapshot_order:
+                # 首页快照键：排序与游标比较共用同一精确键 + id 决胜。
+                snapshot_key = self._analysis_history_snapshot_key()
+                if keyset is not None:
+                    boundary_us, boundary_id = keyset
+                    data_query = data_query.where(
+                        or_(
+                            snapshot_key < boundary_us,
+                            and_(
+                                snapshot_key == boundary_us,
+                                AnalysisHistory.id < boundary_id,
+                            ),
+                        )
+                    )
+                data_query = data_query.order_by(
+                    desc(snapshot_key), desc(AnalysisHistory.id)
+                )
+                # R2：无游标的快照首页/翻页请求按 page 偏移取页（HTTP 契约：
+                # page 仅在给定 cursor 时被忽略）；keyset 续页 offset 恒 0。
+                if keyset is None:
+                    data_query = data_query.offset(offset)
+                data_query = data_query.limit(limit)
+            else:
+                # 既有原生排序契约（issue #176 之前的调用方语义）。
+                data_query = (
+                    data_query.order_by(
+                        desc(AnalysisHistory.created_at), desc(AnalysisHistory.id)
+                    )
+                    .offset(offset)
+                    .limit(limit)
+                )
             results = session.execute(data_query).scalars().all()
 
             return list(results), total
@@ -3278,9 +3812,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning("[Storage] save_financial_analysis_report failed: %s", exc)
             return False
 
-    def get_financial_analysis_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    def get_financial_analysis_report(self, report_id: str,
+                                      *, strict: bool = False) -> Optional[Dict[str, Any]]:
+        """默认 False 保持历史读取既有吞错契约不变。
+
+        ``strict=True`` 仅用于文件预占占用探测（issue #159 边界缺口返修）：
+        返回 None 只表示无记录，查库失败/会话不可用改为抛窄安全 RuntimeError
+        （底层异常保留为 cause，消息不得带 SQL/路径——财务生成 API 反射异常
+        文本）。吞错契约不能给预占当占用判定：查库失败会把仅剩记录的旧 ID
+        当空闲抢占，旧链接在 INSERT 唯一键拒绝前的写入窗口会短暂看到新正文。
+        """
         session_local = self._SessionLocal
         if session_local is None:
+            if strict:
+                raise RuntimeError("报告数据库不可用，无法安全分配存档 ID")
             return None
         try:
             db = session_local()
@@ -3295,6 +3840,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             finally:
                 db.close()
         except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise RuntimeError("报告数据库探测失败，无法安全分配存档 ID") from exc
             logger.warning("[Storage] get_financial_analysis_report failed: %s", exc)
             return None
 
@@ -3448,9 +3995,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.warning("[Storage] save_sector_analysis_report failed: %s", exc)
             return False
 
-    def get_sector_analysis_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    def get_sector_analysis_report(self, report_id: str,
+                                   *, strict: bool = False) -> Optional[Dict[str, Any]]:
+        """默认 False 保持历史读取既有吞错契约不变；``strict=True`` 语义同
+        ``get_financial_analysis_report``（issue #159：仅用于文件预占占用
+        探测，查库失败/会话不可用抛窄安全 RuntimeError、cause 保留）。"""
         session_local = self._SessionLocal
         if session_local is None:
+            if strict:
+                raise RuntimeError("报告数据库不可用，无法安全分配存档 ID")
             return None
         try:
             db = session_local()
@@ -3465,6 +4018,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             finally:
                 db.close()
         except Exception as exc:  # noqa: BLE001
+            if strict:
+                raise RuntimeError("报告数据库探测失败，无法安全分配存档 ID") from exc
             logger.warning("[Storage] get_sector_analysis_report failed: %s", exc)
             return None
 
@@ -3752,6 +4307,42 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             return None
 
+    @staticmethod
+    def _prune_excess_reports_oldest_first(
+        session: Session,
+        model: type["PolicyMinesweeperReport"] | type["SupplyChainReport"],
+        max_reports: int,
+    ) -> List[Dict[str, Optional[str]]]:
+        """政策排雷 / 供应链报告共用的事务内超额清理（删最旧）。
+
+        返回被删记录的 {"md_path": ..., "pdf_path": ...} 列表（供调用方删文件）。
+        保留现有语义：计数 -> 按创建时间升序取超额 id -> 取回完整记录 -> 删除，
+        同 created_at 的排序次序不做额外 tie-break。
+        """
+        total = session.execute(select(func.count(model.id))).scalar() or 0
+        if total <= max_reports:
+            return []
+        excess = total - max_reports
+        old_ids = (
+            session.execute(
+                select(model.id).order_by(asc(model.created_at)).limit(excess)
+            )
+            .scalars()
+            .all()
+        )
+        old_recs = (
+            session.execute(select(model).where(model.id.in_(old_ids))).scalars().all()
+        )
+        result_paths = [
+            {
+                "md_path": r.md_path,
+                "pdf_path": r.pdf_path,
+            }
+            for r in old_recs
+        ]
+        session.execute(delete(model).where(model.id.in_(old_ids)))
+        return result_paths
+
     def prune_policy_minesweeper_reports(
         self, max_reports: int
     ) -> List[Dict[str, Optional[str]]]:
@@ -3760,44 +4351,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return []
 
         def _write(session: Session) -> List[Dict[str, Optional[str]]]:
-            total = (
-                session.execute(select(func.count(PolicyMinesweeperReport.id))).scalar()
-                or 0
+            return DatabaseManager._prune_excess_reports_oldest_first(
+                session, PolicyMinesweeperReport, max_reports
             )
-            if total <= max_reports:
-                return []
-            excess = total - max_reports
-            old_ids = (
-                session.execute(
-                    select(PolicyMinesweeperReport.id)
-                    .order_by(asc(PolicyMinesweeperReport.created_at))
-                    .limit(excess)
-                )
-                .scalars()
-                .all()
-            )
-            old_recs = (
-                session.execute(
-                    select(PolicyMinesweeperReport).where(
-                        PolicyMinesweeperReport.id.in_(old_ids)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            result_paths = [
-                {
-                    "md_path": r.md_path,
-                    "pdf_path": r.pdf_path,
-                }
-                for r in old_recs
-            ]
-            session.execute(
-                delete(PolicyMinesweeperReport).where(
-                    PolicyMinesweeperReport.id.in_(old_ids)
-                )
-            )
-            return result_paths
 
         try:
             return self._run_write_transaction(
@@ -3988,39 +4544,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return []
 
         def _write(session: Session) -> List[Dict[str, Optional[str]]]:
-            total = (
-                session.execute(select(func.count(SupplyChainReport.id))).scalar() or 0
+            return DatabaseManager._prune_excess_reports_oldest_first(
+                session, SupplyChainReport, max_reports
             )
-            if total <= max_reports:
-                return []
-            excess = total - max_reports
-            old_ids = (
-                session.execute(
-                    select(SupplyChainReport.id)
-                    .order_by(asc(SupplyChainReport.created_at))
-                    .limit(excess)
-                )
-                .scalars()
-                .all()
-            )
-            old_recs = (
-                session.execute(
-                    select(SupplyChainReport).where(SupplyChainReport.id.in_(old_ids))
-                )
-                .scalars()
-                .all()
-            )
-            result_paths: List[Dict[str, Optional[str]]] = [
-                {
-                    "md_path": r.md_path,
-                    "pdf_path": r.pdf_path,
-                }
-                for r in old_recs
-            ]
-            session.execute(
-                delete(SupplyChainReport).where(SupplyChainReport.id.in_(old_ids))
-            )
-            return result_paths
 
         try:
             return self._run_write_transaction("prune_supply_chain_reports", _write)
@@ -4377,26 +4903,19 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         if yesterday_data:
             context["yesterday"] = yesterday_data.to_dict()
 
-            # 计算相比昨日的变化
-            if (
-                yesterday_data.volume is not None
-                and yesterday_data.volume > 0
-                and today_data.volume is not None
-            ):
-                context["volume_change_ratio"] = float(
-                    today_data.volume / yesterday_data.volume
-                )
+            # 计算相比昨日的变化（issue #170：价格与量解析相互独立，有限非负
+            # 分子 + 有限正分母，无定义不产出字段，不产出 inf/伪 0/NaN/-100%）
+            volume_change_ratio = finite_volume_change_ratio(
+                today_data.volume, yesterday_data.volume
+            )
+            if volume_change_ratio is not None:
+                context["volume_change_ratio"] = volume_change_ratio
 
-            if (
-                yesterday_data.close is not None
-                and yesterday_data.close > 0
-                and today_data.close is not None
-            ):
-                context["price_change_ratio"] = float(
-                    (today_data.close - yesterday_data.close)
-                    / yesterday_data.close
-                    * 100
-                )
+            price_change_ratio = finite_price_change_ratio(
+                today_data.close, yesterday_data.close
+            )
+            if price_change_ratio is not None:
+                context["price_change_ratio"] = price_change_ratio
 
             # 均线形态判断
             context["ma_status"] = self._analyze_ma_status(today_data)
@@ -4513,13 +5032,29 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         return f"no-url:{code}:{digest}"
 
     def save_conversation_message(
-        self, session_id: str, role: str, content: str
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        steps_summary: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
         """
         保存 Agent 对话消息
+
+        ``steps_summary``（issue #174）：可选的用户可见工具步骤摘要（已脱敏的
+        终态列表），随 assistant 消息持久化，供重开会话恢复实时步骤终态。
         """
         with self.session_scope() as session:
-            msg = ConversationMessage(session_id=session_id, role=role, content=content)
+            msg = ConversationMessage(
+                session_id=session_id,
+                role=role,
+                content=content,
+                steps_summary=(
+                    json.dumps(steps_summary, ensure_ascii=False, default=str)
+                    if steps_summary
+                    else None
+                ),
+            )
             session.add(msg)
             session.flush()
             return int(msg.id)
@@ -4864,6 +5399,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> List[Dict[str, Any]]:
         """
         获取单个会话的完整消息列表（用于前端恢复历史）
+
+        issue #174：assistant 消息若携带 ``steps_summary``（用户可见工具步骤
+        终态摘要，持久化前已脱敏）则一并返回；旧消息或解析失败的摘要保持缺省，
+        不回退为原始内容。
         """
         with self.session_scope() as session:
             stmt = (
@@ -4873,8 +5412,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             )
             messages = session.execute(stmt).scalars().all()
-            return [
-                {
+            projected: List[Dict[str, Any]] = []
+            for msg in messages:
+                item: Dict[str, Any] = {
                     "id": str(msg.id),
                     "role": msg.role,
                     "content": msg.content,
@@ -4882,8 +5422,19 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     if msg.created_at
                     else None,
                 }
-                for msg in messages
-            ]
+                if msg.steps_summary:
+                    try:
+                        summary = json.loads(msg.steps_summary)
+                        if isinstance(summary, list) and summary:
+                            item["steps_summary"] = summary
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            "[ConversationMessage] invalid steps_summary on "
+                            "message %s; omitted from readback",
+                            msg.id,
+                        )
+                projected.append(item)
+            return projected
 
     def delete_conversation_session(self, session_id: str) -> int:
         """

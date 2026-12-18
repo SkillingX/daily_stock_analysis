@@ -8,6 +8,11 @@ import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+# 专属美股 provider（{us}）：完全海外的类标 non_a_share（策略见 setup.cfg
+# markers）；混合类仅标海外方法，A 股拒绝断言保留在默认集合。
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 
@@ -19,6 +24,7 @@ def _make_mock_response(json_data, status_code=200):
     return resp
 
 
+@pytest.mark.non_a_share
 class TestAlphaVantageFetcherNormalize(unittest.TestCase):
     """Test _normalize_data with raw AlphaVantage TIME_SERIES_DAILY response."""
 
@@ -60,6 +66,7 @@ class TestAlphaVantageFetcherNormalize(unittest.TestCase):
         self.assertTrue(result.empty)
 
 
+@pytest.mark.non_a_share
 class TestAlphaVantageFetcherFetchRaw(unittest.TestCase):
     """Test _fetch_raw_data with mocked HTTP."""
 
@@ -114,6 +121,7 @@ class TestAlphaVantageFetcherFetchRaw(unittest.TestCase):
             self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
 
 
+# 混合类：仅海外取数方法标 non_a_share；600519 拒绝断言留在默认集合。
 class TestAlphaVantageFetcherRealtimeQuote(unittest.TestCase):
     """Test get_realtime_quote with mocked HTTP."""
 
@@ -123,6 +131,7 @@ class TestAlphaVantageFetcherRealtimeQuote(unittest.TestCase):
         self.fetcher._api_key = "test_key"
 
     @patch('data_provider.alphavantage_fetcher.requests.get')
+    @pytest.mark.non_a_share
     def test_realtime_quote_us_stock(self, mock_get):
         mock_get.return_value = _make_mock_response({
             'Global Quote': {
@@ -147,6 +156,7 @@ class TestAlphaVantageFetcherRealtimeQuote(unittest.TestCase):
         self.assertIsNone(quote)
 
 
+@pytest.mark.non_a_share
 class TestAlphaVantageFetcherStockName(unittest.TestCase):
     """Test get_stock_name with mocked HTTP."""
 
@@ -172,6 +182,7 @@ class TestAlphaVantageFetcherStockName(unittest.TestCase):
         self.assertIsNone(name)
 
 
+@pytest.mark.non_a_share
 class TestAlphaVantageFetcherInit(unittest.TestCase):
     """Test constructor / key handling."""
 
@@ -192,6 +203,7 @@ class TestAlphaVantageFetcherInit(unittest.TestCase):
         self.assertIsNone(f._api_key)
 
 
+@pytest.mark.non_a_share
 class TestAlphaVantageFetcherNewestFirst(unittest.TestCase):
     """Verify pct_chg is correct when API returns newest-first data."""
 

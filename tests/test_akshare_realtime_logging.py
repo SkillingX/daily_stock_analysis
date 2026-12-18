@@ -54,6 +54,8 @@ def _make_tencent_payload(
     turnover_rate: str = "0.69",
     circ_mv_yi: str = "0.93",
     total_mv_yi: str = "1.20",
+    high: str = "5.20",
+    low: str = "5.05",
 ) -> str:
     fields = ["0"] * 50
     fields[1] = "大秦铁路"
@@ -64,8 +66,8 @@ def _make_tencent_payload(
     fields[6] = volume
     fields[31] = "0.19"
     fields[32] = "3.80"
-    fields[33] = "5.20"
-    fields[34] = "5.05"
+    fields[33] = high
+    fields[34] = low
     if amount_triplet:
         fields[35] = amount_triplet
     fields[37] = amount_wan
@@ -193,9 +195,10 @@ def test_tencent_realtime_volume_keeps_share_unit_when_turnover_matches(monkeypa
     assert quote.amount == 1327404280
 
 
-def test_tencent_realtime_volume_falls_back_to_legacy_hand_unit_when_not_cross_checkable(
+def test_tencent_realtime_volume_returns_none_when_evidence_unavailable(
     monkeypatch, akshare_fetcher
 ):
+    """成交额与换手率证据都不可用时不再兜底 100x，而是显式返回 None（issue #169）。"""
     breaker = _DummyCircuitBreaker()
     monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
     monkeypatch.setattr(
@@ -213,7 +216,99 @@ def test_tencent_realtime_volume_falls_back_to_legacy_hand_unit_when_not_cross_c
     quote = akshare_fetcher._get_stock_realtime_quote_tencent("601006")
 
     assert quote is not None
-    assert quote.volume == 123400
+    assert quote.volume is None
+
+
+def test_tencent_realtime_volume_resolves_by_amount_over_price_range(
+    monkeypatch, akshare_fetcher
+):
+    """验收样本口径：成交额÷候选股数唯一落入当日 low-high 区间（±1%）即定单位。"""
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+
+    cases = (
+        # 603501 主板午休样本：raw 是手，×100 才是股。
+        (
+            _make_tencent_payload(
+                price="83.16",
+                volume="194926",
+                amount_triplet="83.16/194926/1599122757",
+                amount_wan="",
+                turnover_rate="",
+                circ_mv_yi="",
+                high="83.98",
+                low="79.19",
+            ),
+            19_492_600,
+        ),
+        # 688111 科创板午休样本：raw 已是股。
+        (
+            _make_tencent_payload(
+                price="208.64",
+                volume="1781799",
+                amount_triplet="208.64/1781799/372875987",
+                amount_wan="",
+                turnover_rate="",
+                circ_mv_yi="",
+                high="210.99",
+                low="208.18",
+            ),
+            1_781_799,
+        ),
+    )
+    for payload, expected in cases:
+
+        def _respond(_url, _payload=payload, *args, **kwargs):
+            return _DummyResponse(200, _payload)
+
+        monkeypatch.setattr(
+            "data_provider.akshare_fetcher.requests.get",
+            _respond,
+        )
+        quote = akshare_fetcher._get_stock_realtime_quote_tencent("600408")
+        assert quote is not None
+        assert quote.volume == expected
+
+
+def test_tencent_realtime_volume_returns_zero_for_explicit_zero(
+    monkeypatch, akshare_fetcher
+):
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+    monkeypatch.setattr(
+        "data_provider.akshare_fetcher.requests.get",
+        lambda *args, **kwargs: _DummyResponse(200, _make_tencent_payload(volume="0")),
+    )
+    quote = akshare_fetcher._get_stock_realtime_quote_tencent("601006")
+    assert quote is not None
+    assert quote.volume == 0
+
+
+def test_tencent_realtime_volume_returns_none_when_amount_evidence_contradicts(
+    monkeypatch, akshare_fetcher
+):
+    """两个候选都落入价格区间（区间过宽）且无换手率佐证 → 矛盾即 None。"""
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+    monkeypatch.setattr(
+        "data_provider.akshare_fetcher.requests.get",
+        lambda *args, **kwargs: _DummyResponse(
+            200,
+            _make_tencent_payload(
+                price="100.00",
+                volume="100000",
+                amount_triplet="100.00/100000/10000000",
+                amount_wan="",
+                turnover_rate="",
+                circ_mv_yi="",
+                high="300.00",
+                low="0.50",
+            ),
+        ),
+    )
+    quote = akshare_fetcher._get_stock_realtime_quote_tencent("601006")
+    assert quote is not None
+    assert quote.volume is None
 
 
 def test_hot_stocks_uses_eastmoney_hot_ranking_when_available(monkeypatch, akshare_fetcher):

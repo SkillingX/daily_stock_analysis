@@ -1693,12 +1693,6 @@ Sector text.
                 indices=[
                     MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.6),
                 ],
-                up_count=0,
-                down_count=0,
-                flat_count=0,
-                limit_up_count=0,
-                limit_down_count=0,
-                total_amount=0.0,
             ),
             [],
             "A股复盘报告",

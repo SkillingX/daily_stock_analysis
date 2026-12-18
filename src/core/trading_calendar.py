@@ -182,6 +182,95 @@ def get_market_now(
     return current_time.astimezone(tz)
 
 
+def provider_quote_session_datetime(
+    quote: Any, *, market: str
+) -> Optional[datetime]:
+    """Return the quote's typed provider timestamp, market-local.
+
+    ``UnifiedRealtimeQuote.provider_timestamp`` is the only real provider
+    time source on supported paths. Missing or malformed times return None:
+    callers must fail closed instead of stamping such quotes onto the
+    current bar (issue #169).
+    """
+    raw = getattr(quote, "provider_timestamp", None)
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        tz_name = MARKET_TIMEZONE.get(market or "")
+        tz = ZoneInfo(tz_name) if tz_name else None
+        if tz is not None:
+            raw = (
+                raw.replace(tzinfo=tz)
+                if raw.tzinfo is None
+                else raw.astimezone(tz)
+            )
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+        # Pure date evidence has no time of day: admission cannot verify that
+        # the quote happened at or after the session open, so it is unusable.
+        return None
+    iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+    except ValueError:
+        return None
+    tz_name = MARKET_TIMEZONE.get(market or "")
+    tz = ZoneInfo(tz_name) if tz_name else None
+    if tz is not None:
+        parsed = (
+            parsed.replace(tzinfo=tz)
+            if parsed.tzinfo is None
+            else parsed.astimezone(tz)
+        )
+    return parsed
+
+
+def provider_quote_session_admission(
+    quote: Any,
+    *,
+    session_date: str,
+    market: str,
+    market_now: Optional[datetime] = None,
+) -> bool:
+    """Strict same-session admission for realtime quote overlays (issue #169).
+
+    A quote may only be stamped onto the current bar when it carries a
+    parseable provider timestamp whose market-local date equals
+    ``session_date``, whose time is at or after the session open (auction,
+    lunch and closing windows included via ``infer_market_phase``), and which
+    does not run ahead of the market clock. Prior-day quotes, same-day
+    premarket prints and future timestamps all fail closed. When the current
+    session has already closed (postmarket), only a quote from the completed
+    closing instant may cover the completed daily bar — an intraday snapshot
+    such as 09:31 carries partial volume and must not be stamped as complete
+    (issue #169). ``volume`` does not participate: genuine zero and missing
+    volume are unit concerns of the caller, never an admission shortcut.
+    """
+    quote_time = provider_quote_session_datetime(quote, market=market)
+    if quote_time is None:
+        return False
+    if quote_time.date().isoformat() != session_date:
+        return False
+    now = get_market_now(market, current_time=market_now)
+    if quote_time > now:
+        return False
+    quote_phase = infer_market_phase(market, current_time=quote_time)
+    accepted_phases = {
+        MarketPhase.INTRADAY,
+        MarketPhase.LUNCH_BREAK,
+        MarketPhase.CLOSING_AUCTION,
+        MarketPhase.POSTMARKET,
+    }
+    if quote_phase not in accepted_phases:
+        return False
+    if infer_market_phase(market, current_time=now) == MarketPhase.POSTMARKET:
+        return quote_phase == MarketPhase.POSTMARKET
+    return True
+
+
 def recent_completed_trading_sessions(
     market: str, count: int, *, current_time: Optional[datetime] = None
 ) -> Optional[List[date]]:

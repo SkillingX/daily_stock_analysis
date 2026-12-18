@@ -73,7 +73,7 @@ def test_selected_zhipu_without_key_is_configuration_error():
         Config(coding_plan_search_provider='zhipu')
 
 
-@pytest.mark.parametrize('payload', [{}, {'content':[{'type':'text','text':'not json'}]}, {'content':[{'type':'text','text':'[]'}]}, {'content':[{'type':'text','text':'[{"title":"x","link":"javascript:alert(1)","content":"x"}]'}]}, {'isError':True,'content':[{'type':'text','text':'credential must not escape'}]}])
+@pytest.mark.parametrize('payload', [{}, {'content':[{'type':'text','text':'not json'}]}, {'content':[{'type':'text','text':'[{"title":"x","link":"javascript:alert(1)","content":"x"}]'}]}, {'isError':True,'content':[{'type':'text','text':'credential must not escape'}]}])
 def test_invalid_empty_and_mcp_errors_are_safe_failures(zhipu_wire, payload):
     zhipu_wire[0].clear()
     zhipu_wire[0].update(payload)
@@ -81,6 +81,21 @@ def test_invalid_empty_and_mcp_errors_are_safe_failures(zhipu_wire, payload):
     assert not result.success
     assert not result.results
     assert 'credential must not escape' not in (result.error_message or '')
+
+
+def test_valid_empty_payload_is_success_zero(zhipu_wire):
+    """语法合法的空载荷（[]）是成功空结果，不是失败（issue #173 语义）：
+    success=True、零结果、无错误类别，不触发重试或回退出站。"""
+    wire, calls = zhipu_wire
+    wire.clear()
+    wire.update({'content': [{'type': 'text', 'text': '[]'}]})
+    result = ZhipuSearchProvider(['test-only']).search('300260')
+    assert result.success
+    assert result.results == []
+    assert result.error_message is None
+    assert result.error_category is None
+    assert result.provider == 'Zhipu'
+    assert len(calls) == 1  # 合法空不重试
 
 
 def test_expired_deadline_skips_wire_request(zhipu_wire):
@@ -108,11 +123,9 @@ def test_wire_failures_are_classified_and_do_not_leak_key(monkeypatch, status, r
     assert result.error_message == f'zhipu:{reason}'
 
 
-def test_news_rejects_undated_or_expired_results_but_research_keeps_undated(zhipu_wire, monkeypatch):
-    from src.services.html_scrape_news import HTMLScrapeNewsProvider
-    from src.search_service import SearchResponse
-    # Isolate network transport of the unrelated final fallback.
-    monkeypatch.setattr(HTMLScrapeNewsProvider, '_do_search', lambda self, query, *a, **k: SearchResponse(query, [], 'html_scrape', success=False))
+@pytest.mark.usefixtures('offline_egress_guard')
+def test_news_rejects_undated_or_expired_results_but_research_keeps_undated(zhipu_wire):
+    # 旧网页搜索回退已删除（issue #132）；出站护栏保证过滤后无结果时也不走其他渠道。
     payload, calls = zhipu_wire
     undated = {'title':'新莱应材300260主营业务', 'link':'https://example.com/research', 'content':'主营业务和生产情况'}
     old = {**undated, 'title':'新莱应材300260旧新闻', 'published_date':'2000-01-01'}
@@ -121,6 +134,56 @@ def test_news_rejects_undated_or_expired_results_but_research_keeps_undated(zhip
     assert not service.search_stock_news('300260', '新莱应材').results
     research = service.search_stock_events('300260', '新莱应材')
     assert research.success and any(item.published_date is None for item in research.results)
+
+
+# issue #132：残留 Key、自建实例地址与公网实例开关都不构成搜索能力，也不触发回退出站。
+LEGACY_SEARCH = dict(tavily_keys=['leftover'], anspire_keys=['leftover'], bocha_keys=['leftover'], brave_keys=['leftover'], serpapi_keys=['leftover'], searxng_base_urls=['https://searx.fixture.invalid'], searxng_public_instances_enabled=True)
+
+
+@pytest.mark.usefixtures('offline_egress_guard')
+def test_zhipu_failure_with_legacy_keys_does_not_fall_back(zhipu_wire):
+    wire, calls = zhipu_wire
+    wire.clear()
+    wire.update({'isError': True, 'content': [{'type': 'text', 'text': 'credential must not escape'}]})
+    service = SearchService(coding_plan_search_provider='zhipu', zhipu_api_key='test-only', **LEGACY_SEARCH)
+    news = service.search_stock_news('300260', '新莱应材')
+    events = service.search_stock_events('300260', '新莱应材')
+    assert not news.success and news.results == []
+    assert not events.success and events.results == []
+    assert 'credential must not escape' not in (news.error_message or '')
+    assert 'test-only' not in (news.error_message or '')
+    # 两次入口各只到达智谱终端一次：没有转向其他渠道。
+    assert [(call[0], call[2]) for call in calls] == [(ZhipuSearchProvider.API_ENDPOINT, 'web_search_prime')] * 2
+
+
+@pytest.mark.usefixtures('offline_egress_guard')
+def test_zhipu_valid_empty_with_legacy_keys_stays_zero_without_fallback(zhipu_wire):
+    """语法合法的空载荷是成功零结果（issue #173 语义），两个旧入口都终态
+    在零结果上，不转向遗留渠道出站（无回退语义不变）。"""
+    wire, calls = zhipu_wire
+    wire.clear()
+    wire.update({'content': [{'type': 'text', 'text': '[]'}]})
+    service = SearchService(coding_plan_search_provider='zhipu', zhipu_api_key='test-only', **LEGACY_SEARCH)
+    news = service.search_stock_news('300260', '新莱应材')
+    events = service.search_stock_events('300260', '新莱应材')
+    assert news.success and news.results == []
+    assert events.success and events.results == []
+    assert news.provider == 'Filtered'  # 新闻入口过滤包装的成功零结果
+    assert events.provider == 'Zhipu'
+    assert [(call[0], call[2]) for call in calls] == [(ZhipuSearchProvider.API_ENDPOINT, 'web_search_prime')] * 2
+
+
+@pytest.mark.usefixtures('offline_egress_guard')
+def test_policy_announcement_tool_keeps_zhipu_original_links(zhipu_wire, monkeypatch):
+    from src.agent.tools import policy_minesweeper_tools as pmt
+    service = SearchService(coding_plan_search_provider='zhipu', zhipu_api_key='test-only', **LEGACY_SEARCH)
+    monkeypatch.setattr(pmt, '_get_announcement_search_service', lambda: service)
+    result = pmt._handle_search_company_announcements('300260', '新莱应材')
+    assert 'error' not in result
+    assert result['provider'] == 'Zhipu'
+    assert result['announcements'][0]['url'] == 'https://data.eastmoney.com/notice/300260.html'
+    assert result['announcements'][0]['source'] == 'data.eastmoney.com'
+    assert all(item['url'].startswith('https://') for item in result['announcements'])
 
 
 def test_singleton_reload_changes_search_provider_without_old_cache(monkeypatch):

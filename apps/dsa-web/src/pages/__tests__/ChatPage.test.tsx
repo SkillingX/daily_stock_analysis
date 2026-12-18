@@ -1593,3 +1593,61 @@ describe('watchlist button with code variants', () => {
     expect(mockAddToWatchlist).not.toHaveBeenCalled();
   });
 });
+
+describe('ChatPage 工具终态显式文案（issue #174 复审）', () => {
+  it('renders explicit terminal text for restored tool steps across all statuses', async () => {
+    mockStoreState.messages = [
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: '结论',
+        thinkingSteps: [
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', status: 'success', duration: 0.1 },
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', status: 'partial', duration: 0.2 },
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', status: 'failed', duration: 0.3, message: '工具执行失败（provider_error）' },
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', status: 'timeout', duration: 18 },
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', status: 'cancelled', duration: 0.4, message: '用户已取消本次研究' },
+        ],
+      },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /思考过程/ }));
+
+    expect(screen.getByText('搜索股票新闻 完成（0.1s）')).toBeInTheDocument();
+    expect(screen.getByText('搜索股票新闻 部分成功（0.2s）')).toBeInTheDocument();
+    expect(screen.getByText('搜索股票新闻 失败（0.3s）：工具执行失败（provider_error）')).toBeInTheDocument();
+    expect(screen.getByText('搜索股票新闻 超时（18.0s）')).toBeInTheDocument();
+    expect(screen.getByText('搜索股票新闻 已取消（0.4s）：用户已取消本次研究')).toBeInTheDocument();
+  });
+
+  it('renders legacy tool steps without status as completed via the success flag', async () => {
+    mockStoreState.messages = [
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: '结论',
+        thinkingSteps: [
+          { type: 'tool_done', tool: 'search_stock_news', display_name: '搜索股票新闻', success: true, duration: 0.1 },
+          { type: 'tool_done', tool: 'search_stock_news', success: false, duration: 0.2 },
+        ],
+      },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /思考过程/ }));
+
+    expect(screen.getByText('搜索股票新闻 完成（0.1s）')).toBeInTheDocument();
+    expect(screen.getByText('search_stock_news 失败（0.2s）')).toBeInTheDocument();
+  });
+});

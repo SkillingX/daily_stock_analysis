@@ -21,13 +21,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import get_config
+from src.services.report_pdf import get_or_render_pdf
+from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.services.stock_code_utils import normalize_code
 from src.storage import get_db
 
 if TYPE_CHECKING:
     # 仅类型检查期导入（from __future__ annotations 使运行期注解为字符串，无循环 import）
     from src.agent.policy_minesweeper_executor import PolicyMinesweeperExecutor
-    from src.storage import PolicyMinesweeperReport
 
 logger = logging.getLogger(__name__)
 
@@ -277,33 +278,16 @@ class PolicyMinesweeperService:
     # ------------------------------------------------------------------
 
     def get_pdf_path(self, report_id: str) -> Optional[str]:
-        """返回报告 PDF 路径；未生成则触发惰性生成。"""
-        record = get_db().get_policy_minesweeper_report(report_id)
+        """返回报告 PDF 路径；未生成则触发惰性生成（共享 src/services/report_pdf）。"""
+        db = get_db()
+        record = db.get_policy_minesweeper_report(report_id)
         if record is None:
             return None
-        if record.pdf_path and Path(record.pdf_path).exists():
-            return record.pdf_path
-        return self._generate_pdf(record)
-
-    def _generate_pdf(self, record: PolicyMinesweeperReport) -> Optional[str]:
-        """惰性生成 PDF（复用 src/md2pdf.py）。"""
-        try:
-            from src.md2pdf import markdown_to_pdf_file
-        except ImportError:
-            logger.warning("[PolicyMinesweeper] md2pdf 不可用，PDF 暂不可用")
-            return None
-
-        md_path = Path(record.md_path)
-        if not md_path.exists():
-            return None
-        markdown = md_path.read_text(encoding="utf-8")
-        pdf_path = str(md_path.with_suffix(".pdf"))
-
-        result_path = markdown_to_pdf_file(markdown, pdf_path)
-        if result_path:
-            get_db().set_policy_minesweeper_pdf_path(record.id, result_path)
-            return result_path
-        return None
+        return get_or_render_pdf(
+            record.md_path,
+            record.pdf_path,
+            lambda path: db.set_policy_minesweeper_pdf_path(record.id, path),
+        )
 
     # ------------------------------------------------------------------
     # 清理
@@ -314,16 +298,7 @@ class PolicyMinesweeperService:
         if max_reports <= 0:
             return
         pruned = get_db().prune_policy_minesweeper_reports(max_reports)
-        for paths in pruned:
-            for key in ("md_path", "pdf_path"):
-                p = paths.get(key)
-                if p:
-                    try:
-                        Path(p).unlink(missing_ok=True)
-                    except OSError as exc:
-                        logger.warning("[PolicyMinesweeper] 清理删除文件失败 %s: %s", p, exc)
-        if pruned:
-            logger.info("[PolicyMinesweeper] 清理超额报告 %d 份", len(pruned))
+        unlink_pruned_report_files(pruned, logger, "PolicyMinesweeper")
 
 
 # 模块级单例（与现有 service 风格一致）

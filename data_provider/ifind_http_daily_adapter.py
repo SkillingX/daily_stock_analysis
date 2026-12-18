@@ -201,7 +201,9 @@ def _fetch_access_token(refresh_token: str) -> _AccessTokenEntry:
             f"ifind http daily token refresh http status {status}"
         )
     payload = _parse_json_payload(body, label="token refresh")
-    _require_zero_errorcode(payload, "token refresh", access_token=refresh_token)
+    _require_zero_errorcode(
+        payload, "token refresh", access_token=refresh_token, auth_error_codes=(-1301,)
+    )
     data = payload.get("data")
     if not isinstance(data, dict):
         raise DataFetchError("ifind http daily token refresh response carries no data object")
@@ -278,7 +280,7 @@ def _redaction_secrets(refresh_token: str, token_used: str) -> Tuple[str, ...]:
 
 
 class _HttpAuthError(DataFetchError):
-    """HTTP 401/403：凭据被供应商拒绝（触发单次刷新重试）。"""
+    """iFinD HTTP 凭据被拒绝（业务请求 401/403，或刷新凭据失效）。"""
 
 
 def _post_history_query_authorized(
@@ -661,9 +663,15 @@ def _http_api_curl_post(
             "--write-out", _CURL_WRITEOUT_FORMAT,
             "--url", url,
         ]
+        env = _curl_child_env()
+        # 紧邻 Popen 的派发边界（#123/#669）：专项绝对截止用尽抛 TimeoutError
+        # （不伪装父取消，既有语义），联动父取消抛 ResearchStopped——准备
+        # （含 chmod）期间任一到达都不启动 curl。
+        check_attempt_alive()
+        _parent_cancel_gate()
         proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=_curl_child_env(),
+            env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         try:
@@ -858,12 +866,15 @@ def _require_zero_errorcode(
     *,
     access_token: str,
     extra_secrets: Tuple[str, ...] = (),
+    auth_error_codes: Tuple[int, ...] = (),
 ) -> None:
     """errorcode=0 才继续；非 0 按供应商错误拒绝并保留脱敏 errmsg。
 
     errmsg 是供应商文本，进入异常消息（随后的日志/诊断/报告路径）前按本机
     全部凭据值（access_token、refresh_token 与缓存 token）脱敏，防止供应商
-    裸回显任一凭据落日志。
+    裸回显任一凭据落日志。``auth_error_codes`` 仅由 token refresh 入口传入：
+    命中的供应商码按鉴权失败分类（不携带供应商 errmsg，维持既有脱敏边界），
+    其余调用方不传，行为不变。
     """
     raw_code = payload.get("errorcode")
     numeric: Optional[int] = None
@@ -875,6 +886,10 @@ def _require_zero_errorcode(
     if numeric is None:
         raise DataFetchError(f"ifind http daily {identity} response errorcode missing")
     if numeric != 0:
+        if numeric in auth_error_codes:
+            raise _HttpAuthError(
+                f"iFinD HTTP refresh rejected ({numeric}); check IFIND_HTTP_REFRESH_TOKEN"
+            )
         message = _redact_token(
             str(payload.get("errmsg") or "").strip(), access_token, *extra_secrets
         )
@@ -1898,6 +1913,20 @@ def _annual_record_from_readings(
     return record
 
 
+def _parent_cancel_gate() -> None:
+    """新请求派发边界核对父取消（#123/#126）。
+
+    深研联动语境（``standalone_specialty_scope`` 注入的 ``run.check``）已停止
+    时不再发起新出站——``ResearchStopped`` 穿透传播，不当供应商失败、不触发
+    回退；已在途的调用不打断。独立语境（回调 None）恒通过，行为不变。
+    """
+    from src.core.research_run import parent_cancel_check
+
+    check = parent_cancel_check.get()
+    if check is not None:
+        check()
+
+
 def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> Dict[str, Any]:
     """最近最多 ``limit`` 份已披露年报序列（issue #109 个股财务专项）。
 
@@ -2364,6 +2393,7 @@ def ifind_http_quarterly_current(
             # outer min，不解除会被剪到 API 截止、真耗尽时回退不可用）。
             restore = request_deadline.set(outer_deadline)
             try:
+                _parent_cancel_gate()  # MCP 补缺派发边界（#123）
                 mcp_disclosure: List[str] = []
                 try:
                     mcp_readings = IfindFetcher(

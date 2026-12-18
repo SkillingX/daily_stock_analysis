@@ -142,25 +142,43 @@ export interface MarketReviewPayloadSection {
 export interface MarketReviewIndex {
   code: string;
   name: string;
-  current?: number;
-  change?: number;
-  changePct?: number;
+  // issue #177 复审：null 为源端未返回可核实的观察价/涨跌点（不产 0.0 占位）。
+  current?: number | null;
+  change?: number | null;
+  // issue #177：null 为源端未提供可信涨跌幅（明确缺失），真实平盘为 0。
+  changePct?: number | null;
   open?: number;
   high?: number;
   low?: number;
   volume?: number;
   amount?: number;
   amplitude?: number;
+  // issue #177：逐条观测证据；来源未提供时为 null/缺省。
+  observedAt?: string | null;
+  observedTradeDate?: string | null;
+  source?: string | null;
 }
 
 export interface MarketReviewBreadth {
-  upCount?: number;
-  downCount?: number;
-  flatCount?: number;
-  limitUpCount?: number;
-  limitDownCount?: number;
-  totalAmount?: number;
+  // issue #171：源端未取得的字段以 null 下发，真实零保留为 0；
+  // missing 列出缺失字段名，observed* 仅在源端实际提供观测日/时点时存在。
+  upCount?: number | null;
+  downCount?: number | null;
+  flatCount?: number | null;
+  limitUpCount?: number | null;
+  limitDownCount?: number | null;
+  totalAmount?: number | null;
   turnoverUnit?: string;
+  missing?: string[];
+  // issue #171：新格式 payload 始终携带观测元数据键（值可空）；旧 payload 无键。
+  observedTradeDate?: string | null;
+  observedAt?: string | null;
+  // issue #177 复审：键存在即分组包（显式 null 亦为分组、时间未知）；
+  // 旧 #171 整包统计时钟无此键，读侧须用中性「统计」标签而非家数组组标签。
+  firstObservedAt?: string | null;
+  // issue #177：成交额字段组自己的观测时点（null/缺省为未知），与家数组分开呈现。
+  amountObservedTradeDate?: string | null;
+  amountObservedAt?: string | null;
 }
 
 export interface MarketReviewPayload {
@@ -254,11 +272,67 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+/** 单维度供应商尝试证据（issue #173 复审） */
+export interface NewsOutcomeAttempt {
+  provider: string;
+  success: boolean;
+  resultCount: number;
+  errorCategory?: string | null;
+}
+
+/** 单维度新闻检索结果（issue #173） */
+export interface NewsOutcomeDimension {
+  dimension: string;
+  provider: string;
+  success: boolean;
+  resultCount: number;
+  /** 失败类别（稳定码，如 timeout/rate_limited/business_error）；成功为 null */
+  errorCategory?: string | null;
+  attempts: NewsOutcomeAttempt[];
+}
+
+/** 本次运行新闻检索结果状态（issue #173） */
+export interface NewsOutcomeOverview {
+  status: 'success_with_results' | 'success_empty' | 'partial_failure' | 'all_failed' | 'unavailable';
+  serviceAvailable: boolean;
+  attemptedDimensions: number;
+  totalResults: number;
+  dimensions: NewsOutcomeDimension[];
+}
+
+/** 单个已采用行情字段的来源与观测时间 */
+export interface AdoptedQuoteFieldProvenance {
+  source?: string | null;
+  observedAt?: string | null;
+  fetchedAt?: string | null;
+  selectionReason?: string | null;
+  isStale?: boolean | null;
+}
+
+/** 已采用行情字段溯源 */
+export interface AdoptedQuoteProvenanceOverview {
+  quoteSource?: string | null;
+  fallbackFrom?: string | null;
+  providerTimestamp?: string | null;
+  fields: Record<string, AdoptedQuoteFieldProvenance>;
+}
+
+/** 按次运行/每只证券固化的报告输入状态（issue #173，version 1；旧记录为 null） */
+export interface ReportRunMetadata {
+  version: number;
+  queryId?: string | null;
+  stockCode?: string | null;
+  news: NewsOutcomeOverview;
+  adoptedQuoteFields?: AdoptedQuoteProvenanceOverview | null;
+  generatedAt?: string | null;
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
   rawResult?: Record<string, unknown>;
   contextSnapshot?: Record<string, unknown> & { marketReviewPayload?: MarketReviewPayload };
+  runMetadata?: ReportRunMetadata | null;
   analysisContextPackOverview?: AnalysisContextPackOverview | null;
   financialReport?: Record<string, unknown>;
   dividendMetrics?: Record<string, unknown>;
@@ -623,6 +697,10 @@ export interface HistoryItem {
   modelUsed?: string;  // Display-only model snapshot from persisted history; runtime provider/model/base URL still come from analyzer configuration
   marketPhaseSummary?: MarketPhaseSummary | null;
   createdAt: string;
+  /** issue #176：同一时刻的 UTC 锚点（naive UTC ISO）；旧记录为 null（时区未知） */
+  createdAtUtc?: string | null;
+  /** issue #176：Asia/Shanghai 归档日；旧记录为 null（时区未知） */
+  reportDay?: string | null;
 }
 
 export type StockHistoryRange = 'all' | '30d' | '90d';
@@ -639,19 +717,37 @@ export interface HistoryListResponse {
   page: number;
   limit: number;
   items: HistoryItem[];
+  /** issue #176：快照主键上界；仅首页快照分页使用 */
+  watermark?: number | null;
+  /** issue #176：自包含快照续页游标；整页才发，链耗尽为 null */
+  nextCursor?: string | null;
+  /** issue #176：快照过期或筛选漂移；客户端应重开第一页 */
+  snapshotExpired?: boolean;
 }
 
 /** News item */
+export type NewsEvidenceClass = 'adopted' | 'supplement' | 'unknown';
+
 export interface NewsIntelItem {
   title: string;
   snippet: string;
   url: string;
+  source?: string | null;
+  publishedDate?: string | null;
+  /** 证据归类：adopted=报告保存时冻结的采用版本；supplement=后补版本；unknown=归属未知 */
+  evidenceClass?: NewsEvidenceClass;
 }
 
 /** News response */
 export interface NewsIntelResponse {
   total: number;
+  /** 兼容平铺视图（总数受 limit 约束） */
   items: NewsIntelItem[];
+  /** 记录级证据状态：frozen=报告带保存时冻结证据；unknown=旧记录归属未知 */
+  evidenceStatus?: 'frozen' | 'unknown';
+  /** 分组视图（仅 frozen 记录提供）：items 受 limit 截断时保持完整分类内容 */
+  adoptedItems?: NewsIntelItem[] | null;
+  supplementItems?: NewsIntelItem[] | null;
 }
 
 /** History filter parameters */

@@ -307,3 +307,71 @@ def test_extract_and_persist_missing_price_plan_does_not_fabricate_fields(isolat
     assert item["entry_high"] is None
     assert item["stop_loss"] is None
     assert item["target_price"] is None
+
+
+@pytest.mark.parametrize(
+    ("raw_score", "expected_score"),
+    [
+        (0, 0),
+        (float("inf"), None),
+        (float("-inf"), None),
+        (float("nan"), None),
+        (None, None),
+        (True, None),
+        (52, 52),
+    ],
+)
+def test_score_from_result_bounds_nonfinite_and_preserves_zero(
+    raw_score, expected_score
+) -> None:
+    from src.services.decision_signal_extractor import _score_from_result
+
+    assert _score_from_result(raw_score) == expected_score
+
+
+def test_extract_and_persist_keeps_guarded_watch_signal_for_nonfinite_score(
+    isolated_db,
+) -> None:
+    """Issue #172: a non-finite score must not drop the whole signal; the
+    guarded watch action still persists with no fabricated score."""
+    result = _result(
+        sentiment_score=float("inf"),
+        operation_advice="观望",
+        decision_type="hold",
+    )
+    result.action = "watch"
+    result.action_label = "观望"
+
+    created = extract_and_persist_from_analysis_result(
+        result,
+        source_report_id=1,
+        trace_id="trace-guarded-inf",
+        query_source="issue172",
+        report_type="simple",
+    )
+
+    assert created is not None
+    assert created["item"]["action"] == "watch"
+    assert created["item"]["score"] is None
+
+
+def test_extract_and_persist_preserves_explicit_zero_score(isolated_db) -> None:
+    result = _result(
+        sentiment_score=0,
+        operation_advice="观望",
+        decision_type="hold",
+    )
+    result.action = "watch"
+    result.action_label = "观望"
+
+    created = extract_and_persist_from_analysis_result(
+        result,
+        source_report_id=2,
+        trace_id="trace-guarded-zero",
+        query_source="issue172",
+        report_type="simple",
+    )
+
+    assert created is not None
+    assert created["item"]["action"] == "watch"
+    assert created["item"]["score"] == 0

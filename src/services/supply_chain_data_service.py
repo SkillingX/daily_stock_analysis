@@ -19,6 +19,36 @@ from src.llm.generation_params import apply_minimax_reasoning_params
 
 logger = logging.getLogger(__name__)
 
+# 产业链占位符关键词（company_position 精确匹配 + 文本意义判定 stripped 匹配共用）
+SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
+    "待分析",
+    "待详细",
+    "待评估",
+    "待挖掘",
+)
+
+
+def meaningful_supply_chain_text(value: Any) -> bool:
+    """#139 共用：非空且非 null/none/unknown/[]/{}/占位符的可展示文本（仅认字符串）。"""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return stripped.lower() not in (
+        "",
+        "null",
+        "none",
+        "unknown",
+        "[]",
+        "{}",
+    ) and not any(word in stripped for word in SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS)
+
+
+def meaningful_supply_chain_chokepoint(cp: Any) -> bool:
+    """#139 共用：卡点项的 type 与 description 各自有意义（复用门 + 证据判定）。"""
+    return isinstance(cp, dict) and meaningful_supply_chain_text(
+        cp.get("type")
+    ) and meaningful_supply_chain_text(cp.get("description"))
+
 
 # ============================================================
 # 行业推断模板（_infer_from_industry 用）
@@ -393,6 +423,8 @@ class SupplyChainDataService:
         fundamental_analysis: str = "",
         market: str = "cn",
         enable_serenity: bool = False,
+        *,
+        require_llm_evidence: bool = False,
     ) -> Dict[str, Any]:
         """
         获取完整供应链数据 (B链路 + C链路 + 知识库)
@@ -403,6 +435,11 @@ class SupplyChainDataService:
             fundamental_analysis: 基本面分析文本
             market: 市场 (cn/hk/us)
             enable_serenity: 是否启用 Serenity 深度分析 (耗时较长)
+            require_llm_evidence: 内部复用模式（默认关闭）：开启时仅当
+                归一化后的 LLM 结果含真实证据才把 ``llm`` 记入
+                data_sources（#139：空回复归一化后仍非空，truthiness 会
+                误记来源，让同轮复用门跳过展示取数）。仅评分回填取数
+                路径开启，不影响旧调用方。
 
         Returns:
             Dict with supply chain data from all sources
@@ -433,9 +470,17 @@ class SupplyChainDataService:
             logger.info(f"[SupplyChainDataService] Knowledge base hit for {stock_code}")
 
         # C链路: LLM 推断 (补充而非覆盖知识库 - 只有当知识库数据为空时才使用LLM数据)
-        llm_data = self._fetch_from_llm(stock_code, stock_name, fundamental_analysis)
+        llm_data = self._fetch_from_llm(
+            stock_code,
+            stock_name,
+            fundamental_analysis,
+            strict_text=require_llm_evidence,
+        )
         if llm_data:
-            result["data_sources"].append("llm")
+            # #139：require_llm_evidence 仅收紧「是否记 llm 来源」；合并仍按
+            # 字段有效性进行，无证据时本就不会覆盖知识库字段。
+            if not require_llm_evidence or self._llm_result_has_evidence(llm_data):
+                result["data_sources"].append("llm")
             self._merge_llm_into_result(result, llm_data)
 
         # B链路: Serenity 深度分析 (可选，耗时较长)
@@ -506,8 +551,15 @@ class SupplyChainDataService:
         stock_code: str,
         stock_name: str,
         fundamental_analysis: str,
+        *,
+        strict_text: bool = False,
     ) -> Dict[str, Any]:
-        """C链路: 从基本面分析文本中 LLM 推断供应链信息"""
+        """C链路: 从基本面分析文本中 LLM 推断供应链信息。
+
+        ``strict_text`` 为 #139 内部复用模式专用：只认 JSON 字符串作为
+        可复用文本，非字符串项让整个字段判缺失（可被复用门识别），
+        而不是按旧语义 ``str()`` 强转出 ``"True"`` / ``"{}"`` 假证据。
+        """
         if not fundamental_analysis or len(fundamental_analysis) < 30:
             return {}
 
@@ -579,7 +631,9 @@ class SupplyChainDataService:
                     logger.warning("[SupplyChainDataService] LLM parse failed")
                     return {}
 
-            normalized = self._normalize_llm_output(cast(Dict[str, Any], parsed_result))
+            normalized = self._normalize_llm_output(
+                cast(Dict[str, Any], parsed_result), strict_text=strict_text
+            )
             logger.info("[SupplyChainDataService] LLM extraction completed")
             return normalized
 
@@ -592,47 +646,106 @@ class SupplyChainDataService:
                 if val is not None:
                     os.environ[key] = val
 
-    def _normalize_llm_output(self, raw: Dict[str, Any]) -> Dict[str, Any]:
-        """标准化 LLM 输出"""
+    @staticmethod
+    def _llm_result_has_evidence(llm_data: Dict[str, Any]) -> bool:
+        """#139 归一化后的 LLM 结果是否含任一真实证据（llm 来源记录判定）。
+
+        归一化会给 ``us_china_chain`` 等键填「待分析」占位、空回复也会得到
+        非空 dict；仅凭 truthiness 记 ``llm`` 来源，会让 KB 合并后的完整
+        结果被同轮复用门误判可复用、跳过展示取数。任一字段有意义即算有
+        证据；合并后的完整形态仍由复用门单独把关（部分证据 ≠ 完整可复用）。
+        """
+        if meaningful_supply_chain_text(llm_data.get("company_position")):
+            return True
+        for key in ("upstream", "downstream", "industry_drivers"):
+            items = llm_data.get(key)
+            if isinstance(items, list) and any(
+                meaningful_supply_chain_text(v) for v in items
+            ):
+                return True
+        chokepoints = llm_data.get("chokepoints")
+        if isinstance(chokepoints, list) and any(
+            meaningful_supply_chain_chokepoint(cp) for cp in chokepoints
+        ):
+            return True
+        us_china = llm_data.get("us_china_chain")
+        return isinstance(us_china, dict) and any(
+            meaningful_supply_chain_text(us_china.get(key))
+            for key in ("role", "sanction_risk", "dual_chain_impact")
+        )
+
+    def _normalize_llm_output(
+        self, raw: Dict[str, Any], *, strict_text: bool = False
+    ) -> Dict[str, Any]:
+        """标准化 LLM 输出。
+
+        默认语义与旧版逐字一致（``str()`` 强转），旧展示取数与 v2 直接调用
+        不受影响。``strict_text``（#139 内部复用模式）：只认 JSON 字符串
+        作为可复用文本，在丢失原类型之前（供应商适配处）守住契约——
+        非字符串条目 / 字段落为空项或占位而非 ``str()`` 强转，
+        ``{"upstream": [true]}`` -> ``["True"]``、``{"role": {}}`` ->
+        ``"{}"`` 一类的假证据进不了来源记录；混合坏条目保留合法项供
+        「部分证据」（any）判定，但会让字段过不了「完整可复用」（all）
+        的同轮复用门，触发展示补取。
+        """
+
+        def text(value: Any, default: str) -> str:
+            if strict_text:
+                return value if isinstance(value, str) and value.strip() else default
+            return str(value)
+
         result: Dict[str, Any] = {}
 
-        if raw.get("company_position") or raw.get("chain_position"):
-            result["company_position"] = str(
-                raw.get("company_position") or raw.get("chain_position", "")
-            )
+        position = raw.get("company_position") or raw.get("chain_position")
+        if position and (not strict_text or isinstance(position, str)):
+            result["company_position"] = str(position)
 
-        upstream = raw.get("upstream", [])
-        if isinstance(upstream, list):
-            result["upstream"] = [str(u) for u in upstream if u]
-
-        downstream = raw.get("downstream", [])
-        if isinstance(downstream, list):
-            result["downstream"] = [str(d) for d in downstream if d]
+        for key in ("upstream", "downstream", "industry_drivers"):
+            items = raw.get(key, [])
+            if isinstance(items, list):
+                if strict_text:
+                    # 全量迭代：False/0/空容器等假值缺项也标记为空项，
+                    # 不会被 truthy 过滤吞掉而误判完整
+                    result[key] = [v if isinstance(v, str) else "" for v in items]
+                else:
+                    result[key] = [str(v) for v in items if v]
 
         chokepoints = raw.get("chokepoints", [])
         if isinstance(chokepoints, list):
             result["chokepoints"] = []
             for cp in chokepoints:
-                if isinstance(cp, dict):
-                    result["chokepoints"].append(
-                        {
-                            "type": cp.get("type", "unknown"),
-                            "description": str(cp.get("description", "")),
-                            "confidence": "medium",
-                        }
-                    )
+                # strict 坏卡点（非 dict / 显式非字符串 type）用 None 哨兵：
+                # 不造假 dict（会被评分当真），复用门 / 证据判定的 isinstance
+                # 自动拒绝，合法项仍保留
+                if strict_text and (
+                    not isinstance(cp, dict)
+                    or ("type" in cp and not isinstance(cp.get("type"), str))
+                ):
+                    result["chokepoints"].append(None)
+                    continue
+                if not isinstance(cp, dict):
+                    continue
+                cp_type = cp.get("type", "unknown")
+                if strict_text and not (isinstance(cp_type, str) and cp_type.strip()):
+                    cp_type = "unknown"
+                result["chokepoints"].append(
+                    {
+                        "type": cp_type,
+                        "description": text(cp.get("description", ""), ""),
+                        "confidence": "medium",
+                    }
+                )
 
         us_china = raw.get("us_china_chain", {})
         if isinstance(us_china, dict):
             result["us_china_chain"] = {
-                "role": str(us_china.get("role", "待分析")),
-                "sanction_risk": str(us_china.get("sanction_risk", "待评估")),
-                "dual_chain_impact": str(us_china.get("dual_chain_impact", "待评估")),
+                key: text(us_china.get(key, default), default)
+                for key, default in (
+                    ("role", "待分析"),
+                    ("sanction_risk", "待评估"),
+                    ("dual_chain_impact", "待评估"),
+                )
             }
-
-        drivers = raw.get("industry_drivers", [])
-        if isinstance(drivers, list):
-            result["industry_drivers"] = [str(d) for d in drivers if d]
 
         return result
 

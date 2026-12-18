@@ -47,7 +47,11 @@ from .ifind_fundamental_adapter import IfindFetcher, IfindSource
 from .tushare_ifind_fundamental_adapter import TushareIfindFundamentalAdapter
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 from .mx_data_adapter import MXSource, _cn_period_to_yyyymmdd
-from .realtime_types import CircuitBreaker, sanitize_non_finite_quote_scalars
+from .realtime_types import (
+    CircuitBreaker,
+    sanitize_non_finite_quote_scalars,
+    strip_rejected_volume_ratio,
+)
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -70,6 +74,47 @@ STANDARD_COLUMNS = [
     "amount",
     "pct_chg",
 ]
+
+
+def resolve_daily_end_bound(
+    end_date: str, stock_code: str
+) -> str:
+    """把闭区间日线 ``end_date`` 夹到最近已完成交易日的日历日（issue #168）。
+
+    日线窗口以 ``end_date`` 为闭区间日历日，但请求"今天"时不得泄漏当日未
+    完成 bar。最近已完成交易日经严格的 ``recent_completed_trading_sessions``
+    在市场本地时区解析（收盘前上一交易日、收盘后当日、休市日回落），与宿主
+    机时区无关；历史 ``end_date``（早于已完成交易日）不受影响。严格日历不可
+    用或超范围时无法验证今日 session 是否已完成，保守把上限压到市场本地昨日
+    自然日——宁可少当日 bar，也不接受当日未完成 bar。
+
+    Args:
+        end_date: 闭区间结束日历日（YYYY-MM-DD）
+        stock_code: 股票代码（用于推断市场，无法识别时按 A 股处理）
+
+    Returns:
+        YYYY-MM-DD 的窗口上限日历日；``end_date`` 无法解析时原样返回。
+    """
+    try:
+        end_day = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return end_date
+
+    from src.core.trading_calendar import (
+        get_market_for_stock,
+        get_market_now,
+        recent_completed_trading_sessions,
+    )
+
+    market = get_market_for_stock(stock_code) or "cn"
+    sessions = recent_completed_trading_sessions(market, 1)
+    if sessions is not None:
+        completed = sessions[0]
+    else:
+        from datetime import timedelta
+
+        completed = get_market_now(market).date() - timedelta(days=1)
+    return min(end_day, completed).strftime("%Y-%m-%d")
 
 
 def unwrap_exception(exc: Exception) -> Exception:
@@ -99,6 +144,19 @@ def summarize_exception(exc: Exception) -> Tuple[str, str]:
     error_type = type(root).__name__
     message = str(exc).strip() or str(root).strip() or error_type
     return error_type, " ".join(message.split())
+
+
+def _capital_block_status(flow_status: Any) -> str:
+    """把资金流源块状态映射为基本面块顶层状态（issue #174 复审）。
+
+    ``ok`` → ok；``failed``/``not_supported``/``error`` → failed（全部窗口
+    失败且无事实不得伪装 partial）；其余（含显式 ``partial``）→ partial。
+    """
+    if flow_status == "ok":
+        return "ok"
+    if flow_status in ("failed", "not_supported", "error"):
+        return "failed"
+    return "partial"
 
 
 @require(
@@ -272,12 +330,12 @@ def is_kc_cy_stock(code: str) -> bool:
     """
     Check if the stock is a STAR Market (科创板) or ChiNext (创业板) stock based on its code.
 
-    - STAR Market: Codes starting with 688
-    - ChiNext: Codes starting with 300
+    - STAR Market: Codes starting with 688, and 689 for STAR Market CDRs
+    - ChiNext: Codes starting with 30 (300, 301)
     Both have a ±20% limit.
     """
     c = (code or "").strip().split(".")[0]
-    return c.startswith("688") or c.startswith("30")
+    return c.startswith(("688", "689", "30"))
 
 
 def canonical_stock_code(code: str) -> str:
@@ -539,14 +597,10 @@ class BaseFetcher(ABC):
         处理：
         1. 确保日期列格式正确
         2. 数值类型转换
-        3. 去除空值行
+        3. 剔除收盘价无效的整根 K 线
         4. 按日期排序
         """
         df = df.copy()
-
-        # 确保日期列为 datetime 类型
-        if "date" in df.columns:
-            df["date"] = pd.to_datetime(df["date"])
 
         # 数值列类型转换
         numeric_cols = ["open", "high", "low", "close", "volume", "amount", "pct_chg"]
@@ -554,8 +608,33 @@ class BaseFetcher(ABC):
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        # 去除关键列为空的行
-        df = df.dropna(subset=["close", "volume"])
+        # 收盘价必须有限且为正：None/0/±inf 的 K 线不能进入下游分析（issue #170）。
+        # 成交量/成交额非有限或负值置为缺失（NaN）：价格有效的交易日保留，
+        # 量维度不可核实不伪造；日期无法解析的行整行单独丢弃，不拖垮兄弟行。
+        if "close" in df.columns:
+            close = df["close"]
+            valid_close = (
+                close.notna()
+                & ~close.isin([float("inf"), float("-inf")])
+                & (close > 0)
+            )
+            df = df.loc[valid_close]
+
+        for optional_col in ("volume", "amount"):
+            if optional_col in df.columns:
+                series = df[optional_col]
+                usable = (
+                    series.notna()
+                    & ~series.isin([float("inf"), float("-inf")])
+                    & (series >= 0)
+                )
+                df[optional_col] = series.where(usable)
+
+        if "date" in df.columns:
+            parsed_dates = pd.to_datetime(df["date"], errors="coerce")
+            if parsed_dates.isna().any():
+                df = df.loc[parsed_dates.notna()]
+            df["date"] = parsed_dates.loc[df.index]
 
         # 按日期升序排序
         df = df.sort_values("date", ascending=True).reset_index(drop=True)
@@ -577,13 +656,15 @@ class BaseFetcher(ABC):
         df["ma10"] = df["close"].rolling(window=10, min_periods=1).mean()
         df["ma20"] = df["close"].rolling(window=20, min_periods=1).mean()
 
-        # 量比：当日成交量 / 5日平均成交量
+        # 量比：当日成交量 / 前5日均量（shift 1）
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        # 该行为目前保留（按需求不改逻辑）。
-        avg_volume_5 = df["volume"].rolling(window=5, min_periods=1).mean()
-        df["volume_ratio"] = df["volume"] / avg_volume_5.shift(1)
-        df["volume_ratio"] = df["volume_ratio"].fillna(1.0)
+        # 该具名量比要求 5 个完整的有限先验样本（min_periods=5）：窗口内有
+        # 缺失/非有限/负样本时不产出伪测量值；不可计算一律 NaN（issue #170）。
+        # MA 仍为部分序列口径（min_periods=1），按既有政策保留。
+        prior_avg = df["volume"].rolling(window=5, min_periods=5).mean().shift(1)
+        ratio = df["volume"] / prior_avg.where(prior_avg > 0)
+        df["volume_ratio"] = ratio.replace([float("inf"), float("-inf")], float("nan"))
 
         # 保留2位小数
         for col in ["ma5", "ma10", "ma20", "volume_ratio"]:
@@ -2772,6 +2853,11 @@ class DataFetcherManager:
                 # 契约）；确有非法字段时返回副本，fetcher 持有的原引用不被改。
                 if quote is not None:
                     quote = sanitize_non_finite_quote_scalars(quote)
+                if quote is not None:
+                    # Issue #169 复审：未准入的供应商量比在补源判据与合并
+                    # 之前按缺失处理（主源不早停、补充不入锚），锚点价格
+                    # 与其余事实经副本保留。
+                    quote = strip_rejected_volume_ratio(quote, market="cn")
                 if quote is not None and quote.has_basic_data():
                     record_provider_run(
                         data_type="realtime_quote",
@@ -3636,10 +3722,11 @@ class DataFetcherManager:
             (result, error, duration_ms)
         """
         start = time.time()
-        from src.core.research_run import current_research, ResearchStopped
+        from src.core.research_run import completion_tracker, current_research, ResearchStopped
         run = current_research.get()
         if run is not None:
             run.check()
+        tracker = completion_tracker()  # join 超时仍在途的 worker 完成跟踪（见 completion_tracker）
         timeout_value = max(0.0, timeout_seconds)
         if timeout_value <= 0:
             return None, f"{task_name} timeout", 0
@@ -3649,7 +3736,7 @@ class DataFetcherManager:
         result_holder: Dict[str, Any] = {}
         error_holder: Dict[str, Exception] = {}
         from concurrent.futures import Future
-        completion: Future[None] | None = Future() if run is not None else None
+        completion: Future[None] | None = Future() if tracker is not None else None
 
         if not self._fundamental_timeout_slots.acquire(blocking=False):
             return (
@@ -3657,8 +3744,8 @@ class DataFetcherManager:
                 f"{task_name} timeout worker pool exhausted",
                 int(timeout_value * 1000),
             )
-        if run is not None and completion is not None:
-            run.track(completion)
+        if tracker is not None and completion is not None:
+            tracker(completion)
 
         def runner() -> None:
             token = request_deadline.set(deadline)
@@ -4524,12 +4611,16 @@ class DataFetcherManager:
     def get_fundamental_context(
         self, stock_code: str, budget_seconds: Optional[float] = None,
         include_sector_flows: bool = True,
+        valuation_omit: tuple[str, ...] = (),
     ) -> Dict[str, Any]:
         """
         Aggregate fundamental blocks with fail-open semantics.
 
         ``include_sector_flows=False``（issue #64 深研阶段 0）：行业资金榜退役，
         个股资金块不取板块榜；其余消费者默认不变。
+        ``valuation_omit``（issue #125 同轮估值复用）：调用方已确证合资格的
+        Choice 估值指标（PETTM/PB/MV），聚合按既有 omit 语义省去对应出站；
+        空元组（默认）行为不变。仅 Choice 主源路径消费。
         """
         from src.config import get_config
 
@@ -4551,7 +4642,7 @@ class DataFetcherManager:
             )
 
         if getattr(config, "data_source_profile", "legacy") == "choice":
-            return self._build_choice_fundamental_context(stock_code, budget_seconds, include_sector_flows=include_sector_flows)
+            return self._build_choice_fundamental_context(stock_code, budget_seconds, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit)
 
         stage_timeout = float(
             budget_seconds
@@ -5131,7 +5222,7 @@ class DataFetcherManager:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
         return result_ctx
 
-    def _build_choice_fundamental_context(self, code: str, budget_seconds: Optional[float], include_sector_flows: bool = True) -> Dict[str, Any]:
+    def _build_choice_fundamental_context(self, code: str, budget_seconds: Optional[float], include_sector_flows: bool = True, valuation_omit: tuple[str, ...] = ()) -> Dict[str, Any]:
         from src.config import get_config
         from data_provider.mx_data_adapter import financial_refresh
         from data_provider.ifind_http_daily_adapter import http_financial_participation_active
@@ -5173,10 +5264,10 @@ class DataFetcherManager:
             if deep_scope_key:
                 need = f"{need}:deep"
             run_key = supplier_need_key("choice", config.financial_cache_contract, need, code, refresh[1] if refresh else "")
-            return run.single_fetch(run_key, lambda: self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows), timeout=max(0.0, budget))
-        return self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows)
+            return run.single_fetch(run_key, lambda: self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit), timeout=max(0.0, budget))
+        return self._build_choice_fundamental_context_uncached(code, budget_seconds, run, include_sector_flows=include_sector_flows, valuation_omit=valuation_omit)
 
-    def _build_choice_fundamental_context_uncached(self, code: str, budget_seconds: Optional[float], run: Any, include_sector_flows: bool = True) -> Dict[str, Any]:
+    def _build_choice_fundamental_context_uncached(self, code: str, budget_seconds: Optional[float], run: Any, include_sector_flows: bool = True, valuation_omit: tuple[str, ...] = ()) -> Dict[str, Any]:
         from src.config import get_config
         from data_provider.choice_adapter import ChoiceAdapter
         from data_provider.ifind_http_daily_adapter import http_financial_participation_active
@@ -5374,6 +5465,11 @@ class DataFetcherManager:
         # 未达规则的字段仍走 Choice，合并层按来源优先覆盖。
         omit = omit + tuple(indicator for field, indicator in _CHOICE_VALUATION_INDICATORS.items()
                             if field in valuation_records and valuation_records[field]["rule_eligible"])
+        # issue #125 同轮估值复用：独立专项调用方已确证合资格的估值指标
+        # （同轮快照 PE/PB/MV）按同一 omit 语义省去 Choice 出站；只收敛
+        # 已知估值指标集，其余行为不变。
+        omit = omit + tuple(indicator for indicator in valuation_omit
+                            if indicator in _CHOICE_VALUATION_INDICATORS.values())
         # 必要 Choice 先执行；iFinD 主营/股东再决定可选 Choice 缺项。同一绝对截止时间不重置。
         choice_deadline = deadline - verification_budget
         adapter = ChoiceAdapter()
@@ -5829,8 +5925,10 @@ class DataFetcherManager:
             if not include_sector_flows:
                 # issue #64：行业资金榜退役路径——零 sector 出站，状态只看个股资金；
                 # 退役字段整键缺席（真实报告反例：{} 空占位曾进入模型输入）。
+                # issue #174 复审：源块 failed（全部窗口失败、无事实）顶层如实
+                # failed，不得伪装 partial；真实 partial（含合法 0.0）保持。
                 return self._build_fundamental_block(
-                    "ok" if stock_flow["status"] == "ok" else "partial",
+                    _capital_block_status(stock_flow["status"]),
                     {"stock_flow": stock_flow},
                     [{"provider": str(stock_flow.get("source") or "choice"), "result": stock_flow["status"], "duration_ms": 0}],
                     stock_flow["errors"],
@@ -5841,8 +5939,27 @@ class DataFetcherManager:
                 max(0.0, deadline - time.monotonic()), "capital_sector",
             )
             sector = sector if isinstance(sector, dict) else {}
+            stock_ok = stock_flow["status"] == "ok"
+            stock_failed = _capital_block_status(stock_flow["status"]) == "failed"
+            # 行业榜可用行按既有结果契约判定（top/bottom 任一非空；行由
+            # 适配器数值化后产出，缺席/空/不可用行不构成 partial）。
+            sector_rankings = sector.get("sector_rankings") or {}
+            sector_has_rows = bool(sector_rankings.get("top")) or bool(
+                sector_rankings.get("bottom")
+            )
+            # issue #174 回归收尾：个股全部窗口失败但已独立核验的行业榜有
+            # 可用行时，顶层如实 partial（行业-only partial），不得整块误标
+            # failed 抹掉有效行业事实；行业榜缺席/空时无任何已验证事实仍为
+            # failed。无行业榜（深研范围）不新增出站，状态只看个股资金。
+            block_status = (
+                "partial"
+                if stock_failed and sector_has_rows
+                else "failed"
+                if stock_failed
+                else ("ok" if stock_ok and not sector_error and not sector.get("errors") else "partial")
+            )
             return self._build_fundamental_block(
-                "ok" if stock_flow["status"] == "ok" and not sector_error and not sector.get("errors") else "partial", {"stock_flow": stock_flow, "sector_rankings": sector.get("sector_rankings", {})},
+                block_status, {"stock_flow": stock_flow, "sector_rankings": sector_rankings},
                 [{"provider": str(stock_flow.get("source") or "choice"), "result": stock_flow["status"], "duration_ms": cost_ms}],
                 stock_flow["errors"] + sector.get("errors", []) + ([sector_error] if sector_error else []),
             )

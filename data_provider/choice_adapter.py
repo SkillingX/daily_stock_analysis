@@ -438,6 +438,13 @@ class ChoiceAdapter:
                 assert cls._connection is not None
                 if run is not None:
                     run.check()
+                from src.core.research_run import parent_cancel_check
+
+                # 深研联动 scope 清了 current_research——派发前用窄父回调核对
+                # 取消（不恢复来源/授权上下文；已发出的独占原生请求不取消）
+                _check = parent_cancel_check.get()
+                if _check is not None:
+                    _check()
                 if deadline <= monotonic():
                     _fail("lock_wait_timeout", "lock_wait_timeout")
                 stage = "dispatched"

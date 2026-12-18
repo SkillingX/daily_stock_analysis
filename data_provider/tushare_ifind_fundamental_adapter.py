@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 
 from .ifind_fundamental_adapter import IfindSource
 from .cross_source_validator import AnchorReading, adopted_field_record, source_failure_reason
-from src.core.research_run import current_research, ResearchStopped
+from src.core.research_run import completion_tracker, current_research, ResearchStopped
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +273,7 @@ class TushareIfindFundamentalAdapter:
 
         futures = {}
         run = current_research.get()
+        tracker = completion_tracker()  # wait 超时后仍在途的 worker 完成跟踪（见 completion_tracker）
         for _, anchor in items:
             if run is not None:
                 run.check()
@@ -284,8 +285,8 @@ class TushareIfindFundamentalAdapter:
                 self._slots.release()
                 raise
             future.add_done_callback(lambda _: self._slots.release())
-            if run is not None:
-                run.track(future)
+            if tracker is not None:
+                tracker(future)
             futures[anchor] = future
         concurrent.futures.wait(list(futures.values()), timeout=None if deadline is None else max(0.0, deadline - monotonic()))
         values: Dict[str, Optional[AnchorReading]] = {}

@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 核心分析流水线
 """
 
 import logging
+import math
 import threading
 import time
 import uuid
@@ -28,6 +29,14 @@ from src.scheduler import stop_requested as pipeline_stopped
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import normalize_stock_code
+from data_provider.realtime_types import (
+    RealtimeSource,
+    safe_float,
+    _cn_daily_volume_in_shares,
+    drop_rejected_volume_ratio_record,
+    project_analytical_quote_payload,
+    tencent_provider_volume_ratio,
+)
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -36,6 +45,16 @@ from src.analyzer import (
     stabilize_decision_with_structure,
 )
 from src.notification import NotificationService, NotificationChannel
+from src.services.report_input_status import (
+    build_news_outcome_from_agent_log,
+    build_news_outcome_from_intel,
+    build_adopted_news_from_agent_log,
+    build_adopted_news_from_intel,
+    build_adopted_quote_provenance,
+    compose_report_run_metadata,
+    render_news_status_text,
+    scope_agent_news_tool_log,
+)
 from src.report_language import (
     infer_decision_type_from_advice,
     localize_confidence_level,
@@ -44,6 +63,7 @@ from src.report_language import (
     normalize_report_language,
     strip_retired_chip_structure,
 )
+from src.schemas.decision_action import localize_action_label
 from src.search_service import SearchService
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
@@ -51,7 +71,11 @@ from src.market_phase_summary import (
     MARKET_PHASE_SUMMARY_KEY,
     render_market_phase_summary,
 )
-from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
+from src.daily_market_context_guardrail import (
+    align_guarded_sell_position_fields,
+    apply_daily_market_context_guardrail,
+    dashboard_softening_evidenced,
+)
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
 from src.services.daily_market_context import (
     DailyMarketContext,
@@ -78,6 +102,11 @@ from src.services.decision_signal_extractor import (
 )
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.utils.data_processing import (
+    finite_nonnegative_volume,
+    finite_price_change_ratio,
+    finite_volume_change_ratio,
+)
 from src.core.research_run import ResearchStopped
 from src.core.trading_calendar import (
     build_market_phase_context,
@@ -85,12 +114,19 @@ from src.core.trading_calendar import (
     get_market_for_stock,
     get_market_now,
     is_market_open,
+    provider_quote_session_admission,
+    recent_completed_trading_sessions,
 )
 from data_provider.us_index_mapping import is_us_stock_code
 from bot.models import BotMessage
 
 
 logger = logging.getLogger(__name__)
+
+# 腾讯昨量比分母必须取 quote session 的上一实际交易日；回溯窗口覆盖两周
+# 断档缓存即可，超出视为无法核实（issue #169）。
+_CN_PREV_SESSION_LOOKBACK = 10
+
 
 # 防御性 guard：当实例绕过 __init__（如测试中 __new__）构造时，
 # double-check 初始化 _single_stock_notify_lock 仍然线程安全。
@@ -536,23 +572,32 @@ class StockAnalysisPipeline:
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
             news_result_count: Optional[int] = None
+            # issue #173：每次运行、每只证券固化新闻检索结果状态（成功有结果/
+            # 成功零命中/部分源失败/全失败/检索不可用），独立于快照持久化。
+            news_service_available = bool(
+                self.search_service is not None and self.search_service.is_available
+            )
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            if news_service_available:
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
 
                 # 使用多维度搜索（最多5次搜索）
                 intel_results = self.search_service.search_comprehensive_intel(
                     stock_code=code, stock_name=stock_name, max_searches=5
                 )
+                news_outcome = build_news_outcome_from_intel(
+                    intel_results or {}, service_available=True
+                )
+                # issue #175：冻结本次真正采用的标准化证据值（与
+                # format_intel_report 的输入同一批对象），随报告原子落库。
+                adopted_news = build_adopted_news_from_intel(intel_results)
 
                 # 格式化情报报告
                 if intel_results:
                     news_context = self.search_service.format_intel_report(
                         intel_results, stock_name
                     )
-                    total_results = sum(
-                        len(r.results) for r in intel_results.values() if r.success
-                    )
+                    total_results = news_outcome["total_results"]
                     news_result_count = total_results
                     logger.info(
                         f"{stock_name}({code}) 情报搜索完成: 共 {total_results} 条结果"
@@ -576,6 +621,13 @@ class StockAnalysisPipeline:
                         logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
             else:
                 logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+                news_outcome = build_news_outcome_from_intel(
+                    None, service_available=False
+                )
+                adopted_news: List[Dict[str, Any]] = []
+            news_status_text = render_news_status_text(
+                news_outcome, report_language=report_language
+            )
 
             # Step 5: 获取分析上下文（技术面数据）
             self._emit_progress(58, f"{stock_name}：正在整理分析上下文")
@@ -672,6 +724,7 @@ class StockAnalysisPipeline:
                 result = self.analyzer.analyze(
                     enhanced_context,
                     news_context=news_context,
+                    news_status_text=news_status_text,
                     progress_callback=self._emit_progress,
                     stream_progress_callback=_on_llm_stream,
                     analysis_context_pack_summary=analysis_context_pack_summary,
@@ -788,6 +841,22 @@ class StockAnalysisPipeline:
                         midtrend_compass=getattr(result, "midtrend_compass", None),
                     )
                     result.diagnostic_context_snapshot = context_snapshot
+                    # issue #173：报告输入状态独立于 SAVE_CONTEXT_SNAPSHOT 落库。
+                    # 溯源从实际采纳进报告上下文的行情 payload 构建（issue
+                    # #173 复审）：被 #169 拒绝/投影剥离的字段不得声称。
+                    # issue #175：同时冻结本次采用的资讯证据（adopted_news），
+                    # 原子地随报告一次写入；零采用为空列表（已知），非缺键。
+                    report_run_metadata = compose_report_run_metadata(
+                        news_outcome=news_outcome,
+                        quote_provenance=build_adopted_quote_provenance(
+                            enhanced_context.get("realtime"),
+                            quote=realtime_quote,
+                        ),
+                        query_id=query_id,
+                        stock_code=code,
+                        adopted_news=adopted_news,
+                    )
+                    result.report_run_metadata = report_run_metadata
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -795,6 +864,7 @@ class StockAnalysisPipeline:
                         news_content=news_context,
                         context_snapshot=context_snapshot,
                         save_snapshot=self.save_context_snapshot,
+                        run_metadata=report_run_metadata,
                     )
                     valid_saved_history_id = (
                         isinstance(saved_history_id, int)
@@ -880,13 +950,50 @@ class StockAnalysisPipeline:
         )
 
         # 添加实时行情（兼容不同数据源的字段差异）
+        quote_source_name = None
+        market_code = None
+        market_now = None
+        tencent_cn = False
+        quote_session_admitted = True
         if realtime_quote:
-            # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
-            volume_ratio = getattr(realtime_quote, "volume_ratio", None)
+            # Issue #169：Tencent 报价的当日 session 准入先于任何 today 覆盖
+            # 与供应商量比广告。时间缺失/畸形、前一交易日、当日盘前或超前
+            # 冻结时钟的报价都不得 stamp 为 current bar，也不广告量比。
             quote_source = getattr(realtime_quote, "source", None)
             quote_source_name = getattr(quote_source, "value", quote_source)
             quote_source_name = (
                 str(quote_source_name) if quote_source_name is not None else None
+            )
+            market_code = get_market_for_stock(
+                normalize_stock_code(enhanced.get("code", ""))
+            )
+            tencent_cn = (
+                market_code == "cn"
+                and quote_source_name == RealtimeSource.TENCENT.value
+            )
+            if tencent_cn:
+                market_now = get_market_now(market_code)
+                phase_ctx = (
+                    market_phase_context
+                    if isinstance(market_phase_context, dict)
+                    else {}
+                )
+                session_date = str(
+                    phase_ctx.get("session_date") or market_now.date().isoformat()
+                )[:10]
+                quote_session_admitted = provider_quote_session_admission(
+                    realtime_quote,
+                    session_date=session_date,
+                    market=market_code,
+                    market_now=market_now,
+                )
+            else:
+                quote_session_admitted = True
+            # 供应商量比走共享投影：Tencent 未准入时标记不可用（issue #169）。
+            volume_ratio = tencent_provider_volume_ratio(
+                realtime_quote,
+                market=market_code or "cn",
+                market_now=market_now if tencent_cn else None,
             )
             enhanced["realtime"] = {
                 "name": getattr(realtime_quote, "name", ""),
@@ -933,8 +1040,14 @@ class StockAnalysisPipeline:
             }
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
-        # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足；
+        # issue #169 起 Tencent 报价还须先通过当日 session 准入（时间语义）。
+        if (
+            realtime_quote
+            and trend_result
+            and trend_result.ma5 > 0
+            and quote_session_admitted
+        ):
             price = getattr(realtime_quote, "price", None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -943,18 +1056,39 @@ class StockAnalysisPipeline:
                 ):
                     yesterday_close = enhanced["yesterday"].get("close")
                 orig_today = enhanced.get("today") or {}
-                market_today = (
-                    get_market_now(
-                        get_market_for_stock(
-                            normalize_stock_code(enhanced.get("code", ""))
-                        )
-                    )
-                    .date()
-                    .isoformat()
+                market_now = get_market_now(market_code)
+                market_today = market_now.date().isoformat()
+                phase_ctx = (
+                    market_phase_context
+                    if isinstance(market_phase_context, dict)
+                    else {}
                 )
-                source = getattr(realtime_quote, "source", None)
-                source_name = getattr(source, "value", source)
-                source_name = str(source_name) if source_name is not None else "unknown"
+                session_started = (
+                    phase_ctx.get("is_trading_day") is True
+                    and phase_ctx.get("phase")
+                    in (
+                        "intraday",
+                        "lunch_break",
+                        "closing_auction",
+                        "postmarket",
+                    )
+                )
+                session_date = str(phase_ctx.get("session_date") or market_today)[:10]
+                orig_today_date = (
+                    str(orig_today.get("date") or "")[:10]
+                    if isinstance(orig_today, dict)
+                    else ""
+                )
+                if (
+                    tencent_cn
+                    and session_started
+                    and orig_today_date
+                    and orig_today_date < session_date
+                ):
+                    # Tencent 报价已准入当日 session，把 DB 落后的 today 行
+                    # 让位为 yesterday；非 Tencent 源不移动 yesterday（issue #169）。
+                    enhanced["yesterday"] = dict(orig_today)
+                    yesterday_close = orig_today.get("close")
                 open_p = (
                     getattr(realtime_quote, "open_price", None)
                     or getattr(realtime_quote, "pre_close", None)
@@ -979,8 +1113,8 @@ class StockAnalysisPipeline:
                     "ma10": trend_result.ma10,
                     "ma20": trend_result.ma20,
                     "date": market_today,
-                    "data_source": f"realtime:{source_name}",
-                    "realtime_source": source_name,
+                    "data_source": f"realtime:{quote_source_name}",
+                    "realtime_source": quote_source_name,
                     "is_estimated": True,
                 }
                 estimated_fields = [
@@ -1055,30 +1189,48 @@ class StockAnalysisPipeline:
                     price, trend_result.ma5, trend_result.ma10, trend_result.ma20
                 )
                 enhanced["date"] = market_today
+                # 旧的 price/volume_change_ratio 描述的是被替换的历史
+                # today 行：替换边界统一摘除（不论源），仅在共享资格检查
+                # 给出合格新值时重设——分母失效/溢出等不合格结果按缺失
+                # 处理，不残留旧值（issue #169/#170 复审）。
+                enhanced.pop("price_change_ratio", None)
+                enhanced.pop("volume_change_ratio", None)
+                yesterday = enhanced.get("yesterday")
                 if yesterday_close is not None:
-                    try:
-                        yc = float(yesterday_close)
-                        if yc > 0:
-                            enhanced["price_change_ratio"] = round(
-                                (price - yc) / yc * 100, 2
-                            )
-                    except (TypeError, ValueError):
-                        pass
-                if vol is not None and enhanced.get("yesterday"):
-                    yest_vol = (
-                        enhanced["yesterday"].get("volume")
-                        if isinstance(enhanced["yesterday"], dict)
-                        else None
+                    price_change_ratio = finite_price_change_ratio(
+                        price, yesterday_close
                     )
-                    if yest_vol is not None:
-                        try:
-                            yv = float(yest_vol)
-                            if yv > 0:
-                                enhanced["volume_change_ratio"] = round(
-                                    float(vol) / yv, 2
-                                )
-                        except (TypeError, ValueError):
-                            pass
+                    if price_change_ratio is not None:
+                        enhanced["price_change_ratio"] = round(price_change_ratio, 2)
+                if vol is not None and isinstance(yesterday, dict):
+                    if tencent_cn:
+                        yesterday_date = str(yesterday.get("date") or "")[:10]
+                        # 分母必须是 quote session 的上一实际交易日，而不是
+                        # 任何更早的缓存 bar（issue #169）。
+                        prev_session = (
+                            self._previous_completed_session_date(
+                                market_code, session_date, market_now
+                            )
+                            if session_date
+                            else None
+                        )
+                        yv = (
+                            _cn_daily_volume_in_shares(
+                                yesterday, code=str(enhanced.get("code", ""))
+                            )
+                            if prev_session and yesterday_date == prev_session
+                            else None
+                        )
+                    else:
+                        yv = safe_float(yesterday.get("volume"))
+                    latest_volume = safe_float(vol)
+                    volume_change_ratio = finite_volume_change_ratio(
+                        latest_volume, yv
+                    )
+                    if volume_change_ratio is not None:
+                        enhanced["volume_change_ratio"] = round(
+                            volume_change_ratio, 2
+                        )
 
         # ETF/index flag for analyzer prompt (Fixes #274)
         enhanced["is_index_etf"] = SearchService.is_index_or_etf(
@@ -1381,8 +1533,21 @@ class StockAnalysisPipeline:
                 report_language=report_language,
             )
 
+            agent_quote_dict: Optional[Dict[str, Any]] = None
             if realtime_quote:
-                initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
+                agent_quote_dict = self._safe_to_dict(realtime_quote) or {}
+                # Issue #169：分析视角共用投影——量比随 session 准入，
+                # 未准入的 Tencent 报价原始量/额标记不可用（与主管线当日
+                # bar 准入同语义），价格与 provenance 原样。
+                project_analytical_quote_payload(
+                    agent_quote_dict,
+                    realtime_quote,
+                    market=get_market_for_stock(normalize_stock_code(code)) or "cn",
+                )
+                drop_rejected_volume_ratio_record(
+                    agent_quote_dict, agent_quote_dict["volume_ratio"]
+                )
+                initial_context["realtime_quote"] = agent_quote_dict
             if trend_result:
                 initial_context["trend_result"] = self._safe_to_dict(trend_result)
 
@@ -1546,8 +1711,10 @@ class StockAnalysisPipeline:
                 # Agent path stores raw objects under agent-style keys (realtime_quote,
                 # trend_result) but the scoring engine expects enhanced_context-style
                 # keys (realtime, trend_analysis, today, yesterday).
-                if realtime_quote:
-                    rt = self._safe_to_dict(realtime_quote) or {}
+                if realtime_quote and agent_quote_dict:
+                    # 复用已投影的 agent_quote_dict（副本）：两次独立时钟
+                    # 投影可能在收盘边界给出互相矛盾的量比/量额语义。
+                    rt = dict(agent_quote_dict)
                     initial_context["realtime"] = rt
                 if trend_result:
                     tr = self._safe_to_dict(trend_result) or {}
@@ -1602,6 +1769,33 @@ class StockAnalysisPipeline:
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
+                    # issue #173：Agent 路径同一套新闻输入状态契约——从本次
+                    # 运行的新闻工具调用归纳，独立于快照落库。溯源取采纳进
+                    # 上下文的投影 payload（agent_quote_dict），不读原始报价。
+                    # issue #175：冻结模型可见的工具证据（同次回合记录）；
+                    # 模型返回后的报告页补充检索不是模型输入，不进 adopted_news。
+                    # 复审 6/最终复审 1：按入参股票选样一次，状态聚合与冻结
+                    # 证据消费同一份过滤日志——并发比较研究里另一证券的
+                    # 成功/失败都不得进入本报告的新闻状态或 adopted。
+                    agent_tool_calls_log = scope_agent_news_tool_log(
+                        getattr(agent_result, "tool_calls_log", None),
+                        stock_code=code,
+                    )
+                    agent_run_metadata = compose_report_run_metadata(
+                        news_outcome=build_news_outcome_from_agent_log(
+                            agent_tool_calls_log
+                        ),
+                        quote_provenance=build_adopted_quote_provenance(
+                            initial_context.get("realtime_quote"),
+                            quote=realtime_quote,
+                        ),
+                        query_id=query_id,
+                        stock_code=code,
+                        adopted_news=build_adopted_news_from_agent_log(
+                            agent_tool_calls_log
+                        ),
+                    )
+                    result.report_run_metadata = agent_run_metadata
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -1609,6 +1803,7 @@ class StockAnalysisPipeline:
                         news_content=None,
                         context_snapshot=agent_context_snapshot,
                         save_snapshot=self.save_context_snapshot,
+                        run_metadata=agent_run_metadata,
                     )
                     valid_saved_history_id = (
                         isinstance(saved_history_id, int)
@@ -2467,6 +2662,30 @@ class StockAnalysisPipeline:
         else:
             return "巨量"
 
+    def _previous_completed_session_date(
+        self,
+        market_code: Optional[str],
+        ref_date: str,
+        market_now: Any,
+    ) -> Optional[str]:
+        """Resolve the trading session immediately before ``ref_date``.
+
+        Strict calendar resolution; None when the calendar is unavailable or
+        the reference date falls outside the lookback window (issue #169).
+        """
+        sessions = recent_completed_trading_sessions(
+            market_code or "cn",
+            _CN_PREV_SESSION_LOOKBACK,
+            current_time=market_now,
+        )
+        if not sessions:
+            return None
+        for item in sessions:
+            session_text = item.isoformat()
+            if session_text < ref_date:
+                return session_text
+        return None
+
     @staticmethod
     def _compute_ma_status(close: float, ma5: float, ma10: float, ma20: float) -> str:
         """
@@ -2510,7 +2729,8 @@ class StockAnalysisPipeline:
         if not enable_realtime_tech:
             return df
         market = get_market_for_stock(code)
-        market_today = get_market_now(market).date()
+        market_now = get_market_now(market)
+        market_today = market_now.date()
         if market and not is_market_open(market, market_today):
             return df
 
@@ -2538,9 +2758,48 @@ class StockAnalysisPipeline:
         )
         high_p = getattr(realtime_quote, "high", None) or price
         low_p = getattr(realtime_quote, "low", None) or price
-        vol = getattr(realtime_quote, "volume", None) or 0
+        source = getattr(realtime_quote, "source", None)
+        tencent_cn_quote = (
+            market == "cn"
+            and getattr(source, "value", source) == RealtimeSource.TENCENT.value
+        )
+        # Issue #169/#170 复审：量缺失（None）语义对任何源一致——缺失不得
+        # 在准入与单位核实前被 or 0 抹平为真实 0（停牌）。
+        vol = getattr(realtime_quote, "volume", None)
         amt = getattr(realtime_quote, "amount", None)
         pct = getattr(realtime_quote, "change_pct", None)
+
+        volume_unverified = False
+        if tencent_cn_quote:
+            # Issue #169：Tencent 报价先过当日 session 准入（含时间语义），
+            # volume 的真零/缺失不参与准入判定。
+            if not provider_quote_session_admission(
+                realtime_quote,
+                session_date=market_today.isoformat(),
+                market=market,
+                market_now=market_now,
+            ):
+                return df
+            if "volume" in df.columns:
+                # 当日行将被实时行情覆盖；只核对保留的历史行。来源列缺失
+                # 或历史行单位无法证实时放弃混合单位 overlay（bar 原样保留），
+                # quote 量缺失（None）同样使量维度不可核实；真零照常写入。
+                retained = df.iloc[:-1] if last_date >= market_today else df
+                shares = [
+                    _cn_daily_volume_in_shares(bar, code=code)
+                    for bar in retained.to_dict("records")
+                ]
+                volume_unverified = any(
+                    volume is None for volume in shares
+                ) or vol is None
+                if not volume_unverified:
+                    if last_date >= market_today:
+                        shares.append(vol)
+                    df = df.assign(volume=shares)
+                else:
+                    # 历史单位未建立/无法证实或 quote 量缺失：放弃混合单位
+                    # overlay，当日量也不写入（缺失不是真零）。
+                    vol = None
 
         if last_date >= market_today:
             # 使用实时收盘价更新最后一行；先复制，避免修改调用方传入的 df。
@@ -2553,8 +2812,17 @@ class StockAnalysisPipeline:
                 df.loc[idx, "high"] = high_p
             if low_p is not None:
                 df.loc[idx, "low"] = low_p
-            if vol:
-                df.loc[idx, "volume"] = vol
+            if not volume_unverified and "volume" in df.columns:
+                # 当日行被实时 bar 覆盖：有效新测量（真零为停牌语义、非零
+                # 为实时量）随报价写入；报价量缺失时保留存量当日行里合格
+                # 的量（如收盘后已落库的完整日量，不写成 NaN），存量不可
+                # 核实（负/非有限/缺失）则置缺失，不保留坏值前向携带
+                # （issue #170 复审）。Tencent 单位不可核实
+                # （volume_unverified）当日行量保持原样，不抹掉已落库值。
+                if vol is not None:
+                    df.loc[idx, "volume"] = vol
+                elif finite_nonnegative_volume(df.loc[idx, "volume"]) is None:
+                    df.loc[idx, "volume"] = float("nan")
             if amt is not None:
                 df.loc[idx, "amount"] = amt
             if pct is not None:
@@ -2574,6 +2842,8 @@ class StockAnalysisPipeline:
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)
+        if volume_unverified:
+            df.attrs["volume_unverified"] = True
         return df
 
     def _apply_midterm_compass(
@@ -2644,6 +2914,16 @@ class StockAnalysisPipeline:
                 result.decision_type = mapped.decision_type
                 result.action = mapped.action
                 result.operation_advice = mapped.operation_advice
+                result.action_label = localize_action_label(
+                    mapped.action, getattr(result, "report_language", "zh")
+                )
+                self._sync_compass_action_to_dashboard(
+                    result,
+                    decision_type=mapped.decision_type,
+                    action=mapped.action,
+                    action_label=result.action_label,
+                    advice=mapped.operation_advice,
+                )
                 conclusion = getattr(result, "investment_conclusion", None)
                 if isinstance(conclusion, dict):
                     conclusion["action"] = mapped.investment_action
@@ -2672,6 +2952,46 @@ class StockAnalysisPipeline:
         except Exception as exc:
             logger.warning(
                 "[midtrend_compass] skipped for %s: %s", code, exc, exc_info=True
+            )
+
+    @staticmethod
+    def _sync_compass_action_to_dashboard(
+        result: AnalysisResult,
+        *,
+        decision_type: str,
+        action: Any,
+        action_label: Any,
+        advice: str,
+    ) -> None:
+        """Mirror a final Compass action rewrite into the persisted dashboard.
+
+        Issue #172: the dashboard advice/state and the actionable core
+        conclusion must agree with the final public action, or notifications
+        and read-back show a Sell badge beside a stale Watch core. Original
+        model evidence stays in ``midtrend_compass``; the guarded softening
+        limitation is untouched.
+        """
+        dashboard = getattr(result, "dashboard", None)
+        if not isinstance(dashboard, dict):
+            dashboard = {}
+            result.dashboard = dashboard
+        dashboard["operation_advice"] = advice
+        dashboard["decision_type"] = decision_type
+        if "action" in dashboard:
+            dashboard["action"] = action
+        if "action_label" in dashboard:
+            dashboard["action_label"] = action_label
+        core = dashboard.get("core_conclusion")
+        if isinstance(core, dict):
+            core["one_sentence"] = advice
+        # Issue #172 review scope: the instruction-only sell alignment is for
+        # the guarded shape; a Compass-only sell without market guardrail
+        # evidence keeps held-position/position prose untouched.
+        if dashboard_softening_evidenced(dashboard):
+            align_guarded_sell_position_fields(
+                dashboard,
+                action=action,
+                language=getattr(result, "report_language", "zh"),
             )
 
     def _build_context_snapshot(

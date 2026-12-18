@@ -22,6 +22,8 @@ interface HistoryListProps {
   title?: string;
   emptyTitle?: string;
   emptyDescription?: string;
+  /** 面板头部下方的附加控件（如 issue #176 首页日筛输入） */
+  headerExtra?: React.ReactNode;
   className?: string;
 }
 
@@ -45,6 +47,7 @@ export const HistoryList: React.FC<HistoryListProps> = ({
   title,
   emptyTitle,
   emptyDescription,
+  headerExtra,
   className = '',
 }) => {
   const { t } = useUiLanguage();
@@ -149,6 +152,8 @@ export const HistoryList: React.FC<HistoryListProps> = ({
               </Button>
             </div>
           )}
+
+          {headerExtra}
         </div>
 
         {isLoading ? (

@@ -87,7 +87,13 @@ def test_explicit_yoy_identity_survives_source_prefilters(source: str, field: st
     assert adopted_field_record(field, reading)["rule_eligible"]
 
 
-def test_agreeing_margin_changes_do_not_verify_or_score_as_margin() -> None:
+@pytest.mark.usefixtures("offline_egress_guard")
+def test_agreeing_margin_changes_do_not_verify_or_score_as_margin(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 六维周线补取注入空样本（走既有"快照不足→保留共享快照"回退），离线确定性。
+    monkeypatch.setattr(
+        "src.services.history_loader.load_history_df",
+        lambda stock_code, *, days, min_records: (pd.DataFrame(), "fixture"),
+    )
     sources = [SimpleNamespace(name=name, read=lambda code, field, period=None, name=name: parse_metric(name, field, {"销售毛利率同比(%)": 2.0})) for name in ("mx", "ifind")]
     validator = CrossSourceValidator(sources)
     try:

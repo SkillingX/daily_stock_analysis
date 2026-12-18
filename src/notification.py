@@ -1103,7 +1103,18 @@ class NotificationService(
             result.operation_advice,
             result.sentiment_score,
             self._get_report_language(result),
+            action=getattr(result, "action", None),
         )
+
+    def _news_status_line(self, result: AnalysisResult, report_language: str) -> str:
+        """新闻检索状态行（issue #173）：失败/零命中/不可用披露，成功不追加。
+
+        委托共享入口（与历史 Markdown 重建、诊断同一契约）；旧结果对象无
+        该元数据时返回空串，保持原样。
+        """
+        from src.services.report_input_status import news_status_line_for_result
+
+        return news_status_line_for_result(result, report_language)
 
     def generate_dashboard_report(
         self, results: List[AnalysisResult], report_date: Optional[str] = None
@@ -1215,13 +1226,19 @@ class NotificationService(
 
                 # ========== 舆情与基本面概览（放在最前面）==========
                 intel = dashboard.get("intelligence", {}) if dashboard else {}
-                if intel:
+                # issue #173：新闻检索状态（失败/零命中/不可用）如实披露，
+                # intel 为空时状态行独立成立（检索失败通常无舆情内容）。
+                news_status_line = self._news_status_line(result, report_language)
+                if intel or news_status_line:
                     report_lines.extend(
                         [
                             f"### 📰 {labels['info_heading']}",
                             "",
                         ]
                     )
+                    if news_status_line:
+                        report_lines.append(f"**⚠️ {news_status_line}**")
+                        report_lines.append("")
                     # 舆情情绪总结
                     if intel.get("sentiment_summary"):
                         report_lines.append(
@@ -1559,6 +1576,11 @@ class NotificationService(
                 # 重要信息区（舆情+基本面）
                 info_lines = []
 
+                # issue #173：新闻检索状态（失败/零命中/不可用）如实披露
+                news_status_line = self._news_status_line(result, report_language)
+                if news_status_line:
+                    info_lines.append(f"⚠️ {news_status_line}")
+
                 # 业绩预期
                 if intel.get("earnings_outlook"):
                     outlook = str(intel["earnings_outlook"])[:60]
@@ -1812,11 +1834,16 @@ class NotificationService(
             dash = r.dashboard or {}
             core = dash.get("core_conclusion", {}) or {}
             one = (core.get("one_sentence") or r.analysis_summary or "")[:60]
-            lines.append(
+            line = (
                 f"**{name}({r.code})** {emoji} "
                 f"{localize_operation_advice(r.operation_advice, report_language)} | "
                 f"{labels['score_label']} {r.sentiment_score} | {one}"
             )
+            # issue #173：简报同样披露新闻检索状态（紧凑追加）
+            news_status = self._news_status_line(r, report_language)
+            if news_status:
+                line += f" | ⚠️ {news_status}"
+            lines.append(line)
         lines.append("")
         lines.append(f"*{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*")
         models = self._collect_models_used(results)
@@ -1883,6 +1910,15 @@ class NotificationService(
 
         # 重要信息（舆情+基本面）
         info_added = False
+        # issue #173：新闻检索状态（失败/零命中/不可用）如实披露，
+        # intel 为空时状态行独立成立。
+        news_status_line = self._news_status_line(result, report_language)
+        if news_status_line:
+            lines.append(f"### 📰 {labels['info_heading']}")
+            lines.append("")
+            lines.append(f"**⚠️ {news_status_line}**")
+            lines.append("")
+            info_added = True
         if intel:
             if intel.get("earnings_outlook"):
                 if not info_added:
@@ -2788,7 +2824,8 @@ class NotificationBuilder:
 
         for r in sorted(results, key=lambda x: x.sentiment_score, reverse=True):
             _, emoji, _ = get_signal_level(
-                r.operation_advice, r.sentiment_score, report_language
+                r.operation_advice, r.sentiment_score, report_language,
+                action=getattr(r, "action", None),
             )
             name = get_localized_stock_name(r.name, r.code, report_language)
             lines.append(

@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
@@ -32,6 +33,7 @@ vi.mock('../../api/history', () => ({
     getRecordFlow: vi.fn(),
     getStockBarList: vi.fn().mockResolvedValue({ total: 0, items: [] }),
     deleteByCode: vi.fn(),
+    deleteRecords: vi.fn(),
   },
 }));
 
@@ -1125,7 +1127,11 @@ describe('HomePage', () => {
     expect(historyApi.getMarkdown).toHaveBeenCalledWith(marketReviewHistoryReport.meta.id);
 
     expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
-    expect(navigateMock).not.toHaveBeenCalled();
+    // R1：可见报告（含大盘复盘）与地址保持一致——自动选择会同步 report 参数。
+    expect(navigateMock).toHaveBeenCalledWith(
+      expect.objectContaining({ search: expect.stringContaining('report=2') }),
+      expect.objectContaining({ replace: true }),
+    );
   });
 
   it('clears live market review output when switching to a history report', async () => {
@@ -1216,5 +1222,730 @@ describe('HomePage', () => {
     expect(await screen.findByText('大盘复盘摘要')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '市场情绪与赚钱效应' })).toBeInTheDocument();
     expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(2);
+  });
+
+  describe('home history review deep links and day filter (#176)', () => {
+    const deepLinkReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 2,
+        queryId: 'q-2',
+        stockCode: '000001',
+        stockName: '平安银行',
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '深链指定报告内容',
+      },
+    };
+
+    it('opens the deep-linked report without auto-selecting the first item', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [historyItem, { ...historyItem, id: 2, queryId: 'q-2', stockName: '平安银行', stockCode: '000001' }],
+        watermark: 2,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(deepLinkReport);
+
+      render(
+        <MemoryRouter initialEntries={['/?report=2']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await screen.findByText('深链指定报告内容');
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(2);
+    });
+
+    it('shows an explicit error state for deleted deep-link reports', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockRejectedValue({
+        response: { status: 404, data: { detail: { message: '历史记录不存在或已删除' } } },
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?report=99999']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('历史记录不存在或已删除')).toBeInTheDocument();
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(99999);
+    });
+
+    it('applies the date query parameter to the report day filter', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?date=2026-12-15']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+          expect.objectContaining({ normalOnly: true, reportDay: '2026-12-15', limit: 20 }),
+        );
+      });
+    });
+
+    it('clears a stale store day filter when remounting without a date param', async () => {
+      // 路由重进首页（URL 无参数）不得继承全局 store 残留的日筛。
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      useStockPoolStore.setState({ historyReportDay: '2026-12-17' });
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+          expect.objectContaining({ normalOnly: true, limit: 20 }),
+        );
+      });
+      expect(vi.mocked(historyApi.getList)).not.toHaveBeenCalledWith(
+        expect.objectContaining({ reportDay: '2026-12-17' }),
+      );
+      expect(useStockPoolStore.getState().historyReportDay).toBeNull();
+    });
+
+    it('clears stale rows atomically on remount with a different date and keeps failure from resurfacing them', async () => {
+      // SPA 生命周期内带不同 ?date 重新进入首页：挂载即原子切换作用域，
+      // 旧日期的行/页链不得在新日期名下暴露（含初始请求失败路径）；
+      // 挂载切换不发独立请求，初始加载按新筛选恰好执行一次。
+      useStockPoolStore.setState({
+        historyItems: [{ ...historyItem, id: 21, queryId: 'q-21' }],
+        selectedHistoryIds: [21],
+        historyNextCursor: 'cursor-17th',
+        hasMore: true,
+        currentPage: 2,
+        historyReportDay: '2026-12-17',
+      });
+
+      vi.mocked(historyApi.getList).mockRejectedValue({
+        response: { status: 503, data: { detail: { message: '服务暂不可用' } } },
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?date=2026-12-18']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // 挂载同步清空：不等待网络即不得回显旧行。
+      expect(useStockPoolStore.getState().historyItems).toEqual([]);
+      expect(useStockPoolStore.getState().historyNextCursor).toBeNull();
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+          expect.objectContaining({ normalOnly: true, reportDay: '2026-12-18', limit: 20 }),
+        );
+      });
+      // 恰好一次首页列表初始请求：挂载切换不重复发请求
+      // （同 mock 上的大盘复盘列表调用不计入）。
+      const homeCalls = vi
+        .mocked(historyApi.getList)
+        .mock.calls.filter(([params]) => (params as { normalOnly?: boolean }).normalOnly === true);
+      expect(homeCalls).toHaveLength(1);
+      expect(homeCalls[0][0]).toEqual(
+        expect.objectContaining({ normalOnly: true, reportDay: '2026-12-18', limit: 20 }),
+      );
+      // 初始请求失败：错误如实可见，旧数据不回显。
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().error).not.toBeNull();
+      });
+      expect(useStockPoolStore.getState().historyItems).toEqual([]);
+      expect(useStockPoolStore.getState().selectedHistoryIds).toEqual([]);
+    });
+
+    it('updates the day filter and URL from the date input', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      const dayInput = await screen.findByLabelText('按上海报告日筛选');
+      fireEvent.change(dayInput, { target: { value: '2026-12-16' } });
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenLastCalledWith(
+          expect.objectContaining({ normalOnly: true, reportDay: '2026-12-16' }),
+        );
+      });
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('date=2026-12-16');
+
+      fireEvent.click(screen.getByRole('button', { name: '清除日筛' }));
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenLastCalledWith(
+          expect.objectContaining({ normalOnly: true, limit: 20 }),
+        );
+      });
+      const clearNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(clearNavigate?.search ?? '').not.toContain('date=');
+    });
+
+    it('syncs the stable report id into the URL when selecting a report', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 2,
+        page: 1,
+        limit: 20,
+        items: [historyItem, { ...historyItem, id: 2, queryId: 'q-2', stockName: '平安银行', stockCode: '000001' }],
+        watermark: 2,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      const itemButton = await screen.findByRole('button', { name: /平安银行/ });
+      fireEvent.click(itemButton);
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getDetail)).toHaveBeenCalledWith(2);
+      });
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('report=2');
+    });
+
+    it('marks legacy records without report day as unknown timezone', async () => {
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, reportDay: null }],
+        watermark: 1,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('时区未知')).toBeInTheDocument();
+    });
+
+    it('follows the visible report when a batch delete auto-selects the next one', async () => {
+      // R1：删除正在查看的报告 A 后自动顺延到 B，地址必须换成 B；
+      // 被删 A 的旧链接在别的访问里保持 404（深链不变语义不变）。
+      const itemA = { ...historyItem, id: 3, queryId: 'q-3', stockCode: '000001', stockName: '平安银行' };
+      const itemB = { ...historyItem, id: 2, queryId: 'q-2' };
+      const reportB = {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 2, queryId: 'q-2' },
+        summary: { ...historyReport.summary, analysisSummary: '顺延后的贵州茅台' },
+      };
+
+      useStockPoolStore.setState({
+        historyItems: [itemB, itemA],
+        selectedReport: {
+          ...historyReport,
+          meta: { ...historyReport.meta, id: 3, queryId: 'q-3', stockCode: '000001', stockName: '平安银行' },
+        },
+        selectedHistoryIds: [3],
+      });
+      vi.mocked(historyApi.getList)
+        .mockResolvedValueOnce({
+          total: 2,
+          page: 1,
+          limit: 20,
+          items: [itemB, itemA],
+          watermark: 3,
+          nextCursor: null,
+        })
+        .mockResolvedValue({
+          total: 1,
+          page: 1,
+          limit: 20,
+          items: [itemB],
+          watermark: 2,
+          nextCursor: null,
+        });
+      vi.mocked(historyApi.deleteRecords).mockResolvedValue({ deleted: 1 });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(reportB);
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // R2：入口携带的选中 A（id3）是会话间残留，不推进地址；地址只在
+      // 本会话内真实选择（删除顺延到 B）后变化。
+      await screen.findByText('趋势维持强势');
+
+      const historyPanel = within(screen.getByTestId('home-history-list-scroll'));
+      fireEvent.click(historyPanel.getByRole('button', { name: '删除' }));
+
+      await waitFor(() => {
+        expect(historyApi.deleteRecords).toHaveBeenCalledWith([3]);
+      });
+      await waitFor(
+        () => {
+          expect(vi.mocked(historyApi.getDetail)).toHaveBeenLastCalledWith(2);
+        },
+        { timeout: 3000 },
+      );
+      await screen.findByText('顺延后的贵州茅台');
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenLastCalledWith(2);
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('report=2');
+    });
+
+    it('keeps a direct 404 target URL on warm entry with a different stale selection', async () => {
+      // R2：全局残留的是另一份报告 B(#2) 时，带直连目标 ?report=3 的入口
+      // 不得把地址改写成 #2；陈旧正文清除、目标地址保持、404 明确可见。
+      const staleB = {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 2, queryId: 'q-2' },
+        summary: { ...historyReport.summary, analysisSummary: '残留的B正文' },
+      };
+      useStockPoolStore.setState({ selectedReport: staleB });
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockRejectedValue({
+        response: { status: 404, data: { detail: { message: '历史记录不存在' } } },
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?report=3']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await screen.findByText('历史记录不存在');
+      // 直连目标入口不得触发任何指向陈旧选择 #2 的地址改写；
+      // 初始地址 report=3 保持不变（无 navigate 调用即未改写）。
+      for (const [to] of navigateMock.mock.calls) {
+        expect((to as { search?: string }).search ?? '').not.toContain('report=2');
+      }
+      expect(screen.queryByText('残留的B正文')).not.toBeInTheDocument();
+    });
+
+    it('starts the deep-link detail independently of the initial list', async () => {
+      // R1 补充：初始列表被延迟时，晚到的个股栏点击（较新的请求世代）
+      // 必须胜过深链选择；列表释放后可见报告与地址仍是被点击的报告。
+      const deepLinkReport = {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 3, queryId: 'q-3', stockCode: '000001', stockName: '平安银行' },
+      };
+      const clickedReport = {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 2, queryId: 'q-2' },
+        summary: { ...historyReport.summary, analysisSummary: '用户点击的贵州茅台' },
+      };
+
+      let releaseList: (value: unknown) => void = () => {};
+      const listPromise = new Promise((resolve) => {
+        releaseList = resolve;
+      });
+      vi.mocked(historyApi.getList).mockReturnValue(listPromise as never);
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            id: 2,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getDetail)
+        .mockResolvedValueOnce(deepLinkReport)
+        .mockResolvedValueOnce(clickedReport);
+
+      render(
+        <MemoryRouter initialEntries={['/?report=3']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      const stockBarButton = await screen.findByRole('button', {
+        name: '贵州茅台 600519 历史记录',
+      });
+      fireEvent.click(stockBarButton);
+      await screen.findByText('用户点击的贵州茅台');
+
+      releaseList({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [{ ...historyItem, id: 3, queryId: 'q-3', stockCode: '000001', stockName: '平安银行' }],
+        watermark: 3,
+        nextCursor: null,
+      });
+      await screen.findByText('用户点击的贵州茅台');
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenLastCalledWith(2);
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('report=2');
+    });
+
+    it('does not clear a newer selection when a stock delete resolves late', async () => {
+      // R2 补审：按股票删除在途期间用户选中的新报告，不得被闭包捕获的
+      // 旧选择在决议时误清。
+      const maotaiReport = {
+        ...historyReport,
+        meta: { ...historyReport.meta, id: 1, queryId: 'q-1' },
+        summary: { ...historyReport.summary, analysisSummary: '新选的茅台报告' },
+      };
+      useStockPoolStore.setState({
+        selectedReport: {
+          ...historyReport,
+          meta: {
+            ...historyReport.meta,
+            id: 3,
+            queryId: 'q-3',
+            stockCode: '000001',
+            stockName: '平安银行',
+          },
+        },
+      });
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 2,
+        items: [
+          {
+            id: 1,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+          {
+            id: 3,
+            stockCode: '000001',
+            stockName: '平安银行',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      let releaseDelete: (value: { deleted: number }) => void = () => {};
+      const deletePromise = new Promise<{ deleted: number }>((resolve) => {
+        releaseDelete = resolve;
+      });
+      vi.mocked(historyApi.deleteByCode).mockReturnValueOnce(deletePromise);
+      vi.mocked(historyApi.getDetail).mockResolvedValue(maotaiReport);
+
+      render(
+        <MemoryRouter initialEntries={['/']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: '删除 平安银行 历史记录' }),
+      );
+      fireEvent.click(
+        await screen.findByRole('button', { name: '贵州茅台 600519 历史记录' }),
+      );
+      await screen.findByText('新选的茅台报告');
+
+      releaseDelete({ deleted: 2 });
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(1);
+      });
+      expect(vi.mocked(historyApi.getDetail)).toHaveBeenLastCalledWith(1);
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('report=1');
+    });
+
+    it('does not move a user who left Home when a delete ack resolves late', async () => {
+      // R2 最终补审：删除 ACK 在途期间用户已通过侧栏离开首页（去缠论），
+      // 迟到决议不得再发起路由跳转把用户拽回首页。
+      useStockPoolStore.setState({ selectedReport: historyReport });
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            id: 1,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      let releaseDelete: (value: { deleted: number }) => void = () => {};
+      const deletePromise = new Promise<{ deleted: number }>((resolve) => {
+        releaseDelete = resolve;
+      });
+      let releaseDelete2: (value: { deleted: number }) => void = () => {};
+      const deletePromise2 = new Promise<{ deleted: number }>((resolve) => {
+        releaseDelete2 = resolve;
+      });
+      vi.mocked(historyApi.deleteByCode)
+        .mockReturnValueOnce(deletePromise)
+        .mockReturnValueOnce(deletePromise2);
+      vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+      // R3：真实开发入口是 StrictMode（同一实例 setup→cleanup→setup，
+      // ref 不重建），用它包裹同时验证两面：仍挂载时迟到 ACK 照常清除
+      // 被删的可见报告；卸载后的迟到 ACK 不发起路由跳转。
+      const view = render(
+        <StrictMode>
+          <MemoryRouter initialEntries={['/']}>
+            <HomePage />
+          </MemoryRouter>
+        </StrictMode>,
+      );
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: '删除 贵州茅台 历史记录' }),
+      );
+      releaseDelete({ deleted: 1 });
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().selectedReport).toBeNull();
+      });
+
+      // R4 升级：二次删除前先重选一份有效可见报告（懒路由边界下回调
+      // 须有真实匹配的被选记录，才可能误导航）。
+      fireEvent.click(
+        screen.getByRole('button', { name: '贵州茅台 600519 历史记录' }),
+      );
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(1);
+      });
+
+      // 二次删除在途时模拟浏览器路由已迁往 /chanlun（懒加载中，旧 Home
+      // 仍未卸载），随后释放 ACK：pathname 守卫须拦截回导航，用户停留在
+      // 缠论；之后再卸载，实例守卫不产生额外导航。
+      fireEvent.click(
+        screen.getByRole('button', { name: '删除 贵州茅台 历史记录' }),
+      );
+      window.history.replaceState(null, '', '/chanlun');
+      const callsBeforeLeave = navigateMock.mock.calls.length;
+      releaseDelete2({ deleted: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(navigateMock.mock.calls.length).toBe(callsBeforeLeave);
+      expect(window.location.pathname).toBe('/chanlun');
+      // R5：原首页失去导航权威时，被删报告的缓存正文仍须从全局 store
+      // 对账清除——重开干净首页不再见已删除正文。
+      expect(useStockPoolStore.getState().selectedReport).toBeNull();
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(navigateMock.mock.calls.length).toBe(callsBeforeLeave);
+    });
+
+    it('merges the async report-only URL patch into the latest route', async () => {
+      // R2 最终补审：按股票删除在途期间用户改了日筛，删除决议发出的
+      // report-only 补丁必须并入最新路由（保留新日期、只清 report），
+      // 不把日期打回闭包捕获的旧值。
+      useStockPoolStore.setState({
+        selectedReport: historyReport,
+      });
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            id: 1,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      let releaseDelete: (value: { deleted: number }) => void = () => {};
+      const deletePromise = new Promise<{ deleted: number }>((resolve) => {
+        releaseDelete = resolve;
+      });
+      vi.mocked(historyApi.deleteByCode).mockReturnValueOnce(deletePromise);
+      vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+      render(
+        <MemoryRouter initialEntries={['/?report=1']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: '删除 贵州茅台 历史记录' }),
+      );
+      // 模拟真实路由在用户改日筛前后的最新地址（mock navigate 不更新
+      // window.location，由测试手动置入：改筛前 12-17、改筛后 12-16）。
+      window.history.replaceState(null, '', '/?report=1&date=2026-12-17');
+      fireEvent.change(await screen.findByLabelText('按上海报告日筛选'), {
+        target: { value: '2026-12-16' },
+      });
+      window.history.replaceState(null, '', '/?report=1&date=2026-12-16');
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().historyReportDay).toBe('2026-12-16');
+      });
+
+      releaseDelete({ deleted: 1 });
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().selectedReport).toBeNull();
+      });
+
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search).toContain('date=2026-12-16');
+      expect(lastNavigate?.search).not.toContain('date=2026-12-17');
+      expect(lastNavigate?.search).not.toContain('report=');
+    });
+
+    it('reconciles the list and the visible report after a stock-bar delete', async () => {
+      // R1：个股栏按股票删除走显式对账刷新（翻页链中也生效），并在被删
+      // 股票正是当前报告时清空选择与地址，详情区不残留已删除正文。
+      useStockPoolStore.setState({
+        historyItems: [historyItem],
+        selectedReport: historyReport,
+        currentPage: 2,
+        historyNextCursor: 'cursor-page-2',
+        hasMore: true,
+      });
+      vi.mocked(historyApi.deleteByCode).mockResolvedValue({ deleted: 5 });
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            id: 1,
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            analysisCount: 1,
+            lastAnalysisTime: '2026-03-18T08:00:00Z',
+          },
+        ],
+      });
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 0,
+        page: 1,
+        limit: 20,
+        items: [],
+        watermark: 0,
+        nextCursor: null,
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?report=1']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      const deleteButton = await screen.findByRole('button', {
+        name: '删除 贵州茅台 历史记录',
+      });
+      fireEvent.click(deleteButton);
+
+      await waitFor(() => {
+        expect(historyApi.deleteByCode).toHaveBeenCalledWith('600519');
+        expect(useStockPoolStore.getState().selectedReport).toBeNull();
+        expect(useStockPoolStore.getState().currentPage).toBe(1);
+        expect(useStockPoolStore.getState().historyItems).toEqual([]);
+      });
+      const lastNavigate = navigateMock.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastNavigate?.search ?? '').not.toContain('report=');
+    });
+
+    it('renders known records in Asia/Shanghai regardless of browser timezone', async () => {
+      // DB UTC 2026-12-15T16:00Z → 上海 12/16 00:00（浏览器在洛杉矶也一致）。
+      vi.mocked(historyApi.getList).mockResolvedValue({
+        total: 1,
+        page: 1,
+        limit: 20,
+        items: [
+          {
+            ...historyItem,
+            createdAt: '2026-12-15T08:00:00',
+            createdAtUtc: '2026-12-15T16:00:00',
+            reportDay: '2026-12-16',
+          },
+        ],
+        watermark: 1,
+        nextCursor: null,
+      });
+      vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+
+      render(
+        <MemoryRouter initialEntries={['/?date=2026-12-16']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('2026/12/16 00:00')).toBeInTheDocument();
+      expect(screen.getByText('上海')).toBeInTheDocument();
+      expect(screen.queryByText('时区未知')).not.toBeInTheDocument();
+    });
   });
 });

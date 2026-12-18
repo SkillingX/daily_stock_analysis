@@ -11,7 +11,7 @@ import concurrent.futures
 import json
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 import httpx
@@ -23,7 +23,7 @@ from tests.test_model_concurrency import provider  # noqa: F401 - fixture inject
 
 
 @pytest.fixture
-def report_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice_transport: Any, provider: tuple[str, dict[str, int]]) -> Iterator[tuple[str, dict[str, int], Path]]:
+def report_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice_transport: Any, provider: tuple[str, dict[str, Any]]) -> Iterator[tuple[str, dict[str, Any], Path]]:
     from src.agent.deep_research import orchestrator
     from src.deep_research_dims.context import SharedContext, _safe_fundamental
     from src.services import deep_research_service as service
@@ -95,7 +95,42 @@ def _events(response_text: str) -> list[dict[str, Any]]:
     return [json.loads(line[6:]) for line in response_text.splitlines() if line.startswith("data: ")]
 
 
-def test_generation_saves_usage_metadata_and_history_reads_it(report_http: tuple[str, dict[str, int], Path]) -> None:
+def _run_generate_and_read(base: str, reports_dir: Path, run_id: str,
+                           dims: list[str]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float]:
+    """两 pilot 用例共用的入口块：真实 SSE 消费 + 落盘 dims 读取 + 历史详情读取。
+
+    返回 ``(done, payload, detail, wall_seconds)``——``wall_seconds`` 是从
+    HTTP 入口到响应完成的同一单调时钟时长（报告级时延；与账本出站起点
+    不同口径，不得与模型占用相减混比）。"""
+    with httpx.Client(base_url=base, timeout=90, trust_env=False) as client:
+        started = time.monotonic()
+        response = client.post("/generate/stream", json=request_body(run_id, dims=dims))
+        wall_seconds = time.monotonic() - started
+        assert response.status_code == 200, response.text[:300]
+        done = next(e for e in _events(response.text) if e["type"] == "done")
+        assert done.get("run_id") == run_id, done.get("run_id")  # 终态身份与请求一致
+        payload = json.loads((reports_dir / f"{done['report_id']}_dims.json").read_text(encoding="utf-8"))
+        detail = client.get(f"/reports/{done['report_id']}").json()["data"]
+    return done, payload, detail, wall_seconds
+
+
+def _record_pilot_evidence(
+    record_property: Callable[[str, Any], None], usage: dict[str, Any], wall_seconds: float,
+) -> None:
+    """issue #161 轻量验收证据（JUnit record_property，pytest -q 即可复跑）。
+
+    ``first_visible_delta_seconds`` 如实 unknown：首个有效块只能在同一
+    SDK/适配器边界、同一时钟的两点直接相减观测（见 docs A5 计量第 5 条），
+    公开报告入口/SSE 不逐模型发增量，报告页时间不替代首块时延。"""
+    record_property("outbound", usage["outbound"])
+    record_property("model_wait_seconds", usage["model_wait_seconds"])
+    record_property("model_exec_seconds", usage["model_exec_seconds"])
+    record_property("local_report_post_seconds", round(wall_seconds, 4))
+    record_property("usage_completeness", usage["completeness"])
+    record_property("first_visible_delta_seconds", "unknown")
+
+
+def test_generation_saves_usage_metadata_and_history_reads_it(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """done 事件与落盘产物携带同一份生成用量，历史读取引用原归属。"""
     base, observed, reports_dir = report_http
     run_id = uuid4().hex
@@ -136,7 +171,7 @@ def test_generation_saves_usage_metadata_and_history_reads_it(report_http: tuple
         assert detail["run_id"] == run_id
 
 
-def test_day_cache_hit_keeps_origin_usage_without_new_outbound(report_http: tuple[str, dict[str, int], Path]) -> None:
+def test_day_cache_hit_keeps_origin_usage_without_new_outbound(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """第二次请求命中日缓存：done 引用原生成的 run 与用量，零新增出站。"""
     base, observed, reports_dir = report_http
     first_run = uuid4().hex
@@ -168,7 +203,7 @@ def test_day_cache_hit_keeps_origin_usage_without_new_outbound(report_http: tupl
         assert detail["model_usage"]["origin_run_id"] == first_run
 
 
-def test_cancel_after_partial_ready_keeps_late_usage_consistent(report_http: tuple[str, dict[str, int], Path]) -> None:
+def test_cancel_after_partial_ready_keeps_late_usage_consistent(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """Cancel while the streamed response headers are still being held: the
     call went out and stays attributed as cancelled in-flight, the run may
     finish with a direct done (the promptly interrupted call leaves nothing
@@ -230,7 +265,7 @@ def test_cancel_after_partial_ready_keeps_late_usage_consistent(report_http: tup
         observed.pop("hold_seconds", None)
 
 
-def test_malformed_business_json_attributes_parse_error(report_http: tuple[str, dict[str, int], Path]) -> None:
+def test_malformed_business_json_attributes_parse_error(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """A malformed researcher answer: transport ok, structured parse fails.
 
     The consuming entry (explore agent JSON extraction) attributes the parse
@@ -251,7 +286,7 @@ def test_malformed_business_json_attributes_parse_error(report_http: tuple[str, 
     observed["legacy_text"] = 0
 
 
-def test_usage_records_expose_normalized_completeness(report_http: tuple[str, dict[str, int], Path]) -> None:
+def test_usage_records_expose_normalized_completeness(report_http: tuple[str, dict[str, Any], Path]) -> None:
     """Stored usage rows: full, zero, prompt-only and absent keep distinct truth.
 
     Normalized NULL fields stay NULL (no legacy-zero padding); the record
@@ -290,7 +325,7 @@ def test_usage_records_expose_normalized_completeness(report_http: tuple[str, di
 
 
 @pytest.fixture
-def reject_http(report_http: tuple[str, dict[str, int], Path], usage_provider: tuple[str, dict[str, Any]]) -> tuple[tuple[str, dict[str, int], Path], dict[str, Any]]:
+def reject_http(report_http: tuple[str, dict[str, Any], Path], usage_provider: tuple[str, dict[str, Any]]) -> tuple[tuple[str, dict[str, Any], Path], dict[str, Any]]:
     """Same report stack with the model loopback switched to the reject provider."""
     from src.config import get_config
 
@@ -301,7 +336,7 @@ def reject_http(report_http: tuple[str, dict[str, int], Path], usage_provider: t
     return report_http, state
 
 
-def test_model_http_reject_keeps_prepared_facts_in_saved_report(reject_http: tuple[tuple[str, dict[str, int], Path], dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_model_http_reject_keeps_prepared_facts_in_saved_report(reject_http: tuple[tuple[str, dict[str, Any], Path], dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
     """issue #56 A2: prepared qualified facts survive a real SDK HTTP rejection.
 
     The provider 429s both pilot outbounds. Real in this test: preparation,
@@ -393,3 +428,210 @@ def test_model_http_reject_keeps_prepared_facts_in_saved_report(reject_http: tup
         assert detail["dimensions"][dim] == payload["dimensions"][dim]
     assert "2050000000000.0" in detail["markdown"]
     assert "单日主力净流入" in detail["markdown"]
+
+
+def _qualified_market_cap_field(field: str, value: float, observed_at: str = "2026-10-15T15:00:00+08:00") -> dict[str, Any]:
+    """合格市值锚点的字段级资格记录（与拒绝反例同构）。
+
+    资金 ``main_inflow`` 走 ``adopted_field_record`` 资格重推导（按真实当前
+    时间判 stale），必须携带测试时即时的新鲜观测时点——这正是真实阶段 0
+    同日 fresh 块的形态（issue #64/B2）；市值锚点只被纯读取，冻结时点不变。
+    """
+    return {"source": "choice", "value": value, "unit": "currency_base", "currency": "CNY",
+            "period": None, "observed_at": observed_at,
+            "quality": {"status": "single_source", "reason_codes": ["single_source_unverified"]},
+            "rule_eligible": True, "field": field}
+
+
+def test_pilot_single_pass_success_sends_one_streamed_request_per_dim_and_saves_adopted_report(
+    report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, Any], None],
+) -> None:
+    """issue #161 正常入口·充分资料：两维各恰好一次真实流式分析出站并采纳进报告。
+
+    沿用拒绝反例的装配边界——阶段 0 资料（行情/日线/合格市值锚点/合格资金
+    三窗口）由测试注入共享上下文，本场景不验证数据装配本身。真实部分：
+    /generate/stream → 编排/准入/SDK 流式传输/解析/采纳/SQLite 审计/sidecar/
+    保存/历史读。测试服务按请求内真实任务标记返回对应维度的正确结构化响应，
+    服务端逐请求记录标记与 stream；整份 HTTP 计数与两维计数分列，未识别
+    请求不默认归入两维，与产品账本同 run 对账。
+    """
+
+    from src.agent.deep_research import orchestrator
+
+    base, observed, reports_dir = report_http
+    # issue #161 证据开关：仅本用例启用服务端逐请求分类/记录与试点结构化载荷。
+    observed["pilot_evidence"] = True
+    from datetime import datetime, timedelta, timezone
+
+    # 阶段 0 资金块的观测时点/截至日按测试时刻即时生成：资格层按真实当前
+    # 时间判 stale，同日 fresh 块才有 rule_eligible（真实取数日历保证的形态）。
+    now_cn = datetime.now(timezone(timedelta(hours=8))) - timedelta(minutes=1)
+    as_of_date = now_cn.date().isoformat()
+    observed_at = now_cn.isoformat()
+    history = [
+        {"date": f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}", "open": 10 + i * 0.1, "high": 11 + i * 0.1,
+         "low": 9 + i * 0.1, "close": 10 + i * 0.1, "volume": 1000}
+        for i in range(260)
+    ]
+    original_builder = orchestrator.build_shared_context
+
+    def with_sufficient_materials(*args: Any, **kwargs: Any) -> Any:
+        context = original_builder(*args, **kwargs)
+        context.history = history
+        context.history_source = "fixture-source"
+        context.quote = {"price": 50.0, "source": "fixture",
+                         "field_meta": {"current_price": {"source": "fixture", "unit": "currency_base",
+                                                          "quality": {"status": "unverified"}}}}
+        context.fundamental = {
+            "market_cap": 2050000000000.0,
+            "field_meta": {"total_mv": _qualified_market_cap_field("total_mv", 2050000000000.0),
+                           "circ_mv": _qualified_market_cap_field("circ_mv", 2000000000000.0)},
+            # 阶段 0 合格资金块：三窗口共同截至同一实际日期，量纲已知（issue #58 复用边界）。
+            "capital_flow": {
+                "status": "ok",
+                "data": {"stock_flow": {"source": "choice", "currency": "CNY",
+                                        "main_net_inflow": 120000000.0, "inflow_5d": 350000000.0,
+                                        "inflow_10d": 600000000.0, "as_of_date": as_of_date,
+                                        "coverage": {"1": {"complete": True}, "5": {"complete": True},
+                                                     "10": {"complete": True}}}},
+                "field_meta": {"main_inflow": _qualified_market_cap_field("main_inflow", 120000000.0,
+                                                                          observed_at=observed_at)},
+            },
+        }
+        return context
+
+    monkeypatch.setattr(orchestrator, "build_shared_context", with_sufficient_materials)
+    from datetime import datetime
+
+    from src.services import deep_research_service as service
+
+    database = service.get_db()
+    audit_started_at = datetime.now()
+    run_id = uuid4().hex
+    done, payload, detail, wall_seconds = _run_generate_and_read(
+        base, reports_dir, run_id, dims=["technical", "capital"])
+    audit_finished_at = datetime.now()
+
+    # 服务端真实收到的每个请求：整份 HTTP 计数与两维计数分列；
+    # 恰好技术/资金各一次，全部走流式传输，无其他用途请求。
+    served: list[dict[str, Any]] = observed["requests"]
+    assert len(served) == observed["count"] == 2
+    assert sorted(r["marker"] for r in served) == ["capital", "technical"]
+    assert all(r["stream"] is True for r in served)
+
+    # 产品账本同一 run：每维恰好一次成功出站（单轮 step1，无工具循环），
+    # 供应商 usage 全部提供且落审计行，服务端计数与账本出站一致。
+    usage = done["model_usage"]
+    assert usage["outbound"] == 2
+    _record_pilot_evidence(record_property, usage, wall_seconds)
+    outbound = [a for a in usage["attempt_records"] if a["outbound"]]
+    assert sorted(a["dim"] for a in outbound) == ["capital", "technical"]
+    assert all(a["entry"] == "agent" and a["purpose"] == "step1" and a["status"] == "ok" for a in outbound)
+    assert all(a["usage_presence"] == "provided" and a["usage_record_id"] is not None for a in outbound)
+    assert usage["completeness"] == "complete"
+    assert usage["known"]["total_tokens"] == 4  # 2 tokens per served call, both provided
+
+    # SQLite 审计对账（既有临时报告库，真实 HTTP 工作的有界区间）：恰好两条
+    # 审计行，行 id 与两维出站的 usage_record_id 互异且一一对应，逐行用量
+    # 为供应商实际提供的 (1,1,2)。
+    rows = database.get_llm_usage_records(audit_started_at, audit_finished_at, limit=10)
+    assert len(rows) == 2, rows
+    assert sorted(row["id"] for row in rows) == sorted(a["usage_record_id"] for a in outbound)
+    assert len({row["id"] for row in rows}) == 2
+    for row in rows:
+        assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (1, 1, 2)
+
+    # 保存产物：两维真实采纳（status ok、评分/正文来自测试服务的结构化响应）。
+    by_dim = {dim: payload["dimensions"][dim] for dim in ("technical", "capital")}
+    for dim in ("technical", "capital"):
+        assert by_dim[dim] == done["dimensions"][dim]
+        assert by_dim[dim]["status"] == "ok"
+    assert by_dim["technical"]["score"] == 62
+    assert by_dim["technical"]["chanlun_summary"]
+    assert by_dim["capital"]["flow_score"] == 58
+    assert by_dim["capital"]["score"] == 58  # 资金总分 = 合格 flow_score（issue #64）
+    assert "资金面温和流入" in by_dim["capital"]["narrative"]
+    assert "主力净流入" in by_dim["capital"]["flow_summary"]  # 固定资金事实覆写（issue #56）
+    assert by_dim["capital"]["adoption_evidence"]["outcome"] == "adopted"
+
+    # 历史读取与落盘产物一致，渲染正文携带采纳的分析内容与阶段 0 实际资料。
+    assert detail["model_usage"] == usage
+    assert detail["run_id"] == run_id
+    for dim in ("technical", "capital"):
+        assert detail["dimensions"][dim] == payload["dimensions"][dim]
+    assert "趋势偏多" in detail["markdown"]  # 技术采纳正文渲染
+    assert "资金面温和流入" in detail["markdown"]  # 资金采纳正文渲染
+    assert "12,000.00 万元" in detail["markdown"]  # 合格单位换算的固定资金事实
+
+
+def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_honest_gaps(
+    report_http: tuple[str, dict[str, Any], Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, Any], None],
+) -> None:
+    """issue #161 正常入口·两维都无合格资料：零模型派发，报告如实降级。
+
+    冻结共享上下文去掉行情/日线/市值/资金块；真实有界补取的返回值整体去除
+    （外部数据边界替换：技术日线与资金流交易日历窗口均不可达）。真实部分
+    同上：/generate/stream → 编排/研究员备料门控/保存/历史读。零 HTTP、零
+    出站、零审计行；两维保留真实缺口原因。
+    """
+
+    from src.agent.deep_research import orchestrator
+    from src.agent.tools import data_tools
+    from src.services import history_loader
+
+    base, observed, reports_dir = report_http
+    # issue #161 证据开关：仅本用例启用服务端逐请求分类/记录与试点结构化载荷。
+    observed["pilot_evidence"] = True
+    original_builder = orchestrator.build_shared_context
+
+    def without_qualified_materials(*args: Any, **kwargs: Any) -> Any:
+        context = original_builder(*args, **kwargs)
+        context.quote = {}
+        context.history = []
+        context.history_source = ""
+        context.fundamental = {}
+        return context
+
+    monkeypatch.setattr(orchestrator, "build_shared_context", without_qualified_materials)
+    monkeypatch.setattr(history_loader, "load_history_df", lambda stock_code, days=250: (None, ""))
+    monkeypatch.setattr(data_tools, "_handle_get_capital_flow",
+                        lambda stock_code, include_sector_flows=True: {
+                            "stock_code": stock_code, "status": "error",
+                            "error": "fixture: capital flow unavailable"})
+
+    from datetime import datetime
+
+    from src.services import deep_research_service as service
+
+    database = service.get_db()
+    audit_started_at = datetime.now()
+    run_id = uuid4().hex
+    done, payload, detail, wall_seconds = _run_generate_and_read(
+        base, reports_dir, run_id, dims=["technical", "capital"])
+    audit_finished_at = datetime.now()
+
+    # 服务端零请求、账本零出站、零审计行：备料门控早退，不启动任何模型。
+    assert observed.get("requests") == []
+    assert observed["count"] == 0
+    usage = done["model_usage"]
+    assert usage["outbound"] == 0
+    _record_pilot_evidence(record_property, usage, wall_seconds)
+    assert usage["completeness"] == "no_outbound"
+    assert all(not a["outbound"] for a in usage["attempt_records"])
+    # 零审计行落在真实边界：既有临时报告库在上述有界区间内无任何 llm_usage 记录。
+    assert database.get_llm_usage_records(audit_started_at, audit_finished_at, limit=10) == []
+
+    # 两维诚实降级并保存真实缺口原因；历史读取与落盘产物逐字段一致。
+    by_dim = {dim: payload["dimensions"][dim] for dim in ("technical", "capital")}
+    for dim in ("technical", "capital"):
+        assert by_dim[dim] == done["dimensions"][dim]
+        assert by_dim[dim]["status"] == "degraded" and by_dim[dim]["score"] is None
+        assert "未启动模型" in by_dim[dim]["degraded_reason"]
+    assert "行情、日线、指标、结构均缺失" in by_dim["technical"]["degraded_reason"]
+    assert "资金流数据不可用" in by_dim["capital"]["degraded_reason"]
+    assert detail["model_usage"] == usage
+    assert detail["run_id"] == run_id
+    for dim in ("technical", "capital"):
+        assert detail["dimensions"][dim] == payload["dimensions"][dim]

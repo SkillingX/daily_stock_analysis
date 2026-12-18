@@ -113,7 +113,24 @@ def _cache_path(stock_code: str, dim: str) -> str:
     # 命中（一次性失效重建，24h TTL 语义内）。
     from data_provider.ifind_http_daily_adapter import http_financial_participation_active
     suffix += "_httpfin" if http_financial_participation_active() else "_plain"
+    # issue #124 复审：深研身份确有 business 来源差异时分域——深研 scope 内
+    # Choice fallback 被阻断（``ifind_deep_research_scope_active`` 的唯一真值
+    # 条件即 ifind 主源 + 深研 run），business 载荷为纯 iFinD 来源；独立专项
+    # （独立身份、无深研 run）同键可获 Choice 补充资料。两者共用同键会让
+    # 深研先写的 business 被联动专项提前复用（绕过其独立取得的补充资料），
+    # 反向亦串。范围段只用深研身份谓词，不含 HTTP 开关：开关翻转不分裂
+    # 同日专项缓存资格（与财务聚合缓存身份不含 HTTP 段同一合同）。非深研
+    # 键形状不变（legacy/choice 主源与独立专项零失效）。
+    if dim == "business" and _ifind_deep_research_scope():
+        suffix += "_deepscope"
     return os.path.join(_CACHE_DIR, f"{stock_code}{suffix}_{dim}.json")
+
+
+def _ifind_deep_research_scope() -> bool:
+    """深研身份谓词（business 缓存分域专用）：iFinD 主源 + 深研 run。"""
+    from data_provider.base import ifind_deep_research_scope_active
+
+    return ifind_deep_research_scope_active(False)
 
 
 def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None) -> bool:

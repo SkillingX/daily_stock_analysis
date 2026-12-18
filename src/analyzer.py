@@ -1941,6 +1941,9 @@ class AnalysisResult:
     analysis_context_pack_overview: Optional[Dict[str, Any]] = None  # 上下文包概览
     diagnostic_context_snapshot: Optional[Dict[str, Any]] = None  # 诊断上下文快照
     midtrend_compass: Optional[Dict[str, Any]] = None  # 中期趋势罗盘评估结果（P2；仅 cron 落盘 context_snapshot）
+    # issue #173：报告输入状态（新闻检索结果 + 已采用行情字段溯源）。
+    # 运行时供通知渲染读取；持久化走 save_analysis_history 的 run_metadata。
+    report_run_metadata: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -2043,6 +2046,7 @@ class AnalysisResult:
             self.operation_advice,
             self.sentiment_score,
             self.report_language,
+            action=getattr(self, "action", None),
         )
         return emoji
 
@@ -3378,6 +3382,7 @@ class GeminiAnalyzer:
         progress_callback: Optional[Callable[[int, str], None]] = None,
         stream_progress_callback: Optional[Callable[[int], None]] = None,
         analysis_context_pack_summary: Optional[str] = None,
+        news_status_text: Optional[str] = None,
     ) -> AnalysisResult:
         """
         分析单只股票
@@ -3391,6 +3396,8 @@ class GeminiAnalyzer:
         Args:
             context: 从 storage.get_analysis_context() 获取的上下文数据
             news_context: 预先搜索的新闻内容（可选）
+            news_status_text: 新闻检索结果状态文案（issue #173）；news_context
+                为空时替代"未搜索到"的笼统文案，如实披露失败/零命中/不可用
 
         Returns:
             AnalysisResult 对象
@@ -3461,6 +3468,7 @@ class GeminiAnalyzer:
                 news_context,
                 report_language=report_language,
                 analysis_context_pack_summary=analysis_context_pack_summary,
+                news_status_text=news_status_text,
             )
 
             config = self._get_runtime_config()
@@ -3624,6 +3632,7 @@ class GeminiAnalyzer:
         news_context: Optional[str] = None,
         report_language: str = "zh",
         analysis_context_pack_summary: Optional[str] = None,
+        news_status_text: Optional[str] = None,
     ) -> str:
         """
         格式化分析提示词（决策仪表盘 v2.0）
@@ -3634,6 +3643,7 @@ class GeminiAnalyzer:
             context: 技术面数据上下文（包含增强数据）
             name: 股票名称（默认值，可能被上下文覆盖）
             news_context: 预先搜索的新闻内容
+            news_status_text: 新闻检索结果状态文案（issue #173）
         """
         code = context.get("code", "Unknown")
         report_language = normalize_report_language(report_language)
@@ -4031,8 +4041,23 @@ class GeminiAnalyzer:
 {news_context}
 ```
 """
+            # issue #173 三次复审：正文只描述各维度选中的响应；聚合状态
+            # （含真实失败的供应商披露）无论正文是否为空都要进提示词，
+            # 避免正文成功、状态缺失的冲突陈述。
+            if news_status_text:
+                prompt += f"""
+⚠️ **新闻检索状态**：{news_status_text}
+"""
         else:
-            prompt += """
+            # issue #173：按生产者状态如实披露——检索失败、零命中与不可用
+            # 不再共用同一句"未搜索到"；LLM 不得把缺失新闻当作无新闻的证据。
+            if news_status_text:
+                prompt += f"""
+⚠️ {news_status_text}
+分析结论不得基于缺失的新闻推断"无风险"或"无利好"，请主要依据技术面数据进行分析。
+"""
+            else:
+                prompt += """
 未搜索到该股票近期的相关新闻。请主要依据技术面数据进行分析。
 """
 
@@ -4166,7 +4191,7 @@ class GeminiAnalyzer:
 | 缺 4+ 项 | 35-65 | "震荡" + 标注"数据缺失无法判断方向" | `hold` |
 | 大盘高风险（high_risk）| 任何区间再额外压 5 分 | - | - |
 
-**显示你的计算过程**（在 `analysis_summary` 字段）："score = 50 + 30(多头) + 20(乖离) + 20(量能) + 0(无利空) + 10(PE) + 0(大盘) = 130 → 钳到 100"。
+**`analysis_summary` 只写定性结论**（约100字，PR #189）：**不要**出现任何评分算式、分数推算过程或"score = …"形式的计算（系统会按你报告的因子确定性地重算最终评分并单独展示）；`sentiment_score` 字段照常输出。摘要只保留对技术面、消息面和风险事件的实质判断文字。
 """
 
         return prompt
@@ -4628,6 +4653,7 @@ class GeminiAnalyzer:
                 try:
                     from src.services.score_reanchor import (
                         extract_reanchor_inputs,
+                        project_reanchored_summary,
                         reanchor_score,
                     )
 
@@ -4654,6 +4680,12 @@ class GeminiAnalyzer:
                     ):
                         result.dashboard["_reanchor_log"] = _reanchor_log
                         result.dashboard["_reanchor_factors"] = _factors
+                        # PR #189: 模型若仍按旧 prompt 形状在摘要里发布算式，
+                        # 该算式描述的是已被超越的初始分；公共摘要只保留其后
+                        # 的定性正文。存档与通知消费的同一 result 因此一致。
+                        result.analysis_summary = project_reanchored_summary(
+                            result.analysis_summary, _reanchor_log
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "[ScoreReanchor] %s failed, keeping LLM score: %s",

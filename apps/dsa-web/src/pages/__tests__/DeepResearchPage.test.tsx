@@ -43,9 +43,13 @@ describe('research presentation', () => {
   it('shows real completed counts and Chinese chapter names without claiming data accuracy', () => {
     ready(allDims({ business: 'degraded', ownership: 'skipped' }));
     render(<DeepResearchPage />);
-    expect(screen.getByText('本次研究：正常 17 项 · 未完整完成 1 项 · 主动未选 1 项')).toBeTruthy();
-    expect(screen.getByText('待补充：业务')).toBeTruthy();
-    expect(screen.getByText(/章节状态表示本次研究进度/)).toBeTruthy();
+    expect(screen.getByText('研究范围：已完成 17 项 · 资料受限 1 项 · 本次未选 1 项')).toBeTruthy();
+    expect(screen.getByText('资料受限：业务')).toBeTruthy();
+    const dataDetails = screen.getByText('数据说明').closest('details');
+    expect(dataDetails?.open).toBe(false);
+    expect(dataDetails?.textContent).toContain('资料受限：业务');
+    expect(screen.getByRole('heading', { name: '已取得的资料' })).toBeTruthy();
+    expect(screen.queryByText(/未完整完成/)).toBeNull();
     expect(screen.queryByText(/结构校验评分/)).toBeNull();
     expect(screen.getByText(/分析范围：/)).toBeTruthy();
     expect(screen.queryByText(/省钱模式/)).toBeNull();
@@ -59,7 +63,7 @@ describe('research presentation', () => {
     ready(undefined, 'legacy');
     render(<DeepResearchPage />);
     expect(screen.getByText('结构校验评分：64/100（非数据准确率）')).toBeTruthy();
-    expect(screen.queryByText(/本次研究：正常/)).toBeNull();
+    expect(screen.queryByText(/研究范围：已完成/)).toBeNull();
   });
 
   it('shows generation progress badges for the current 18 active dims only', () => {
@@ -81,8 +85,8 @@ describe('research presentation', () => {
     );
     ready(dims, 'dual_track', { dimsDegraded: ['capital'] });
     render(<DeepResearchPage />);
-    expect(screen.getByText('本次研究：正常 17 项 · 未完整完成 1 项 · 主动未选 0 项')).toBeTruthy();
-    expect(screen.getByText('待补充：资金')).toBeTruthy();
+    expect(screen.getByText('研究范围：已完成 17 项 · 资料受限 1 项 · 本次未选 0 项')).toBeTruthy();
+    expect(screen.getByText('资料受限：资金')).toBeTruthy();
     // 旧 payload 无可用性字段 → 不推测子报告链接
     expect(screen.queryByText('子报告：')).toBeNull();
   });
@@ -93,8 +97,8 @@ describe('research presentation', () => {
       report: { available_dim_reports: ['ownership'] },
     });
     render(<DeepResearchPage />);
-    expect(screen.getByText('本次研究：正常 18 项 · 未完整完成 1 项 · 主动未选 0 项')).toBeTruthy();
-    expect(screen.getByText('待补充：股权')).toBeTruthy();
+    expect(screen.getByText('研究范围：已完成 18 项 · 资料受限 1 项 · 本次未选 0 项')).toBeTruthy();
+    expect(screen.getByText('资料受限：股权')).toBeTruthy();
     // 历史 ownership 实际产物文件存在 → 股权子报告链接可见
     expect(screen.getByRole('link', { name: '股权' }).getAttribute('href')).toBe(`/reports/${REPORT_ID}/ownership`);
     expect(screen.getByRole('link', { name: '下载股权子报告' })).toBeTruthy();
@@ -104,8 +108,8 @@ describe('research presentation', () => {
     ready({ six_dim: { status: 'degraded' } }, 'dual_track', { dimsDegraded: ['six_dim'] });
     render(<DeepResearchPage />);
     expect(screen.getByText(/历史章节状态记录不完整/)).toBeTruthy();
-    expect(screen.getByText('待补充：六维')).toBeTruthy();
-    expect(screen.queryByText(/本次研究：正常/)).toBeNull();
+    expect(screen.getByText('资料受限：六维')).toBeTruthy();
+    expect(screen.queryByText(/研究范围：已完成/)).toBeNull();
   });
 
   it('lists subreport links only for backend-confirmed artifacts and never falls back to the catalogue', () => {
@@ -146,7 +150,7 @@ describe('research presentation', () => {
     await waitFor(() => expect(screen.getByText('子报告：')).toBeTruthy());
     expect(screen.getByRole('link', { name: '股权' }).getAttribute('href')).toBe('/reports/600519_2025/ownership');
     // 历史 19 项 payload（含 ownership degraded）按 19 口径给出可靠计数
-    expect(screen.getByText('本次研究：正常 18 项 · 未完整完成 1 项 · 主动未选 0 项')).toBeTruthy();
+    expect(screen.getByText('研究范围：已完成 18 项 · 资料受限 1 项 · 本次未选 0 项')).toBeTruthy();
   });
 
   it('unlinks only the unavailable subreport entries of the current report, keeping mixed-line siblings and inline evidence', () => {

@@ -11,7 +11,12 @@ from contextvars import ContextVar
 from time import monotonic
 from typing import Any
 
-from src.core.research_run import ResearchStopped, current_research, research_dimension
+from src.core.research_run import (
+    ResearchStopped,
+    current_research,
+    parent_cancel_check,
+    research_dimension,
+)
 from src.llm.attempt import (
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
@@ -51,6 +56,7 @@ def _remaining(deadline: float | None) -> float | None:
     run = current_research.get()
     if run is not None:
         run.check()
+    _parent_cancel()
     if deadline is None:
         return None
     remaining = deadline - monotonic()
@@ -66,7 +72,26 @@ def _deadline(kwargs: dict[str, Any]) -> float | None:
     if run is not None:
         run.check()
         deadline = min(deadline, run.deadline) if deadline is not None else run.deadline
+    # Nested outer deadline (e.g. the specialty's own min-deadline) also caps a
+    # model request: it must not extend the outer cutoff with a longer timeout.
+    from src.patches.eastmoney_patch import request_deadline
+
+    outer = request_deadline.get()
+    if outer is not None:
+        deadline = min(deadline, outer) if deadline is not None else outer
     return deadline
+
+
+def _parent_cancel() -> None:
+    """Independent-specialty admission: honour the parent run's cancellation.
+
+    The specialty clears ``current_research`` for source/retention isolation;
+    this callback-only context keeps the parent cancellation effective at the
+    same admission boundary without restoring deep-research eligibility.
+    """
+    check = parent_cancel_check.get()
+    if check is not None:
+        check()
 
 
 class _LimitedStream(Iterator[Any]):

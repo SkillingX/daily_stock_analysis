@@ -1,3 +1,24 @@
+/**
+ * issue #176：把 UTC 锚点（naive UTC ISO）渲染为 Asia/Shanghai 墙钟时间，
+ * 与首页按日筛选的上海日口径一致，不受浏览器本地时区影响。
+ * 时区标注由调用方按 UI 语言本地化附加（不在公共格式化器里硬编码）。
+ */
+export const formatShanghaiDateTime = (utcNaive?: string | null): string => {
+  if (!utcNaive) return '—';
+  // 后端存储 naive UTC；补 Z 使浏览器按 UTC 解析同一真实瞬时。
+  const date = new Date(`${utcNaive}${utcNaive.endsWith('Z') ? '' : 'Z'}`);
+  if (Number.isNaN(date.getTime())) return utcNaive;
+
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Shanghai',
+  }).format(date);
+};
+
 export const formatDateTime = (value?: string | null): string => {
   if (!value) return '—';
   const date = new Date(value);

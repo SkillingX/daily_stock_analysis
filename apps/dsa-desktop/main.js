@@ -400,236 +400,43 @@ function resolveUpdateBackupRoot() {
   return path.join(app.getPath('userData'), DESKTOP_UPDATE_BACKUP_DIR);
 }
 
-function resolveUpdateBackupManifestPath() {
-  return path.join(resolveUpdateBackupRoot(), DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
-}
-
 function resolveRuntimeFileEntries(baseDir = resolveAppDir()) {
   return DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.map((relativePath) => ({
     relativePath,
     absolutePath: path.join(baseDir, relativePath),
-    backupPath: path.join(resolveUpdateBackupRoot(), relativePath),
   }));
 }
 
-function readUpdateBackupManifest() {
-  const manifestPath = resolveUpdateBackupManifestPath();
-  if (!fs.existsSync(manifestPath)) {
-    return null;
-  }
+function writeUpdateBackupManifest(manifest, directory = resolveUpdateBackupRoot()) {
+  ensureDirectory(directory);
+  fs.writeFileSync(path.join(directory, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE), JSON.stringify(manifest, null, 2), 'utf-8');
+}
 
-  try {
-    const manifestText = fs.readFileSync(manifestPath, 'utf-8');
-    const manifest = JSON.parse(manifestText);
-    if (!manifest || typeof manifest !== 'object') {
-      return null;
+const NSIS_PREINSTALL_BACKUP_DIR = 'nsis-preinstall';
+const NSIS_PREINSTALL_BACKUP_SOURCE = 'nsis-preinstall';
+
+// Issue #179：Windows 打包（NSIS 与便携）启动前的目标库校验：
+// 目标存在时用与恢复流程相同的只读身份校验（header 检查会放过
+// header-only 损坏库）；无主库的孤立 sidecar 同样阻断可写启动。
+async function verifyTargetDatabaseBeforeStartup(appDir) {
+  const result = { blocked: false, blockedReason: '' };
+  const targetDatabasePath = path.join(appDir, DESKTOP_DATABASE_RELATIVE);
+  const targetDatabaseExists = fs.existsSync(targetDatabasePath);
+  if (targetDatabaseExists) {
+    const check = await runBackendDbIdentityCheck(targetDatabasePath);
+    if (!check.ok) {
+      result.blocked = true;
+      result.blockedReason = `existing target database failed identity check (${check.reason}); backend will not start on it`;
     }
-    return manifest;
-  } catch (_error) {
-    return null;
-  }
-}
-
-function writeUpdateBackupManifest(manifest) {
-  ensureDirectory(resolveUpdateBackupRoot());
-  fs.writeFileSync(resolveUpdateBackupManifestPath(), JSON.stringify(manifest, null, 2), 'utf-8');
-}
-
-function cleanupUpdateBackupRoot() {
-  try {
-    fs.rmSync(resolveUpdateBackupRoot(), { recursive: true, force: true });
-  } catch (_error) {
-  }
-}
-
-function normalizeBackupFileList(manifest) {
-  if (manifest && Array.isArray(manifest.files) && manifest.files.length) {
-    return manifest.files.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim());
-  }
-  return DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.slice();
-}
-
-function copyRuntimeStatePathSync(source, target) {
-  const stats = fs.statSync(source);
-  if (stats.isDirectory()) {
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.mkdirSync(target, { recursive: true });
-    fs.readdirSync(source, { withFileTypes: true }).forEach((entry) => {
-      copyRuntimeStatePathSync(path.join(source, entry.name), path.join(target, entry.name));
-    });
-    return;
-  }
-
-  if (!stats.isFile()) {
-    throw new Error(`unsupported runtime state path type: ${source}`);
-  }
-
-  ensureDirectory(path.dirname(target));
-  fs.rmSync(target, { recursive: true, force: true });
-  fs.copyFileSync(source, target);
-}
-
-function backupPackagedRuntimeState() {
-  if (!isWindowsNsisInstalledApp()) {
-    return;
-  }
-
-  const runtimeEntries = resolveRuntimeFileEntries();
-  const backedUpFiles = [];
-
-  cleanupUpdateBackupRoot();
-  ensureDirectory(resolveUpdateBackupRoot());
-
-  runtimeEntries.forEach(({ relativePath, absolutePath, backupPath }) => {
-    if (!fs.existsSync(absolutePath)) {
-      return;
-    }
-    copyRuntimeStatePathSync(absolutePath, backupPath);
-    backedUpFiles.push(relativePath);
-  });
-
-  if (!backedUpFiles.length) {
-    return;
-  }
-
-  writeUpdateBackupManifest({
-    backedAt: new Date().toISOString(),
-    appVersion: resolveDesktopVersion(),
-    files: backedUpFiles,
-  });
-}
-
-function restorePackagedRuntimeStateFromBackup() {
-  const result = {
-    backupRoot: null,
-    restored: [],
-    failed: [],
-    skipped: [],
-  };
-
-  if (!isWindowsNsisInstalledApp()) {
     return result;
   }
-
-  const manifest = readUpdateBackupManifest();
-  if (!manifest) {
-    return result;
-  }
-
-  const backupRoot = resolveUpdateBackupRoot();
-  result.backupRoot = backupRoot;
-  const backupAppVersion = normalizeVersionString(manifest.appVersion);
-  const currentAppVersion = normalizeVersionString(resolveDesktopVersion());
-  const versionComparison = backupAppVersion && currentAppVersion
-    ? compareVersions(backupAppVersion, currentAppVersion)
-    : null;
-  const isSameAppVersion = Boolean(
-    backupAppVersion &&
-    currentAppVersion &&
-    (versionComparison === 0 || (versionComparison === null && backupAppVersion === currentAppVersion))
+  const orphanSidecar = DATABASE_GROUP_SUFFIXES.slice(1).some(
+    (suffix) => fs.existsSync(`${targetDatabasePath}${suffix}`)
   );
-  if (isSameAppVersion) {
-    const reason = `stale backup target ${backupAppVersion} was discarded because current version did not change`;
-    result.skipped.push(reason);
-    cleanupUpdateBackupRoot();
-    logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
-    return result;
+  if (orphanSidecar) {
+    result.blocked = true;
+    result.blockedReason = `target data has orphan SQLite sidecar(s) without a main database; backend will not start on it`;
   }
-
-  const appDir = resolveAppDir();
-  const runtimeEntries = resolveRuntimeFileEntries(appDir);
-  const relativeFiles = normalizeBackupFileList(manifest);
-  const failedRelativeFiles = [];
-
-  try {
-    relativeFiles.forEach((relativePath) => {
-      try {
-        const entry = runtimeEntries.find((candidate) => candidate.relativePath === relativePath);
-        const source = path.join(backupRoot, relativePath);
-        const target = entry ? entry.absolutePath : path.join(appDir, relativePath);
-        if (!fs.existsSync(source)) {
-          return;
-        }
-        copyRuntimeStatePathSync(source, target);
-        result.restored.push(relativePath);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        failedRelativeFiles.push(relativePath);
-        result.failed.push(`${relativePath} (${message})`);
-      }
-    });
-  } finally {
-    if (!result.failed.length) {
-      cleanupUpdateBackupRoot();
-    } else {
-      try {
-        writeUpdateBackupManifest({
-          ...manifest,
-          files: failedRelativeFiles,
-          lastRestoreFailedAt: new Date().toISOString(),
-        });
-      } catch (error) {
-        logLine(`[update] failed to rewrite pending restore manifest: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-
-  if (result.restored.length) {
-    console.log(`[update] restored runtime files from backup: ${result.restored.join(', ')}`);
-  }
-  if (result.failed.length) {
-    logLine(`[update] skipped runtime restore files after copy failure: ${result.failed.join(', ')}`);
-  }
-  if (result.skipped.length) {
-    logLine(`[update] skipped runtime restore: ${result.skipped.join(', ')}`);
-  }
-
-  return result;
-}
-
-function migrateMacPackagedRuntimeState() {
-  const result = {
-    sourceDir: null,
-    targetDir: null,
-    migrated: [],
-    skipped: [],
-    failed: [],
-  };
-
-  if (!app.isPackaged || !isMac) {
-    return result;
-  }
-
-  const sourceDir = resolvePackagedExeDir();
-  const targetDir = resolveAppDir();
-  result.sourceDir = sourceDir;
-  result.targetDir = targetDir;
-
-  if (sourceDir === targetDir || !fs.existsSync(sourceDir)) {
-    return result;
-  }
-
-  DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.forEach((relativePath) => {
-    const source = path.join(sourceDir, relativePath);
-    const target = path.join(targetDir, relativePath);
-
-    if (!fs.existsSync(source)) {
-      return;
-    }
-    if (fs.existsSync(target)) {
-      result.skipped.push(relativePath);
-      return;
-    }
-
-    try {
-      copyRuntimeStatePathSync(source, target);
-      result.migrated.push(relativePath);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result.failed.push(`${relativePath} (${message})`);
-    }
-  });
-
   return result;
 }
 
@@ -1100,6 +907,1121 @@ function buildMainPageUrl(port, timestamp = Date.now()) {
   return url.toString();
 }
 
+const MAC_LEGACY_SNAPSHOT_ROOT_NAME = '.dsa-legacy-bundle-snapshots';
+const DESKTOP_DATABASE_RELATIVE = path.join('data', 'stock_analysis.db');
+const DATABASE_GROUP_SUFFIXES = Object.freeze(['', '-wal', '-shm']);
+const MAC_LEGACY_DATA_DIR_RENAMED_PREFIX = 'data.pre-migration-';
+const DESKTOP_DB_ARCHIVE_ROOT_NAME = '.dsa-desktop-db-archive';
+const DESKTOP_DB_ARCHIVE_IN_APP_DIR = 'in-app-update';
+const DESKTOP_DB_ARCHIVE_PREINSTALL_DIR = 'nsis-preinstall';
+const DB_IDENTITY_REPORT_FILE = '.dsa-db-identity-report.json';
+const DB_IDENTITY_CHECK_TIMEOUT_MS = 30000;
+
+// NSIS manifest 以正斜杠声明路径，Windows 侧 path.join 产生反斜杠：
+// 比较前统一规范化为正斜杠，避免声明绕过库组判定。
+function isDatabaseGroupRelative(relativePath) {
+  const normalized = String(relativePath).replace(/\\/g, '/');
+  const databaseRelative = `${DESKTOP_DATABASE_RELATIVE.replace(/\\/g, '/')}`;
+  return normalized === databaseRelative || normalized.startsWith(`${databaseRelative}-`);
+}
+
+// 桌面端启动可写后端前的 SQLite 守护命令 runner（Issue #179）。
+// 通过 bundled backend 只读确认库中存在实际业务记录，或把源库
+// 合并为单文件逻辑快照；不以文件完整性检查通过作为业务身份证据。
+async function runBackendDbGuardCommand(guardArgs, { timeoutMs = DB_IDENTITY_CHECK_TIMEOUT_MS } = {}) {
+  const reject = (reason) => ({ ok: false, reason });
+  const reportPath = path.join(app.getPath('userData'), DB_IDENTITY_REPORT_FILE);
+  try {
+    fs.rmSync(reportPath, { force: true });
+  } catch (_error) {
+  }
+
+  const backendPath = resolveBackendPath();
+  let command;
+  let args;
+  if (backendPath === null) {
+    // 开发模式：真实 python 守护 CLI。
+    command = resolvePythonPath();
+    args = ['-X', 'utf8', path.join(appRootDev, 'main.py'), ...guardArgs, '--desktop-db-identity-report', reportPath];
+  } else if (fs.existsSync(backendPath)) {
+    command = backendPath;
+    args = [...guardArgs, '--desktop-db-identity-report', reportPath];
+  } else {
+    // 打包应用缺少 backend 可执行文件是安装损坏：保持 fail closed，
+    // 不回落到开发模式 python（生产机器没有 python，静默回落会掩盖
+    // 安装残缺）。
+    return reject(`backend executable not found: ${backendPath}`);
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      resolve(result);
+    };
+
+    let child;
+    try {
+      child = spawn(command, args, { stdio: 'ignore', windowsHide: true });
+    } catch (error) {
+      finish(reject(`database guard spawn failed (${command}): ${error.message}`));
+      return;
+    }
+
+    timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch (_error) {
+      }
+      finish(reject(`database guard command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.on('error', (error) => {
+      finish(reject(`database guard spawn failed (${command}): ${error.message}`));
+    });
+
+    child.on('exit', (code) => {
+      let payload = null;
+      let reportReadError = null;
+      try {
+        payload = JSON.parse(fs.readFileSync(reportPath, 'utf-8'));
+      } catch (error) {
+        payload = null;
+        reportReadError = error;
+      }
+      if (code !== 0) {
+        finish(
+          reject(
+            `backend database guard exited with code ${code === null ? 'unknown' : code}${
+              payload && typeof payload.reason === 'string' ? `: ${payload.reason}` : ''
+            }`
+          )
+        );
+        return;
+      }
+      if (!payload) {
+        finish(
+          reject(
+            `failed to read identity report: ${
+              reportReadError ? reportReadError.message : 'empty report'
+            }`
+          )
+        );
+        return;
+      }
+      if (payload.valid !== true) {
+        const reason = typeof payload.reason === 'string' ? payload.reason : 'invalid report';
+        finish(reject(`database identity invalid: ${reason}`));
+        return;
+      }
+      finish({ ok: true, report: payload });
+    });
+  });
+}
+
+async function runBackendDbIdentityCheck(dbPath, options = {}) {
+  return runBackendDbGuardCommand(['--desktop-db-identity-check', String(dbPath)], options);
+}
+
+// 逻辑快照：backend 把源库（含已提交 WAL）合并为单文件输出到
+// outputDbPath；调用方确认输出文件确实存在后才算成功。
+async function runBackendDbSnapshot(sourceDbPath, outputDbPath, options = {}) {
+  const result = await runBackendDbGuardCommand(
+    ['--desktop-db-snapshot', String(sourceDbPath), '--desktop-db-snapshot-output', String(outputDbPath)],
+    options
+  );
+  if (result.ok && !fs.existsSync(outputDbPath)) {
+    return { ok: false, reason: 'snapshot command succeeded but produced no snapshot file' };
+  }
+  return result;
+}
+
+function copyFileSyncSafe(source, target) {
+  ensureDirectory(path.dirname(target));
+  fs.copyFileSync(source, target);
+}
+
+// Issue #179：macOS 包内旧库迁移以「已验证的逻辑快照」为单位。
+// 目标身份校验总是先行（与是否存在旧包文件无关）：已有且可读的
+// 目标库优先保留；目标只有孤立 sidecar 且无可用源时阻断可写启动。
+// 源库经 bundled backend 逻辑快照（Connection.backup 单文件产物，
+// 只读不改源字节）落位目标；损坏旧源或缺失主库时阻断并保留证据。
+async function migrateMacPackagedRuntimeState() {
+  const result = {
+    sourceDir: null,
+    targetDir: null,
+    migrated: [],
+    skipped: [],
+    failed: [],
+    blocked: false,
+    blockedReason: '',
+    snapshotDir: null,
+    isolatedSidecars: [],
+    renamedSourcePath: null,
+  };
+
+  if (!app.isPackaged || !isMac) {
+    return result;
+  }
+
+  const sourceDir = resolvePackagedExeDir();
+  const targetDir = resolveAppDir();
+  result.sourceDir = sourceDir;
+  result.targetDir = targetDir;
+
+  if (sourceDir === targetDir) {
+    return result;
+  }
+
+  const targetDatabasePath = path.join(targetDir, DESKTOP_DATABASE_RELATIVE);
+  const targetDatabaseExists = fs.existsSync(targetDatabasePath);
+  const targetSidecars = DATABASE_GROUP_SUFFIXES.slice(1)
+    .map((suffix) => `${targetDatabasePath}${suffix}`)
+    .filter((sidecarPath) => fs.existsSync(sidecarPath));
+
+  if (targetDatabaseExists) {
+    // 目标身份校验总是先行：无论是否携带旧包文件。
+    const targetCheck = await runBackendDbIdentityCheck(targetDatabasePath);
+    if (!targetCheck.ok) {
+      result.blocked = true;
+      result.blockedReason = `existing target database failed identity check (${targetCheck.reason}); backend will not start on it`;
+      return result;
+    }
+  }
+
+  const sourceExists = fs.existsSync(sourceDir);
+  const hasLegacyRuntimeFiles = sourceExists
+    ? DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.some((relativePath) =>
+        fs.existsSync(path.join(sourceDir, relativePath))
+      )
+    : false;
+  const sourceDatabasePath = path.join(sourceDir, DESKTOP_DATABASE_RELATIVE);
+  const sourceMainExists = sourceExists && fs.existsSync(sourceDatabasePath);
+  const sourceGroupExists = sourceExists
+    ? DATABASE_GROUP_SUFFIXES.some((suffix) => fs.existsSync(`${sourceDatabasePath}${suffix}`))
+    : false;
+  const sourceCanRestore = sourceMainExists;
+
+  if (!targetDatabaseExists && targetSidecars.length && !sourceCanRestore) {
+    // 无可用源时，目标孤立 WAL 无法恢复也不应被应用到新建空库。
+    result.blocked = true;
+    result.blockedReason = `target data has orphan SQLite sidecar(s) without a main database and no restorable legacy source; backend will not start on it`;
+    return result;
+  }
+
+  if (
+    !targetDatabaseExists &&
+    sourceExists &&
+    hasLegacyRuntimeFiles &&
+    sourceGroupExists &&
+    !sourceMainExists
+  ) {
+    // 包内只剩 WAL/SHM 残片且没有可用目标库：预期旧库但源主库缺失。
+    // 目标库有效时优先保留目标，包内残片直接跳过，不影响启动。
+    result.blocked = true;
+    result.blockedReason = `legacy bundle data contains SQLite sidecars but no main database (${DESKTOP_DATABASE_RELATIVE}); backend will not start on an empty history`;
+    return result;
+  }
+
+  if (!sourceExists || !hasLegacyRuntimeFiles) {
+    return result;
+  }
+
+  if (targetDatabaseExists) {
+    // 已有有效目标库优先保留：整组跳过源库，不触碰源字节。
+    DATABASE_GROUP_SUFFIXES.forEach((suffix) => {
+      const relativePath = `${DESKTOP_DATABASE_RELATIVE}${suffix}`;
+      if (fs.existsSync(path.join(sourceDir, relativePath))) {
+        result.skipped.push(relativePath);
+      }
+    });
+  } else if (sourceCanRestore) {
+    // 目标孤立 sidecar 先移入隔离目录，防止异源边车应用到新库。
+    const isolatedSidecarDir = path.join(
+      path.join(app.getPath('userData'), MAC_LEGACY_SNAPSHOT_ROOT_NAME),
+      `isolated-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    );
+    result.snapshotDir = isolatedSidecarDir;
+    DATABASE_GROUP_SUFFIXES.slice(1).forEach((suffix) => {
+      const sidecarPath = path.join(targetDir, `${DESKTOP_DATABASE_RELATIVE}${suffix}`);
+      if (!fs.existsSync(sidecarPath)) {
+        return;
+      }
+      try {
+        ensureDirectory(isolatedSidecarDir);
+        const quarantinedPath = path.join(
+          isolatedSidecarDir,
+          `${DESKTOP_DATABASE_RELATIVE}${suffix}`.replace(/[\\/]/g, '__')
+        );
+        fs.renameSync(sidecarPath, quarantinedPath);
+        result.isolatedSidecars.push(quarantinedPath);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        result.blocked = true;
+        result.blockedReason = `failed to quarantine orphan sidecar ${path.basename(sidecarPath)}: ${message}`;
+      }
+    });
+    if (result.blocked) {
+      return result;
+    }
+
+    // 逻辑快照：backend 以只读方式从包内源库（含已提交 WAL）合并出
+    // 单文件库，直接写目标目录旁临时名，成功后原子改名落位。
+    const stagedTarget = `${targetDatabasePath}.restore-new`;
+    try {
+      fs.rmSync(stagedTarget, { force: true });
+    } catch (_error) {
+    }
+    const snapshotCheck = await runBackendDbSnapshot(sourceDatabasePath, stagedTarget);
+    if (!snapshotCheck.ok) {
+      try {
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
+      }
+      result.blocked = true;
+      result.blockedReason = `legacy bundle database could not be verified and snapshotted (${snapshotCheck.reason}); source left in place for retry`;
+      return result;
+    }
+    try {
+      fs.renameSync(stagedTarget, targetDatabasePath);
+      result.migrated.push(DESKTOP_DATABASE_RELATIVE);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
+      }
+      result.blocked = true;
+      result.blockedReason = `failed to place restored logical snapshot at ${DESKTOP_DATABASE_RELATIVE}: ${message}`;
+      return result;
+    }
+  }
+
+  DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.forEach((relativePath) => {
+    if (isDatabaseGroupRelative(relativePath) && relativePath !== DESKTOP_DATABASE_RELATIVE) {
+      return;
+    }
+    if (relativePath === DESKTOP_DATABASE_RELATIVE && (targetDatabaseExists || sourceGroupExists)) {
+      return;
+    }
+    const source = path.join(sourceDir, relativePath);
+    const target = path.join(targetDir, relativePath);
+
+    if (!fs.existsSync(source)) {
+      return;
+    }
+    if (fs.existsSync(target)) {
+      result.skipped.push(relativePath);
+      return;
+    }
+
+    try {
+      copyRuntimeStatePathSync(source, target);
+      result.migrated.push(relativePath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result.failed.push(`${relativePath} (${message})`);
+    }
+  });
+
+  // 迁移完成后把包内旧 data 目录改名归档，避免每次重启重复迁移；
+  // 改名失败只记入 failed，下次启动会再次快照校验并重试。
+  const sourceDataDir = path.join(sourceDir, 'data');
+  if (fs.existsSync(sourceDataDir)) {
+    try {
+      const renamedPath = path.join(
+        sourceDir,
+        `${MAC_LEGACY_DATA_DIR_RENAMED_PREFIX}${new Date().toISOString().replace(/[:.]/g, '-')}`
+      );
+      fs.renameSync(sourceDataDir, renamedPath);
+      result.renamedSourcePath = renamedPath;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result.failed.push(`rename legacy bundle data dir (${message})`);
+    }
+  }
+
+  return result;
+}
+
+// 解析活动恢复意图。逻辑快照 archive 与原始库组都存放在持久
+// archive 根；本次安装的 NSIS 静默快照优先于先前/应用内快照（较新
+// 证据不被旧 archive 遮蔽）；旧位置清单作为升级兼容路径殿后。
+// manifest 丢失但主库在场（marker 半写）同样是恢复意图；只有孤立
+// sidecar 不是可恢复意图，也绝不允许落到全新安装路径。独立
+// consumed 标记解除活动意图，archive 本体与声明证据原样保留。
+// 消费后的旧指针是否被更新的 pending in-app archive 取代：仅当
+// in-app-update 固定槽位存在未消费 manifest、且其 backedAt 晚于旧
+// 指针 archive 的消费时刻时才算「可证明更新」；任何一步无法证明
+// （槽位缺失/畸形清单/时间不可比较）都不接管，绝不简单扫描任意
+// 更旧 archive。
+function resolveSupersedingInAppArchive(archiveRoot, consumedManifestDir, consumedMarkerPath) {
+  const inAppDir = path.join(archiveRoot, DESKTOP_DB_ARCHIVE_IN_APP_DIR);
+  if (path.resolve(inAppDir) === path.resolve(consumedManifestDir)) {
+    return null;
+  }
+  const inAppManifestPath = path.join(inAppDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
+  if (!fs.existsSync(inAppManifestPath) || fs.existsSync(`${inAppManifestPath}.consumed`)) {
+    return null;
+  }
+  let backedAt = '';
+  try {
+    const manifest = JSON.parse(fs.readFileSync(inAppManifestPath, 'utf-8'));
+    backedAt = typeof manifest.backedAt === 'string' ? manifest.backedAt.trim() : '';
+  } catch (_error) {
+    return null;
+  }
+  let consumedAt = '';
+  try {
+    consumedAt = fs.readFileSync(consumedMarkerPath, 'utf-8').trim();
+  } catch (_error) {
+    return null;
+  }
+  if (
+    !backedAt ||
+    !consumedAt ||
+    Number.isNaN(Date.parse(backedAt)) ||
+    Number.isNaN(Date.parse(consumedAt))
+  ) {
+    return null;
+  }
+  return Date.parse(backedAt) > Date.parse(consumedAt) ? inAppDir : null;
+}
+
+// Issue #179 R7：解析成功的恢复清单还必须形状合规。根必须是普通
+// 对象（数组/null/标量一律无效）；files 允许省略（legacy 清单），
+// 出现时必须是字符串数组（字符串 files、数组内非字符串成员都会
+// 在下游 filter/some/path.join 崩溃）。形状无效与 JSON 解析失败
+// 同路处理：目标库未验证有效前阻断启动并保留现场，绝不静默当
+// noop/全新安装，也不回退到更旧 archive 代际。
+function isWellFormedRestoreManifest(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  if (!('files' in parsed)) {
+    return true;
+  }
+  return Array.isArray(parsed.files) && parsed.files.every((item) => typeof item === 'string');
+}
+
+function readRestoreManifest(manifestPath) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    if (!isWellFormedRestoreManifest(manifest)) {
+      return {
+        manifest: null,
+        parseError:
+          'restore manifest has an invalid shape (object root with an optional files list of strings is required)',
+      };
+    }
+    return { manifest, parseError: '' };
+  } catch (error) {
+    return { manifest: null, parseError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function resolveActiveRestoreIntent() {
+  const archiveRoot = path.join(app.getPath('userData'), DESKTOP_DB_ARCHIVE_ROOT_NAME);
+  const backupRoot = resolveUpdateBackupRoot();
+  const intentCandidates = [
+    {
+      manifestDir: path.join(archiveRoot, DESKTOP_DB_ARCHIVE_PREINSTALL_DIR),
+      databaseDir: path.join(archiveRoot, DESKTOP_DB_ARCHIVE_PREINSTALL_DIR, 'data'),
+    },
+    {
+      manifestDir: path.join(archiveRoot, DESKTOP_DB_ARCHIVE_IN_APP_DIR),
+      databaseDir: path.join(archiveRoot, DESKTOP_DB_ARCHIVE_IN_APP_DIR, 'data'),
+    },
+    {
+      manifestDir: backupRoot,
+      databaseDir: path.join(backupRoot, 'data'),
+    },
+    {
+      manifestDir: path.join(backupRoot, NSIS_PREINSTALL_BACKUP_DIR),
+      databaseDir: path.join(backupRoot, NSIS_PREINSTALL_BACKUP_DIR, 'data'),
+    },
+  ];
+  // active-intent.txt 指向本次安装发布的已验证 archive（验证+发布
+  // 成功后才写入）；指针是显式权威：只要指针文件存在，无论内容处于
+  // 何种状态都终止扫描并按其状态处理（可恢复→恢复；已消费→解除
+  // 意图或由可证明更新的 in-app 代际接管；空/非法/指向缺失或孤立
+  // →阻断），绝不静默回退到更旧的 archive 代际。指针与无指针扫描
+  // 互斥：显式指针在场时唯一命名 archive 不得凌驾其上。
+  const intentPath = path.join(archiveRoot, 'active-intent.txt');
+  let explicitPointerSeen = false;
+  try {
+    explicitPointerSeen = fs.existsSync(intentPath);
+  } catch (_error) {
+  }
+  if (explicitPointerSeen) {
+    let archiveName = '';
+    try {
+      archiveName = fs.readFileSync(intentPath, 'utf-8').trim();
+    } catch (error) {
+      return {
+        manifestDir: intentPath,
+        manifest: null,
+        parseError: `active intent pointer is unreadable (${error instanceof Error ? error.message : String(error)})`,
+      };
+    }
+    if (!archiveName || archiveName.includes('..')) {
+      // 内容为空（半写/被截断）或路径穿越：证据残缺也保持指针
+      // 优先——显示可恢复错误，绝不静默落到旧代 archive 或全新
+      // 安装。
+      return {
+        manifestDir: intentPath,
+        manifest: null,
+        parseError: `active intent pointer is empty or invalid (${archiveName ? 'path traversal' : 'missing archive name'})`,
+      };
+    }
+    intentCandidates.unshift({
+      manifestDir: path.join(archiveRoot, archiveName),
+      databaseDir: path.join(archiveRoot, archiveName, 'data'),
+      authoritative: true,
+    });
+  } else {
+    // 无显式指针：当前安装流程每次安装只发布一个未消费的唯一命名
+    // NSIS archive（nsis-preinstall-<tick>）并写指针；指针缺失（半
+    // 删等）时若恰好存在一个未消费的唯一命名 archive，它就是可证明
+    // 为当前的待恢复意图（authoritative：证据残缺同样阻断）。多个
+    // 未消费属歧义 → fail closed；绝不越过它去恢复更旧的固定槽位
+    // 或兼容位置 lane。零个时不影响应用内更新等无指针正常路径。
+    try {
+      const unconsumedUniqueNsis = fs
+        .readdirSync(archiveRoot)
+        .filter((entry) => entry.startsWith('nsis-preinstall-'))
+        .map((entry) => path.join(archiveRoot, entry))
+        .filter((dir) => {
+          const manifestFile = path.join(dir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
+          const databaseFile = path.join(dir, 'data', path.basename(DESKTOP_DATABASE_RELATIVE));
+          if (fs.existsSync(`${manifestFile}.consumed`)) {
+            return false;
+          }
+          return (
+            fs.existsSync(manifestFile) ||
+            fs.existsSync(databaseFile) ||
+            DATABASE_GROUP_SUFFIXES.slice(1).some((suffix) =>
+              fs.existsSync(`${databaseFile}${suffix}`)
+            )
+          );
+        });
+      if (unconsumedUniqueNsis.length > 1) {
+        return {
+          manifestDir: archiveRoot,
+          manifest: null,
+          parseError: `ambiguous restore intent: ${unconsumedUniqueNsis.length} unconsumed uniquely named NSIS archives (${unconsumedUniqueNsis
+            .map((dir) => path.basename(dir))
+            .sort()
+            .join(', ')})`,
+        };
+      }
+      if (unconsumedUniqueNsis.length === 1) {
+        intentCandidates.unshift({
+          manifestDir: unconsumedUniqueNsis[0],
+          databaseDir: path.join(unconsumedUniqueNsis[0], 'data'),
+          authoritative: true,
+        });
+      }
+    } catch (_error) {
+    }
+  }
+  for (const candidate of intentCandidates) {
+    if (candidate.authoritative) {
+      // 指针指向的 archive 已消费：活动意图已解除（优先于存在性
+      // 检查），绝不回退到更旧的 archive 代际。唯一例外：消费之后
+      // 发布的 pending in-app archive（backedAt 晚于消费时刻）是可
+      // 证明更新的待处理意图，直接以该代际收尾（不得在迭代中的
+      // 候选数组上再 unshift——否则迭代位置错乱造成死循环）。
+      const intentConsumedMarker = `${path.join(
+        candidate.manifestDir,
+        DESKTOP_UPDATE_BACKUP_MANIFEST_FILE
+      )}.consumed`;
+      if (fs.existsSync(intentConsumedMarker)) {
+        const supersedingInApp = resolveSupersedingInAppArchive(
+          archiveRoot,
+          candidate.manifestDir,
+          intentConsumedMarker
+        );
+        if (!supersedingInApp) {
+          return null;
+        }
+        const supersedingManifestPath = path.join(
+          supersedingInApp,
+          DESKTOP_UPDATE_BACKUP_MANIFEST_FILE
+        );
+        const supersedingDatabasePath = path.join(
+          supersedingInApp,
+          'data',
+          path.basename(DESKTOP_DATABASE_RELATIVE)
+        );
+        if (fs.existsSync(supersedingManifestPath)) {
+          // 代际接管的 origin 清单同样过读取边界：形状残缺不得作为
+          // 有效活动清单返回（否则会在恢复流程下游崩溃或被静默吞掉）。
+          const superseding = readRestoreManifest(supersedingManifestPath);
+          return superseding.parseError
+            ? { manifestDir: supersedingInApp, manifest: null, parseError: superseding.parseError }
+            : { manifestDir: supersedingInApp, manifest: superseding.manifest };
+        }
+        if (fs.existsSync(supersedingDatabasePath)) {
+          return { manifestDir: supersedingInApp, manifest: null, archiveOnly: true };
+        }
+        return {
+          manifestDir: supersedingInApp,
+          manifest: null,
+          parseError: 'superseding in-app archive contains only orphan SQLite sidecars without a main database',
+        };
+      }
+      // 指针候选不可恢复时阻断（保留现场），绝不 continue 到旧代。
+      if (!fs.existsSync(candidate.manifestDir)) {
+        return {
+          manifestDir: candidate.manifestDir,
+          manifest: null,
+          parseError: `active intent points to a missing archive (${candidate.manifestDir})`,
+        };
+      }
+      const pointedDatabase = path.join(
+        candidate.databaseDir,
+        path.basename(DESKTOP_DATABASE_RELATIVE)
+      );
+      if (!fs.existsSync(pointedDatabase)) {
+        return {
+          manifestDir: candidate.manifestDir,
+          manifest: null,
+          parseError: 'active intent archive contains only orphan SQLite sidecars without a main database',
+        };
+      }
+    }
+    const manifestPath = path.join(candidate.manifestDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
+    const archiveDatabasePath = path.join(candidate.databaseDir, path.basename(DESKTOP_DATABASE_RELATIVE));
+    const hasManifest = fs.existsSync(manifestPath);
+    const hasArchiveDatabase = fs.existsSync(archiveDatabasePath);
+    if (!hasManifest && !hasArchiveDatabase) {
+      // marker 与主库都缺失时，孤立的 SQLite sidecar（WAL/SHM）仍是
+      // 恢复中间态证据：必须阻断，绝不当 noop 继续扫描（否则无
+      // archive 可恢复时，目标缺失的安装会以可写后端启动到缺失的
+      // 库上）。
+      const orphanSidecar = DATABASE_GROUP_SUFFIXES.slice(1).some((suffix) =>
+        fs.existsSync(`${archiveDatabasePath}${suffix}`)
+      );
+      if (orphanSidecar) {
+        return {
+          manifestDir: candidate.manifestDir,
+          manifest: null,
+          parseError: 'archive contains only orphan SQLite sidecars without a main database',
+        };
+      }
+      continue;
+    }
+    if (hasManifest && fs.existsSync(`${manifestPath}.consumed`)) {
+      // 已消费：archive 本体（逻辑快照/原始组/可选资产）独立保留，
+      // 活动意图已解除（authoritative consumed 已在上方拦截）。
+      continue;
+    }
+    if (hasManifest) {
+      // 半写或形状残缺的恢复清单属于预期恢复意图：必须阻断启动。
+      const picked = readRestoreManifest(manifestPath);
+      return picked.parseError
+        ? { manifestDir: candidate.manifestDir, manifest: null, parseError: picked.parseError }
+        : { manifestDir: candidate.manifestDir, manifest: picked.manifest };
+    }
+    // marker 丢失但主库在场：可恢复的 archive-only 意图（孤立
+    // sidecar 已在上面阻断）。
+    return { manifestDir: candidate.manifestDir, manifest: null, archiveOnly: true };
+  }
+  return null;
+}
+
+function copyRuntimeStatePathSync(source, target) {
+  const stats = fs.statSync(source);
+  if (stats.isDirectory()) {
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.readdirSync(source, { withFileTypes: true }).forEach((entry) => {
+      copyRuntimeStatePathSync(path.join(source, entry.name), path.join(target, entry.name));
+    });
+    return;
+  }
+
+  if (!stats.isFile()) {
+    throw new Error(`unsupported runtime state path type: ${source}`);
+  }
+
+  ensureDirectory(path.dirname(target));
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.copyFileSync(source, target);
+}
+
+async function backupPackagedRuntimeState() {
+  if (!isWindowsNsisInstalledApp()) {
+    return;
+  }
+
+  const userDataDir = app.getPath('userData');
+  const archiveRoot = path.join(userDataDir, DESKTOP_DB_ARCHIVE_ROOT_NAME);
+  const publishDir = path.join(archiveRoot, DESKTOP_DB_ARCHIVE_IN_APP_DIR);
+  const stagingDir = path.join(archiveRoot, `${DESKTOP_DB_ARCHIVE_IN_APP_DIR}-staging`);
+  const liveDatabasePath = path.join(resolveAppDir(), DESKTOP_DATABASE_RELATIVE);
+  const liveDatabaseExists = fs.existsSync(liveDatabasePath);
+  const liveSidecarExists = DATABASE_GROUP_SUFFIXES.slice(1).some(
+    (suffix) => fs.existsSync(`${liveDatabasePath}${suffix}`)
+  );
+
+  // 库是强制资产：主库缺失而只有孤立 sidecar 时不得发布（会以
+  // 「manifest 声明的组不完整」遮蔽任何既有 archive）；主库在场时
+  // 必须以已验证逻辑快照发布，任何失败都保留既有 archive 并抛出，
+  // 绝不因为更新命令失败而清掉独立备份。
+  if (liveDatabaseExists) {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch (_error) {
+    }
+    ensureDirectory(path.join(stagingDir, 'data'));
+
+    // 原始物理组（main/WAL/SHM）先于任何 guard 打开做字节级归档：
+    // guard 以只读 URI 打开源库（main/WAL 不变），但只读打开也会
+    // 重建 SHM，后复制会拿到重写后的 SHM 字节。源已停写（quitAndInstall
+    // 前已确认 backend 退出），此刻文件级复制即完整原始证据；任何
+    // 存在的组文件复制失败都向上抛出，绝不带残缺 raw 组发布。
+    const rawDir = path.join(stagingDir, 'raw');
+    ensureDirectory(rawDir);
+    for (const suffix of DATABASE_GROUP_SUFFIXES) {
+      const sourcePath = `${liveDatabasePath}${suffix}`;
+      if (fs.existsSync(sourcePath)) {
+        copyFileSyncSafe(sourcePath, path.join(rawDir, path.basename(sourcePath)));
+      }
+    }
+
+    const snapshotCheck = await runBackendDbSnapshot(
+      liveDatabasePath,
+      path.join(stagingDir, 'data', path.basename(DESKTOP_DATABASE_RELATIVE))
+    );
+    if (!snapshotCheck.ok) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch (_error) {
+      }
+      throw new Error(`desktop database backup snapshot failed: ${snapshotCheck.reason}`);
+    }
+
+    // 可选运行时资产与库使用同一个 staging 源和同一份 manifest，
+    // 恢复端从单一 source 目录取回全部声明文件（R2 回放：拆成
+    // legacy root 会让声明的 .env 找不到然后被清理）。
+    const assetEntries = resolveRuntimeFileEntries().filter(
+      ({ relativePath }) => !isDatabaseGroupRelative(relativePath)
+    );
+    for (const { relativePath, absolutePath } of assetEntries) {
+      if (!fs.existsSync(absolutePath)) {
+        continue;
+      }
+      try {
+        copyRuntimeStatePathSync(absolutePath, path.join(stagingDir, relativePath));
+      } catch (error) {
+        // 可选资产复制失败只记录：manifest 只声明实际入档的文件。
+        logLine(`[update] optional runtime asset not archived (${relativePath}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const archivedAssets = assetEntries
+      .filter(({ relativePath }) => fs.existsSync(path.join(stagingDir, relativePath)))
+      .map(({ relativePath }) => relativePath);
+    try {
+      writeUpdateBackupManifest(
+        {
+          backedAt: new Date().toISOString(),
+          appVersion: resolveDesktopVersion(),
+          source: 'in-app-update',
+          files: [DESKTOP_DATABASE_RELATIVE, ...archivedAssets],
+        },
+        stagingDir
+      );
+    } catch (error) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch (_error) {
+      }
+      throw new Error(`desktop database backup manifest failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 发布：manifest 已写入（提交标记），此时才替换既有 archive。
+    try {
+      fs.rmSync(publishDir, { recursive: true, force: true });
+    } catch (_error) {
+    }
+    fs.renameSync(stagingDir, publishDir);
+    // 发布成功后写 authoritative intent：本验证过的 generation 接管
+    // 活动意图（此后消费解除、下一次发布覆盖指针内容）。没有这一
+    // 步，已消费的旧 NSIS 指针会遮蔽更新的真实 in-app 快照——live
+    // 库再次缺失时会以可写后端启动到缺失的库上。写失败不回滚发布
+    // （无指针扫描仍能选中唯一待恢复证据）。
+    try {
+      ensureDirectory(archiveRoot);
+      fs.writeFileSync(
+        path.join(archiveRoot, 'active-intent.txt'),
+        `${DESKTOP_DB_ARCHIVE_IN_APP_DIR}\n`,
+        'utf-8'
+      );
+    } catch (error) {
+      logLine(
+        `[update] failed to write active intent for in-app archive: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    return;
+  }
+
+  if (liveSidecarExists) {
+    // 只有孤立 sidecar（无主库）：无法产生可恢复快照，发布一个
+    // 只声明 sidecar 的 manifest 会遮蔽既有 archive——保持失败。
+    throw new Error(
+      'live data contains only orphan SQLite sidecars without a main database; refusing to publish a partial backup'
+    );
+  }
+
+  // 全新安装（无库）：只归档可选运行时资产。
+  const assetEntries = resolveRuntimeFileEntries().filter(
+    ({ relativePath }) => !isDatabaseGroupRelative(relativePath)
+  );
+  const backedUpFiles = [];
+  try {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  } catch (_error) {
+  }
+  for (const { relativePath, absolutePath } of assetEntries) {
+    if (!fs.existsSync(absolutePath)) {
+      continue;
+    }
+    try {
+      copyRuntimeStatePathSync(absolutePath, path.join(stagingDir, relativePath));
+      backedUpFiles.push(relativePath);
+    } catch (_error) {
+    }
+  }
+  if (!backedUpFiles.length) {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch (_error) {
+    }
+    return;
+  }
+  try {
+    writeUpdateBackupManifest(
+      {
+        backedAt: new Date().toISOString(),
+        appVersion: resolveDesktopVersion(),
+        source: 'in-app-update',
+        files: backedUpFiles,
+      },
+      stagingDir
+    );
+  } catch (error) {
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch (_error) {
+    }
+    throw new Error(`desktop database backup manifest failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    fs.rmSync(publishDir, { recursive: true, force: true });
+  } catch (_error) {
+  }
+  fs.renameSync(stagingDir, publishDir);
+}
+
+async function restorePackagedRuntimeStateFromBackup() {
+  const result = {
+    backupRoot: null,
+    restored: [],
+    failed: [],
+    skipped: [],
+    blocked: false,
+    blockedReason: '',
+    isolatedSidecars: [],
+  };
+
+  if (!isWindowsNsisInstalledApp()) {
+    return result;
+  }
+
+  const active = resolveActiveRestoreIntent();
+  if (!active) {
+    return result;
+  }
+  const sourceDir = active.manifestDir;
+  result.backupRoot = sourceDir;
+  const archiveRoot = path.join(app.getPath('userData'), DESKTOP_DB_ARCHIVE_ROOT_NAME);
+  const currentAppVersion = normalizeVersionString(resolveDesktopVersion());
+
+  const appDir = resolveAppDir();
+  const runtimeEntries = resolveRuntimeFileEntries(appDir);
+  const targetDatabasePath = path.join(appDir, DESKTOP_DATABASE_RELATIVE);
+  const targetDatabaseExists = fs.existsSync(targetDatabasePath);
+
+  let manifest = null;
+  let manifestSource = '';
+  if (active.manifest) {
+    manifest = active.manifest;
+    manifestSource = typeof manifest.source === 'string' ? manifest.source.trim() : '';
+  }
+
+  // 版本相同的清单意味着应用内更新没有真正发生。此时目标缺失是
+  // 异常状态（半更新），必须阻断并保留 archive；目标在场则一切
+  // 以目标为准，archive 独立保留、绝不删除。
+  if (manifest && !active.archiveOnly) {
+    const backupAppVersion = normalizeVersionString(manifest.appVersion);
+    const versionComparison =
+      backupAppVersion && currentAppVersion
+        ? compareVersions(backupAppVersion, currentAppVersion)
+        : null;
+    const isSameAppVersion = Boolean(
+      backupAppVersion &&
+        currentAppVersion &&
+        (versionComparison === 0 || (versionComparison === null && backupAppVersion === currentAppVersion))
+    );
+    const isPreinstallBackup = manifestSource === NSIS_PREINSTALL_BACKUP_SOURCE;
+    if (isSameAppVersion && !isPreinstallBackup) {
+      const declaredDatabase = manifest.files
+        ? manifest.files.some((relativePath) => isDatabaseGroupRelative(relativePath))
+        : true;
+      if (declaredDatabase && !targetDatabaseExists) {
+        result.blocked = true;
+        result.blockedReason = `same-version update intent (${backupAppVersion}) with a missing target database is an interrupted update; kept archive at ${sourceDir}`;
+        logLine(`[update] ${result.blockedReason}`);
+        return result;
+      }
+      const reason = `stale backup target ${backupAppVersion} was discarded because current version did not change`;
+      result.skipped.push(reason);
+      logLine(`[update] skipped runtime restore: ${reason} (archive kept at ${sourceDir})`);
+      return result;
+    }
+  }
+
+  // 规格第 84 行（先于任何 archive 证据异常判定）：已有且可读的
+  // 目标库验证并保持权威——无关的旧指针、残缺证据不得在目标身份
+  // 得到验证之前阻断启动。目标有效时保留库；若活动 archive 声明了
+  // 必需 .env 且目标缺失，仍从同一 source 补齐（首次恢复临时失败的
+  // retry 路径），全部成功才解除活动意图；.env 补齐失败则阻断并
+  // 保留 archive，绝不生成示例 .env。
+  if (targetDatabaseExists) {
+    const targetFirstCheck = await runBackendDbIdentityCheck(targetDatabasePath);
+    if (targetFirstCheck.ok) {
+      const declaredOptionalFiles = manifest
+        ? (manifest.files || []).filter((relativePath) => !isDatabaseGroupRelative(relativePath))
+        : [];
+      if (declaredOptionalFiles.includes('.env') && !fs.existsSync(path.join(appDir, '.env'))) {
+        const envSourcePath = path.join(sourceDir, '.env');
+        if (!fs.existsSync(envSourcePath)) {
+          // 声明了 .env 但 archive 未入档（NSIS 对未配置的旧安装只
+          // 声明不复制）：与可选资产循环同语义，跳过不阻断。
+          logLine('[update] declared .env absent from the archive; nothing to restore');
+        } else {
+          const envTargetPath = path.join(appDir, '.env');
+          try {
+            copyRuntimeStatePathSync(envSourcePath, envTargetPath);
+            result.restored.push('.env');
+            logLine('[update] required .env restored from the active archive during target-valid retry');
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            result.failed.push(`.env (${message})`);
+            result.blocked = true;
+            result.blockedReason = `required runtime configuration (.env) could not be restored (${message}); kept archive at ${sourceDir} for retry`;
+            logLine(`[update] ${result.blockedReason}`);
+            return result;
+          }
+        }
+      }
+      try {
+        fs.writeFileSync(
+          `${path.join(sourceDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE)}.consumed`,
+          new Date().toISOString() + '\n',
+          'utf-8'
+        );
+      } catch (error) {
+        logLine(`[update] failed to mark archive consumed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      result.skipped.push('existing readable target database kept as-is; archive preserved');
+      logLine('[update] existing readable target database kept; archive preserved');
+      return result;
+    }
+  }
+
+  if (!active.manifest && active.parseError) {
+    // 半写的恢复清单或孤立的 archive 边车属于预期恢复意图：必须
+    // 阻断启动并保留现场，绝不当全新安装启动。
+    result.blocked = true;
+    result.blockedReason = `restore intent at ${sourceDir} is not recoverable (${active.parseError}); kept archive for retry`;
+    logLine(`[update] ${result.blockedReason}`);
+    return result;
+  }
+
+  // 数据库是强制资产：archive-only（marker 丢失）、manifest 声明库组
+  // 或备份中存在库时，缺件与无效业务库都阻断启动，保留 archive。
+  const backupDatabasePath = path.join(sourceDir, 'data', path.basename(DESKTOP_DATABASE_RELATIVE));
+  const declaredDatabaseFiles = manifest
+    ? (manifest.files || []).filter((relativePath) => isDatabaseGroupRelative(relativePath))
+    : [];
+  const manifestDeclaresDatabase =
+    active.archiveOnly ||
+    (manifest && manifestSource === NSIS_PREINSTALL_BACKUP_SOURCE) ||
+    declaredDatabaseFiles.length > 0 ||
+    fs.existsSync(backupDatabasePath);
+  if (manifestDeclaresDatabase) {
+    // 声明的每个库组成员都必须在场：缺声明的 WAL 意味着可能丢
+    // 未 checkpoint 的已提交记录，不得静默部署残缺组。声明验证
+    // 先行（任何保留/工作副本动作都不在验证之前发生，避免残缺
+    // 组被部分保留后绕过后续修复）。
+    for (const declaredRelative of declaredDatabaseFiles) {
+      const declaredPath = path.join(sourceDir, declaredRelative);
+      if (!fs.existsSync(declaredPath)) {
+        result.blocked = true;
+        result.blockedReason = `restore archive is missing the declared database file (${declaredRelative}); kept archive at ${sourceDir}`;
+        logLine(`[update] ${result.blockedReason}`);
+        return result;
+      }
+    }
+    if (!fs.existsSync(backupDatabasePath)) {
+      result.blocked = true;
+      result.blockedReason = `restore archive is missing the declared database (${DESKTOP_DATABASE_RELATIVE}); kept archive at ${sourceDir}`;
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+
+    // 身份校验与源组保全下沉到 Python 快照入口（create_logical_snapshot）：
+    // 它在任何 SQLite 打开前把源完整物理组复制为私有工作副本，从副本做
+    // 逻辑备份与身份校验，原始 main/WAL/SHM 字节零改动；复制/校验失败
+    // 如实报错并 fail closed。JS 侧不再做 legacy 工作副本与档案侧预读
+    // （此前重复劳动），只保留声明文件检查与既有有效目标优先语义。
+    // 唯一一次数据库状态转换：逻辑快照 → 目标旁临时名 → 原子落位。
+    const stagedTarget = `${targetDatabasePath}.restore-new`;
+    try {
+      fs.rmSync(stagedTarget, { force: true });
+    } catch (_error) {
+    }
+    const snapshotCheck = await runBackendDbSnapshot(backupDatabasePath, stagedTarget);
+    if (!snapshotCheck.ok) {
+      try {
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
+      }
+      result.blocked = true;
+      result.blockedReason = `restore archive database could not be verified and snapshotted (${snapshotCheck.reason}); kept archive at ${sourceDir}`;
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+    // 既有目标库组移入目标同卷的隔离目录（跨卷 rename 会 EXDEV），
+    // 保留字节不删除；恢复成功且消费完成后随清理移除。
+    const quarantineDir = path.join(
+      path.dirname(targetDatabasePath),
+      `quarantine-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    );
+    try {
+      DATABASE_GROUP_SUFFIXES.forEach((suffix) => {
+        const existingPath = `${targetDatabasePath}${suffix}`;
+        if (!fs.existsSync(existingPath)) {
+          return;
+        }
+        ensureDirectory(quarantineDir);
+        const quarantinedPath = path.join(quarantineDir, path.basename(existingPath));
+        fs.renameSync(existingPath, quarantinedPath);
+        result.isolatedSidecars.push(quarantinedPath);
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
+      }
+      result.blocked = true;
+      result.blockedReason = `failed to quarantine existing target database (${message}); kept archive at ${sourceDir}`;
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+    try {
+      ensureDirectory(path.dirname(targetDatabasePath));
+      fs.renameSync(stagedTarget, targetDatabasePath);
+      result.restored.push(DESKTOP_DATABASE_RELATIVE);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
+      }
+      result.blocked = true;
+      result.blockedReason = `failed to place restored database (${message}); previous target files kept at ${quarantineDir}`;
+      result.failed.push(`${DESKTOP_DATABASE_RELATIVE} (${message})`);
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+  }
+
+  // 可选运行时资产：best-effort 复制（目标已有文件保持不动）。
+  const declaredOptionalFiles = manifest
+    ? (manifest.files || []).filter((relativePath) => !isDatabaseGroupRelative(relativePath))
+    : [];
+  const optionalFiles = declaredOptionalFiles.filter(
+    (relativePath) =>
+      !path.isAbsolute(relativePath) && !relativePath.split(/[\\/]/).includes('..')
+  );
+  for (const relativePath of optionalFiles) {
+    const entry = runtimeEntries.find((candidate) => candidate.relativePath === relativePath);
+    const source = path.join(sourceDir, relativePath);
+    const target = entry ? entry.absolutePath : path.join(appDir, relativePath);
+    if (!fs.existsSync(source) || fs.existsSync(target)) {
+      result.skipped.push(relativePath);
+      continue;
+    }
+    try {
+      ensureDirectory(path.dirname(target));
+      copyRuntimeStatePathSync(source, target);
+      result.restored.push(relativePath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result.failed.push(`${relativePath} (${message})`);
+      if (relativePath === '.env') {
+        // .env 恢复失败必须阻断普通启动：先启动会让 ensureEnvFile 生成
+        // 示例 .env，下次重试时它会错误地「胜出」而让真实配置永远
+        // 恢复不回来。archive 与活动意图原样保留以供重试。
+        result.blocked = true;
+        result.blockedReason = `required runtime configuration (.env) could not be restored (${message}); kept archive at ${sourceDir} for retry`;
+        logLine(`[update] ${result.blockedReason}`);
+        return result;
+      }
+      logLine(`[update] optional runtime file restore failed (kept going): ${relativePath} (${message})`);
+    }
+  }
+
+  // 消费完成：解除活动意图标记（独立 consumed 标记，manifest 与
+  // archive 原样保留）。任何 blocked 路径在上面提前返回，不会走到
+  // 这里。兼容位置（update backup root）整体保留、不做递归删除：
+  // 递归删除父目录会连同嵌套的 nsis-preinstall 兼容 source 一起
+  // 移除真实原始库组（R4 变体回放），而 legacy 位置的原始字节是
+  // 永久可检索的证据；活动意图已由 per-manifest consumed 标记解除
+  // （markerless 兼容组在目标有效时同样不再构成活动意图），不会
+  // 重复恢复。
+  try {
+    fs.writeFileSync(
+      `${path.join(sourceDir, DESKTOP_UPDATE_BACKUP_MANIFEST_FILE)}.consumed`,
+      new Date().toISOString() + '\n',
+      'utf-8'
+    );
+  } catch (error) {
+    logLine(`[update] failed to mark archive consumed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  if (result.restored.length) {
+    console.log(`[update] restored runtime files from backup: ${result.restored.join(', ')}`);
+  }
+  if (result.skipped.length) {
+    logLine(`[update] skipped runtime restore: ${result.skipped.join(', ')}`);
+  }
+
+  return result;
+}
+
+
 function isWindowsNsisInstalledApp() {
   if (!isWindows || !app.isPackaged) {
     return false;
@@ -1246,12 +2168,18 @@ async function installDownloadedUpdate() {
   try {
     logLine('[update] stop backend and backup runtime data before install');
     await stopBackend();
+    // stopBackend 在等待超时也会 resolve：这里必须确认进程真的退出，
+    // 否则带活跃库进入安装会破坏备份一致性（fail bounded）。
+    const backendRef = backendProcess;
+    const backendExited = await waitForBackendExit(backendRef, 10000);
+    if (!backendExited) {
+      throw new Error('backend did not exit before update install; update aborted to protect the database');
+    }
     backupRoot = resolveUpdateBackupRoot();
-    cleanupUpdateBackupRoot();
 
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        backupPackagedRuntimeState();
+        await backupPackagedRuntimeState();
         break;
       } catch (error) {
         if (attempt === 3) {
@@ -1275,9 +2203,7 @@ async function installDownloadedUpdate() {
     updater.quitAndInstall(true, true);
     return true;
   } catch (error) {
-    if (backupRoot) {
-      cleanupUpdateBackupRoot();
-    }
+    // 失败时保留既有 archive（它独立于本次安装尝试），不清理。
     logLine(`[update] install downloaded update failed: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
@@ -1506,8 +2432,10 @@ ipcMain.handle('desktop:open-release-page', async (_event, releaseUrl) => {
 });
 
 async function createWindow() {
-  const restoreResult = isWindowsNsisInstalledApp() ? restorePackagedRuntimeStateFromBackup() : null;
-  const macMigrationResult = migrateMacPackagedRuntimeState();
+  const restoreResult = isWindowsNsisInstalledApp() ? await restorePackagedRuntimeStateFromBackup() : null;
+  const macMigrationResult = await migrateMacPackagedRuntimeState();
+  const windowsTargetGuard =
+    !isMac && app.isPackaged ? await verifyTargetDatabaseBeforeStartup(resolveAppDir()) : null;
   initLogging();
   if (macMigrationResult.migrated.length) {
     logLine(`[migration] migrated macOS runtime files from ${macMigrationResult.sourceDir} to ${macMigrationResult.targetDir}: ${macMigrationResult.migrated.join(', ')}`);
@@ -1518,18 +2446,29 @@ async function createWindow() {
   if (macMigrationResult.failed.length) {
     logLine(`[migration] failed to migrate macOS runtime files: ${macMigrationResult.failed.join(', ')}`);
   }
-  const restoreFailed = Boolean(restoreResult && restoreResult.failed.length);
+  const restoreFailed = Boolean(restoreResult && (restoreResult.blocked || restoreResult.failed.length));
+  // Issue #179：恢复/迁移被阻断（备份缺件、库身份校验失败、复制中断、
+  // 旧源损坏）时不启动可写后端，保留证据并给出恢复提示。
+  const startupBlockedReasons = [
+    restoreResult && restoreResult.blocked ? restoreResult.blockedReason : '',
+    macMigrationResult.blocked ? macMigrationResult.blockedReason : '',
+    windowsTargetGuard && windowsTargetGuard.blocked ? windowsTargetGuard.blockedReason : '',
+  ].filter(Boolean);
+  const startupBlockedMessage = startupBlockedReasons.join('；');
   const restoreIssueDetails = restoreResult
     ? restoreResult.failed.join('；')
     : '';
   const restoreErrorMessage = restoreFailed
     ? `上次更新安装未完成或恢复运行时文件失败，已保留备份目录 ${restoreResult.backupRoot}，请确认后手动恢复并重启应用。明细：${restoreIssueDetails}`
     : '';
+  const startupRecoveryMessage = startupBlockedMessage
+    ? `为保护历史数据，本次未启动应用后端：${startupBlockedMessage} 处理后重新启动应用即可重试。`
+    : restoreErrorMessage;
   setDesktopUpdateState({
     status: restoreFailed ? UPDATE_STATUS.ERROR : UPDATE_STATUS.IDLE,
     currentVersion: resolveDesktopVersion(),
     updateMode: restoreFailed ? UPDATE_MODE.MANUAL : UPDATE_MODE.AUTO,
-    message: restoreErrorMessage,
+    message: startupRecoveryMessage,
   });
   const startupStartedAt = Date.now();
   const logStartup = (message) => {
@@ -1570,6 +2509,12 @@ async function createWindow() {
   });
 
   const webViewStartedAt = Date.now();
+  if (startupBlockedMessage) {
+    logStartup(`Startup blocked before backend launch: ${startupBlockedMessage}`);
+    const errorUrl = `file://${loadingPath}?error=${encodeURIComponent(startupRecoveryMessage)}`;
+    await mainWindow.loadURL(errorUrl);
+    return;
+  }
   mainWindow.webContents.on('did-start-loading', () => {
     logStartup('WebContents did-start-loading');
   });
@@ -1735,6 +2680,8 @@ module.exports = {
   fetchLatestReleaseJson,
   buildMainPageUrl,
   migrateMacPackagedRuntimeState,
+  runBackendDbIdentityCheck,
+  runBackendDbSnapshot,
   normalizeVersionString,
   parseSemver,
   resolveAppDir,

@@ -205,9 +205,12 @@ def _business_fields(result: Any, secrets: tuple[str, ...]) -> dict[str, Any]:
 
 
 async def apply_mcp_request_deadline(request: httpx.Request, *, deadline: float) -> None:
-    from src.core.research_run import current_research
+    from src.core.research_run import current_research, parent_cancel_check
     if run := current_research.get():
         run.check()
+    _check = parent_cancel_check.get()
+    if _check is not None:
+        _check()  # 窄父回调：子 task 延迟派发经本钩子时仍核对父取消
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise TimeoutError("MCP deadline exhausted")
@@ -269,10 +272,15 @@ async def call_mcp_tool(
         run_id=getattr(run, "run_id", None), dim=research_dimension.get() or None,
         budget_seconds=round(max(remaining, 0.0), 3),
     )
+    from src.core.research_run import parent_cancel_check
+
+    _parent_check = parent_cancel_check.get()
     stack = AsyncExitStack()
     try:
         if run is not None:
             run.check()
+        if _parent_check is not None:
+            _parent_check()  # 窄父回调：联动 scope 清了 current_research，会话前仍核对父取消
         if remaining <= 0:
             raise TimeoutError("MCP deadline exhausted")
         transport = getattr(streamable_http, "streamable_http_client", None) or getattr(streamable_http, "streamablehttp_client")
@@ -292,6 +300,8 @@ async def call_mcp_tool(
         await session.initialize()
         if run is not None:
             run.check()
+        if _parent_check is not None:
+            _parent_check()  # initialize 后同一父取消核对（实际工具调用派发前）
         dispatched = True
         result = await session.call_tool(tool, arguments)
     except (asyncio.CancelledError, Exception, BaseExceptionGroup) as exc:

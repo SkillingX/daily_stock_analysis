@@ -29,6 +29,7 @@ import os
 import random
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Optional, Dict, Any, List, Tuple, cast
 
 import pandas as pd
@@ -53,6 +54,7 @@ from .base import (
     is_kc_cy_stock,
     normalize_stock_code,
 )
+from .market_stats_reducer import reduce_market_stats_frame
 from .realtime_types import (
     UnifiedRealtimeQuote,
     RealtimeSource,
@@ -65,7 +67,6 @@ from .us_index_mapping import is_us_stock_code
 
 # 保留旧的 RealtimeQuote 别名，用于向后兼容
 RealtimeQuote = UnifiedRealtimeQuote
-
 
 logger = logging.getLogger(__name__)
 
@@ -151,14 +152,21 @@ def _is_hk_code(stock_code: str) -> bool:
     return code.isdigit() and len(code) == 5
 
 
+_TENCENT_VOLUME_TURNOVER_TOLERANCE = 0.10
+
+
 def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     """
-    将腾讯实时行情成交量归一为股。
+    将腾讯实时行情成交量归一为股（issue #169）。
 
-    腾讯返回内容对字段 6 的公开说明和实际返回不完全一致。优先使用
-    换手率、价格、流通市值交叉校验，在原值和旧的“手转股”结果中选择
-    更接近的一方。若无法交叉校验，则保留旧的“手转股”兜底逻辑，避免
-    传统腾讯返回内容回归为原成交量的 1/100。
+    腾讯返回内容对字段 6 的公开说明和实际返回不完全一致（主板为手、
+    科创板为股）。只在证据可证时采信，无法证实或矛盾时返回 None，
+    显式零是真停牌，返回 0：
+
+    1. 成交额÷候选股数 与当日 low-high 区间（±1% 价格四舍五入余量）比对，
+       唯一成立者胜出；
+    2. 换手率×流通市值推算量与候选做有界偏差比对（±10%），唯一成立者
+       胜出；不再在容差之外“选最近”，也不在无佐证时兜底 100x。
     """
     if len(fields) <= 6 or not fields[6]:
         return None
@@ -166,12 +174,34 @@ def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     raw_volume = safe_int(fields[6])
     if raw_volume is None:
         return None
+    if raw_volume == 0:
+        return 0
+
+    candidates = (raw_volume, raw_volume * 100)
+
+    amount = _parse_tencent_amount(fields)
+    low = safe_float(fields[34]) if len(fields) > 34 else None
+    high = safe_float(fields[33]) if len(fields) > 33 else None
+    if (
+        amount is not None
+        and amount > 0
+        and low is not None
+        and low > 0
+        and high is not None
+        and high >= low
+    ):
+        min_price, max_price = low * 0.99, high * 1.01
+        fits = [
+            min_price <= amount / candidate <= max_price
+            for candidate in candidates
+        ]
+        if sum(fits) == 1:
+            return candidates[fits.index(True)]
 
     price = safe_float(fields[3]) if len(fields) > 3 else None
     turnover_rate = safe_float(fields[38]) if len(fields) > 38 else None
     circ_mv_yi = safe_float(fields[44]) if len(fields) > 44 and fields[44] else None
     circ_mv = circ_mv_yi * 100000000 if circ_mv_yi is not None else None
-
     if (
         price
         and price > 0
@@ -182,12 +212,15 @@ def _normalize_tencent_volume(fields: List[str]) -> Optional[int]:
     ):
         expected_volume = (circ_mv / price) * (turnover_rate / 100)
         if expected_volume > 0:
-            raw_delta = abs(raw_volume - expected_volume)
-            hand_to_share_volume = raw_volume * 100
-            hand_delta = abs(hand_to_share_volume - expected_volume)
-            return raw_volume if raw_delta <= hand_delta else hand_to_share_volume
+            within = [
+                abs(candidate - expected_volume) / expected_volume
+                <= _TENCENT_VOLUME_TURNOVER_TOLERANCE
+                for candidate in candidates
+            ]
+            if sum(within) == 1:
+                return candidates[within.index(True)]
 
-    return raw_volume * 100
+    return None
 
 
 def _parse_tencent_amount(fields: List[str]) -> Optional[float]:
@@ -1431,10 +1464,17 @@ class AkshareFetcher(BaseFetcher):
             # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
             # 使用 realtime_types.py 中的统一转换函数
             amount = _parse_tencent_amount(fields)
+            try:
+                provider_timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(
+                    tzinfo=ZoneInfo("Asia/Shanghai")
+                ).isoformat()
+            except ValueError:
+                provider_timestamp = None
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
                 source=RealtimeSource.TENCENT,
+                provider_timestamp=provider_timestamp,
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
@@ -1805,10 +1845,10 @@ class AkshareFetcher(BaseFetcher):
 
                     if not row.empty:
                         row = row.iloc[0]
-                        current = safe_float(row.get("最新价", 0))
-                        prev_close = safe_float(row.get("昨收", 0))
-                        high = safe_float(row.get("最高", 0))
-                        low = safe_float(row.get("最低", 0))
+                        current = safe_float(row.get("最新价"))
+                        prev_close = safe_float(row.get("昨收"))
+                        high = safe_float(row.get("最高"))
+                        low = safe_float(row.get("最低"))
 
                         # 计算振幅
                         amplitude = 0.0
@@ -1822,8 +1862,8 @@ class AkshareFetcher(BaseFetcher):
                                 "code": code,
                                 "name": name,
                                 "current": current,
-                                "change": safe_float(row.get("涨跌额", 0)),
-                                "change_pct": safe_float(row.get("涨跌幅", 0)),
+                                "change": safe_float(row.get("涨跌额")),
+                                "change_pct": safe_float(row.get("涨跌幅")),
                                 "open": safe_float(row.get("今开", 0)),
                                 "high": high,
                                 "low": low,
@@ -1831,6 +1871,10 @@ class AkshareFetcher(BaseFetcher):
                                 "volume": safe_float(row.get("成交量", 0)),
                                 "amount": safe_float(row.get("成交额", 0)),
                                 "amplitude": amplitude,
+                                # issue #177：新浪指数快照无时间字段，观测保持未知。
+                                "observed_trade_date": None,
+                                "observed_at": None,
+                                "source": "akshare_sina_index_spot",
                             }
                         )
             return results
@@ -1867,7 +1911,10 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = reduce_market_stats_frame(df)
+                if stats is not None:
+                    stats["source"] = "akshare_eastmoney_spot"
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=parse status=empty"
@@ -1897,7 +1944,10 @@ class AkshareFetcher(BaseFetcher):
                 elapsed,
             )
             if df is not None and not df.empty:
-                return self._calc_market_stats(df)
+                stats = reduce_market_stats_frame(df)
+                if stats is not None:
+                    stats["source"] = "akshare_sina_spot"
+                    return stats
             logger.warning(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot action=parse status=empty"
@@ -1911,129 +1961,6 @@ class AkshareFetcher(BaseFetcher):
 
         return None
 
-    def _calc_market_stats(
-        self,
-        df: pd.DataFrame,
-    ) -> Optional[Dict[str, Any]]:
-        """从行情 DataFrame 计算涨跌统计。"""
-        import numpy as np
-
-        df = df.copy()
-
-        # 1. 提取基础比对数据：最新价、昨收
-        # 兼容不同接口返回的列名 sina/em efinance tushare xtdata
-        code_col = next(
-            (
-                c
-                for c in ["代码", "股票代码", "ts_code", "stock_code"]
-                if c in df.columns
-            ),
-            None,
-        )
-        name_col = next(
-            (c for c in ["名称", "股票名称", "name", "name"] if c in df.columns), None
-        )
-        close_col = next(
-            (c for c in ["最新价", "最新价", "close", "lastPrice"] if c in df.columns),
-            None,
-        )
-        pre_close_col = next(
-            (
-                c
-                for c in ["昨收", "昨日收盘", "pre_close", "lastClose"]
-                if c in df.columns
-            ),
-            None,
-        )
-        amount_col = next(
-            (c for c in ["成交额", "成交额", "amount", "amount"] if c in df.columns),
-            None,
-        )
-
-        limit_up_count = 0
-        limit_down_count = 0
-        up_count = 0
-        down_count = 0
-        flat_count = 0
-
-        for code, name, current_price, pre_close, amount in zip(
-            df[code_col], df[name_col], df[close_col], df[pre_close_col], df[amount_col]
-        ):
-            # 停牌过滤 efinance 的停牌数据有时候会缺失价格显示为 '-'，em 显示为none
-            if (
-                pd.isna(current_price)
-                or pd.isna(pre_close)
-                or current_price in ["-"]
-                or pre_close in ["-"]
-                or amount == 0
-            ):
-                continue
-
-            # em、efinance 为str 需要转换为float
-            current_price = float(current_price)
-            pre_close = float(pre_close)
-
-            # 获取去除前缀的纯数字代码
-            pure_code = normalize_stock_code(str(code))
-
-            # A. 确定每只股票的涨跌幅比例 (使用纯数字代码判断)
-            if is_bse_code(pure_code):
-                ratio = 0.30
-            elif is_kc_cy_stock(pure_code):  # pure_code.startswith(('688', '30')):
-                ratio = 0.20
-            elif is_st_stock(name):  #'ST' in str_name:
-                ratio = 0.05
-            else:
-                ratio = 0.10
-
-            # B. 严格按照 A 股规则计算涨跌停价：昨收 * (1 ± 比例) -> 四舍五入保留2位小数
-            limit_up_price = np.floor(pre_close * (1 + ratio) * 100 + 0.5) / 100.0
-            limit_down_price = np.floor(pre_close * (1 - ratio) * 100 + 0.5) / 100.0
-
-            limit_up_price_Tolerance = round(
-                abs(pre_close * (1 + ratio) - limit_up_price), 10
-            )
-            limit_down_price_Tolerance = round(
-                abs(pre_close * (1 - ratio) - limit_down_price), 10
-            )
-
-            # C. 精确比对
-            if current_price > 0:
-                is_limit_up = (current_price > 0) and (
-                    abs(current_price - limit_up_price) <= limit_up_price_Tolerance
-                )
-                is_limit_down = (current_price > 0) and (
-                    abs(current_price - limit_down_price) <= limit_down_price_Tolerance
-                )
-
-                if is_limit_up:
-                    limit_up_count += 1
-                if is_limit_down:
-                    limit_down_count += 1
-
-                if current_price > pre_close:
-                    up_count += 1
-                elif current_price < pre_close:
-                    down_count += 1
-                else:
-                    flat_count += 1
-
-        # 统计数量
-        stats = {
-            "up_count": up_count,
-            "down_count": down_count,
-            "flat_count": flat_count,
-            "limit_up_count": limit_up_count,
-            "limit_down_count": limit_down_count,
-            "total_amount": 0.0,
-        }
-
-        # 成交额统计
-        if amount_col and amount_col in df.columns:
-            df[amount_col] = pd.to_numeric(df[amount_col], errors="coerce")
-            stats["total_amount"] = df[amount_col].sum() / 1e8
-
-        return stats
 
     def get_sector_rankings(
         self, n: int = 5

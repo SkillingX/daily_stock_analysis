@@ -17,6 +17,12 @@ import type { RunFlowSnapshot } from '../types/runFlow';
 export interface GetHistoryListParams extends HistoryFilters {
   page?: number;
   limit?: number;
+  /** issue #176：仅普通个股报告（首页回看） */
+  normalOnly?: boolean;
+  /** issue #176：Asia/Shanghai 归档日筛选（YYYY-MM-DD，严格校验） */
+  reportDay?: string;
+  /** issue #176：自包含快照续页游标；给定时忽略 page 走 keyset */
+  cursor?: string;
 }
 
 export const historyApi = {
@@ -25,24 +31,48 @@ export const historyApi = {
    * @param params 筛选和分页参数
    */
   getList: async (params: GetHistoryListParams = {}): Promise<HistoryListResponse> => {
-    const { stockCode, reportType, startDate, endDate, page = 1, limit = 20 } = params;
+    const {
+      stockCode,
+      reportType,
+      startDate,
+      endDate,
+      page = 1,
+      limit = 20,
+      normalOnly,
+      reportDay,
+      cursor,
+    } = params;
 
-    const queryParams: Record<string, string | number> = { page, limit };
+    const queryParams: Record<string, string | number | boolean> = { page, limit };
     if (stockCode) queryParams.stock_code = stockCode;
     if (reportType) queryParams.report_type = reportType;
     if (startDate) queryParams.start_date = startDate;
     if (endDate) queryParams.end_date = endDate;
+    if (normalOnly) queryParams.normal_only = true;
+    if (reportDay) queryParams.report_day = reportDay;
+    if (cursor) queryParams.cursor = cursor;
 
     const response = await apiClient.get<Record<string, unknown>>('/api/v1/history', {
       params: queryParams,
     });
 
-    const data = toCamelCase<{ total: number; page: number; limit: number; items: HistoryItem[] }>(response.data);
+    const data = toCamelCase<{
+      total: number;
+      page: number;
+      limit: number;
+      items: HistoryItem[];
+      watermark?: number | null;
+      nextCursor?: string | null;
+      snapshotExpired?: boolean;
+    }>(response.data);
     return {
       total: data.total,
       page: data.page,
       limit: data.limit,
       items: data.items.map(item => toCamelCase<HistoryItem>(item)),
+      watermark: data.watermark ?? null,
+      nextCursor: data.nextCursor ?? null,
+      snapshotExpired: data.snapshotExpired ?? false,
     };
   },
 
@@ -69,6 +99,15 @@ export const historyApi = {
     return {
       total: data.total,
       items: (data.items || []).map(item => toCamelCase<NewsIntelItem>(item)),
+      evidenceStatus: data.evidenceStatus,
+      adoptedItems:
+        data.adoptedItems === null || data.adoptedItems === undefined
+          ? null
+          : data.adoptedItems.map(item => toCamelCase<NewsIntelItem>(item)),
+      supplementItems:
+        data.supplementItems === null || data.supplementItems === undefined
+          ? null
+          : data.supplementItems.map(item => toCamelCase<NewsIntelItem>(item)),
     };
   },
 

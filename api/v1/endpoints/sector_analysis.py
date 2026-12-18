@@ -25,7 +25,9 @@ from src.storage import get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-_REPORT_ID_RE = re.compile(r"^sa_\d{12}([a-hx]|\d+)?$")
+# 随机大整数后缀（issue #125 存档边界，对齐基本面）：删除后随即生成必然
+# 新 ID；历史字母 a-h/x 与纯数字后缀继续可读。
+_REPORT_ID_RE = re.compile(r"^sa_\d{12}(_\d+|[a-hx]|\d+)?$")
 
 
 def _validate_id(report_id: str) -> str:
@@ -114,6 +116,9 @@ async def get_report(report_id: str):
             record["analysis_json"] = None
     elif raw_analysis is None:
         record["analysis_json"] = None
+    # 破损档案（记录在而文件缺失/空白）保留既有 500 明确缺失语义（issue #125
+    # 复审：与真实删除——无记录 404——是不同状态，历史测试合同固定；深研联动
+    # 在采纳链接前已用 read_report_body 挡空/缺文件，不走本分支）。
     if record.get("md_path"):
         try:
             markdown = Path(record["md_path"]).read_text(encoding="utf-8")

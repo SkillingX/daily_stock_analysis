@@ -139,13 +139,30 @@ const splitMarketReviewSections = (markdown: string): MarketReviewSection[] => {
   return sections;
 };
 
+// 运行时筛选：仅接受 title/markdown 均为非空字符串的章节条目。
+// 存档 payload 可能来自旧版本或损坏数据（字符串 sections、null 成员、
+// 非字符串字段），一律跳过无效成员而不抛错——渲染与「是否回读历史
+// Markdown」共用这一份筛选结果，不另立第二契约。
+const isValidSection = (section: unknown): section is MarketReviewPayloadSection =>
+  Boolean(
+    section &&
+      typeof section === 'object' &&
+      typeof (section as MarketReviewPayloadSection).markdown === 'string' &&
+      (section as MarketReviewPayloadSection).markdown.trim().length > 0 &&
+      typeof (section as MarketReviewPayloadSection).title === 'string',
+  );
+
 const getPayloadSections = (payload?: MarketReviewPayload | null): MarketReviewSection[] => {
   if (!payload) {
     return [];
   }
 
-  if (payload.markets) {
+  if (payload.markets && typeof payload.markets === 'object') {
     return Object.entries(payload.markets).flatMap(([region, marketPayload]) => {
+      // 嵌套市场载荷可能为 null/非对象：跳过无效成员，不做解引用。
+      if (!marketPayload || typeof marketPayload !== 'object') {
+        return [];
+      }
       const marketTitle = marketPayload.title || region.toUpperCase();
       return getPayloadSections(marketPayload).map((section) => ({
         ...section,
@@ -156,8 +173,9 @@ const getPayloadSections = (payload?: MarketReviewPayload | null): MarketReviewS
   }
 
   const payloadTitle = normalizeHeading(payload.title || '');
-  return (payload.sections || [])
-    .filter((section: MarketReviewPayloadSection) => section.markdown?.trim())
+  const payloadSections = Array.isArray(payload.sections) ? payload.sections : [];
+  return payloadSections
+    .filter(isValidSection)
     .filter((section: MarketReviewPayloadSection) => normalizeHeading(section.title || '') !== payloadTitle)
     .map((section, index) => ({
       id: `${section.key || index}-${normalizeHeading(section.title).replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-') || 'section'}`,
@@ -175,9 +193,14 @@ const getStructuredMarketData = (payload?: MarketReviewPayload | null): Structur
     return [];
   }
 
-  if (payload.markets) {
+  if (payload.markets && typeof payload.markets === 'object') {
     return Object.entries(payload.markets)
-      .filter(([, marketPayload]) => hasStructuredMarketData(marketPayload))
+      .filter(
+        ([, marketPayload]) =>
+          Boolean(marketPayload) &&
+          typeof marketPayload === 'object' &&
+          hasStructuredMarketData(marketPayload),
+      )
       .map(([region, marketPayload]) => ({
         id: region,
         title: marketPayload.title || region.toUpperCase(),
@@ -216,6 +239,13 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   last: string;
   change: string;
   highLow: string;
+  observedDate: string;
+  observedTime: string;
+  statsObservedDate: string;
+  statsObservedTime: string;
+  amountObservedTime: string;
+  indexObservedTime: string;
+  unknown: string;
 }> = {
   zh: {
     reviewSummary: '复盘摘要',
@@ -235,6 +265,13 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     last: '最新',
     change: '涨跌幅',
     highLow: '高/低',
+    observedDate: '家数组观测日',
+    observedTime: '家数组观测时点',
+    statsObservedDate: '统计观测日',
+    statsObservedTime: '统计观测时点',
+    amountObservedTime: '成交额组观测时点',
+    indexObservedTime: '指数观测时点',
+    unknown: '未知',
   },
   en: {
     reviewSummary: 'Review Summary',
@@ -254,6 +291,13 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     last: 'Last',
     change: 'Change',
     highLow: 'High/Low',
+    observedDate: 'Breadth observed date',
+    observedTime: 'Breadth observed time',
+    statsObservedDate: 'Stats observed date',
+    statsObservedTime: 'Stats observed time',
+    amountObservedTime: 'Turnover observed at',
+    indexObservedTime: 'Index observed at',
+    unknown: 'unknown',
   },
 };
 
@@ -278,9 +322,24 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   const contextPayload = report?.details?.contextSnapshot?.marketReviewPayload;
   const marketReviewPayload = providedPayload ?? (isMarketReviewPayload(contextPayload) ? contextPayload : null);
   const loadedContent = loadedMarkdown && loadedMarkdown.recordId === recordId ? loadedMarkdown.content : '';
-  const content = providedContent ?? marketReviewPayload?.markdownReport ?? loadedContent;
+  // 渲染与回读共用同一份运行时筛选结果：有效结构化章节（含合法多市场
+  // 成员归一后的产出）或非空白嵌入 Markdown；都没有才回读历史 Markdown。
+  // 不信任原始 markets 对象或空白 markdownReport（?? 会忽略后到的有效
+  // HTTP Markdown）。
+  const validatedSections = useMemo(
+    () => getPayloadSections(marketReviewPayload),
+    [marketReviewPayload],
+  );
+  const hasEmbeddedMarkdown =
+    typeof marketReviewPayload?.markdownReport === 'string' &&
+    marketReviewPayload.markdownReport.trim().length > 0;
+  const hasStructuredContent =
+    validatedSections.length > 0 || hasEmbeddedMarkdown;
+  const content =
+    providedContent ??
+    (hasEmbeddedMarkdown ? marketReviewPayload?.markdownReport : undefined) ??
+    loadedContent;
   const error = loadError && loadError.recordId === recordId ? loadError.message : null;
-  const hasStructuredContent = Boolean(marketReviewPayload?.sections?.length || marketReviewPayload?.markets);
   const isLoading = Boolean(recordId && !providedContent && !hasStructuredContent && loadedMarkdown?.recordId !== recordId && !error);
   const displayTitle = marketReviewPayload?.rootTitle || marketReviewPayload?.title || meta?.stockName || 'Market Review';
   const structuredContent = useMemo(
@@ -289,10 +348,9 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   );
   const sections = useMemo(
     () => {
-      const payloadSections = getPayloadSections(marketReviewPayload);
-      return payloadSections.length > 0 ? payloadSections : splitMarketReviewSections(structuredContent);
+      return validatedSections.length > 0 ? validatedSections : splitMarketReviewSections(structuredContent);
     },
-    [marketReviewPayload, structuredContent],
+    [validatedSections, structuredContent],
   );
   const structuredMarketData = useMemo(
     () => getStructuredMarketData(marketReviewPayload),
@@ -478,6 +536,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                   <h4 className="text-sm font-semibold text-foreground">{marketData.title}</h4>
                 ) : null}
                 {marketData.breadth ? (
+                  <>
                   <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
                     <div className="rounded-lg border border-subtle p-3">
                       <p className="label-uppercase">{marketReviewText.advancers}</p>
@@ -496,10 +555,35 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                     <div className="rounded-lg border border-subtle p-3">
                       <p className="label-uppercase">{marketReviewText.turnover}</p>
                       <p className="mt-1 font-semibold text-foreground">
-                        {marketData.breadth.totalAmount ?? '-'} {marketData.breadth.turnoverUnit || ''}
+                        {marketData.breadth.totalAmount != null
+                          ? `${marketData.breadth.totalAmount} ${marketData.breadth.turnoverUnit || ''}`.trim()
+                          : '-'}
                       </p>
                     </div>
                   </div>
+                  {'observedTradeDate' in marketData.breadth || 'observedAt' in marketData.breadth ? (
+                    <p className="text-xs text-secondary-text">
+                      {/* issue #177 复审：firstObservedAt 键存在（显式 null 亦算）才是
+                          家数组分组包；缺键的旧 #171 整包统计时钟用中性「统计」标签。 */}
+                      {'firstObservedAt' in marketData.breadth
+                        ? marketReviewText.observedDate
+                        : marketReviewText.statsObservedDate}
+                      : {marketData.breadth.observedTradeDate ?? marketReviewText.unknown}
+                      {' · '}
+                      {'firstObservedAt' in marketData.breadth
+                        ? marketReviewText.observedTime
+                        : marketReviewText.statsObservedTime}
+                      : {marketData.breadth.observedAt ?? marketReviewText.unknown}
+                      {marketData.breadth.amountObservedAt || marketData.breadth.amountObservedTradeDate ? (
+                        <>
+                          {' · '}
+                          {marketReviewText.amountObservedTime}:{' '}
+                          {marketData.breadth.amountObservedAt ?? marketReviewText.unknown}
+                        </>
+                      ) : null}
+                    </p>
+                  ) : null}
+                  </>
                 ) : (
                   <p className="text-sm text-secondary-text">{marketReviewText.noBreadthData}</p>
                 )}
@@ -512,6 +596,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                           <th className="px-2 py-2">{marketReviewText.last}</th>
                           <th className="px-2 py-2">{marketReviewText.change}</th>
                           <th className="px-2 py-2">{marketReviewText.highLow}</th>
+                          <th className="px-2 py-2">{marketReviewText.indexObservedTime}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-subtle">
@@ -519,8 +604,11 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                           <tr key={index.code || index.name}>
                             <td className="px-2 py-2 font-medium text-foreground">{index.name}</td>
                             <td className="px-2 py-2 text-secondary-text">{index.current ?? '-'}</td>
-                            <td className="px-2 py-2 text-secondary-text">{index.changePct !== undefined ? `${index.changePct}%` : '-'}</td>
+                            {/* issue #177：null 为源端缺失涨跌幅，不渲染为 null%；
+                                真实平盘 0 保留为 0%。 */}
+                            <td className="px-2 py-2 text-secondary-text">{index.changePct != null ? `${index.changePct}%` : '—'}</td>
                             <td className="px-2 py-2 text-secondary-text">{index.high ?? '-'} / {index.low ?? '-'}</td>
+                            <td className="px-2 py-2 text-secondary-text">{index.observedAt ?? '—'}</td>
                           </tr>
                         ))}
                       </tbody>

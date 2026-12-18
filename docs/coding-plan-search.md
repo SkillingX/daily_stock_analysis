@@ -17,15 +17,15 @@ LLM_ZHIPU_API_KEY=<已有的智谱套餐Key>
 
 搜索使用官方套餐 Remote MCP：`https://open.bigmodel.cn/api/mcp/web_search_prime/mcp`，Bearer 认证。官方文档称其为 `webSearchPrime`；本次真实 `tools/list` 返回的工具名是 `web_search_prime`，参数为 `search_query`、`search_recency_filter`、`content_size`。适配器使用实测名称与响应，不调用普通 Web Search API、通用 MCP broker 或模型对话内搜索。当前账号在本项目使用套餐的授权已由用户确认；路由记录本身不构成账单归属证明。
 
-## 其他工具与线上配置
+## 线上配置与旧渠道
 
-`CODING_PLAN_SEARCH_PROVIDER` 默认为 `minimax`，维持原 MiniMax Web Search 的实现、Key 和 Host。选择 `zhipu` 仅替换搜索队列中原 MiniMax 的位置：
+`CODING_PLAN_SEARCH_PROVIDER` 默认为 `minimax`，维持原 MiniMax Web Search 的实现、Key 和 Host。选择 `zhipu` 只替换套餐搜索这一个位置，搜索入口不再装配其他渠道：
 
 ```text
-Anspire → Bocha → Brave → SerpAPI → MiniMax 或 Zhipu → SearXNG → X → 公开网页兜底
+MiniMax 或 Zhipu
 ```
 
-各工具仍按其现有配置启停和回退。SerpAPI、Bocha、Brave、SearXNG 等无需改成智谱；本地使用智谱模型也不会自动切换任何搜索工具。选择智谱而缺少 `LLM_ZHIPU_API_KEY` 时明确配置失败。鉴权、额度、MCP 业务异常、空结果或超时不会改走智谱按量地址；其余工具仍执行原来的回退规则。
+Bocha、Brave、SerpAPI、Anspire Search、SearXNG 适配器与公开网页搜索回退已停用并删除（issue #47、#132），残留 Key 与旧配置仅兼容读取、不参与调用；本地使用智谱模型也不会自动切换搜索工具。选择智谱而缺少 `LLM_ZHIPU_API_KEY` 时明确配置失败。鉴权、额度、MCP 业务异常、空结果或超时不会改走智谱按量地址，也不回退其他渠道。
 
 普通服务启动继续复用项目入口（例如配置了项目虚拟环境后的 `python main.py --serve-only`）。本地多项目并行时，应按目标 PID 和工作目录重启，避免使用会全局终止 uvicorn/Vite 的脚本。
 
@@ -36,11 +36,11 @@ Anspire → Bocha → Brave → SerpAPI → MiniMax 或 Zhipu → SearXNG → X 
 离线回归：
 
 ```bash
-.venv/bin/python -m pytest tests/test_zhipu_search.py tests/test_search_comprehensive_intel.py
+.venv/bin/python -m pytest tests/test_zhipu_search.py tests/test_search_comprehensive_intel.py tests/test_search_retired_channels.py
 ```
 
 测试保存公开真实响应，替换 MCP/HTTP 传输，经过实际参数、解析、日期过滤、共享服务构造与报告上下文消费；不读取测试机密钥。真实调用受报告剩余预算和单次超时限制，无后台重试。
 
-回退时把 `.env` 中 `CODING_PLAN_SEARCH_PROVIDER` 改回 `minimax` 并重启，恢复原 MiniMax 位置；保持原有其他工具配置。Tavily 仍停用，历史报告和原模型配置不改写。iFinD/Choice 主次单独由 [财务配置](ifind-mcp-integration.md) 控制。
+回退时把 `.env` 中 `CODING_PLAN_SEARCH_PROVIDER` 改回 `minimax` 并重启，恢复原 MiniMax 位置；旧搜索渠道保持停用，历史报告和原模型配置不改写。iFinD/Choice 主次单独由 [财务配置](ifind-mcp-integration.md) 控制。
 
 官方参考：[套餐联网搜索 MCP](https://docs.bigmodel.cn/cn/coding-plan/mcp/search-mcp-server)。

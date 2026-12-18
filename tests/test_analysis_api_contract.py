@@ -15,10 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
-
 try:
     from api.app import create_app
     from api.v1.endpoints import analysis as analysis_endpoint_module

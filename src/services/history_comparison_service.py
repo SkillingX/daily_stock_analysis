@@ -11,6 +11,8 @@ Excludes current record via exclude_query_id.
 import logging
 from typing import Any, Dict, List, Optional
 
+from src.daily_market_context_guardrail import project_guardrail_readback
+from src.utils.data_processing import parse_json_field
 from src.storage import DatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -19,10 +21,20 @@ logger = logging.getLogger(__name__)
 def _record_to_signal(record: Any) -> Optional[Dict[str, Any]]:
     """Convert AnalysisHistory record to signal dict. Skip on parse error."""
     try:
+        raw_result = parse_json_field(getattr(record, "raw_result", None))
+        projected_score = (
+            project_guardrail_readback(raw_result)
+            if isinstance(raw_result, dict)
+            else None
+        )
         return {
             "created_at": record.created_at.isoformat() if record.created_at else None,
             "query_id": record.query_id,
-            "sentiment_score": record.sentiment_score,
+            "sentiment_score": (
+                projected_score
+                if projected_score is not None
+                else record.sentiment_score
+            ),
             "operation_advice": record.operation_advice,
             "trend_prediction": record.trend_prediction,
         }

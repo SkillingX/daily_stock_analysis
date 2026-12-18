@@ -6,7 +6,7 @@ A股自选股智能分析系统 - 搜索服务模块
 
 职责：
 1. 提供统一的新闻搜索接口
-2. 支持 Bocha、Brave、SerpAPI、套餐搜索、SearXNG 多种搜索引擎
+2. 支持套餐搜索（MiniMax Web Search、智谱 Coding Plan）
 3. 多 Key 负载均衡和故障转移
 4. 搜索结果缓存和格式化
 """
@@ -18,12 +18,12 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Annotated, List, Dict, Any, Literal, Optional, Tuple, cast
 from itertools import cycle
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import unquote, urlparse
 import requests
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from newspaper import Article, Config
@@ -69,20 +69,6 @@ def _post_with_retry(
 ) -> requests.Response:
     """POST with retry on transient SSL/network errors."""
     return requests.post(url, headers=headers, json=json, timeout=timeout)
-
-
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=10),
-    retry=retry_if_exception_type(_SEARCH_TRANSIENT_EXCEPTIONS),
-    before_sleep=before_sleep_log(logger, logging.WARNING),
-    reraise=True,
-)
-def _get_with_retry(
-    url: str, *, headers: Dict[str, str], params: Dict[str, Any], timeout: int
-) -> requests.Response:
-    """GET with retry on transient SSL/network errors."""
-    return requests.get(url, headers=headers, params=params, timeout=timeout)
 
 
 def fetch_url_content(url: str, timeout: int = 5) -> str:
@@ -163,6 +149,14 @@ class SearchResponse:
     title/link/snippet/date 实际类型，畸形行本地拒绝并计数、有效行全部保留
     （root 批准的最小共享适配器改动，issue #83）。既有构造/复制/缓存路径
     按默认值携带；调用方（板块准入）聚合计数，不解析 error_message。"""
+    # issue #173 复审：稳定错误类别（source_failure_reason 输出域的允许集合，
+    # 如 timeout/rate_limited/business_error/invalid_response/http_503）。
+    # 持久化与公开投影只读类别，不读 error_message 原始文本。
+    error_category: Optional[str] = None
+    # issue #173 复审：有界尝试证据（每次供应商尝试一条：
+    # provider/success/result_count/error_category），由 fallback 循环挂在
+    # 选中响应上；覆盖顺序无关，供状态聚合使用，不重复计新闻。
+    attempts: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_context(self, max_results: int = 5) -> str:
         """将搜索结果转换为可用于 AI 分析的上下文"""
@@ -265,7 +259,7 @@ class BaseSearchProvider(ABC):
         from src.patches.eastmoney_patch import request_deadline
         deadline = request_deadline.get()
         if deadline is not None and time.monotonic() >= deadline:
-            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message="搜索时限耗尽")
+            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message="搜索时限耗尽", error_category="timeout")
         api_key = api_key or self._get_next_key()
         if not api_key and self.requires_api_key:
             return SearchResponse(
@@ -274,6 +268,7 @@ class BaseSearchProvider(ABC):
                 provider=self._name,
                 success=False,
                 error_message=f"{self._name} 未配置 API Key",
+                error_category="invalid_configuration",
             )
 
         api_key = api_key or ""
@@ -304,12 +299,17 @@ class BaseSearchProvider(ABC):
             self._record_error(api_key)
             elapsed = time.time() - start_time
             logger.error(f"[{self._name}] 搜索 '{query}' 失败: {e}")
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self._name,
                 success=False,
                 error_message=str(e),
+                # issue #173 复审：公开/持久化路径只消费稳定类别；原始异常
+                # 文本保留在 error_message 仅供日志排障，不进报告或元数据。
+                error_category=source_failure_reason(e),
                 search_time=elapsed,
             )
 
@@ -326,860 +326,6 @@ class BaseSearchProvider(ABC):
             SearchResponse 对象
         """
         return self._execute_search(query, max_results=max_results, days=days)
-
-
-class SerpAPISearchProvider(BaseSearchProvider):
-    """
-    SerpAPI 搜索引擎
-
-    特点：
-    - 支持 Google、Bing、百度等多种搜索引擎
-    - 免费版每月 100 次请求
-    - 返回真实的搜索结果
-
-    文档：https://serpapi.com/baidu-search-api?utm_source=github_daily_stock_analysis
-    """
-
-    _ORGANIC_CONTENT_FETCH_LIMIT = 1
-    _ORGANIC_CONTENT_FETCH_RANK_LIMIT = 2
-    _ORGANIC_CONTENT_FETCH_TIMEOUT = 2
-    _ORGANIC_SNIPPET_SUFFICIENT_LENGTH = 140
-    _ORGANIC_FETCHED_PREVIEW_LENGTH = 320
-    _SKIPPED_CONTENT_FETCH_SUFFIXES = (
-        ".pdf",
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".gif",
-        ".svg",
-        ".webp",
-        ".zip",
-        ".rar",
-        ".7z",
-        ".doc",
-        ".docx",
-        ".ppt",
-        ".pptx",
-        ".xls",
-        ".xlsx",
-        ".csv",
-    )
-    _SKIPPED_CONTENT_FETCH_QUERY_KEYS = {
-        "attachment",
-        "attachment_file",
-        "doc",
-        "document",
-        "download",
-        "download_file",
-        "file",
-        "file_name",
-        "filename",
-        "file_path",
-        "filepath",
-        "resource",
-        "resource_file",
-    }
-
-    def __init__(self, api_keys: List[str]):
-        super().__init__(api_keys, "SerpAPI")
-
-    def _do_search(
-        self, query: str, api_key: str, max_results: int, days: int = 7
-    ) -> SearchResponse:
-        """执行 SerpAPI 搜索"""
-        try:
-            from serpapi import GoogleSearch
-        except ImportError:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message="google-search-results 未安装，请运行: pip install google-search-results",
-            )
-
-        try:
-            # 确定时间范围参数 tbs
-            tbs = "qdr:w"  # 默认一周
-            if days <= 1:
-                tbs = "qdr:d"  # 过去24小时
-            elif days <= 7:
-                tbs = "qdr:w"  # 过去一周
-            elif days <= 30:
-                tbs = "qdr:m"  # 过去一月
-            else:
-                tbs = "qdr:y"  # 过去一年
-
-            # 使用 Google 搜索 (获取 Knowledge Graph, Answer Box 等)
-            params = {
-                "engine": "google",
-                "q": query,
-                "api_key": api_key,
-                "google_domain": "google.com.hk",  # 使用香港谷歌，中文支持较好
-                "hl": "zh-cn",  # 中文界面
-                "gl": "cn",  # 中国地区偏好
-                "tbs": tbs,  # 时间范围限制
-                "num": max_results,  # 请求的结果数量，注意：Google API有时不严格遵守
-            }
-
-            search = GoogleSearch(params)
-            response = search.get_dict()
-
-            # 记录原始响应到日志
-            logger.debug(f"[SerpAPI] 原始响应 keys: {response.keys()}")
-
-            # 解析结果
-            results = []
-
-            # 1. 解析 Knowledge Graph (知识图谱)
-            kg = response.get("knowledge_graph", {})
-            if kg:
-                title = kg.get("title", "知识图谱")
-                desc = kg.get("description", "")
-
-                # 提取额外属性
-                details = []
-                for key in ["type", "founded", "headquarters", "employees", "ceo"]:
-                    val = kg.get(key)
-                    if val:
-                        details.append(f"{key}: {val}")
-
-                snippet = f"{desc}\n" + " | ".join(details) if details else desc
-
-                results.append(
-                    SearchResult(
-                        title=f"[知识图谱] {title}",
-                        snippet=snippet,
-                        url=kg.get("source", {}).get("link", ""),
-                        source="Google Knowledge Graph",
-                    )
-                )
-
-            # 2. 解析 Answer Box (精选回答/行情卡片)
-            ab = response.get("answer_box", {})
-            if ab:
-                ab_title = ab.get("title", "精选回答")
-                ab_snippet = ""
-
-                # 财经类回答
-                if ab.get("type") == "finance_results":
-                    stock = ab.get("stock", "")
-                    price = ab.get("price", "")
-                    currency = ab.get("currency", "")
-                    movement = ab.get("price_movement", {})
-                    mv_val = movement.get("percentage", 0)
-                    mv_dir = movement.get("movement", "")
-
-                    ab_title = f"[行情卡片] {stock}"
-                    ab_snippet = f"价格: {price} {currency}\n涨跌: {mv_dir} {mv_val}%"
-
-                    # 提取表格数据
-                    if "table" in ab:
-                        table_data = []
-                        for row in ab["table"]:
-                            if "name" in row and "value" in row:
-                                table_data.append(f"{row['name']}: {row['value']}")
-                        if table_data:
-                            ab_snippet += "\n" + "; ".join(table_data)
-
-                # 普通文本回答
-                elif "snippet" in ab:
-                    ab_snippet = ab.get("snippet", "")
-                    list_items = ab.get("list", [])
-                    if list_items:
-                        ab_snippet += "\n" + "\n".join(
-                            [f"- {item}" for item in list_items]
-                        )
-
-                elif "answer" in ab:
-                    ab_snippet = ab.get("answer", "")
-
-                if ab_snippet:
-                    results.append(
-                        SearchResult(
-                            title=f"[精选回答] {ab_title}",
-                            snippet=ab_snippet,
-                            url=ab.get("link", "") or ab.get("displayed_link", ""),
-                            source="Google Answer Box",
-                        )
-                    )
-
-            # 3. 解析 Related Questions (相关问题)
-            rqs = response.get("related_questions", [])
-            for rq in rqs[:3]:  # 取前3个
-                question = rq.get("question", "")
-                snippet = rq.get("snippet", "")
-                link = rq.get("link", "")
-
-                if question and snippet:
-                    results.append(
-                        SearchResult(
-                            title=f"[相关问题] {question}",
-                            snippet=snippet,
-                            url=link,
-                            source="Google Related Questions",
-                        )
-                    )
-
-            # 4. 解析 Organic Results (自然搜索结果)
-            organic_results = response.get("organic_results", [])
-            organic_content_fetch_attempts = 0
-
-            for rank, item in enumerate(organic_results[:max_results]):
-                link = item.get("link", "")
-                rich_extensions = self._extract_rich_snippet_extensions(item)
-                snippet = self._build_organic_snippet(
-                    item, rich_extensions=rich_extensions
-                )
-
-                if self._should_fetch_organic_content(
-                    link=link,
-                    snippet=snippet,
-                    rank=rank,
-                    fetched_count=organic_content_fetch_attempts,
-                    has_structured_summary=bool(rich_extensions),
-                ):
-                    organic_content_fetch_attempts += 1
-                    try:
-                        fetched_content = fetch_url_content(
-                            link,
-                            timeout=self._ORGANIC_CONTENT_FETCH_TIMEOUT,
-                        )
-                        if fetched_content:
-                            snippet = self._merge_organic_snippet_with_content(
-                                snippet,
-                                fetched_content,
-                            )
-                    except Exception as e:
-                        logger.debug(f"[SerpAPI] Fetch content failed: {e}")
-
-                results.append(
-                    SearchResult(
-                        title=item.get("title", ""),
-                        snippet=snippet[:1000],  # 限制总长度
-                        url=link,
-                        source=item.get("source", self._extract_domain(link)),
-                        published_date=item.get("date"),
-                    )
-                )
-
-            return SearchResponse(
-                query=query,
-                results=results,
-                provider=self.name,
-                success=True,
-            )
-
-        except Exception as e:
-            error_msg = str(e)
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-
-    @staticmethod
-    def _extract_domain(url: str) -> str:
-        """从 URL 提取域名"""
-        try:
-            parsed = urlparse(url)
-            return parsed.netloc.replace("www.", "") or "未知来源"
-        except Exception:
-            return "未知来源"
-
-    @classmethod
-    def _normalize_organic_text(cls, value: Any) -> str:
-        """标准化 SerpAPI organic 文本字段。"""
-        text = "" if value is None else str(value)
-        return re.sub(r"\s+", " ", text).strip()
-
-    @classmethod
-    def _extract_rich_snippet_extensions(cls, item: Dict[str, Any]) -> List[str]:
-        """提取 rich_snippet 中已有的结构化摘要，优先复用 API 原始返回。"""
-        rich_snippet = item.get("rich_snippet")
-        if not isinstance(rich_snippet, dict):
-            return []
-
-        extensions: List[str] = []
-        seen: set[str] = set()
-
-        for section in ("top", "bottom"):
-            section_data = rich_snippet.get(section)
-            if not isinstance(section_data, dict):
-                continue
-
-            raw_extensions = section_data.get("extensions")
-            if isinstance(raw_extensions, (list, tuple, set)):
-                for raw_value in raw_extensions:
-                    value = cls._normalize_organic_text(raw_value)
-                    if not value or value in seen:
-                        continue
-                    seen.add(value)
-                    extensions.append(value)
-
-            for raw_value in cls._flatten_rich_snippet_values(
-                section_data.get("detected_extensions")
-            ):
-                if raw_value in seen:
-                    continue
-                seen.add(raw_value)
-                extensions.append(raw_value)
-
-        return extensions
-
-    @classmethod
-    def _flatten_rich_snippet_values(
-        cls,
-        value: Any,
-        *,
-        label: Optional[str] = None,
-        allow_unlabeled_scalar: bool = False,
-    ) -> List[str]:
-        """把 rich_snippet.detected_extensions 展平为可读文本。"""
-        if isinstance(value, dict):
-            flattened: List[str] = []
-            for key, nested_value in value.items():
-                flattened.extend(
-                    cls._flatten_rich_snippet_values(
-                        nested_value,
-                        label=cls._normalize_organic_text(str(key)).replace("_", " "),
-                    )
-                )
-            return flattened
-
-        if isinstance(value, (list, tuple, set)):
-            nested_flat: List[str] = []
-            for nested_value in value:
-                nested_flat.extend(
-                    cls._flatten_rich_snippet_values(
-                        nested_value,
-                        label=label,
-                        allow_unlabeled_scalar=True,
-                    )
-                )
-            return nested_flat
-
-        text = cls._normalize_organic_text(value)
-        if not text:
-            return []
-
-        if label:
-            return [f"{label}: {text}"]
-
-        if allow_unlabeled_scalar:
-            return [text]
-
-        return []
-
-    @classmethod
-    def _build_organic_snippet(
-        cls,
-        item: Dict[str, Any],
-        *,
-        rich_extensions: Optional[List[str]] = None,
-    ) -> str:
-        """构建 organic result 摘要，尽量先消费 SerpAPI 已返回的信息。"""
-        snippet = cls._normalize_organic_text(item.get("snippet", ""))
-        if rich_extensions is None:
-            rich_extensions = cls._extract_rich_snippet_extensions(item)
-
-        if rich_extensions:
-            rich_text = " | ".join(rich_extensions)
-            if rich_text and rich_text not in snippet:
-                snippet = f"{snippet}\n{rich_text}".strip() if snippet else rich_text
-
-        return snippet
-
-    @classmethod
-    def _matches_skipped_content_fetch_suffix(cls, value: Any) -> bool:
-        """判断链接片段是否指向附件或其他非 HTML 资源。"""
-        normalized_value = cls._normalize_organic_text(value).lower()
-        if not normalized_value:
-            return False
-
-        decoded_value = unquote(normalized_value)
-        if decoded_value.endswith(cls._SKIPPED_CONTENT_FETCH_SUFFIXES):
-            return True
-
-        return (
-            urlparse(decoded_value)
-            .path.lower()
-            .endswith(cls._SKIPPED_CONTENT_FETCH_SUFFIXES)
-        )
-
-    @classmethod
-    def _matches_skipped_content_fetch_query_param(cls, key: Any, value: Any) -> bool:
-        """仅对少数显式附件参数跳过正文抓取，避免误伤普通 HTML 页面。"""
-        normalized_key = cls._normalize_organic_text(key)
-        if not normalized_key:
-            return False
-
-        snake_key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", normalized_key)
-        canonical_key = re.sub(r"[^a-z0-9]+", "_", snake_key.lower()).strip("_")
-        if canonical_key not in cls._SKIPPED_CONTENT_FETCH_QUERY_KEYS:
-            return False
-
-        return cls._matches_skipped_content_fetch_suffix(value)
-
-    @classmethod
-    def _should_fetch_organic_content(
-        cls,
-        *,
-        link: Any,
-        snippet: str,
-        rank: int,
-        fetched_count: int,
-        has_structured_summary: bool,
-    ) -> bool:
-        """仅对极少量高位且摘要明显不足的结果补抓正文。"""
-        if fetched_count >= cls._ORGANIC_CONTENT_FETCH_LIMIT:
-            return False
-
-        if rank >= cls._ORGANIC_CONTENT_FETCH_RANK_LIMIT:
-            return False
-
-        if has_structured_summary:
-            return False
-
-        if len(snippet) >= cls._ORGANIC_SNIPPET_SUFFICIENT_LENGTH:
-            return False
-
-        if not isinstance(link, str):
-            return False
-
-        if not link or not link.startswith(("http://", "https://")):
-            return False
-
-        parsed_link = urlparse(link)
-        if parsed_link.scheme not in {"http", "https"}:
-            return False
-
-        if cls._matches_skipped_content_fetch_suffix(parsed_link.path):
-            return False
-
-        for key, value in parse_qsl(parsed_link.query, keep_blank_values=True):
-            if cls._matches_skipped_content_fetch_query_param(key, value):
-                return False
-
-        return True
-
-    @classmethod
-    def _merge_organic_snippet_with_content(cls, snippet: str, content: str) -> str:
-        """用较短正文预览补强 snippet，避免拉长单次搜索耗时和返回体积。"""
-        normalized = cls._normalize_organic_text(content)
-        if not normalized:
-            return snippet
-
-        preview = normalized[: cls._ORGANIC_FETCHED_PREVIEW_LENGTH]
-        if len(normalized) > cls._ORGANIC_FETCHED_PREVIEW_LENGTH:
-            preview = f"{preview}..."
-
-        if snippet:
-            return f"{snippet}\n\n【网页详情】\n{preview}"
-
-        return f"【网页详情】\n{preview}"
-
-
-class BochaSearchProvider(BaseSearchProvider):
-    """
-    博查搜索引擎
-
-    特点：
-    - 专为AI优化的中文搜索API
-    - 结果准确、摘要完整
-    - 支持时间范围过滤和AI摘要
-    - 兼容Bing Search API格式
-
-    文档：https://bocha-ai.feishu.cn/wiki/RXEOw02rFiwzGSkd9mUcqoeAnNK
-    """
-
-    def __init__(self, api_keys: List[str]):
-        super().__init__(api_keys, "Bocha")
-
-    def _do_search(
-        self, query: str, api_key: str, max_results: int, days: int = 7
-    ) -> SearchResponse:
-        """执行博查搜索"""
-        try:
-            import requests
-        except ImportError:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message="requests 未安装，请运行: pip install requests",
-            )
-
-        try:
-            # API 端点
-            url = "https://api.bocha.cn/v1/web-search"
-
-            # 请求头
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            }
-
-            # 确定时间范围
-            freshness = "oneWeek"
-            if days <= 1:
-                freshness = "oneDay"
-            elif days <= 7:
-                freshness = "oneWeek"
-            elif days <= 30:
-                freshness = "oneMonth"
-            else:
-                freshness = "oneYear"
-
-            # 请求参数（严格按照API文档）
-            payload = {
-                "query": query,
-                "freshness": freshness,  # 动态时间范围
-                "summary": True,  # 启用AI摘要
-                "count": min(max_results, 50),  # 最大50条
-            }
-
-            # 执行搜索（带瞬时 SSL/网络错误重试）
-            response = _post_with_retry(url, headers=headers, json=payload, timeout=10)
-
-            # 检查HTTP状态码
-            if response.status_code != 200:
-                # 尝试解析错误信息
-                try:
-                    if response.headers.get("content-type", "").startswith(
-                        "application/json"
-                    ):
-                        error_data = response.json()
-                        error_message = error_data.get("message", response.text)
-                    else:
-                        error_message = response.text
-                except Exception:
-                    error_message = response.text
-
-                # 根据错误码处理
-                if response.status_code == 403:
-                    error_msg = f"余额不足: {error_message}"
-                elif response.status_code == 401:
-                    error_msg = f"API KEY无效: {error_message}"
-                elif response.status_code == 400:
-                    error_msg = f"请求参数错误: {error_message}"
-                elif response.status_code == 429:
-                    error_msg = f"请求频率达到限制: {error_message}"
-                else:
-                    error_msg = f"HTTP {response.status_code}: {error_message}"
-
-                logger.warning(f"[Bocha] 搜索失败: {error_msg}")
-
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 解析响应
-            try:
-                data = response.json()
-            except ValueError as e:
-                error_msg = f"响应JSON解析失败: {str(e)}"
-                logger.error(f"[Bocha] {error_msg}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 检查响应code
-            if data.get("code") != 200:
-                error_msg = data.get("msg") or f"API返回错误码: {data.get('code')}"
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 记录原始响应到日志
-            logger.info(f"[Bocha] 搜索完成，query='{query}'")
-            logger.debug(f"[Bocha] 原始响应: {data}")
-
-            # 解析搜索结果
-            results = []
-            web_pages = data.get("data", {}).get("webPages", {})
-            value_list = web_pages.get("value", [])
-
-            for item in value_list[:max_results]:
-                # 优先使用summary（AI摘要），fallback到snippet
-                snippet = item.get("summary") or item.get("snippet", "")
-
-                # 截取摘要长度
-                if snippet:
-                    snippet = snippet[:500]
-
-                results.append(
-                    SearchResult(
-                        title=item.get("name", ""),
-                        snippet=snippet,
-                        url=item.get("url", ""),
-                        source=item.get("siteName")
-                        or self._extract_domain(item.get("url", "")),
-                        published_date=item.get("datePublished"),  # UTC+8格式，无需转换
-                    )
-                )
-
-            logger.info(f"[Bocha] 成功解析 {len(results)} 条结果")
-
-            return SearchResponse(
-                query=query,
-                results=results,
-                provider=self.name,
-                success=True,
-            )
-
-        except requests.exceptions.Timeout:
-            error_msg = "请求超时"
-            logger.error(f"[Bocha] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except requests.exceptions.RequestException as e:
-            error_msg = f"网络请求失败: {str(e)}"
-            logger.error(f"[Bocha] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except Exception as e:
-            error_msg = f"未知错误: {str(e)}"
-            logger.error(f"[Bocha] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-
-    @staticmethod
-    def _extract_domain(url: str) -> str:
-        """从 URL 提取域名作为来源"""
-        try:
-            from urllib.parse import urlparse
-
-            parsed = urlparse(url)
-            domain = parsed.netloc.replace("www.", "")
-            return domain or "未知来源"
-        except Exception:
-            return "未知来源"
-
-
-class AnspireSearchProvider(BaseSearchProvider):
-    """
-    Anspire Search 搜索引擎
-
-    特点：
-    - 面向AI生态的下一代实时智能搜索引擎
-    - 结果精准、响应快速
-    - 适用于股票新闻和市场情报搜索
-
-    文档: https://open.anspire.cn/document/docs/searchApi/
-    """
-
-    def __init__(self, api_keys: List[str]):
-        super().__init__(api_keys, "Anspire")
-
-    def _do_search(
-        self, query: str, api_key: str, max_results: int, days: int = 7
-    ) -> SearchResponse:
-        """执行 Anspire 搜索"""
-        try:
-            import requests
-        except ImportError:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message="requests 未安装，请运行：pip install requests",
-            )
-
-        try:
-            # API 端点
-            url = "https://plugin.anspire.cn/api/ntsearch/search"
-
-            # 请求头
-            headers = {"Authorization": f"Bearer {api_key}"}
-
-            # 请求参数
-            payload = {
-                "query": query,
-                "top_k": min(max_results, 50),
-                "FromTime": (datetime.now() - timedelta(days=days)).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                "ToTime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-
-            # 执行搜索
-            response = _get_with_retry(url, headers=headers, params=payload, timeout=10)
-
-            # 检查 HTTP 状态码
-            if response.status_code != 200:
-                # 尝试解析错误信息
-                try:
-                    if response.headers.get("content-type", "").startswith(
-                        "application/json"
-                    ):
-                        error_data = response.json()
-                        error_message = error_data.get("message", response.text)
-                    else:
-                        error_message = response.text
-                except Exception:
-                    error_message = response.text
-
-                # 根据错误码处理
-                if response.status_code == 403:
-                    error_msg = f"余额不足或权限不足：{error_message}"
-                elif response.status_code == 401:
-                    error_msg = f"API KEY 无效：{error_message}"
-                elif response.status_code == 400:
-                    error_msg = f"请求参数错误：{error_message}"
-                else:
-                    error_msg = f"HTTP {response.status_code}: {error_message}"
-
-                logger.warning(f"[Anspire] 搜索失败：{error_msg}")
-
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 解析响应
-            try:
-                data = response.json()
-            except ValueError as e:
-                error_msg = f"响应 JSON 解析失败：{str(e)}"
-                logger.error(f"[Anspire] {error_msg}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            if "code" in data and data.get("code") != 200:
-                error_msg = data.get("msg") or f"API 返回错误码：{data.get('code')}"
-                logger.warning(f"[Anspire] 搜索失败：{error_msg}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            if "results" not in data:
-                error_msg = "响应中缺少 results 字段"
-                logger.error(f"[Anspire] {error_msg}，原始响应：{data}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 记录原始响应到日志
-            logger.info(f"[Anspire] 搜索完成，query='{query}'")
-            logger.debug(f"[Anspire] 原始响应：{data}")
-
-            results = []
-            value_list = data.get("results", [])
-
-            for item in value_list[:max_results]:
-                snippet = item.get("content")
-                if snippet and isinstance(snippet, str) and len(snippet) > 500:
-                    snippet = snippet[:500] + "..."
-
-                results.append(
-                    SearchResult(
-                        title=item.get("title", ""),
-                        snippet=snippet,
-                        url=item.get("url", ""),
-                        source=self._extract_domain(item.get("url", "")),
-                        published_date=item.get("date", ""),
-                    )
-                )
-
-            logger.info(f"[Anspire] 成功解析 {len(results)} 条结果")
-
-            return SearchResponse(
-                query=query,
-                results=results,
-                provider=self.name,
-                success=True,
-            )
-
-        except requests.exceptions.Timeout:
-            error_msg = "请求超时"
-            logger.error(f"[Anspire] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except requests.exceptions.RequestException as e:
-            error_msg = f"网络请求失败：{str(e)}"
-            logger.error(f"[Anspire] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except Exception as e:
-            error_msg = f"未知错误：{str(e)}"
-            logger.error(f"[Anspire] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-
-    @staticmethod
-    def _extract_domain(url: str) -> str:
-        """从 URL 提取域名作为来源"""
-        try:
-            from urllib.parse import urlparse
-
-            parsed = urlparse(url)
-            domain = parsed.netloc.replace("www.", "")
-            return domain or "未知来源"
-        except Exception:
-            return "未知来源"
 
 
 class _ZhipuSearchItem(BaseModel):
@@ -1234,13 +380,16 @@ class ZhipuSearchProvider(BaseSearchProvider):
             raw = asyncio.run(coro)
             items = TypeAdapter(list[_ZhipuSearchItem]).validate_python(raw, strict=True)
             results = [SearchResult(title=item.title, snippet=item.content[:1500], url=item.link, source=urlparse(item.link).netloc, published_date=item.published_date) for item in items[:max_results]]
-            return SearchResponse(query=query, results=results, provider=self.name, success=bool(results), error_message=None if results else "empty_result")
+            # issue #173 复审：校验通过的合法空载荷是成功空结果，不是失败
+            # （修复前 success=bool(results) 把合法空误标为失败）。
+            return SearchResponse(query=query, results=results, provider=self.name, success=True)
         except Exception as exc:
             if run := current_research.get():
                 run.check()
             reason = "invalid_response" if isinstance(exc, ValueError) else source_failure_reason(exc)
             # MCP errors can contain supplier text/headers; never expose them.
-            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message=f"zhipu:{reason}")
+            # error_category 是持久化/公开投影的唯一错误载体（稳定码）。
+            return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message=f"zhipu:{reason}", error_category=reason)
         finally:
             mcp_client.current_call_id.reset(call_token)
 
@@ -1418,12 +567,23 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                 error_msg = self._parse_http_error(response, api_key)
                 self._evidence(call_id, api_key, phase="end", http_status=response.status_code, duration_ms=int((time.monotonic() - started) * 1000))
                 self._log("warning", "[MiniMax] Search failed: %s", error_msg)
+                http_status = response.status_code
+                category = (
+                    "authentication_failed"
+                    if http_status in (401, 403)
+                    else "rate_limited"
+                    if http_status == 429
+                    else f"http_{http_status}"
+                    if isinstance(http_status, int) and 400 <= http_status <= 599
+                    else "source_error"
+                )
                 return SearchResponse(
                     query=query,
                     results=[],
                     provider=self.name,
                     success=False,
                     error_message=error_msg,
+                    error_category=category,
                 )
 
             data = response.json()
@@ -1444,6 +604,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                     provider=self.name,
                     success=False,
                     error_message=error_msg,
+                    error_category="business_error",
                 )
 
             self._log("info", "[MiniMax] Search done call_id=%s", call_id)
@@ -1522,6 +683,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                         f"供应商返回 {malformed_rows} 行数据全部字段类型畸形"
                         "（本地逐行拒绝，不冒充无新闻）"
                     ),
+                    error_category="invalid_response",
                     malformed_rows=malformed_rows,
                 )
 
@@ -1551,28 +713,35 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category="timeout",
             )
         except requests.exceptions.RequestException as e:
             error_msg = self._bounded(f"Network error: {e}", api_key)
             self._evidence(call_id, phase="end", status="request_error", duration_ms=int((time.monotonic() - started) * 1000))
             self._log("error", "[MiniMax] %s", error_msg)
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category=source_failure_reason(e),
             )
         except Exception as e:
             error_msg = self._bounded(f"Unexpected error: {e}", api_key)
             self._evidence(call_id, phase="end", status="error", duration_ms=int((time.monotonic() - started) * 1000))
             self._log("error", "[MiniMax] %s", error_msg)
+            from data_provider.cross_source_validator import source_failure_reason
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self.name,
                 success=False,
                 error_message=error_msg,
+                error_category=source_failure_reason(e),
             )
 
     @staticmethod
@@ -1604,635 +773,6 @@ class MiniMaxSearchProvider(BaseSearchProvider):
             return domain or "未知来源"
         except Exception:
             return "未知来源"
-
-
-class BraveSearchProvider(BaseSearchProvider):
-    """
-    Brave Search 搜索引擎
-
-    特点：
-    - 隐私优先的独立搜索引擎
-    - 索引超过300亿页面
-    - 免费层可用
-    - 支持时间范围过滤
-
-    文档：https://brave.com/search/api/
-    """
-
-    API_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
-
-    def __init__(self, api_keys: List[str]):
-        super().__init__(api_keys, "Brave")
-
-    def _do_search(
-        self,
-        query: str,
-        api_key: str,
-        max_results: int,
-        days: int = 7,
-        search_lang: Optional[str] = None,
-        country: Optional[str] = None,
-    ) -> SearchResponse:
-        """执行 Brave 搜索"""
-        try:
-            # 请求头
-            headers = {"X-Subscription-Token": api_key, "Accept": "application/json"}
-
-            # 确定时间范围（freshness 参数）
-            if days <= 1:
-                freshness = "pd"  # Past day (24小时)
-            elif days <= 7:
-                freshness = "pw"  # Past week
-            elif days <= 30:
-                freshness = "pm"  # Past month
-            else:
-                freshness = "py"  # Past year
-
-            # 请求参数
-            params: Dict[str, Any] = {
-                "q": query,
-                "count": min(max_results, 20),  # Brave 最大支持20条
-                "freshness": freshness,
-                "safesearch": "moderate",
-            }
-            if search_lang:
-                params["search_lang"] = search_lang
-            if country:
-                params["country"] = country
-
-            # 执行搜索（GET 请求）
-            response = requests.get(
-                self.API_ENDPOINT, headers=headers, params=params, timeout=10
-            )
-
-            # 检查HTTP状态码
-            if response.status_code != 200:
-                error_msg = self._parse_error(response)
-                logger.warning(f"[Brave] 搜索失败: {error_msg}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            # 解析响应
-            try:
-                data = response.json()
-            except ValueError as e:
-                error_msg = f"响应JSON解析失败: {str(e)}"
-                logger.error(f"[Brave] {error_msg}")
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            logger.info(f"[Brave] 搜索完成，query='{query}'")
-            logger.debug(f"[Brave] 原始响应: {data}")
-
-            # 解析搜索结果
-            results = []
-            web_data = data.get("web", {})
-            web_results = web_data.get("results", [])
-
-            for item in web_results[:max_results]:
-                # 解析发布日期（ISO 8601 格式）
-                published_date = None
-                age = item.get("age") or item.get("page_age")
-                if age:
-                    try:
-                        # 转换 ISO 格式为简单日期字符串
-                        dt = datetime.fromisoformat(age.replace("Z", "+00:00"))
-                        published_date = dt.strftime("%Y-%m-%d")
-                    except (ValueError, AttributeError):
-                        published_date = age  # 解析失败时使用原始值
-
-                results.append(
-                    SearchResult(
-                        title=item.get("title", ""),
-                        snippet=item.get("description", "")[:500],  # 截取到500字符
-                        url=item.get("url", ""),
-                        source=self._extract_domain(item.get("url", "")),
-                        published_date=published_date,
-                    )
-                )
-
-            logger.info(f"[Brave] 成功解析 {len(results)} 条结果")
-
-            return SearchResponse(
-                query=query, results=results, provider=self.name, success=True
-            )
-
-        except requests.exceptions.Timeout:
-            error_msg = "请求超时"
-            logger.error(f"[Brave] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except requests.exceptions.RequestException as e:
-            error_msg = f"网络请求失败: {str(e)}"
-            logger.error(f"[Brave] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-        except Exception as e:
-            error_msg = f"未知错误: {str(e)}"
-            logger.error(f"[Brave] {error_msg}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=error_msg,
-            )
-
-    def _parse_error(self, response) -> str:
-        """解析错误响应"""
-        try:
-            if response.headers.get("content-type", "").startswith("application/json"):
-                error_data = response.json()
-                # Brave API 返回的错误格式
-                if "message" in error_data:
-                    return cast(str, error_data["message"])
-                if "error" in error_data:
-                    return cast(str, error_data["error"])
-                return str(error_data)
-            return cast(str, response.text[:200])
-        except Exception:
-            return f"HTTP {response.status_code}: {response.text[:200]}"
-
-    @staticmethod
-    def _extract_domain(url: str) -> str:
-        """从 URL 提取域名作为来源"""
-        try:
-            from urllib.parse import urlparse
-
-            parsed = urlparse(url)
-            domain = parsed.netloc.replace("www.", "")
-            return domain or "未知来源"
-        except Exception:
-            return "未知来源"
-
-    def search(
-        self,
-        query: str,
-        max_results: int = 5,
-        days: int = 7,
-        search_lang: Optional[str] = None,
-        country: Optional[str] = None,
-    ) -> SearchResponse:
-        """执行 Brave 搜索，可按调用方传入区域与语言偏好。"""
-        if search_lang is None and country is None:
-            return super().search(query, max_results=max_results, days=days)
-
-        return self._execute_search(
-            query,
-            max_results=max_results,
-            days=days,
-            search_lang=search_lang,
-            country=country,
-        )
-
-
-class SearXNGSearchProvider(BaseSearchProvider):
-    """
-    SearXNG search engine (self-hosted, no quota).
-
-    Self-hosted instances are used when explicitly configured.
-    Otherwise, the provider can lazily discover public instances from
-    searx.space and rotate across them with per-request failover.
-    """
-
-    PUBLIC_INSTANCES_URL = "https://searx.space/data/instances.json"
-    PUBLIC_INSTANCES_CACHE_TTL_SECONDS = 3600
-    PUBLIC_INSTANCES_STALE_REFRESH_BACKOFF_SECONDS = 60
-    PUBLIC_INSTANCES_POOL_LIMIT = 20
-    PUBLIC_INSTANCES_MAX_ATTEMPTS = 3
-    PUBLIC_INSTANCES_TIMEOUT_SECONDS = 5
-    SELF_HOSTED_TIMEOUT_SECONDS = 10
-
-    _public_instances_cache: Optional[Tuple[float, List[str]]] = None
-    _public_instances_stale_retry_after: float = 0.0
-    _public_instances_lock = threading.Lock()
-
-    def __init__(
-        self,
-        base_urls: Optional[List[str]] = None,
-        *,
-        use_public_instances: bool = False,
-    ):
-        normalized_base_urls = [
-            url.rstrip("/") for url in (base_urls or []) if url.strip()
-        ]
-        super().__init__(normalized_base_urls, "SearXNG")
-        self._base_urls = normalized_base_urls
-        self._use_public_instances = bool(use_public_instances and not self._base_urls)
-        self._cursor = 0
-        self._cursor_lock = threading.Lock()
-
-    @property
-    def is_available(self) -> bool:
-        return bool(self._base_urls) or self._use_public_instances
-
-    @classmethod
-    def reset_public_instance_cache(cls) -> None:
-        """Reset the shared searx.space cache (used by tests)."""
-        with cls._public_instances_lock:
-            cls._public_instances_cache = None
-            cls._public_instances_stale_retry_after = 0.0
-
-    @staticmethod
-    def _parse_http_error(response) -> str:
-        """Parse HTTP error details for easier diagnostics."""
-        try:
-            raw_content_type = response.headers.get("content-type", "")
-            content_type = raw_content_type if isinstance(raw_content_type, str) else ""
-            if "json" in content_type:
-                error_data = response.json()
-                if isinstance(error_data, dict):
-                    message = error_data.get("error") or error_data.get("message")
-                    if message:
-                        return str(message)
-                return str(error_data)
-            raw_text = getattr(response, "text", "")
-            body = raw_text.strip() if isinstance(raw_text, str) else ""
-            return body[:200] if body else f"HTTP {response.status_code}"
-        except Exception:
-            raw_text = getattr(response, "text", "")
-            body = raw_text if isinstance(raw_text, str) else ""
-            return f"HTTP {response.status_code}: {body[:200]}"
-
-    @staticmethod
-    def _time_range(days: int) -> str:
-        if days <= 1:
-            return "day"
-        if days <= 7:
-            return "week"
-        if days <= 30:
-            return "month"
-        return "year"
-
-    @classmethod
-    def _search_latency_seconds(cls, instance_data: Dict[str, Any]) -> float:
-        timing = (instance_data.get("timing") or {}).get("search") or {}
-        all_timing = timing.get("all")
-        if isinstance(all_timing, dict):
-            for key in ("mean", "median"):
-                value = all_timing.get(key)
-                if isinstance(value, (int, float)):
-                    return float(value)
-        return float("inf")
-
-    @classmethod
-    def _extract_public_instances(cls, payload: Any) -> List[str]:
-        if not isinstance(payload, dict):
-            return []
-
-        instances = payload.get("instances")
-        if not isinstance(instances, dict):
-            return []
-
-        ranked: List[Tuple[float, float, str]] = []
-        for raw_url, item in instances.items():
-            if not isinstance(raw_url, str) or not isinstance(item, dict):
-                continue
-            if item.get("network_type") != "normal":
-                continue
-            http_status = (item.get("http") or {}).get("status_code")
-            if http_status != 200:
-                continue
-            timing = (item.get("timing") or {}).get("search") or {}
-            uptime = timing.get("success_percentage")
-            if not isinstance(uptime, (int, float)) or float(uptime) <= 0:
-                continue
-
-            ranked.append(
-                (
-                    float(uptime),
-                    cls._search_latency_seconds(item),
-                    raw_url.rstrip("/"),
-                )
-            )
-
-        ranked.sort(key=lambda row: (-row[0], row[1], row[2]))
-        return [url for _, _, url in ranked[: cls.PUBLIC_INSTANCES_POOL_LIMIT]]
-
-    @classmethod
-    def _get_public_instances(cls) -> List[str]:
-        now = time.time()
-        with cls._public_instances_lock:
-            stale_urls: List[str] = []
-            if (
-                cls._public_instances_cache is None
-                and cls._public_instances_stale_retry_after > now
-            ):
-                logger.debug(
-                    "[SearXNG] 公共实例冷启动刷新退避中，剩余 %.0fs",
-                    cls._public_instances_stale_retry_after - now,
-                )
-                return []
-            if cls._public_instances_cache is not None:
-                cached_at, cached_urls = cls._public_instances_cache
-                if now - cached_at < cls.PUBLIC_INSTANCES_CACHE_TTL_SECONDS:
-                    return list(cached_urls)
-                stale_urls = list(cached_urls)
-                if cls._public_instances_stale_retry_after > now:
-                    logger.debug(
-                        "[SearXNG] 公共实例刷新退避中，继续使用过期缓存，剩余 %.0fs",
-                        cls._public_instances_stale_retry_after - now,
-                    )
-                    return stale_urls
-
-            try:
-                response = requests.get(
-                    cls.PUBLIC_INSTANCES_URL,
-                    timeout=cls.PUBLIC_INSTANCES_TIMEOUT_SECONDS,
-                )
-                if response.status_code != 200:
-                    logger.warning(
-                        "[SearXNG] 拉取公共实例列表失败: HTTP %s",
-                        response.status_code,
-                    )
-                else:
-                    urls = cls._extract_public_instances(response.json())
-                    if urls:
-                        cls._public_instances_cache = (now, list(urls))
-                        cls._public_instances_stale_retry_after = 0.0
-                        logger.info(
-                            "[SearXNG] 已刷新公共实例池，共 %s 个候选实例", len(urls)
-                        )
-                        return list(urls)
-                    logger.warning(
-                        "[SearXNG] searx.space 未返回可用公共实例，保留已有缓存"
-                    )
-            except Exception as exc:
-                logger.warning("[SearXNG] 拉取公共实例列表失败: %s", exc)
-
-            if stale_urls:
-                cls._public_instances_stale_retry_after = (
-                    now + cls.PUBLIC_INSTANCES_STALE_REFRESH_BACKOFF_SECONDS
-                )
-                logger.warning(
-                    "[SearXNG] 公共实例刷新失败，继续使用过期缓存，共 %s 个候选实例；"
-                    "%.0fs 内不再刷新",
-                    len(stale_urls),
-                    cls.PUBLIC_INSTANCES_STALE_REFRESH_BACKOFF_SECONDS,
-                )
-                return stale_urls
-            cls._public_instances_stale_retry_after = (
-                now + cls.PUBLIC_INSTANCES_STALE_REFRESH_BACKOFF_SECONDS
-            )
-            logger.warning(
-                "[SearXNG] 公共实例冷启动刷新失败，%.0fs 内不再刷新",
-                cls.PUBLIC_INSTANCES_STALE_REFRESH_BACKOFF_SECONDS,
-            )
-            return []
-
-    def _rotate_candidates(self, pool: List[str], *, max_attempts: int) -> List[str]:
-        if not pool or max_attempts <= 0:
-            return []
-        with self._cursor_lock:
-            start = self._cursor % len(pool)
-            self._cursor = (self._cursor + 1) % len(pool)
-        ordered = pool[start:] + pool[:start]
-        return ordered[:max_attempts]
-
-    def _do_search(  # type: ignore[override]
-        self,
-        query: str,
-        base_url: str,
-        max_results: int,
-        days: int = 7,
-        *,
-        timeout: int,
-        retry_enabled: bool,
-    ) -> SearchResponse:
-        """Execute one SearXNG search against a specific instance."""
-        try:
-            base = base_url.rstrip("/")
-            search_url = base if base.endswith("/search") else base + "/search"
-
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-            }
-            params: Dict[str, Any] = {
-                "q": query,
-                "format": "json",
-                "time_range": self._time_range(days),
-                "pageno": 1,
-            }
-
-            request_get = _get_with_retry if retry_enabled else requests.get
-            response = request_get(
-                search_url, headers=headers, params=params, timeout=timeout
-            )
-
-            if response.status_code != 200:
-                error_msg = self._parse_http_error(response)
-                if response.status_code == 403:
-                    error_msg = (
-                        f"{error_msg}；SearXNG 实例可能未启用 JSON 输出（请检查 settings.yml），"
-                        "或实例/代理拒绝了本次访问"
-                    )
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message=error_msg,
-                )
-
-            try:
-                data = response.json()
-            except Exception:
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message="响应JSON解析失败",
-                )
-
-            if not isinstance(data, dict):
-                return SearchResponse(
-                    query=query,
-                    results=[],
-                    provider=self.name,
-                    success=False,
-                    error_message="响应格式无效",
-                )
-
-            raw = data.get("results", [])
-            if not isinstance(raw, list):
-                raw = []
-
-            results = []
-            for item in raw:
-                if not isinstance(item, dict):
-                    continue
-                url_val = item.get("url")
-                if not url_val:
-                    continue
-                raw_published_date = item.get("publishedDate")
-
-                snippet = (item.get("content") or item.get("description") or "")[:500]
-                published_date = None
-                if raw_published_date:
-                    try:
-                        dt = datetime.fromisoformat(
-                            raw_published_date.replace("Z", "+00:00")
-                        )
-                        published_date = dt.strftime("%Y-%m-%d")
-                    except (ValueError, AttributeError):
-                        published_date = raw_published_date
-
-                results.append(
-                    SearchResult(
-                        title=item.get("title", ""),
-                        snippet=snippet,
-                        url=url_val,
-                        source=self._extract_domain(url_val),
-                        published_date=published_date,
-                    )
-                )
-                if len(results) >= max_results:
-                    break
-
-            return SearchResponse(
-                query=query, results=results, provider=self.name, success=True
-            )
-
-        except requests.exceptions.Timeout:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message="请求超时",
-            )
-        except requests.exceptions.RequestException as e:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=f"网络请求失败: {e}",
-            )
-        except Exception as e:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=f"未知错误: {e}",
-            )
-
-    @staticmethod
-    def _extract_domain(url: str) -> str:
-        """Extract domain from URL as source label."""
-        try:
-            from urllib.parse import urlparse
-
-            parsed = urlparse(url)
-            domain = parsed.netloc.replace("www.", "")
-            return domain or "未知来源"
-        except Exception:
-            return "未知来源"
-
-    def search(self, query: str, max_results: int = 5, days: int = 7) -> SearchResponse:
-        """Execute SearXNG search with instance rotation and per-request failover."""
-        run = current_research.get()
-        if run is not None:
-            run.check()
-        start_time = time.time()
-        if self._base_urls:
-            candidates = self._rotate_candidates(
-                self._base_urls,
-                max_attempts=len(self._base_urls),
-            )
-            retry_enabled = True
-            timeout = self.SELF_HOSTED_TIMEOUT_SECONDS
-            empty_error = "SearXNG 未配置可用实例"
-        elif self._use_public_instances:
-            public_instances = self._get_public_instances()
-            candidates = self._rotate_candidates(
-                public_instances,
-                max_attempts=min(
-                    len(public_instances), self.PUBLIC_INSTANCES_MAX_ATTEMPTS
-                ),
-            )
-            retry_enabled = False
-            timeout = self.PUBLIC_INSTANCES_TIMEOUT_SECONDS
-            empty_error = "未获取到可用的公共 SearXNG 实例"
-        else:
-            candidates = []
-            retry_enabled = False
-            timeout = self.PUBLIC_INSTANCES_TIMEOUT_SECONDS
-            empty_error = "SearXNG 未配置可用实例"
-
-        if not candidates:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self.name,
-                success=False,
-                error_message=empty_error,
-                search_time=time.time() - start_time,
-            )
-
-        errors: List[str] = []
-        for base_url in candidates:
-            if run is not None:
-                run.check()
-            response = self._do_search(
-                query,
-                base_url,
-                max_results,
-                days=days,
-                timeout=timeout,
-                retry_enabled=retry_enabled,
-            )
-            response.search_time = time.time() - start_time
-            if response.success:
-                logger.info(
-                    "[%s] 搜索 '%s' 成功，实例=%s，返回 %s 条结果，耗时 %.2fs",
-                    self.name,
-                    query,
-                    base_url,
-                    len(response.results),
-                    response.search_time,
-                )
-                return response
-
-            if run is not None:
-                run.check()
-            errors.append(f"{base_url}: {response.error_message or '未知错误'}")
-            logger.warning(
-                "[%s] 实例 %s 搜索失败: %s", self.name, base_url, response.error_message
-            )
-
-        elapsed = time.time() - start_time
-        return SearchResponse(
-            query=query,
-            results=[],
-            provider=self.name,
-            success=False,
-            error_message="；".join(errors[:3]) if errors else empty_error,
-            search_time=elapsed,
-        )
 
 
 class SearchService:
@@ -2609,16 +1149,15 @@ class SearchService:
         初始化搜索服务
 
         Args:
-            bocha_keys: 博查搜索 API Key 列表
-            tavily_keys: 已停用的兼容参数，残留 Key 不参与调用
-            anspire_keys: Anspire Search API Key 列表
-            brave_keys: Brave Search API Key 列表
-            serpapi_keys: SerpAPI Key 列表
+            bocha_keys / tavily_keys / anspire_keys / brave_keys / serpapi_keys:
+                已停用渠道的兼容参数，仅保留位置与关键字签名，残留 Key 不参与调用
             minimax_keys: MiniMax API Key 列表
-            searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
-            searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
+            searxng_base_urls / searxng_public_instances_enabled:
+                已停用的 SearXNG 兼容参数，不装配实例，也不自动发现公共实例
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
+            coding_plan_search_provider: 套餐搜索提供方，minimax（默认）或 zhipu
+            zhipu_api_key: 选择 zhipu 时必填，复用 LLM_ZHIPU_API_KEY
         """
         self._providers: List[BaseSearchProvider] = []
         self.news_max_age_days = max(1, news_max_age_days)
@@ -3501,6 +2040,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -3564,6 +2104,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -3870,6 +2411,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -3910,6 +2452,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -3934,6 +2477,7 @@ class SearchService:
             provider=response.provider,
             success=response.success,
             error_message=response.error_message,
+            error_category=response.error_category,
             search_time=response.search_time,
             malformed_rows=response.malformed_rows,
         )
@@ -3954,6 +2498,29 @@ class SearchService:
         error_type: Optional[str] = None,
         error_message: Optional[Any] = None,
     ) -> None:
+        # issue #173 三次复审：诊断快照与 run-flow 事件是持久化/公开面，
+        # 错误只收稳定类别或本地安全短语——供应商原始文本（appid/token）
+        # 在这里折叠为类别码，不在各消费面逐个 regex 补救。
+        safe_error_message = error_message
+        if error_message is not None:
+            if isinstance(error_message, BaseException):
+                from data_provider.cross_source_validator import (
+                    source_failure_reason,
+                )
+
+                safe_error_message = source_failure_reason(error_message)
+            else:
+                from src.services.report_input_status import (
+                    normalize_error_category,
+                )
+
+                text = str(error_message)
+                if text and normalize_error_category(text) == "provider_error":
+                    # 非允许集合的自由文本（含本地长句）折叠为通用类别；
+                    # 稳定码与本地安全短语原样保留。
+                    safe_error_message = (
+                        str(error_type) if error_type else "provider_error"
+                    )
         record_provider_run(
             data_type="news_search",
             provider=provider,
@@ -3961,7 +2528,7 @@ class SearchService:
             success=success,
             latency_ms=latency_ms,
             error_type=error_type,
-            error_message=error_message,
+            error_message=safe_error_message,
             cache_hit=cache_hit,
             record_count=record_count,
         )
@@ -4080,6 +2647,8 @@ class SearchService:
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
+            # issue #173 复审：与综合情报同一套有界尝试证据
+            news_attempts: List[Dict[str, Any]] = []
             for provider in self._providers:
                 if run := current_research.get():
                     run.check()
@@ -4116,6 +2685,18 @@ class SearchService:
                     log_scope=f"{stock_code}:{provider.name}:stock_news",
                 )
                 had_provider_success = had_provider_success or bool(response.success)
+                news_attempts.append(
+                    {
+                        "provider": str(provider.name),
+                        "success": bool(response.success),
+                        "result_count": len(filtered_response.results or []),
+                        "error_category": (
+                            None
+                            if response.success
+                            else str(response.error_category or "provider_error")
+                        ),
+                    }
+                )
 
                 if filtered_response.success and filtered_response.results:
                     language_response, _preferred_count = (
@@ -4185,6 +2766,9 @@ class SearchService:
                             provider.name,
                             stats["direct_count"],
                         )
+                        # issue #173 二次复审：提前返回/写缓存前先挂尝试证据，
+                        # 缓存命中回放才与直查同形。
+                        limited_response.attempts = news_attempts
                         self._put_cache(cache_key, limited_response)
                         return limited_response
 
@@ -4247,6 +2831,7 @@ class SearchService:
                         )
 
             if best_ranked_response is not None:
+                best_ranked_response.attempts = news_attempts
                 self._put_cache(cache_key, best_ranked_response)
                 return best_ranked_response
 
@@ -4257,6 +2842,7 @@ class SearchService:
                     provider="Filtered",
                     success=True,
                     error_message=None,
+                    attempts=news_attempts,
                 )
 
             # 所有引擎都失败
@@ -4266,6 +2852,8 @@ class SearchService:
                 provider="None",
                 success=False,
                 error_message="所有搜索引擎都不可用或搜索失败",
+                error_category="provider_error",
+                attempts=news_attempts,
             )
         finally:
             if cache_owner and cache_event is not None:
@@ -4499,7 +3087,10 @@ class SearchService:
                 else search_days
             )
 
-            response = filtered_response = SearchResponse(query=dim["query"], results=[], provider="none", success=False, error_message="搜索时限耗尽")
+            response = filtered_response = SearchResponse(query=dim["query"], results=[], provider="none", success=False, error_message="搜索时限耗尽", error_category="timeout")
+            # issue #173 复审：有界尝试证据——每次供应商尝试一条稳定码记录，
+            # 最终挂在选中响应上；聚合语义与覆盖顺序无关。
+            dim_attempts: List[Dict[str, Any]] = []
             for provider in available_providers:
                 if run := current_research.get():
                     run.check()
@@ -4554,10 +3145,26 @@ class SearchService:
                     max_results=target_per_dimension,
                 )
                 results[dim["name"]] = filtered_response
+                dim_attempts.append(
+                    {
+                        "provider": str(provider.name),
+                        "success": bool(filtered_response.success),
+                        "result_count": len(filtered_response.results or []),
+                        "error_category": (
+                            None
+                            if filtered_response.success
+                            else str(filtered_response.error_category or "provider_error")
+                        ),
+                    }
+                )
                 if filtered_response.success and filtered_response.results and (run := current_research.get()):
                     run.retain("search_comprehensive_intel", {"results": [vars(item) for item in filtered_response.results]})
                 if filtered_response.success and filtered_response.results:
                     break
+            # 尝试证据挂到选中响应上（覆盖顺序无关；不复制新闻内容）
+            selected = results.get(dim["name"])
+            if selected is not None:
+                selected.attempts = dim_attempts
             search_count += 1
 
             if response.success:
@@ -4593,15 +3200,15 @@ class SearchService:
         """
         lines = [f"【{stock_name} 情报搜索结果】"]
 
-        # 维度展示顺序
-        display_order = [
-            "latest_news",
-            "announcements",
-            "market_analysis",
-            "risk_check",
-            "earnings",
-            "industry",
-        ]
+        # 维度展示顺序与每维度条数上限（issue #175 复审：与
+        # report_input_status 的冻结证据投影共享同一选择——只有真实
+        # 供给模型的候选才允许声称 adopted）
+        from src.services.report_input_status import (
+            INTEL_DISPLAY_ORDER,
+            INTEL_MAX_RESULTS_PER_DIMENSION,
+        )
+
+        display_order = list(INTEL_DISPLAY_ORDER)
 
         dim_labels = {
             "latest_news": "📰 最新消息",
@@ -4624,7 +3231,7 @@ class SearchService:
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             if resp.success and resp.results:
                 # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                for i, r in enumerate(resp.results[:INTEL_MAX_RESULTS_PER_DIMENSION], 1):
                     date_str = f" [{r.published_date}]" if r.published_date else ""
                     lines.append(f"  {i}. {r.title}{date_str}")
                     # 如果摘要太短，可能信息量不足
@@ -4641,8 +3248,20 @@ class SearchService:
                                 f"依据: {'；'.join(r.relevance_reasons[:3])}"
                             )
                         lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+            elif resp.success:
+                # issue #173：检索成功但零命中，与失败区分开
+                lines.append("  检索成功但未命中相关结果")
             else:
-                lines.append("  未找到相关信息")
+                # issue #173 复审：失败原因只以稳定类别呈现（允许集合错误码 →
+                # 用户短语），供应商原始异常字符串不进报告输入。
+                from data_provider.cross_source_validator import source_failure_text
+                from src.services.report_input_status import normalize_error_category
+
+                category = normalize_error_category(resp.error_category)
+                reason_text = source_failure_text(category)
+                lines.append(
+                    f"  检索失败（{resp.provider}）：{reason_text or '供应商请求失败'}"
+                )
 
         return "\n".join(lines)
 

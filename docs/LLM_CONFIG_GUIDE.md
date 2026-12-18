@@ -35,14 +35,14 @@
 
 ### Anspire Open 示例：
 
-> 💡 **推荐 [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**：支持中文优化的联网搜索与 OpenAI-compatible 路径一体化体验，适合只准备一个 Key 的用户。
+> 💡 **推荐 [Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**：通过 OpenAI-compatible 路径使用全球热门大模型，适合只准备一个 Key 的用户（新闻搜索需另配套餐搜索，见[套餐搜索配置](coding-plan-search.md)）。
 > - 以下为配置示例，模型与网关可用性以账号权限和 Anspire 控制台为准；文档示例不替代实际连通性验证。
 > - 建议在 Web 设置页点击“测试连接”进行实际鉴权与模型可用性检查，避免以文档默认值直接当作可用性承诺。
 
 ```env
 # Anspire Open API Keys（支持多个，逗号分隔）
 # 获取: https://open.anspire.cn/?share_code=QFBC0FYC
-# 满足默认优先级条件时，系统会复用该 Key 处理搜索与 LLM（仅限示例兜底路径）。
+# 满足默认优先级条件时，系统会复用该 Key 走 Anspire 大模型网关（仅限示例兜底路径，不用于新闻搜索）。
 # 示例模型：Doubao-Seed-2.0-lite；示例网关：https://open-gateway.anspire.cn/v6
 ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 # 可选：按控制台可用性切换模型或网关
@@ -149,6 +149,8 @@ LITELLM_MODEL=ollama/qwen3:8b
 
 1. **先声明你有几个渠道**：`LLM_CHANNELS=渠道名称1,渠道名称2`
 2. **给每个渠道分别填写配置**（注意全大写）：`LLM_{渠道名}_XXX`
+
+渠道密钥的判定规则在运行时加载、设置向导和设置校验中完全一致：`LLM_{渠道名}_API_KEYS` 按逗号分隔多个 Key（空项自动忽略）；`LLM_{渠道名}_API_KEY` 是单 Key，只要含有实际字符就整体视为一个凭据（值里带逗号也不会拆分）；只含逗号或空白的值一律视为未配置。有效的多 Key 列表优先于单 Key，没有可用密钥的渠道不会进入可选模型列表；本地免密端点（如 Ollama，或指向 localhost 等本地地址的 OpenAI 兼容服务）例外，无需密钥也视为可用。选中某启用渠道声明但缺密钥渠道的 `provider/model` 直连前缀模型时，向导与校验仍会给出对应级别诊断；只有补齐渠道密钥，或已配置供应商在 LiteLLM 中支持的直连凭据才解除。套餐搜索的密钥列表不计作直连凭据。Anspire 渠道可继承有效的共享密钥，只有分隔符和空白的共享值视为未配置。存在可用 LiteLLM YAML 时，向导与校验的可用模型完全以 YAML 为准，环境渠道不再参与判定。
 
 ### 示例：同时配置 DeepSeek 和某中转平台，并设置备用切换
 ```env

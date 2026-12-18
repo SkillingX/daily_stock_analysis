@@ -2,7 +2,7 @@
 """
 P2 Supply Chain Data Provider.
 
-Provides supply chain, concept board, institutional holdings, and northbound flow data.
+Provides supply chain, institutional holdings, and northbound flow data.
 """
 
 from datetime import date

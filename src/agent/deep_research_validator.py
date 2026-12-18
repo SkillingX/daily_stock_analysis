@@ -194,9 +194,15 @@ class ValidationResult:
 
 
 def _extract_called_tools(tool_calls_log: List[Dict[str, object]]) -> Set[str]:
-    """从工具调用日志提取已调用的工具名集合。"""
+    """从工具调用日志提取已调用的工具名集合。
+
+    issue #174：结构化失败/超时/取消（success 显式为 False）的调用不满足
+    层级工具组覆盖——失败的证据不得被下游当成成功。
+    """
     called: Set[str] = set()
     for entry in tool_calls_log or []:
+        if isinstance(entry, dict) and entry.get("success") is False:
+            continue
         name = entry.get("tool") if isinstance(entry, dict) else None
         if isinstance(name, str) and name:
             called.add(name)

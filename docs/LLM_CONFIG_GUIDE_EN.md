@@ -28,14 +28,14 @@ If you only plan to use one single model, this is the fastest way. Open the `.en
 
 ### Anspire Open Example:
 
-> 💡 **[Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**: supports Chinese-optimized search and OpenAI-compatible model access using a shared key.
+> 💡 **[Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**: OpenAI-compatible access to popular models with a single key (news search needs the separate [coding-plan search](coding-plan-search.md)).
 > - The following values are configuration examples only; model availability depends on your account and Anspire console.
 > - Documentation examples do not replace connectivity validation; please validate with the Web "Test connection" flow before relying on production traffic.
 
 ```env
 # Anspire Open API keys (multiple keys supported, separated by commas)
 # Get your key at: https://open.anspire.cn/?share_code=QFBC0FYC
-# When no higher-priority OpenAI-compatible source is set, this key is reused for Anspire search + LLM path (example fallback behavior only).
+# When no higher-priority OpenAI-compatible source is set, this key is reused for the Anspire LLM gateway only (example fallback behavior only; not used for news search).
 # Example model: Doubao-Seed-2.0-lite; example gateway: https://open-gateway.anspire.cn/v6
 ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
 # Optional: switch example model or gateway according to your Anspire account and official docs.
@@ -142,6 +142,8 @@ If you prefer modifying files, configuring this in the `.env` file is also very 
 
 1. **Declare your channels first**: `LLM_CHANNELS=channel_name_1,channel_name_2`
 2. **Provide configurations for each channel** (Note the uppercase): `LLM_{CHANNEL_NAME}_XXX`
+
+Channel credentials are interpreted identically by runtime loading, the setup wizard, and settings validation: `LLM_{CHANNEL_NAME}_API_KEYS` holds a comma-separated key list (blank entries are ignored); `LLM_{CHANNEL_NAME}_API_KEY` is a single key that counts as one credential whenever it contains real characters (commas inside the value are never split); values consisting only of commas and whitespace are treated as unconfigured. A valid key list takes precedence over the single key, and channels without usable credentials never enter the selectable model list — except keyless local endpoints (such as Ollama, or OpenAI-compatible services on localhost), which count as available without any key. Selecting a `provider/model` direct-prefixed model that an enabled channel declares while missing its credentials still produces the role-level diagnostics; they only clear once the channel key is restored or a LiteLLM-supported credential is configured for the direct provider. Coding-plan search key lists do not count as direct credentials. Anspire channels can inherit usable shared keys, and a shared value containing only separators and whitespace is treated as unconfigured. When a usable LiteLLM YAML is present, the wizard and validation derive available models from the YAML alone and env channels take no part.
 
 ### Example: Configuring DeepSeek and a Third-party Relay with Fallbacks
 ```env

@@ -2,6 +2,13 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      # 默认 false：普通手动 CI 不跑重量级 Windows 桌面构建；需要验收候选产物时显式开启。
+      desktop_artifacts:
+        description: 'Build Windows desktop artifacts (backend PyInstaller + Electron NSIS)'
+        type: boolean
+        required: false
+        default: false
   pull_request:
     branches: [main]
 
@@ -15,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
+      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -25,6 +33,13 @@ jobs:
           filters: |
             frontend:
               - 'apps/dsa-web/**'
+            desktop:
+              - 'apps/dsa-desktop/**'
+              - 'scripts/build-backend.ps1'
+              - 'scripts/build-desktop.ps1'
+              - 'scripts/build-all.ps1'
+              - 'scripts/verify-desktop-updater-artifacts.ps1'
+              - 'templates/**'
 
   ai-governance:
     name: ai-governance
@@ -39,8 +54,8 @@ jobs:
       - name: Check AI governance assets
         run: python scripts/check_ai_assets.py
 
-  backend-gate:
-    name: backend-gate
+  backend-gate-deterministic:
+    name: backend-gate-deterministic
     runs-on: ubuntu-latest
     needs: [ai-governance]
     steps:
@@ -54,10 +69,6 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             .github/requirements-ci.txt
-      - name: Install PDF system libs (WeasyPrint pango/cairo + CJK font)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libcairo2 fonts-noto-cjk
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -78,13 +89,80 @@ jobs:
         run: ./scripts/ci_gate.sh flake8
       - name: Local deterministic checks
         run: ./scripts/ci_gate.sh deterministic
-      - name: Offline test suite
-        run: ./scripts/ci_gate.sh offline-tests
+
+  backend-tests-shard-1:
+    name: backend-tests-shard-1
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 1
+
+  backend-tests-shard-2:
+    name: backend-tests-shard-2
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 2
+
+  backend-tests-shard-3:
+    name: backend-tests-shard-3
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 3
+
+  backend-tests-shard-4:
+    name: backend-tests-shard-4
+    needs: [ai-governance]
+    uses: ./.github/workflows/backend-tests-shard.yml
+    with:
+      shard: 4
+  backend-gate:
+    name: backend-gate
+    runs-on: ubuntu-latest
+    needs:
+      - ai-governance
+      - backend-gate-deterministic
+      - backend-tests-shard-1
+      - backend-tests-shard-2
+      - backend-tests-shard-3
+      - backend-tests-shard-4
+    if: always()
+    steps:
+      - name: Aggregate gate status (deterministic checks + each of the 4 shards)
+        env:
+          GOVERNANCE: ${{ needs.ai-governance.result }}
+          DETERMINISTIC: ${{ needs.backend-gate-deterministic.result }}
+          SHARD_1: ${{ needs['backend-tests-shard-1'].result }}
+          SHARD_2: ${{ needs['backend-tests-shard-2'].result }}
+          SHARD_3: ${{ needs['backend-tests-shard-3'].result }}
+          SHARD_4: ${{ needs['backend-tests-shard-4'].result }}
+        run: |
+          status=0
+          for pair in \
+            "ai-governance=$GOVERNANCE" \
+            "backend-gate-deterministic=$DETERMINISTIC" \
+            "backend-tests-shard-1=$SHARD_1" \
+            "backend-tests-shard-2=$SHARD_2" \
+            "backend-tests-shard-3=$SHARD_3" \
+            "backend-tests-shard-4=$SHARD_4"; do
+            job="${pair%%=*}"
+            result="${pair#*=}"
+            echo "$job: $result"
+            case "$result" in
+              success) ;;
+              *) status=1 ;;
+            esac
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "backend-gate failed: no result may be failed/skipped/cancelled." >&2
+            exit 1
+          fi
 
   docker-build:
     name: docker-build
     runs-on: ubuntu-latest
-    needs: [backend-gate]
+    needs: [ai-governance]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -110,6 +188,252 @@ jobs:
           assert '退役' in capital_prompt, 'Capital retirement rules missing from image'
           print('All Docker imports OK')
           "
+
+  # Issue #178：Windows 候选产物普通构建测试（不发 tag、不发布、不产生 Release 资产）。
+  # build-backend.ps1 内含打包模板目录存在性与数量校验，失败即构建失败。
+  # 注意：手动运行（desktop_artifacts=true）取 github.sha；在候选分支验证产物时，
+  # 必须把运行时的实际 SHA 与候选提交核对，不能只看 job 绿灯。
+  desktop-windows-build:
+    name: desktop-windows-build
+    runs-on: windows-latest
+    needs: [changes, ai-governance]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+      || github.event_name == 'pull_request' && needs.changes.outputs.desktop == 'true'
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # PR 显式取 PR head SHA（避免 merge commit 偏移）；手动触发取 github.sha。
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+      - name: Build desktop candidate (publish never)
+        env:
+          DSA_SKIP_DEVMODE_CHECK: 'true'
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+      - name: Verify packaged desktop template resources
+        run: |
+          $winUnpacked = 'apps\dsa-desktop\dist\win-unpacked'
+          if (!(Test-Path $winUnpacked)) { throw 'Electron win-unpacked output missing after build.' }
+          $packagedBackend = Join-Path $winUnpacked 'resources\backend\stock_analysis'
+          if (!(Test-Path (Join-Path $packagedBackend 'stock_analysis.exe'))) { throw "Packaged backend entry missing: $packagedBackend\stock_analysis.exe" }
+          $bundledTemplates = @(Get-ChildItem (Join-Path $packagedBackend '_internal\templates') -Filter '*.j2' -File)
+          $sourceTemplates = @(Get-ChildItem 'templates' -Filter '*.j2' -File)
+          if ($bundledTemplates.Count -eq 0) { throw 'Electron bundle carries no report templates.' }
+          if ($bundledTemplates.Count -ne $sourceTemplates.Count) { throw "Electron bundle template count mismatch: expected $($sourceTemplates.Count), got $($bundledTemplates.Count)." }
+          Write-Host "Electron bundle templates OK: $($bundledTemplates.Count) .j2 files."
+      - name: Desktop node tests
+        # 真实 SQLite guard 测试默认调 python3；GitHub Windows runner 只有
+        # setup-python 提供的 python.exe，经 DSA_TEST_PYTHON 显式指给测试。
+        run: npm test
+        working-directory: apps/dsa-desktop
+        env:
+          DSA_TEST_PYTHON: ${{ env.pythonLocation }}/python.exe
+      - name: Verify updater artifacts
+        run: powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-updater-artifacts.ps1 -DistDir apps/dsa-desktop/dist
+      - name: Checkout old baseline (5ec71aad) into sibling directory
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        uses: actions/checkout@v5
+        with:
+          ref: 5ec71aadc83c88d12824f3211a8559ec0b52dae8
+          path: old-baseline
+          persist-credentials: false
+      - name: Derive candidate metadata from latest.yml
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        id: candidate-meta
+        run: |
+          $latestPath = 'apps/dsa-desktop/dist/latest.yml'
+          $candidateVersion = $null
+          Get-Content $latestPath | ForEach-Object {
+            if ($_ -match '^version:\s*(.+)$') { $candidateVersion = $Matches[1].Trim() }
+          }
+          if (!$candidateVersion) { throw 'latest.yml has no version' }
+          $installerName = "daily-stock-analysis-windows-installer-v$candidateVersion.exe"
+          if (!(Test-Path "apps/dsa-desktop/dist/$installerName")) { throw "candidate installer missing: $installerName" }
+          "candidate-version=$candidateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "candidate-installer-name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Sanitize and build old baseline installer (sibling directory)
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        run: |
+          # 净化：旧样例整体替换为候选空白样例（不读取/不比较/不输出旧值）。
+          Copy-Item .env.example old-baseline/.env.example -Force
+          $hashed = (Get-FileHash 'old-baseline/.env.example' -Algorithm SHA256).Hash
+          Write-Host "old baseline env.example sanitized; sha256=$hashed"
+          # 旧测试构建版本必须低于候选（仅测试工作目录内指定）。
+          $pkgPath = 'old-baseline/apps/dsa-desktop/package.json'
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $pkg.version = '3.20.0'
+          $pkg | ConvertTo-Json -Depth 20 | Set-Content $pkgPath -Encoding UTF8
+          python -m pip install -r old-baseline/requirements.txt
+          Push-Location old-baseline
+          $env:DSA_SKIP_DEVMODE_CHECK = 'true'
+          powershell -ExecutionPolicy Bypass -File scripts/build-all.ps1
+          Pop-Location
+          if (!(Test-Path 'old-baseline/apps/dsa-desktop/dist')) { throw 'old baseline installer missing after build' }
+          Write-Host 'old baseline installer built in sibling directory.'
+      - name: Run real installer/portable/in-app-update acceptance
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        env:
+          CANDIDATE_INSTALLER_NAME: ${{ steps.candidate-meta.outputs.candidate-installer-name }}
+        run: |
+          $oldInstaller = Get-ChildItem 'old-baseline/apps/dsa-desktop/dist' -Recurse -Filter 'daily-stock-analysis-windows-installer-*.exe' | Select-Object -First 1
+          if (!$oldInstaller) { throw 'old installer artifact missing' }
+          # fixture 生成需要仓库 sqlalchemy（candidate job 的 Python 已装）。
+          python -m pip install sqlalchemy
+          $evidenceDir = Join-Path $env:RUNNER_TEMP 'dsa-acceptance-evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+          if (!(Test-Path 'apps/dsa-desktop/dist/win-unpacked')) { throw 'candidate win-unpacked missing in dist' }
+          $params = @{
+            OldInstaller           = $oldInstaller.FullName
+            CandidateInstaller     = "apps/dsa-desktop/dist/$env:CANDIDATE_INSTALLER_NAME"
+            CandidateWinUnpacked   = 'apps/dsa-desktop/dist/win-unpacked'
+            CandidateDist          = 'apps/dsa-desktop/dist'
+            RepoRoot               = (Get-Location).Path
+            EvidenceDir            = $evidenceDir
+            PythonBin              = (Join-Path $env:pythonLocation 'python.exe')
+            NodeBin                = (Get-Command node).Source
+            GatedRunner            = $true
+          }
+          & ./scripts/accept-desktop-windows.ps1 @params 2>&1 |
+            Out-File -FilePath acceptance-stdout.log -Encoding utf8
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content acceptance-stdout.log -Tail 60 | Write-Host
+            throw "acceptance failed (exit $LASTEXITCODE); full log in acceptance-stdout.log"
+          }
+      - name: Real three-route report rendering (ordinary CLI + fundamentals + deep SSE)
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        run: |
+          # 真实三路（独立于更新场景 7 的空 profile 实例——该实例
+          # Agent 关闭、API 400，不能承担深研/基本面验收）：
+          # 1) 候选捆绑 backend 复制进私有 fixture 目录（exe 目录已知），
+          #    ordinary 报告真实写在 exe 旁 _internal/reports/。
+          # 2) 深研/基本面用同一私有副本以 --serve-only 独立启动（私有
+          #    ENV_FILE/DB/日志，fixture 环回模型 127.0.0.1:9 占位，
+          #    环境取自已验证的 Mac runner 语义），health 后跑精确的
+          #    accept-desktop-three-routes.py HTTP/SSE。
+          # 只停本步 spawn 的进程；无生产路由、无凭据，报告仅私有
+          # fixture 标记。
+          $candidateBackendDir = 'apps/dsa-desktop/dist/win-unpacked/resources/backend/stock_analysis'
+          if (!(Test-Path $candidateBackendDir)) { throw 'candidate bundled backend missing' }
+          $routeRoot = Join-Path $env:RUNNER_TEMP ("dsa-three-routes-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $routeRoot | Out-Null
+          $fixtureExeDir = Join-Path $routeRoot 'backend'
+          Copy-Item $candidateBackendDir $fixtureExeDir -Recurse -Force
+          $fixtureExe = Join-Path $fixtureExeDir 'stock_analysis.exe'
+          if (!(Test-Path $fixtureExe)) { throw 'candidate backend copy missing stock_analysis.exe' }
+
+          # ordinary：私有 DB/ENV_FILE，报告真实位置 = exe 目录旁 _internal/reports。
+          $env:DATABASE_PATH = Join-Path $routeRoot 'ordinary.db'
+          $env:ENV_FILE = Join-Path $routeRoot 'ordinary.env'
+          Set-Content -Path $env:ENV_FILE -Value "# three-route ordinary stub config`n" -Encoding UTF8
+          python scripts/replay-178-ordinary-cli.py $fixtureExe
+          if ($LASTEXITCODE -ne 0) { throw 'ordinary CLI three-route smoke failed' }
+          $reportDir = Join-Path (Split-Path $fixtureExe -Parent) '_internal\reports'
+          if (!(Test-Path $reportDir)) { throw "ordinary report directory missing at the exe side: $reportDir" }
+          $reportFiles = Get-ChildItem $reportDir -Recurse -Filter 'report_*.md' -ErrorAction SilentlyContinue
+          $reportText = ($reportFiles | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+          if ($reportText -notmatch '盘中决策护栏') { throw 'ordinary report missing 盘中决策护栏' }
+          if ($reportText -notmatch '行动窗口') { throw 'ordinary report missing 行动窗口 table' }
+          Write-Host 'ordinary OK: 盘中决策护栏 + 行动窗口 table present (exe-side _internal/reports)'
+          Remove-Item Env:DATABASE_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:ENV_FILE -ErrorAction SilentlyContinue
+
+          # 深研/基本面：独立候选 backend --serve-only（私有状态）。
+          # DATABASE_PATH/ENV_FILE 必须在 Start-Process 之前写入进程
+          # 环境——子进程只继承 spawn 时刻的环境，之后修改无效。
+          $svcRoot = Join-Path $routeRoot 'service'
+          $svcLogDir = Join-Path $svcRoot 'logs'
+          New-Item -ItemType Directory -Force -Path $svcLogDir | Out-Null
+          $svcEnvPath = Join-Path $svcRoot 'route.env'
+          # 环境取自已验证的 Mac runner（replay-178-macos-routes.sh 语义）：
+          # fixture 环回模型占位 base URL 不触外网，无任何真实凭据。
+          Set-Content -Path $svcEnvPath -Value @(
+            'REPORT_RENDERER_ENABLED=true'
+            'AGENT_MODE=true'
+            'LITELLM_MODEL=openai/fixture'
+            'OPENAI_API_KEY=fixture-only'
+            'OPENAI_BASE_URL=http://127.0.0.1:9/v1'
+            'FUNDAMENTALS_REPORT_TIMEOUT_SECONDS=8'
+            'FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=3'
+            'DEEP_RESEARCH_TIMEOUT_SECONDS=90'
+            'DATA_SOURCE_PROFILE=legacy'
+            'ENABLE_IFIND_MCP=false'
+            'ENABLE_IFIND_HTTP_API=false'
+            'TUSHARE_TOKEN='
+            'LITELLM_MODE=PRODUCTION'
+            'LITELLM_LOCAL_MODEL_COST_MAP=true'
+          ) -Encoding UTF8
+          # 可用端口：探测后立即释放，后端以该端口启动。
+          $svcListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $svcListener.Start()
+          $svcPort = $svcListener.LocalEndpoint.Port
+          $svcListener.Stop()
+          $env:DATABASE_PATH = Join-Path $svcRoot 'service.db'
+          $env:ENV_FILE = $svcEnvPath
+          $svcProc = Start-Process -FilePath $fixtureExe `
+            -ArgumentList '--serve-only','--host','127.0.0.1','--port',"$svcPort" `
+            -WorkingDirectory $svcRoot -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $svcLogDir 'service.out.log') `
+            -RedirectStandardError (Join-Path $svcLogDir 'service.err.log')
+          $svcReady = $false
+          try {
+            $svcDeadline = (Get-Date).AddSeconds(75)
+            while ((Get-Date) -lt $svcDeadline) {
+              Start-Sleep -Milliseconds 800
+              try {
+                $health = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$svcPort/api/health" -TimeoutSec 3
+                if ($health.StatusCode -eq 200) { $svcReady = $true; break }
+              } catch {
+                if ($svcProc.HasExited) { break }
+              }
+            }
+            if (-not $svcReady) { throw 'three-route service backend health not reachable on the fixture port' }
+            python scripts/accept-desktop-three-routes.py "http://127.0.0.1:$svcPort"
+            if ($LASTEXITCODE -ne 0) { throw 'three-route fundamentals/deep SSE acceptance failed' }
+            Write-Host 'three-route OK: fundamentals template + deep SSE terminal accepted'
+          } finally {
+            Remove-Item Env:DATABASE_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:ENV_FILE -ErrorAction SilentlyContinue
+            if ($svcProc -and -not $svcProc.HasExited) {
+              Stop-Process -Id $svcProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Collect scrubbed acceptance evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        shell: pwsh
+        run: |
+          # 白名单证据：验收状态 JSON 与操作日志；绝不上传旧安装树、
+          # 生成的 .env、SQLite 库或任何密钥材料。
+          # 上游验收步骤被 skip 时目录不存在：先显式建目录再枚举，
+          # 避免收集器自身失败盖过原始结果（上传保持 if-no-files-found: ignore）。
+          $evidenceDir = Join-Path $env:RUNNER_TEMP 'dsa-acceptance-evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+          if (Test-Path 'acceptance-stdout.log') {
+            Copy-Item 'acceptance-stdout.log' (Join-Path $evidenceDir 'acceptance-stdout.log') -Force
+          }
+          Get-ChildItem $evidenceDir | Select-Object -ExpandProperty Name
+      - name: Upload acceptance evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.desktop_artifacts == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-acceptance-evidence
+          path: ${{ runner.temp }}/dsa-acceptance-evidence
+          if-no-files-found: ignore
+          retention-days: 14
 
   web-gate:
     name: web-gate

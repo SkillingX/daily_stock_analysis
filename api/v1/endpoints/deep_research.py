@@ -443,7 +443,8 @@ async def download_pdf(report_id: str):
     # 惰性生成（线程池 + Semaphore(1) 串行化，防并发渲染打爆内存）
     async with _PDF_RENDER_SEMAPHORE:
         pdf_path_str = await asyncio.to_thread(
-            deep_research_service.get_pdf_path, report_id
+            deep_research_service.get_pdf_path, report_id,
+            record.get("markdown"),  # 详情响应已读取的不可变正文，惰性判定/渲染不再二次读盘
         )
     if not pdf_path_str:
         raise HTTPException(

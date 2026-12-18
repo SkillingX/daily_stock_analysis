@@ -4,6 +4,34 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
+# Read and validated up front so an unusable list fails before dependency
+# installation or removal of the previous packaged binary.
+hidden_imports_file="${SCRIPT_DIR}/pyinstaller-hidden-imports.txt"
+if [[ ! -f "${hidden_imports_file}" ]]; then
+  echo "ERROR: PyInstaller hidden imports list not found: ${hidden_imports_file}"
+  exit 1
+fi
+
+hidden_imports=()
+while IFS= read -r module || [[ -n "${module}" ]]; do
+  module="${module%$'\r'}"
+  if [[ -z "${module}" || "${module}" == \#* ]]; then
+    continue
+  fi
+  hidden_imports+=("${module}")
+done < "${hidden_imports_file}"
+
+if [[ ${#hidden_imports[@]} -eq 0 ]]; then
+  echo "ERROR: PyInstaller hidden imports list is empty: ${hidden_imports_file}"
+  exit 1
+fi
+
+hidden_import_args=()
+for module in "${hidden_imports[@]}"; do
+  hidden_import_args+=("--hidden-import=${module}")
+done
+
 log() {
   echo "$1"
 }
@@ -60,57 +88,8 @@ if [[ -d "${ROOT_DIR}/build/stock_analysis" ]]; then
   rm -rf "${ROOT_DIR}/build/stock_analysis"
 fi
 
-hidden_imports=(
-  "multipart"
-  "multipart.multipart"
-  "json_repair"
-  "tiktoken"
-  "tiktoken_ext"
-  "tiktoken_ext.openai_public"
-  "api"
-  "api.app"
-  "api.deps"
-  "api.v1"
-  "api.v1.router"
-  "api.v1.endpoints"
-  "api.v1.endpoints.analysis"
-  "api.v1.endpoints.history"
-  "api.v1.endpoints.stocks"
-  "api.v1.endpoints.health"
-  "api.v1.endpoints.alphasift"
-  "api.v1.schemas"
-  "api.v1.schemas.analysis"
-  "api.v1.schemas.history"
-  "api.v1.schemas.stocks"
-  "api.v1.schemas.common"
-  "api.middlewares"
-  "api.middlewares.error_handler"
-  "src.services"
-  "src.services.task_queue"
-  "src.services.analysis_service"
-  "src.services.history_service"
-  "src.services.alphasift_service"
-  "alphasift"
-  "alphasift.dsa_adapter"
-  "uvicorn.logging"
-  "uvicorn.loops"
-  "uvicorn.loops.auto"
-  "uvicorn.protocols"
-  "uvicorn.protocols.http"
-  "uvicorn.protocols.http.auto"
-  "uvicorn.protocols.websockets"
-  "uvicorn.protocols.websockets.auto"
-  "uvicorn.lifespan"
-  "uvicorn.lifespan.on"
-)
-
-hidden_import_args=()
-for module in "${hidden_imports[@]}"; do
-  hidden_import_args+=("--hidden-import=${module}")
-done
-
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --collect-data litellm --collect-data tiktoken)
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --add-data "templates:templates" --collect-data litellm --collect-data tiktoken)
 cmd+=("--collect-all" "alphasift")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
@@ -168,6 +147,22 @@ fi
 packaged_strategy_count="$(find "${packaged_strategies}" -maxdepth 1 -type f -name '*.yaml' | wc -l | tr -d '[:space:]')"
 if [[ "${packaged_strategy_count}" != "${source_strategy_count}" ]]; then
   echo "ERROR: packaged strategies count mismatch: expected ${source_strategy_count}, got ${packaged_strategy_count}."
+  exit 1
+fi
+
+log "Verifying packaged report templates..."
+source_template_count="$(find "${ROOT_DIR}/templates" -maxdepth 1 -type f -name '*.j2' | wc -l | tr -d '[:space:]')"
+packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/_internal/templates"
+if [[ ! -d "${packaged_templates}" ]]; then
+  packaged_templates="${ROOT_DIR}/dist/backend/stock_analysis/templates"
+fi
+if [[ ! -d "${packaged_templates}" ]]; then
+  echo "ERROR: packaged templates directory not found under dist/backend/stock_analysis."
+  exit 1
+fi
+packaged_template_count="$(find "${packaged_templates}" -maxdepth 1 -type f -name '*.j2' | wc -l | tr -d '[:space:]')"
+if [[ "${packaged_template_count}" != "${source_template_count}" ]]; then
+  echo "ERROR: packaged templates count mismatch: expected ${source_template_count}, got ${packaged_template_count}."
   exit 1
 fi
 

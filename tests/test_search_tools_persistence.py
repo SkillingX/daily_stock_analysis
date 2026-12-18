@@ -84,7 +84,13 @@ class SearchToolsPersistenceTest(unittest.TestCase):
             result = _handle_search_comprehensive_intel("600519", "贵州茅台")
 
         self.assertEqual(result["report"], "report")
-        self.assertEqual(list(result["dimensions"].keys()), ["latest_news"])
+        # issue #173 复审：失败维度保留在结构化输出（带稳定类别），但新闻
+        # 情报仍只对成功维度持久化。
+        self.assertEqual(sorted(result["dimensions"].keys()), ["latest_news", "risk_check"])
+        failed_dim = result["dimensions"]["risk_check"]
+        self.assertFalse(failed_dim["success"])
+        self.assertEqual(failed_dim["results_count"], 0)
+        self.assertTrue(failed_dim["error_category"])
         db.save_news_intel.assert_called_once_with(
             code="600519",
             name="贵州茅台",

@@ -60,6 +60,8 @@ COPY data_provider/ ./data_provider/
 COPY bot/ ./bot/
 COPY src/ ./src/
 COPY strategies/ ./strategies/
+# Issue #178：Jinja 报告模板随镜像分发，容器内渲染不依赖源码挂载。
+COPY templates/ ./templates/
 COPY --from=web-builder /app/static ./static/
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 

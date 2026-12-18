@@ -17,6 +17,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -113,17 +114,37 @@ def test_default_realtime_priority_puts_eastmoney_last(monkeypatch):
 
 @patch("src.config.get_config")
 def test_complete_non_eastmoney_quote_makes_zero_eastmoney_calls(mock_get_config):
-    """腾讯主源字段齐全时提前返回，东财零调用。"""
+    """腾讯主源字段齐全且量比已准入时提前返回，东财零调用。
+
+    issue #169 复审后：供应商量比在补源判据前按当日 session 准入投影——
+    fixture 带盘中 provider_timestamp 并冻结市场时钟为同一当日，量比
+    合格保留，早停判据照常生效。
+    """
     mock_get_config.return_value = _make_config()
-    akshare = _MultiSourceFetcher({"tencent": _make_quote(RealtimeSource.TENCENT)})
+    akshare = _MultiSourceFetcher(
+        {
+            "tencent": _make_quote(
+                RealtimeSource.TENCENT,
+                provider_timestamp="2024-06-17T01:40:00+00:00",  # 09:40+08 盘中
+            )
+        }
+    )
     efinance = _EastmoneyFetcher()
     manager = DataFetcherManager(fetchers=[akshare, efinance])
 
-    with patch("data_provider.base.record_provider_run"):
+    frozen = datetime(2024, 6, 17, 9, 41, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def _frozen_now(market, current_time=None):
+        return current_time if current_time is not None else frozen
+
+    with patch("data_provider.base.record_provider_run"), patch(
+        "src.core.trading_calendar.get_market_now", side_effect=_frozen_now
+    ):
         quote = manager.get_realtime_quote("600519")
 
     assert quote is not None
     assert quote.source == RealtimeSource.TENCENT
+    assert quote.volume_ratio == 1.1  # 已准入量比保留
     assert akshare.calls == ["tencent"]
     assert efinance.calls == []
     assert quote.fetched_at is not None
@@ -452,15 +473,31 @@ def test_primary_complete_quote_carries_per_field_source_and_time(mock_get_confi
 
     此前 quote_field_records 仅覆盖锚点与被补充字段；主源自身携带的
     补充字段无逐字段记录，真实工具/报告无法核实其来源与时间。
+
+    夹具时间确定性（回归收尾）：观察时间锚定到与量比准入对照夹具同一的
+    盘中观察点（09:40+08），市场时钟冻结为同一当日盘中（09:41+08），
+    新鲜度时钟（fetched_at）冻结在观察后 30 秒——量比 session 准入与
+    is_stale=False 判定都不再依赖墙钟，交易时段外结果一致。
     """
     mock_get_config.return_value = _make_config()
-    observed = datetime.now(timezone.utc).isoformat()
+    observed = "2024-06-17T01:40:00+00:00"  # 09:40+08 盘中（同准入对照夹具锚点）
     akshare = _MultiSourceFetcher(
         {"tencent": _make_quote(RealtimeSource.TENCENT, provider_timestamp=observed)}
     )
     manager = DataFetcherManager(fetchers=[akshare])
 
-    with patch("data_provider.base.record_provider_run"):
+    frozen = datetime(2024, 6, 17, 9, 41, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def _frozen_now(market, current_time=None):
+        return current_time if current_time is not None else frozen
+
+    with patch("data_provider.base.record_provider_run"), patch(
+        "src.core.trading_calendar.get_market_now", side_effect=_frozen_now
+    ), patch.object(
+        DataFetcherManager,
+        "_utc_now_iso",
+        side_effect=lambda: "2024-06-17T01:40:30+00:00",  # 观察后 30s：远小于 TTL
+    ):
         quote = manager.get_realtime_quote("600519")
 
     expectations = {
@@ -481,7 +518,12 @@ def test_primary_complete_quote_carries_per_field_source_and_time(mock_get_confi
 
 @patch("src.config.get_config")
 def test_primary_time_unknown_fields_disclose_unknown(mock_get_config):
-    """数据时间未知（无 provider_timestamp）时记录如实披露，不伪造时间。"""
+    """数据时间未知（无 provider_timestamp）时记录如实披露，不伪造时间。
+
+    issue #169 复审后：未准入的 Tencent 量比在采纳边界按缺失处理、
+    其记录不进返回副本（strip_rejected_volume_ratio）；其余不受影响
+    字段保持未知元数据的如实披露。
+    """
     mock_get_config.return_value = _make_config()
     akshare = _MultiSourceFetcher({"tencent": _make_quote(RealtimeSource.TENCENT)})
     manager = DataFetcherManager(fetchers=[akshare])
@@ -489,7 +531,10 @@ def test_primary_time_unknown_fields_disclose_unknown(mock_get_config):
     with patch("data_provider.base.record_provider_run"):
         quote = manager.get_realtime_quote("600519")
 
-    for field in ("volume_ratio", "turnover_rate", "amplitude"):
+    # 未准入量比：缺失且无记录（拒绝的补充记录不随载荷）
+    assert quote.volume_ratio is None
+    assert "volume_ratio" not in quote.field_meta
+    for field in ("turnover_rate", "amplitude"):
         record = quote.field_meta.get(field)
         assert record is not None, f"{field} 缺少逐字段溯源记录"
         assert record["source"] == "tencent"

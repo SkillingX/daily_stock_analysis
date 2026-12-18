@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
-import { BarChart3, BookOpen, Compass, FileText, Gauge, Home, LayoutGrid, LogOut, Network, Search, Settings2, ShieldAlert, TrendingUp } from 'lucide-react';
+import React, { useState } from 'react';
+import { BarChart3, BookOpen, Compass, FileText, Gauge, Home, LayoutGrid, LogOut, Network, ShieldAlert, TrendingUp } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
-import { ALPHASIFT_CONFIG_CHANGED_EVENT, SYSTEM_CONFIG_CHANGED_EVENT, alphasiftApi } from '../../api/alphasift';
 import { useAuth } from '../../contexts/AuthContext';
 import { useAgentChatStore } from '../../stores/agentChatStore';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -29,8 +28,9 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { key: 'home', labelKey: 'layout.nav.home', to: '/', icon: Home, exact: true },
-  { key: 'trend-compass', labelKey: 'layout.nav.trendCompass', to: '/trend-compass', icon: Compass },
+  // 深度投研固定在「首页」下方（菜单第二位，见 docs/deep-research.md）
   { key: 'deep-research', labelKey: 'layout.nav.deepResearch', to: '/deep-research', icon: FileText },
+  { key: 'trend-compass', labelKey: 'layout.nav.trendCompass', to: '/trend-compass', icon: Compass },
   { key: 'fundamentals', labelKey: 'layout.nav.fundamentals', to: '/fundamentals', icon: FileText },
   { key: 'financial-analysis', labelKey: 'layout.nav.financialAnalysis', to: '/financial-analysis', icon: Gauge },
   { key: 'sector-analysis', labelKey: 'layout.nav.sectorAnalysis', to: '/sector-analysis', icon: LayoutGrid },
@@ -40,13 +40,11 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'chanlun', labelKey: 'layout.nav.chanlun', to: '/chanlun', icon: TrendingUp },
   // { key: 'zhengxi', labelKey: 'layout.nav.zhengxi', to: '/zhengxi', icon: Award }, // TEMP: hidden
   { key: 'supply-chain', labelKey: 'layout.nav.supplyChain', to: '/supply-chain', icon: Network },
-  { key: 'screening', labelKey: 'layout.nav.screening', to: '/screening', icon: Search },
+  // 选股/用量/设置入口按需求从导航移除（路由与页面保留）；既有屏蔽项注释保持原样
   // 按需求屏蔽（路由保留）：{ key: 'portfolio', labelKey: 'layout.nav.portfolio', to: '/portfolio', icon: BriefcaseBusiness },
   // 按需求屏蔽（路由保留）：{ key: 'decision-signals', labelKey: 'layout.nav.decisionSignals', to: '/decision-signals', icon: Activity },
   // 按需求屏蔽（路由保留）：{ key: 'backtest', labelKey: 'layout.nav.backtest', to: '/backtest', icon: BarChart3 },
   // 按需求屏蔽（路由保留）：{ key: 'alerts', labelKey: 'layout.nav.alerts', to: '/alerts', icon: Bell },
-  { key: 'usage', labelKey: 'layout.nav.usage', to: '/usage', icon: Gauge },
-  { key: 'settings', labelKey: 'layout.nav.settings', to: '/settings', icon: Settings2 },
 ];
 
 export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNavigate, variant = 'default' }) => {
@@ -54,36 +52,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
   const { t } = useUiLanguage();
   const completionBadge = useAgentChatStore((state) => state.completionBadge);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
-  const [showAlphaSiftNav, setShowAlphaSiftNav] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-
-    const refreshAlphaSiftStatus = async () => {
-      try {
-        const status = await alphasiftApi.getStatus();
-        if (active) {
-          setShowAlphaSiftNav(status.enabled);
-        }
-      } catch {
-        if (active) {
-          setShowAlphaSiftNav(false);
-        }
-      }
-    };
-
-    void refreshAlphaSiftStatus();
-    window.addEventListener(ALPHASIFT_CONFIG_CHANGED_EVENT, refreshAlphaSiftStatus);
-    window.addEventListener(SYSTEM_CONFIG_CHANGED_EVENT, refreshAlphaSiftStatus);
-
-    return () => {
-      active = false;
-      window.removeEventListener(ALPHASIFT_CONFIG_CHANGED_EVENT, refreshAlphaSiftStatus);
-      window.removeEventListener(SYSTEM_CONFIG_CHANGED_EVENT, refreshAlphaSiftStatus);
-    };
-  }, []);
-
-  const navItems = showAlphaSiftNav ? NAV_ITEMS : NAV_ITEMS.filter((item) => item.key !== 'screening');
   const isRail = variant === 'rail';
   const itemBaseClass = cn(
     'group relative flex min-h-[var(--nav-item-height)] w-full items-center overflow-hidden rounded-2xl border border-transparent py-1.5 text-sm leading-tight text-secondary-text transition-all',
@@ -124,7 +93,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
       </div>
 
       <nav className={cn('flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto')} aria-label={t('layout.mainNav')}>
-        {navItems.map(({ key, labelKey, to, icon: Icon, exact, badge }) => {
+        {NAV_ITEMS.map(({ key, labelKey, to, icon: Icon, exact, badge }) => {
           const label = t(labelKey);
           return (
           <NavLink

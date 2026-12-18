@@ -779,7 +779,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "MINIMAX_API_KEYS": {
         "title": "MiniMax API Key",
-        "description": "MiniMax Coding Plan Web Search key. CODING_PLAN_SEARCH_PROVIDER=zhipu replaces this slot only; other tools keep their order.",
+        "description": "MiniMax Coding Plan Web Search key. CODING_PLAN_SEARCH_PROVIDER=zhipu reuses LLM_ZHIPU_API_KEY in this slot instead.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",
@@ -793,7 +793,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "CODING_PLAN_SEARCH_PROVIDER": {
         "title": "套餐搜索提供方",
-        "description": "仅选择原 MiniMax Web Search 位置的提供方。zhipu 复用 LLM_ZHIPU_API_KEY，走 Coding Plan 专属 MCP；其他搜索工具不变，修改后重启服务。",
+        "description": "选择套餐搜索提供方。zhipu 复用 LLM_ZHIPU_API_KEY，走 Coding Plan 专属 MCP；修改后重启服务。",
         "category": "data_source", "data_type": "string", "ui_control": "select",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "minimax", "options": [{"value": "minimax", "label": "MiniMax Coding Plan"}, {"value": "zhipu", "label": "智谱 Coding Plan"}],

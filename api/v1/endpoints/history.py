@@ -10,7 +10,8 @@
 """
 
 import logging
-from typing import Any, Optional, cast
+from datetime import date as date_type, datetime
+from typing import Any, Dict, Optional, cast
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
 
@@ -27,12 +28,14 @@ from api.v1.schemas.history import (
     ReportSummary,
     ReportStrategy,
     ReportDetails,
+    ReportRunMetadata,
     MarkdownReportResponse,
     RunDiagnosticSummaryResponse,
     StockBarItem,
     StockBarResponse,
 )
 from api.v1.schemas.common import ErrorResponse
+from pydantic import ValidationError
 from api.v1.schemas.run_flow import RunFlowSnapshot
 from src.storage import DatabaseManager
 from src.report_language import (
@@ -42,7 +45,12 @@ from src.report_language import (
     localize_trend_prediction,
     normalize_report_language,
 )
-from src.services.history_service import HistoryService, MarkdownReportGenerationError
+from src.services.history_service import (
+    HistoryService,
+    HistoryCursorError,
+    MarkdownReportGenerationError,
+)
+from src.daily_market_context_guardrail import project_guardrail_readback
 from src.schemas.decision_action import build_action_fields
 from src.utils.data_processing import (
     normalize_model_used,
@@ -59,6 +67,22 @@ from src.market_phase_summary import extract_market_phase_summary
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _validated_run_metadata(raw: Any) -> Optional[ReportRunMetadata]:
+    """校验持久化 run_metadata；坏载荷降级为 None，不拖垮详情接口。
+
+    旧记录无元数据返回 None；shape 漂移（含 #175 扩展前的未知结构）按
+    防御性降级处理并记 warning，详情正文照常返回。
+    """
+    if raw is None:
+        return None
+    try:
+        return ReportRunMetadata.model_validate(raw)
+    except ValidationError:
+        # 不记录验证输入（载荷可能含敏感内容），只记固定消息
+        logger.warning("run_metadata 校验失败，按无元数据处理")
+        return None
 
 
 def _normalize_code_for_grouping(code: str) -> str:
@@ -91,6 +115,19 @@ def get_history_list(
     end_date: Optional[str] = Query(None, description="结束日期 (YYYY-MM-DD)"),
     page: int = Query(1, ge=1, description="页码（从 1 开始）"),
     limit: int = Query(20, ge=1, le=100, description="每页数量"),
+    normal_only: bool = Query(
+        False,
+        description="issue #176 仅返回普通个股报告（simple/full/brief/legacy detailed）",
+    ),
+    report_day: Optional[str] = Query(
+        None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="issue #176 Asia/Shanghai 归档日 (YYYY-MM-DD 严格形状+日历校验，非法 422)；旧记录按原 naive 日期回退",
+    ),
+    cursor: Optional[str] = Query(
+        None,
+        description="issue #176 快照续页游标（自包含水位）；给定时忽略 page 走 keyset",
+    ),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> HistoryListResponse:
     """
@@ -110,6 +147,22 @@ def get_history_list(
     Returns:
         HistoryListResponse: 历史记录列表
     """
+    # issue #176 R1：形状（Query pattern）通过后再校验真实日历日期，数字串
+    # 等形状不符由 FastAPI 统一 422；日历非法（2026-13-01）同样 422。
+    # 解析放在业务 try 之外，HTTPException(422) 不被列表兜底转换成 500。
+    report_day_dt: Optional[date_type] = None
+    if report_day:
+        try:
+            report_day_dt = datetime.strptime(report_day, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "invalid_request",
+                    "message": f"无效的 report_day: {report_day}",
+                },
+            ) from exc
+
     try:
         service = HistoryService(db_manager)
 
@@ -121,6 +174,9 @@ def get_history_list(
             end_date=end_date,
             page=page,
             limit=limit,
+            normal_only=normal_only,
+            report_day=report_day_dt,
+            cursor=cursor,
         )
 
         # 转换为响应模型
@@ -143,22 +199,37 @@ def get_history_list(
                 turnover_rate=item.get("turnover_rate"),
                 model_used=item.get("model_used"),
                 created_at=item.get("created_at"),
+                created_at_utc=item.get("created_at_utc"),
+                report_day=item.get("report_day"),
                 market_phase_summary=item.get("market_phase_summary"),
             )
             for item in result.get("items", [])
         ]
 
         return HistoryListResponse(
-            total=result.get("total", 0), page=page, limit=limit, items=items
+            total=result.get("total", 0),
+            page=page,
+            limit=limit,
+            items=items,
+            watermark=result.get("watermark"),
+            next_cursor=result.get("next_cursor"),
+            snapshot_expired=result.get("snapshot_expired", False),
         )
 
+    except HistoryCursorError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_request", "message": f"无效的分页游标: {e}"},
+        )
     except Exception as e:
+        # R2：诊断细节（SQLite 异常串/SQL/绑定参数）只进服务端日志；
+        # 公共 500 体为固定中性文案，不外发内部信息。
         logger.error(f"查询历史列表失败: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
                 "error": "internal_error",
-                "message": f"查询历史列表失败: {str(e)}",
+                "message": "查询历史列表失败",
             },
         )
 
@@ -283,6 +354,12 @@ def get_stock_bar(
         for norm_code in seen:
             record = seen[norm_code]
             raw_result = parse_json_field(getattr(record, "raw_result", None))
+            # Issue #172: legacy guarded rows read back the canonical score.
+            projected_score = (
+                project_guardrail_readback(raw_result)
+                if isinstance(raw_result, dict)
+                else None
+            )
             model_used = (
                 raw_result.get("model_used") if isinstance(raw_result, dict) else None
             )
@@ -316,7 +393,11 @@ def get_stock_bar(
                     stock_code=record.code or "",
                     stock_name=record.name,
                     report_type=record.report_type,
-                    sentiment_score=record.sentiment_score,
+                    sentiment_score=(
+                        projected_score
+                        if projected_score is not None
+                        else record.sentiment_score
+                    ),
                     operation_advice=record.operation_advice,
                     action=action_fields["action"],
                     action_label=action_fields["action_label"],
@@ -485,6 +566,7 @@ def get_history_detail(
             news_content=result.get("news_content"),
             raw_result=result.get("raw_result"),
             context_snapshot=api_context_snapshot,
+            run_metadata=_validated_run_metadata(result.get("run_metadata")),
             analysis_context_pack_overview=analysis_context_pack_overview,  # type: ignore[arg-type]
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
@@ -614,10 +696,16 @@ def get_history_run_flow(
     response_model=NewsIntelResponse,
     responses={
         200: {"description": "新闻情报列表"},
+        404: {"description": "报告不存在", "model": ErrorResponse},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
     summary="获取历史报告关联新闻",
-    description="根据分析历史记录 ID 获取关联的新闻情报列表（为空也返回 200）",
+    description=(
+        "根据分析历史记录 ID 获取关联的新闻情报列表（issue #175 证据归类："
+        "adopted=报告保存时冻结的采用版本；supplement=同证券后补/后续版本；"
+        "unknown=旧记录归属未知）。记录不存在返回 404，读取失败返回 500，"
+        "成功但为空返回 200 空列表。"
+    ),
 )
 def get_history_news(
     record_id: str,
@@ -628,40 +716,70 @@ def get_history_news(
     获取历史报告关联新闻
 
     根据分析历史记录 ID 或 query_id 获取关联的新闻情报列表。
-    在内部完成 record_id → query_id 的解析。
+    在内部完成 record_id → 记录解析；返回按记录与证券隔离的证据版本。
 
     Args:
         record_id: 分析历史记录主键 ID（整数）或 query_id（字符串）
-        limit: 返回数量限制
+        limit: 采用证据（adopted）返回数量限制；补充资讯单独有界
         db_manager: 数据库管理器依赖
 
     Returns:
-        NewsIntelResponse: 新闻情报列表
+        NewsIntelResponse: 新闻情报列表（含证据归类）
     """
     try:
         service = HistoryService(db_manager)
-        items = service.resolve_and_get_news(record_id=record_id, limit=limit)
-
-        response_items = [
-            NewsIntelItem(
-                title=item.get("title", ""),
-                snippet=(item.get("snippet") or ""),
-                url=item.get("url", ""),
-            )
-            for item in items
-        ]
-
-        return NewsIntelResponse(total=len(response_items), items=response_items)
-
-    except Exception as e:
-        logger.error(f"查询新闻情报失败: {e}", exc_info=True)
+        result = service.resolve_and_get_news(record_id=record_id, limit=limit)
+    except Exception:
+        # 不把异常细节回显给客户端；服务端日志保留完整信息
+        logger.error("查询新闻情报失败", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
                 "error": "internal_error",
-                "message": f"查询新闻情报失败: {str(e)}",
+                "message": "查询新闻情报失败，请稍后重试",
             },
         )
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "not_found",
+                "message": f"未找到 id/query_id={record_id} 的分析记录",
+            },
+        )
+
+    def _to_item(item: Dict[str, Any]) -> NewsIntelItem:
+        return NewsIntelItem(
+            title=item.get("title", ""),
+            snippet=(item.get("snippet") or ""),
+            url=item.get("url", ""),
+            source=item.get("source"),
+            published_date=item.get("published_date"),
+            evidence_class=item.get("evidence_class", "unknown"),
+        )
+
+    # 旧契约：items 平铺视图总数受 limit 约束；分组字段（仅 frozen 记录）
+    # 保持完整分类内容，供新客户端与 Web 端按组渲染。
+    response_items = [_to_item(item) for item in result.get("items", [])]
+    adopted_items = result.get("adopted_items")
+    supplement_items = result.get("supplement_items")
+
+    return NewsIntelResponse(
+        total=len(response_items),
+        items=response_items,
+        evidence_status=result.get("evidence_status", "unknown"),
+        adopted_items=(
+            [_to_item(item) for item in adopted_items]
+            if adopted_items is not None
+            else None
+        ),
+        supplement_items=(
+            [_to_item(item) for item in supplement_items]
+            if supplement_items is not None
+            else None
+        ),
+    )
 
 
 @router.get(

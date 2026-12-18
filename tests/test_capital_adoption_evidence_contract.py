@@ -40,6 +40,7 @@ analysis_empty；范围越界不设专用枚举值，由 CapitalDim 契约权威
 from __future__ import annotations
 
 import json
+from datetime import date
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 
@@ -98,6 +99,12 @@ def flow_fixture(monkeypatch: pytest.MonkeyPatch) -> Dict[str, int]:
     from src.config import Config
 
     monkeypatch.setattr(Config, "_instance", Config(data_source_profile="choice", deep_research_cross_validate=False))
+    # 固定日历与完成日一致（issue #156）：已收盘查询日固定为夹具 T，60 天
+    # 窗口完整覆盖固定交易日历，真实窗口校验与 T/T-1 选择照常执行。
+    monkeypatch.setattr(
+        ChoiceAdapter, "completed_day",
+        staticmethod(lambda: date.fromisoformat(_DATES[0])),
+    )
     ordered = list(reversed(_DATES))
 
     def request(method: str, args: Any, options: Any, deadline: Any) -> Dict[str, Any]:

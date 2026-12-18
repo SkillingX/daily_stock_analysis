@@ -26,7 +26,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
    │     └─ run_agent_loop (复用) + 10 个问股工具 (精确筛选)
    │     └─ src/agent/deep_research_validator.py (三层防线 L2 检测)
    │
-   ├─ src/md2pdf.py (Markdown→HTML→PDF, xhtml2pdf+reportlab CID CJK, 惰性+Semaphore限流)
+   ├─ src/md2pdf.py (Markdown→HTML→PDF, WeasyPrint, 惰性生成与并发限流)
    │
    └─ src/storage.py: deep_research_reports 表 (SQLite CRUD, 并发安全)
 ```
@@ -39,7 +39,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/generate/stream` | SSE 流式生成。事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳）|
+| POST | `/generate/stream` | SSE 流式生成。事件：`thinking`/`tool_start`/`tool_done`/`generating`/`done`/`error`/`heartbeat`（30s 心跳）；`tool_start`/`tool_done` 携带 `call_id`，`tool_done` 另有 `status`（success/partial/failed/timeout/cancelled）与脱敏 `message`（issue #174）|
 | GET | `/runs/{run_id}` | 当前运行状态：running/cancelling/finishing/finished；进程内查询 |
 | POST | `/runs/{run_id}/cancel` | 取消指定运行；等待实际在途清理，重复调用不影响后续运行 |
 | GET | `/reports?limit=50&offset=0` | 历史报告列表（分页，按时间倒序）|
@@ -57,9 +57,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 | `DEEP_RESEARCH_LLM_CONCURRENCY` | `3` | 同一进程所有模块的实际模型请求上限；正整数，空值沿用3，非法值启动失败。流式直到关闭才释放；本机可设1。保存后重启生效。独立CLI、调度、Desktop与其他后端分别计数，不是账号级总额度。|
 | `DEEP_RESEARCH_MAX_REPORTS` | `200` | 保留报告数量上限（超出删最旧，含 .md/.pdf 文件；`0` = 不清理）|
 
-**系统依赖**：PDF 生成采用**纯 Python 方案**（`xhtml2pdf` + `reportlab` 内置 CID CJK 字体 `STSong-Light`），`pip install -r requirements.txt` 后即可工作，**无需安装任何系统二进制或字体文件**，macOS / Linux / Docker 全平台一致。渲染失败时优雅降级（返回 404，不影响报告生成）。
-
-> 历史说明：早期版本依赖 `wkhtmltopdf`（经 `imgkit`）。但 `imgkit` 调用的是 `wkhtmltoimage`（主输出图片，不支持 PDF 输出），且 `wkhtmltopdf` 已于 2023 年停止维护、Homebrew 6.0+ 移除了对应 formula，导致 macOS 本地下载 404。已切换为纯 Python 方案。
+PDF 生成使用 WeasyPrint。除 `requirements.txt` 中的 Python 依赖，本机还需安装 Pango、Cairo、GLib 等系统库，并提供中文字体。Docker 镜像已安装所需系统库与中文字体。报告正文保存后，PDF 在首次下载时生成。渲染失败时下载接口返回 404，已保存的报告仍可查看。 [本机依赖说明](../src/md2pdf.py) · [Docker 构建文件](../docker/Dockerfile)
 
 **nginx（生产）**：SSE 长连接需 `proxy_read_timeout 1200s` + `proxy_buffering off`（与供应链 SSE 一致）。
 
@@ -90,7 +88,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 
 | 现象 | 排查 |
 |------|------|
-| PDF 下载 404 | 检查后端日志 `[md2pdf]` 相关 warning（渲染失败原因）；确认报告正文（.md）非空；纯 Python 渲染无需系统依赖，404 多为正文空或 xhtml2pdf 缺失 |
+| PDF 下载 404 | 确认报告仍在历史中且 Markdown 正文非空。检查后端 `[md2pdf]` 日志，确认 WeasyPrint 及其系统库能正常加载。 |
 | 盘中报告「当前价」=昨收 | `analyze_trend` 已在盘中自动合并今日实时行情 bar（日志 `盘中合并今日实时 bar`）；若仍异常，检查 `get_realtime_quote` 数据源是否可用、当日是否交易日 |
 | 生成超时 | 检查 LLM 配额/网络；nginx `proxy_read_timeout` 是否 ≥ 1200s |
 | 报告标注「不完整」 | 五层穿透某层工具未调用或内容缺失，可重新生成 |
@@ -171,6 +169,25 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 
 页面正文按实际产物清单降级本报告子报告锚点：只有属于当前报告生成路径且该维度不在实际产物清单中的链接渲染为纯文本（查看/下载文字保留，不可点击），同一行的其它链接逐个独立判断，历史报告链接、外部链接与代码块原样保留；清单缺失按顶部现有规则处理为不可用。已保存报告与下载的 Markdown/PDF 按既有产物读取，不迁移改写。
 
+## 三专项关联（issue #124/#125：基本面、个股财务、个股板块）
+
+完整双轨深研在终读结论与经理终稿之后、成文之前，为同股顺序关联三份实际存档的专项（基本面 → 财务 → 板块；前一项的预算消耗经父 run 截止自然收紧后两项上限）。联动范围由生产准入判定唯一决定：只在**正常保存的完整双轨报告上下文**（web 深研路径传入 report_id）且请求范围完整（与报告级日缓存 `_date_key` 同一谓词：None/空/显式全集）时进入——基准脚本、长线批量桥接（dims 集合恰为全集也无 report_id）、快速版、自选维度、旧引擎沿用现有生成与阅读方式。独立身份（局部清除 `current_research`）、父取消回调、预算传递（min(专项自身预算, 父截止-收尾余量)）与采纳（run 锁内首次采纳、晚到不关联）三专项共用同一机制；财务生成无 LLM 模型轮次，父取消由开始门 `run.check` 与采纳锁内核对收敛。
+
+**生成与复用**（三项分别走既有独立基本面/财务/板块生成入口，深研侧不组装、不贴身份标签）：
+
+- 同日复用：同日已存档且**资格合格、正文可读**的记录直接关联（基本面资格与独立入口同日去重共用同一谓词：契约匹配、business 非降级、财务快照无来源错误、业务分部无错误；财务沿用其财期/时点/来源/口径准入——`data_contract`/`analysis_version`/`annual_routing` 路由资格与 `completeness=complete`，本轮证据确实等价才复用，年报序列等不等价字段照常走现有取数）。本轮已知估值事实的观测验证（issue #126）：深研联动时按本轮 PE/PB 各自合格的**实际非未来观测日**（开盘前/非交易日为最近完成交易日）逐字段核对同日候选——候选须携带与已存 `analysis.valuation` 同一归一化口径的实际观测日证据（`observed_at`/`pb_observed_at`），观测点冲突（旧观测冒充本轮证据）或缺少对应已知证据的候选跳过、继续检查其他合格候选（宁可重新取数，不做供应商重查）；同观测非同样值仍可合法复用；独立入口无父事实不核观测，锁成功与已有生成在途两分支同一校验。观测核对**不限来源身份**（issue #126 复审）：iFinD 等任何经同一规则资格入口确证合格的已知观测都参与存档核对，防止旧档在同资格下冒充同日复用；整批省取仍沿「当天 + 三项全合格 + 同一 Choice 来源身份」的窄口径（T-1 不扩为省取资格）。仅剩记录（文件缺失）、零字节/纯空白正文的候选跳过（两模块同口径），走生成。**板块无同日复用**：v2 板块按现有流程每次生成新存档——板块行情/同业证据是时点敏感的薄证据，同日另一时刻的存档不能证明等价，不以「合资格档案」名义复用。
+- 独立生成：无候选或强制刷新时走既有独立生成（含其自身的同日去重）。执行期**局部清除 `current_research`**——`ifind_deep_research_scope_active` / `http_financial_participation_active` 等深研身份谓词只认该上下文变量，不清除会把独立生成误判为深研收敛（来源阻断根因）；离开时恢复父上下文。预算沿既有 `request_deadline` 显式传递 min(专项自身预算, 父截止-收尾余量)（`ResearchRun.bind` 只设总截止），nested `request_deadline` 同时参与模型请求截止 min（模型 timeout 不延长外层截止）；父取消经窄 `check` 回调在共享快照返回后（business 模型派发前）与写档前各核对一次，另经仅用于取消/模型准入的 `parent_cancel_check` 回调在底层每次模型请求准入与工具派发入口生效（不是来源/留存上下文，不恢复深研来源/缓存资格）——首次响应后父已取消时，坏 JSON 修复轮等后续模型/工具派发不再发起；父已取消不派发模型、不写档。专项期间取消时，已完成的终读结论与经理终稿经 run 快照保留进冻结（部分）主报告——只保留已实际完成的结论，晚到的专项存档不关联（存档本身保留）。
+- ID 与原子写：基本面存档 ID 在分钟后接随机纯数字后缀（`fd_{YYYYMMDDHHmm}_{uuid4 整数}`）；财务与板块沿用同一边界（issue #125）：财务在秒级时间后接下划线 + 最多 14 位随机十进制数字（`fa_{YYYYMMDDHHMMSS}_{n}`），板块在分钟级时间后**直接拼接最多 17 位随机十进制数字**（`sa_{YYYYMMDDHHMM}{n}`，无额外下划线——dev 既有白名单直接接受，回滚后旧接口仍可读/删新档），仍在各端点 ID 白名单与 `max_length=32` 内——删除（记录与文件同删）后随即生成拿到全新 ID，收到旧链接/PDF 的人不会打开不同正文；「仅剩记录的旧 ID」（记录在而文件失）经查库跳过，不在其上覆盖重建；`O_CREAT|O_EXCL` 原子独占保留，随机后缀的极小概率冲突由逐候选重试兜底（不是无碰撞保证），渲染/写入/落库失败只清理本请求独占创建的文件（「无记录则无文件」）。
+- 主报告等待边界（issue #125 定点复审）：三专项在剩余预算窗口内有界执行——专项窗口（父截止减收尾余量）到期即退让，主报告进入成文与发布（可查阶段与既有 `partial_ready` 语义一致：已发布主稿提前可查）；专项在途线程沿已有限制独立收尾，**清理终态仍等待在途资源实际结束**（与取消的既有语义一致：清理完成才发最终 `done`），晚到存档仅按独立档案规则保留在对应模块历史，不进入本次关联。清理终态的等待覆盖专项内全部自有超时/线程池边界的在途子任务（issue #126 复审）：板块取数 `bounded_call`、native provider 超时 worker、行情/日线/概念装配、efinance/CSS/iFinD 池与 agent 工具执行放弃等待仍在途的子 future，经仅生命周期的完成跟踪回调（`parent_completion_track`，与 `parent_cancel_check` 同一窄回调形态）登记父 run——`clean`/`done` 与同股去重不早于真实收尾，深研主流程与专项独立身份同一入口（`completion_tracker`），独立普通调用行为不变；不在专项内同步等待，任何来源/缓存选择不读该回调。已尝试而未采纳的专项在部分（冻结）报告按「未生成」缺口如实标注；取消早于专项块时，已准入全量范围的冻结报告同样补登三个「未启动」缺口（与专项循环同一准入谓词，#123 Story11）。
+- 同轮估值复用（issue #125）：财务专项在 Choice 主源下，若同一深研 run 已采纳的估值快照三项（PE TTM / PB MRQ / MV）都能确认同证券、实际观测日为**当天**、口径明确、同一真实 Choice 来源且规则合格（单位/币种/时效经同一资格入口复核），独立聚合按既有 omit 语义省去 Choice 估值批次（PETTM/PB/MV 同批 CSS）的重复出站并注入这三项；非交易日的存量快照不满足「观测日为今天」的窄口径，一律保守走独立取数。增长、六字段核验与来源错误等其他数据始终独立聚合取得，快照其余部分（可能携带仅深研来源资格的数据）不随估值复用采用。
+- 采纳与晚到：返回状态由编排器在 `ResearchRun` 既有锁内采纳（锁内核对停止/终态/截止——外层最后检查与采纳之间仍可能取消，已停止不接受新采纳；首次采纳后晚到结果不替换）。取消/超时的部分（冻结）主报告经快照如实呈现已采纳状态；未及采纳的已完成存档不关联（存档本身保留，独立入口可正常复用）；剩余预算不足收尾余量时专项不启动。单项失败显示「未生成」，主报告与其他成果照常交付。
+
+**阅读与版本**：主报告 business 分节提供基本面固定版本链接 `/fundamentals?report=fd_…`，fundamental（财务与基本面 F1）分节提供财务链接 `/financial-analysis?report=fa_…` 与板块链接 `/sector-analysis?report=sa_…`（Markdown、历史详情、Web 与桌面端共用页面同一版本）。**可见拆分**：对应维度正常完成且专项已关联时，模板仅以内部注释标记待移动的详文（基本面：经营模式/主营产品/产品分部/竞争地位/龙头对比；财务：健康分/盈利质量/成长质量/财务安全——年报序列与季报详文由财务专项承载），发布主文与维度子报告由**同一 Markdown 派生**——维度子报告保留全部明细（明细定位面），子报告写成后才发布去重主文；子报告未写成（legacy 引擎/写失败）时主文保留全部明细；维度降级或专项未关联时无标记、两份等同。财务快照/字段核验表（本轮实际取数的核验证据）、估值快照与板块行（行业基率）不以同口径由专项承接，保留在主报告；板块在主报告本就只有基率摘要行，板块专项关联只加链接不去重内容。专项未生成显示「未生成」及原因（板块预算超时如实标注）；已存档的部分报告可打开并按 degraded 注记说明缺口；关联版本被删除或正文缺失/空白后打开按真实文件口径提示「该版本已删除或不可用」并回到对应模块默认视图——基本面/财务详情 404 口径一致；**板块保留既有 500 明确缺失语义**（记录在而文件缺失/空白与真实删除「无记录 404」是不同状态，历史合同固定；板块下载缺文件原 404），深研侧在采纳链接前已挡空/缺文件（正文不可读不给链接）。未登录打开链接沿用现有认证并在登录后回到同一版本（三模块同一 hook 行为）。
+
+**版本与缓存**：深研日缓存命中返回原深研及原关联（三条固定版本链接随 markdown 缓存透传，重放原始版本与状态）；强制刷新深研跳过复用，本次涉及的三专项重新生成（基本面/财务走各自 force_refresh；板块每次都是新存档），旧深研详情仍指向原版专项，历史报告不迁移改写。Web 三模块页面的当前内容由单一选择意图（URL 请求/历史选择/生成）控制（共享 `useFixedReportParam`）：只有最新意图的完成结果可写入视图，慢的旧请求/404 不能盖掉已显示的新结果，慢的生成完成不能覆盖 URL 已指向的其他版本；生成成功时 URL 仍指向其他版本（如深研关联的历史固定入口）会被清除，避免刷新后落到遗留版本。
+
+**PDF 固定地址**（可信部署配置）：`REPORT_PUBLIC_BASE_URL` 配置为接收方可访问的 `http(s)://` 站点地址时，PDF 中的三专项链接升级为完整固定地址并锁定版本；基地址校验从严（issue #126）：空主机名（如 `:443`）、无法解析的端口、带 query/fragment 的值、URL 用户信息与统一空白/控制字符（tab/CR/LF 等，urlparse 会吞但原文仍被拼出）拼进升级链接中段会接出错误路由，一律不作为基地址；重导渲染写独有临时文件、完整产物（尾部 %%EOF 完整性校验通过）才原子发布到纪元目标，并发渲染只发布第一份完成文件、截断半成品一律重渲染；含专项链接的报告按当前有效基地址的渲染纪元命名 PDF（标识为基地址摘要，不含原始配置值）——初次未配置后补配置、或搬迁站点后再次下载会按新纪元惰性重导（同一报告三条链接 annotation 随之指向新站，重导失败旧文件保留可重试）；无专项链接的历史报告不随基地址变化重导。未配置、非法值或畸形 host（解析异常）时 WeasyPrint 会把相对链接写成不可用的 hyperlink annotation，因此 PDF 链接降级为版本文字定位。版本号一律以反引号代码样式渲染（模板链接旁的版本号与降级文字同口径）：markdown2 会把裸 `fd_a_b` 形态中的 `_…_` 解析为强调、下划线字符本体丢失（PDF 可打印文字里版本号不完整，无法按显示版本号查找），代码 span 原样透传 `<code>`，pdftotext 可得完整版本号；可点击链接文字为简短的「查看正文」。Markdown 仍保留站内相对链接与文字定位。
+
 ## 报告排版兼容
 
 新报告的事件与术语使用标准 Markdown；股东、高管、变动条目按名称、详情、来源输出。模型把股东、高管或变动列表输出为 JSON 数组字符串或带 `items` 的包装对象时，在股权适配边界解包后仍按严格条目契约校验；空对象或无法识别的形状记为该列表的具体缺项，不把占位名当有效变动，也不拖垮实控人等已通过校验的核心资料；可选变动缺项只披露，核心列表空缺或核心条目校验失败仍降级。报告读取与 Markdown/PDF 导出按同一规则兼容折叠标签及可恢复的对象表示，并隐藏内部维度切分标记，不改写原始文件。未知历史结构保留原文，不编造字段；代码示例仍保持字面内容。Web 不开启任意 HTML 执行。
@@ -209,9 +226,11 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 
 ### 阅读部分报告
 
-总览的“正常 / 未完整完成 / 主动未选”来自实际章节状态，表示本次研究进度，不是数据准确率、资料覆盖率或股票质量。缺少完整维度状态的历史报告不推算完成数；legacy的 `quality_score` 保留结构校验器评分含义。默认完整范围（issue #64 起为当前 18 项有效维度），自选称“分析范围”；历史报告按其保存产物展示。
+Web 正文优先显示已有研究和专项报告。「数据说明」可展开查看完成范围、资料受限和本次未选的章节。缺少完整维度状态的历史报告不推算完成数；旧引擎的 `quality_score` 仍是结构校验评分。默认完整范围为当前 18 项有效维度。
 
-部分章节先列有效事实与参考来源，再说明模型响应超时、排队、预算或取消等实际原因；无可用资料时不称“已保留资料”。数据局限按采用结果区分（筹码分析与社区评价已随 issue #46 退休，不再产生估算或缺失文案）；财务指标部分或全部取得而补充查询失败时写明已取得几项、缺哪几项，不把部分来源失败写成全部财务无数据，缓存等实现细节不进入用户可见文案（保留在日志与诊断字段）。未形成评分输入不推断为“尚未接线数据源”，中性分及不纳入有效信号的规则保持不变。财务期间、单位、报表和调整口径不足单独说明，不能直接对比不等于数值错误，单源不等于独立核验。显示精度只用于阅读；原始数值、原因代码、资格和供应商证据仍保留在维度JSON，金融规则与来源优先级不变。没有可靠估值依据时继续限制综合结论，独立技术参考不能替代估值。
+新深研报告的 Web 正文、Markdown 和 PDF 共用阅读口径。财务表显示已取得的读数，保留来源、实际期间、单位、口径和核验状态。主报告用简短说明集中列出财务资料缺口与未取得读数的字段及其证据，缺口条目并非都进入评分组件（如资产负债结构），说明不宣称其对评分的影响。证据不足以形成综合判断时，在阅读范围说明限制，省略未形成的评级、置信度或现价等空占位；有据的机构目标价、可用独立研究和重要限制仍按原有口径展示。原有维度状态、原始数值和规则资格保留。
+
+iFinD 标准 HTTP 换取访问凭据时返回 `-1301`，财务与资金流的业务请求尚未发出。按供应商账号状态恢复 `IFIND_HTTP_REFRESH_TOKEN` 后，先分别验证单股财务快照和上一已收盘交易日的资金流，再做完整深研验证。运营日志区分鉴权失败与 MCP 资金金额单位冲突。金额列与指标参数的单位冲突时不猜测单位，保留既有兜底顺序。
 
 页面、历史、子报告、Markdown和PDF复用报告展示；检索引用随所属章节保留。已知历史标签只做显示兼容，未知旧错误保留原原因，不改写原文件或反推新原因。完整本机验收可复用 `scripts/check_choice_reports.py --base-url http://127.0.0.1:8000 --code 300260 --kind deep-research --timeout 2700 --output-dir .claude/reviews/acceptance`，不传 `--dims`，总是强制刷新。该入口保存生成/重读/下载一致性与脱敏进度时间线；临时产物不入库。
 
@@ -226,3 +245,65 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 技术面与资金面两节为受保护研究：研究员单轮结构化研究完成后，终稿不再要求经理重写这两节——正文直接复用研究员叙述，标题用规则标题，评分表「技术面/资金面」小计取六维框架同维度规则摘要；经理返回的旧段落/旧标题/旧小计（如「缺少最新行情」「缺数据」）不覆盖已完成研究。波 A/波 B 注入已完成研究的有界摘要（含完整身份元组与盘面现价），标题、概括与主干解释引用同一事实；维度状态非 ok（真实缺失/degraded）时不改写成有效结论。该边界不承诺消灭模型任意事实错误——模型级真伪不做普遍断言。
 
 市场取数同一停止/I/O 契约见自选股指南：指数与市场统计取数链（先行源 + 全部候选，含候选内部多次 HTTP）共享任务级截止预算（模块常量 30 秒），经既有 `request_deadline`/请求补丁落实到真正的 HTTP 连接与读取；每个候选前读取所属调度停止 Event，预算耗尽或停止后按既有局部隔离跳过剩余候选并保留已取得结果。TickFlow 走 SDK 自带超时（非 requests 传输，不共享该 deadline）；无法中断的第三方调用如实披露，不宣称任意 SDK 固定秒数退出。
+
+## 行情来源与东财出站离线预检（issue #160）
+
+深研实际入口下对「实时行情来源顺序、iFinD 日线候选与东财兜底」的离线可复跑验收。场景保留真实 `DataFetcherManager` 选择与聚合、阶段 0 并发装配、运行绑定、日线窗口认领、报告落库与报告级日缓存；供应商替身复用既有分层用例夹具（`tests/test_realtime_eastmoney_last_order.py` 的 `_MultiSourceFetcher`、`tests/test_ifind_http_daily_routing.py` 的 `_LegacyFetcher` 与 `provider_runs` 结构化诊断记录），并注册**真实生产 `EfinanceFetcher`**（仅实时行情能力）：iFinD 标准 HTTP 在既有 curl 传输边界（`_http_api_curl_post`）按请求窗口合成完整同源会话（短窗参数回放既有 3 会话合成载荷），东财 push2 出站脚本化在真实 `requests.Session.send` 终端——生产请求构造链（efinance SDK → `Session.request`）保持真实，`eastmoney_patch` 继续在位：SDK 首个分页探测请求携带深研 run/deadline 上下文，而 **SDK 自带分页线程池不继承外层上下文**（实测：正常兜底场景的两笔派发 pz=[200, 1]、run/deadline 绑定=[True, False]，取消后释放的晚到页请求同样不绑定），页请求不带外层 run/deadline；两类请求都不绑定板块专项代理。取消在发送边界可控挂起下观测（见下），真实取消生命周期（模型层语义）仍由 `tests/test_deep_research_lifecycle.py` 承接。替身只按请求 query 合成 clist 响应，并对任何非该接口的出站直接失败；curl 观测点记录净化后的 label/域名/路径/取数口径/身份/窗口，并硬性核对每类批次的实际实验 endpoint（token=`quantapi.51ifind.com/api/v1/get_access_token`、概念=`basic_data_service`、日线=`cmd_history_quotation`），清单之外未分类派发显式失败不假绿。
+
+复跑命令（干净 checkout 即可；`ENV_FILE=/dev/null` 不读本机 `.env`；使用隔离且为空的本地测试缓存——干净 checkout 的默认 `reports/` 目录为空即可，不要指向生产数据目录或既有报告缓存）。新端点场景、承接逐域名 wire/代理/排序契约的既有分层模块与真实取消生命周期分别运行，各自独立成立：
+
+```bash
+ENV_FILE=/dev/null python -m pytest tests/test_deep_research_source_preflight.py
+ENV_FILE=/dev/null python -m pytest tests/test_realtime_eastmoney_last_order.py tests/test_ifind_http_daily_routing.py tests/test_ifind_daily_provenance_export.py tests/test_sector_eastmoney_egress.py
+ENV_FILE=/dev/null python -m pytest tests/test_deep_research_lifecycle.py
+```
+
+复用的定向证据（既有用例，未改断言）：`tests/test_ifind_http_daily_routing.py::test_run_context_single_fetch_shares_http_window`（运行上下文内单次取数共享同一 HTTP 窗口）、`tests/test_ifind_daily_provenance_export.py`（日线来源导出契约）、`tests/test_ifind_http_daily_routing.py::test_cache_and_non_qualifying_and_cancel_unaffected`（缓存命中/非资格标的/取消互不影响）、`tests/test_deep_research_lifecycle.py`（真实 `/generate/stream` + `/runs/{run_id}/cancel` 取消生命周期）。逐模块本地运行或按上列命令组合运行均为可移植复跑入口。
+
+可选测试隔离：在 `PYTHONPATH` 前置一个含 `sitecustomize.py` 的回环审计目录（拦截非回环 DNS/连接）可额外兜底「进程内零真实外部出站」，属可选的 test-only 限制，非复跑必需——所有供应商传输已在补丁缝（curl 边界、requests send 终端、fetcher 替身）拦截，命令不加该前缀同样通过。
+
+参数化场景与证据契约：
+
+- **primary（优选来源）**：腾讯行情字段齐全即采纳，已注册的真实 `EfinanceFetcher` 零派发；冷跑成功落库后同标的同维度同日以**新 run id** 复请求：`cache_hit` 同一 report id 且替身派发记录零新增（暖层身份）。时效/单位/资格（固定样本时点相对真实时钟必然远超 TTL，确定性成立无需冻结时钟）：显示价被采纳但规则资格如实拒绝——`is_stale=True`、`rule_eligible=False`（`input_reasons=["stale"]`）、`unit=currency_base`、币种未知如实未知。
+- **fallback（有界兜底，直连）与 fallback_ambient_proxy（同场景 + 环境代理）**：腾讯与新浪均不可用后抵达真实东财：生产 `EfinanceFetcher` 经真实 efinance SDK→requests 链路出站并被采纳（`source=efinance`、价格来自接口响应）。供应商时点语义（以实际代码事实为准）：SDK 响应携带 f124/f297 供应商时点但 DSA 适配器不透传到 provider_timestamp——`observed_at`/`is_stale` 如实未知、`fetched_at` 是本地记录的抓取时间；适配器声明币种 `CNY`，资格投影在时效未知时不做时效拒绝（`input_reasons` 空 → `rule_eligible=True`，时效未知不构成拒作规则证据，与腾讯 stale 样本的明确拒绝相对照）。板块专项代理 ContextVar 的绑定值在每次真实派发的观测点（worker 上下文）记录并断言全程未绑定，环境代理不冒充板块代理；报告如实降级为部分报告、不伪造暖命中。
+- **共享 iFinD 契约（两个报告场景同）**：恰好一次 token 换取 + CPS=6 取数 + CPS=1 单位对照（同身份同一实际请求窗口；每类批次实际 endpoint 经替身硬性核对，清单之外未分类派发显式失败）。primary 完整窗口经真实资格整窗采纳（`daily_history_source=IfindHttpDailyFetcher`、`前复权(现金分红)` 口径与实际截止日进落库维度）；fallback 的 3 会话短窗真实派发后因缺少交易日被整窗资格拒绝——`record_provider_run` 结构化诊断一条 `daily_data`/`IfindHttpDailyFetcher` 失败（`完整窗口缺少交易日`+`整窗不采纳`，`fallback_to=LegacyOneFetcher`），既有候选链兜底采纳、非 iFinD 来源不发明复权口径。各场景核对 `/reports/{id}/dims` 持久化维度与 SSE 终态逐一一致。
+- **窗口资格与单位边界引用既有用例（未改断言）**：扩窗来源约束 `tests/test_ifind_http_daily_routing.py:426/437/450`（已采用窗口来源是 MCP/HTTP 时另一侧不出站、约束失败不预留幽灵 fallback）；窗口认领与冲突披露 `tests/test_ifind_daily_provenance_export.py:478/503`（重叠冲突保留拒绝注记、同源更长帧满足后清除）；量额与原始 VWAP 单位资格边界 `tests/test_ifind_http_daily_adapter.py` 的 `test_unit_qualification_rejects_window_mismatch`（窗口不匹配）、`test_unit_qualification_rejects_one_sided_invalid_cell`（对照响应单侧非法）、`test_unit_qualification_cannot_detect_proportional_scaling`（量额等比缩放已知能力边界）。这些替身合成载荷与生产取数口径一致**只是离线证据**：真实供应商响应的绝对单位/量纲一致性属 #92 真实采样回填，本预检不冒称已验证。
+
+发送边界失败与取消（同一 seam 注入、共用 fallback fixture）：
+
+- **send 失败**（`test_send_failure_at_transport_boundary_records_single_dispatch`）：首个 push2 出站在真实 send 终端抛 `ConnectionError`——HTTPAdapter/urllib3 之上未观测到额外 send（替身边界的零重试见证；传输层内部行为由既有分层用例承接）；实时行情如实缺失（`ctx.quote == {}`、限制注记含「实时行情缺失」）并降级为部分报告落盘，Legacy 日线兜底继续。
+- **取消挂起与已知违例见证**（`test_cancel_during_held_transport_keeps_report_honest`）：复现方式——发送边界持住首个 pz=200 真实派发，同时延迟基本面（quote 的兄弟）返回时机直至真实阶段 0 quote Future 完成，确定性重建「取消到达时装配器正忙于兄弟」的调度顺序；随后 `POST /runs/{run_id}/cancel`。除「晚到分页报价被采纳进已取消报告的 retained_facts」外其余链路全部硬断言：cancel 返回 `cancelling`、同标的生成 409 互斥、SSE 恰一终态 `done/partial` 且 `end_reason=cancelled`、报告落盘与 SSE 终态逐字段一致、gate 释放后 run 终态 `finished`、取消前恰一次绑定派发、后续派发只来自 SDK 不继承外层上下文的分页线程（取消后、pz=1、不绑定）。该违例是当前代码的确定性回归（已在精确 dev `db8573dd` 生产树确认），以 `@pytest.mark.xfail(strict=True, raises=LateEfinanceQuoteAdopted)` 定向见证——异常类型严格限定，意外失败不被 xfail 吞，生产修复后本用例严格 XPASS。活体检查运行：`ENV_FILE=/dev/null python -m pytest "tests/test_deep_research_source_preflight.py::test_cancel_during_held_transport_keeps_report_honest[fallback]" --runxfail`（当前预期失败，失败原因恰为该违例）。触发条件与独立修复留给 #92，本工单不修改生产路径。
+
+边界（adapter、send 终端与完整 wire 分开）：真报告场景在真实 `requests.Session.send` 终端只记录净化后的 method/域名/路径、pn/pz、run/deadline 绑定与脚本化结果，**不**断言重定向/连接级 wire 行为——东财域名出站细节、板块线程代理（`SECTOR_EASTMONEY_PROXY_URL` 仅覆盖板块域、深研阶段 0 不共用）与取消预算由上面第二、三条命令的既有模块分别承接。真实供应商冷暖采样、真实模型调用与逐域名实出站计数需独立授权（模型调用属单独授权项），按 #92 收尾回填，不在本预检范围。
+
+当前离线场景观测表（模拟派发与真实供应商次数分开记录；本表全部为替身边界观测，不是真实供应商结果；2026-12-16 于 PR #162 树记录）：
+
+| 场景 | 实际出站 host | 派发次数（失败/重试/取消） | 报告采用 | 未覆盖事实 |
+| --- | --- | --- | --- | --- |
+| primary | `push2.eastmoney.com` 零派发；`quantapi.51ifind.com` 4 笔（token×1、日线 CPS=6/CPS=1 各×1、概念×1） | 0 失败、HTTPAdapter/urllib3 之上未观测到额外 send、0 取消 | 腾讯显示价采纳（stale、规则资格拒绝）；iFinD 整窗采纳 | 供应商端到端 wire、真实冷暖缓存 |
+| fallback / fallback_ambient_proxy | `push2.eastmoney.com/api/qt/clist/get` ×2（GET，pn=1，pz=[200,1]，run/deadline 绑定 [True,False]）；iFinD 4 笔 | 0 失败、无额外 send、0 取消 | 东财显示价采纳（时点未知、币种 CNY）；iFinD 短窗派发后被资格拒绝（provider_runs 一条），Legacy 日线兜底 | 连接级 wire、分页线程取消预算语义 |
+| fallback·send 失败 | `push2.eastmoney.com/api/qt/clist/get` ×1 | 恰 1 次失败（`ConnectionError`）、无额外 send、0 取消 | 实时行情缺失、部分报告落盘、Legacy 日线继续 | 供应商真实 5xx/超时形态、传输层内部重试 |
+| fallback·取消挂起 | **实测 2 笔**：取消前 pz=200 ×1（绑定）+ 取消后 pz=1 ×1（分页线程、不绑定）；观测 0 次传输中断（HTTPAdapter 以下是否有重试未知） | 恰 1 次取消（`cancelling`→`finished`）；本基线实测取消后页派发 1 笔（用例无条件断言总数 ≤2） | 部分报告 `end_reason=cancelled` 落盘与 SSE 一致；已知违例：晚到报价被采纳进 retained_facts（严格 xfail 见证，留 #92） | 取消后真实出站的供应商侧效应（替身边界不可观测） |
+
+### #92 真实执行步骤与结果表模板（授权后回填原工单）
+
+前置：维护者确认授权范围（本机环境、样本证券与额度）；授权只覆盖明确确认的供应商与模型清单，清单之外的供应商/模型一律不得调用；**真实模型调用属单独授权项**，行情/数据出站的授权不含模型调用，未单独授权前仅做离线与合成验证；固定版本/模型配置、交易日、视图与缓存条件；本地验证使用隔离且为空的测试缓存目录（不读写生产缓存，避免暖层身份串包）；除已授权项外不做任何真实出站。
+
+1. 记录运行身份：仓库精确 revision、模型/渠道配置版本、样本证券与市场日、输入日期窗口与复权/单位口径。
+2. 冷跑：清空相关缓存后从深研入口生成一次，保存 report id 与 done 终态。
+3. 暖跑：同标的同维度同日以新 run id 复请求，核对 `cache_hit` 同一 report id；另以同 run 内短窗口复用举证同轮复用身份（两类缓存身份分别记录，不混算）。
+4. 采集派发证据：逐域名 + 来源家族/传输记录实际出站（含重试/失败/取消次数、被派发但被拒的候选及原因）、iFinD 请求种类（token/日线 CPS=6/单位对照/概念/财务）分别计数；模拟发送边界记录与真实供应商次数分开。
+5. 核对报告：最终采用来源、行情时间/时效、单位、日线完整同源窗口与复权基准、报告缺项与限制注记。
+6. 只有存在同条件旧基线时才计算减量；单版本采样只给当前计数并注明对照缺口。
+
+| 记录项 | 值（模板） |
+| --- | --- |
+| revision / 配置版本 | |
+| 样本 / 市场日 / 窗口与单位 | |
+| 冷跑 report id / 终态缺项 | |
+| 暖跑 cache_hit（同 report id？） | |
+| 东财各域名实出站（直连/代理、重试/失败/取消） | |
+| 被拒候选（派发后未采纳及原因） | |
+| iFinD 请求分类计数（token / CPS=6 / CPS=1 / 概念） | |
+| 最终来源 / 行情时间 / 口径 / 缺项 | |
+| 与旧基线减量（仅同条件基线存在时） | |

@@ -8,9 +8,18 @@
 # {{ stock_name }}（{{ stock_code }}）深度投研{% if title_angle %}：{{ title_angle }}{% endif %}
 
 > 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
-> 评级：**{{ signal.rating if investment_available else '依据不足' }}** ｜ {% if scenarios.status == 'ok' and scenarios.valuation_basis == 'none' %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% else %}{{ valuation_label }}：**{{ valuation_price|round(2) if valuation_price is not none else 'N/A' }} 元**{% endif %} ｜ {% if current_price_unavailable %}现价：**不可用（实时行情未取得，历史收盘不冒充现价）**{% else %}现价：**{{ current_price or 'N/A' }}**{% endif %}{% if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %} ｜ {% if signal.status == 'skipped' %}置信度：不可用（未选信号）{% elif signal.status == 'degraded' %}置信度：不可用（信号未完整完成）{% else %}置信度：{{ signal.confidence }}{% endif %}{{ range_bit }}
-> 核心逻辑：{{ signal.one_sentence if investment_available else final_conclusion }}
-> 本次章节：{{ research_summary }}。正常表示本次章节完成，不代表数据准确率或股票质量。
+{% set summary_fields -%}
+{% if investment_available %}评级：**{{ signal.rating }}** ｜ 置信度：{{ signal.confidence }}{% endif %}
+{%- if non_valuation %}{% if investment_available %} ｜ {% endif %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% elif valuation_price is not none %}{% if investment_available %} ｜ {% endif %}{{ valuation_label }}：**{{ valuation_price|round(2) }} 元**{% endif %}
+{%- if upside_pct is not none %} ｜ 参考价差：**{{ upside_pct }}%**{% endif %}
+{%- endset %}
+{% if summary_fields %}> {{ summary_fields }}
+{% endif %}
+{% if current_price is not none %}> 现价：**{{ current_price }}**{{ range_bit }}
+{% endif %}
+{% if investment_available %}> 核心逻辑：{{ signal.one_sentence }}
+{% else %}> 阅读范围：{{ final_conclusion }}
+{% endif %}
 > 本报告为模拟盘研究记录，不构成投资建议
 
 ## 目录
@@ -105,7 +114,7 @@
 > {{ non_valuation_scope_note }}
 
 {% endif %}
-{{ degraded_note(scenarios) }}
+{{ degraded_note(scenarios, brief=true) }}
 {% if scenarios_pe_line %}
 {{ scenarios_pe_line }}
 {% endif %}
@@ -191,7 +200,7 @@
 
 ## 五、评分表：六维加权
 
-{{ degraded_note(six_dim) }}
+{{ degraded_note(six_dim, brief=true) }}
 {% if investment_available %}
 **加权总分：{{ score_band.score }}/100 —— {{ score_band.band }}**（区间标尺：0–30 强烈看空 ｜ 30–45 观望偏空 ｜ 45–60 中性震荡 ｜ 60–75 偏多 ｜ 75+ 强烈看多；{{ six_dim.scoring_version }}，单一评分源：本表 = 投资结论的量化输入）
 {% else %}
@@ -230,12 +239,25 @@
 ### {{ s.label }}{% if opinion and opinion != s.label %}｜{{ opinion }}{% endif %}
 
 {{ dim_links(s.id) }}
+{% if s.id == 'business' %}
+{% if fund_specialty %}
+
+{% if fund_specialty.report_id %}- 📊 **基本面专项报告**（业务画像/行业地位/龙头对比完整版）：`{{ fund_specialty.report_id }}` [查看正文](/fundamentals?report={{ fund_specialty.report_id }}){% if fund_specialty.created_at %} ｜ 生成于 {{ fund_specialty.created_at }}{% endif %}
+{% else %}- 📊 基本面专项报告：**未生成**（{{ fund_specialty.reason or '本轮未尝试' }}）；可在基本面分析模块单独生成。
+{% endif %}
+
+{% endif %}
+{% endif %}
 {% set narr = section_narrative(s.id) %}
 {% if narr %}{{ narr }}
 {% elif s.env.narrative %}{{ s.env.narrative }}
-{% elif s.env.status != 'skipped' %}（本节尚未形成研究结论）
 {% endif %}
 {% if s.id == 'business' %}
+{% set fund_movable = fund_specialty and fund_specialty.report_id and s.env.status == 'ok' %}
+{% if fund_movable %}<!-- dsa-mv:begin -->{% endif %}
+{# 待移动标记（issue #124 可见拆分）：仅标记，不在模板内删内容——发布主文
+   与维度子报告由同一 Markdown 派生（子报告保留明细；子报告未写成时主文
+   保留全部明细），历史/未关联/未完成渲染无标记、两份等同。 #}
 {%- if s.env.business_model %}
 - 经营模式：
 {{ s.env.business_model | cn }}
@@ -250,11 +272,24 @@
 {%- if s.env.vs_market_leader %}
 {{ s.env.vs_market_leader | cn }}
 {% endif %}
+{% if fund_movable %}<!-- /dsa-mv:begin -->{% endif %}
 {%- if s.env.data_gaps %}
 - 数据缺口：{{ s.env.data_gaps|join('、') }}（按纪律不编造）
 {% endif %}
 {% elif s.id == 'fundamental' %}
-{% with financial=s.env %}{% include 'fundamental_quality.j2' %}{% endwith %}
+{% if financial_specialty %}
+
+{% if financial_specialty.report_id %}- 📊 **财务专项报告**（年报序列/季报/健康体检完整版）：`{{ financial_specialty.report_id }}` [查看正文](/financial-analysis?report={{ financial_specialty.report_id }}){% if financial_specialty.created_at %} ｜ 生成于 {{ financial_specialty.created_at }}{% endif %}
+{% else %}- 📊 财务专项报告：**未生成**（{{ financial_specialty.reason or '本轮未尝试' }}）；可在财务分析模块单独生成。
+{% endif %}
+
+{% endif %}
+{% with financial=s.env, compact_quality=true %}{% include 'fundamental_quality.j2' %}{% endwith %}
+{% set fin_movable = financial_specialty and financial_specialty.report_id and s.env.status == 'ok' %}
+{% if fin_movable %}<!-- dsa-mv:begin -->{% endif %}
+{# 待移动标记（issue #125 可见拆分）：年报序列/季报/健康体检详文由财务专项
+   承载；本轮快照核验表与估值快照（专项不以同口径承接）保留在主报告。仅
+   标记不删内容——发布主文与维度子报告由同一 Markdown 派生。 #}
 {%- if s.env.health_score is not none %}
 - 财务健康分：**{{ s.env.health_score }}/100**（由可得指标均值折算，缺项按纪律不计分）
 {% endif %}
@@ -266,17 +301,21 @@
 成长质量：
 {{ fund_growth_md }}
 {% endif %}
-{%- if s.env.financial_safety %}
+{%- if s.env.financial_safety and s.env.financial_safety.leverage is not none %}
 财务安全：
 {{ s.env.financial_safety | cn }}
 {% endif %}
+{% if fin_movable %}<!-- /dsa-mv:begin -->{% endif %}
 {%- if valuation_snapshot_md %}
 {{ valuation_snapshot_md }}
 {% endif %}
-{%- if s.env.data_gaps %}
-- 数据缺口：{{ s.env.data_gaps|join('、') }}（按纪律记中性分）
-{% endif %}
 - 板块：{{ sector.sector_hint or '未识别' }} ｜ 政策倾向：{{ sector.policy_lean or '未知' }} ｜ 行业基率：{{ sector.base_rate }}（{{ sector.base_rate_basis }}）{% if sector.sector_score is not none %} ｜ 板块得分：{{ sector.sector_score }}/100{% endif %}
+{% if sector_specialty %}
+
+{% if sector_specialty.report_id %}- 📊 **板块专项报告**（主行业定位/板块行情/趋势/同业比较完整版）：`{{ sector_specialty.report_id }}` [查看正文](/sector-analysis?report={{ sector_specialty.report_id }}){% if sector_specialty.created_at %} ｜ 生成于 {{ sector_specialty.created_at }}{% endif %}
+{% else %}- 📊 板块专项报告：**未生成**（{{ sector_specialty.reason or '本轮未尝试' }}）；可在板块分析模块单独生成。
+{% endif %}
+{% endif %}
 {% elif s.id == 'supply_chain' %}
 {% if supply_chain.supply_chain %}
 - 公司定位：{{ supply_chain.supply_chain.company_position }}
@@ -375,7 +414,10 @@
 {% endif %}
 {% endif %}
 
-{{ degraded_note(s.env, valuation_cascade_redirect) }}
+{{ degraded_note(s.env, valuation_cascade_redirect, brief=true) }}
+{% if s.id == 'fundamental' and s.env.status != 'skipped' and s.env.data_gaps %}
+> 资料缺口：{{ s.env.data_gaps|join('、') }}。
+{% endif %}
 {% endfor %}
 
 ---
@@ -394,10 +436,8 @@
 ### 交易参考（择时类内容，非本报告重点）
 {% if signal.status == 'skipped' %}
 - 信号：本次未选择生成信号维度
-{% elif signal.status == 'degraded' %}
-- 信号：未完整完成（{{ signal_degraded_reason or '依据不足' }}），不提供评级与置信度参考；机构目标价等估值依据见情景与估值节
-{% else %}
-- 信号：{{ signal.rating }} ｜ {{ signal.confidence }} ｜ 期望值 {{ signal.expected_value or 'N/A' }}
+{% elif signal.status == 'ok' %}
+- 信号：{{ signal.rating }} ｜ {{ signal.confidence }}{{ (' ｜ 期望值 ' ~ signal.expected_value) if signal.expected_value is not none else '' }}
 {% endif %}
 {% if phase.phase %}
 - 窗口：{{ phase.phase.action_window }} ｜ 下次检查：{{ phase.phase.next_check_time }}

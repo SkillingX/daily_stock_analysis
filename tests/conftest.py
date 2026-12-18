@@ -12,6 +12,11 @@ import os
 # 不受影响。setdefault 尊重外部显式设置。
 os.environ.setdefault("LITELLM_MODE", "PRODUCTION")
 
+# litellm 初始化默认联网拉取模型价格表（BerriAI/litellm model_prices json），
+# 造成收集期出站。沿上方 LITELLM_MODE 的 setdefault 惯例启用随包快照，
+# 仅影响 pytest 进程；价格表下载行为本身由 litellm 自身测试覆盖。
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "true")
+
 import asyncio
 import concurrent.futures
 import time
@@ -19,7 +24,9 @@ import threading
 from collections.abc import Awaitable, Callable
 from contextvars import copy_context
 from functools import wraps
-from typing import Any, TypeVar
+from typing import Any, Iterator, List, TypeVar
+
+import pytest
 from warnings import warn
 
 import anyio.to_thread
@@ -261,3 +268,68 @@ class _ThreadlessTestClient:
 fastapi.testclient.TestClient = _ThreadlessTestClient
 starlette.testclient.TestClient = _ThreadlessTestClient
 
+
+
+# ---------- 离线出站守卫（opt-in，非 autouse） ----------
+# 仅本轮已核实曾真实出站的用例显式挂载（@pytest.mark.usefixtures）。全局启用
+# 会让历史漏标用例全红，故保持显式挂载；后续核实到新场景时在对应用例追加。
+# HTTP 三客户端边界 + 非 loopback socket（pytdx 等 raw socket 路径，AF_UNIX/
+# 非 IP 地址放行）:记录后立即失败，不伪装成功；teardown 断言零外联。
+
+@pytest.fixture
+def offline_egress_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    import socket
+    from urllib.parse import urlsplit
+
+    # loopback 判定单一来源（HTTP 与 socket 边界共用）：伪前缀（如
+    # "127.example.com"）不匹配、不触发 DNS。
+    from tests._network_guard import _is_loopback
+
+    leaks: List[str] = []
+
+    def _record(sink: str, host: str) -> None:
+        leaks.append(f"{sink}:{host}")
+        raise AssertionError(f"offline egress guard: unexpected outbound request ({leaks[-1]})")
+
+    def _guarded_http(client_cls: Any, attr: str, sink: str) -> None:
+        original = getattr(client_cls, attr)
+
+        def guarded(self: Any, method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                host = urlsplit(str(url)).hostname
+            except ValueError:
+                host = None
+            if host and not _is_loopback(host):
+                _record(sink, host)
+            return original(self, method, url, *args, **kwargs)
+
+        monkeypatch.setattr(client_cls, attr, guarded)
+
+    for module_name, client_name, attr, sink in (
+        ("requests", "Session", "request", "requests"),
+        ("httpx", "Client", "request", "httpx"),
+        ("curl_cffi.requests", "Session", "request", "curl_cffi"),
+    ):
+        try:
+            module = __import__(module_name, fromlist=[client_name])
+            _guarded_http(getattr(module, client_name), attr, sink)
+        except ImportError:
+            continue
+
+    original_connect = socket.socket.connect
+
+    def guarded_connect(self: socket.socket, address: Any) -> Any:
+        # 本地 Unix 域套接字（str/bytes path）按 family 放行；INET 系地址的
+        # loopback 判定复用 tests/_network_guard.py 的实现——字符串非 IP
+        # hostname（任意外部 DNS）一律视为外联，不放行。
+        if getattr(self, "family", None) == socket.AF_UNIX:
+            return original_connect(self, address)
+        if _is_loopback(address):
+            return original_connect(self, address)
+        _record("socket", str(address[0] if isinstance(address, tuple) else address))
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+
+    yield
+
+    assert not leaks, f"unexpected external network access: {leaks}"

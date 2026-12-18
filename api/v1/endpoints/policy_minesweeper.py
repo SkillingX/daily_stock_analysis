@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from pathlib import Path
@@ -29,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from api.sse import SSE_RESPONSE_HEADERS, report_event_stream
 from src.config import get_config
 from src.services.policy_minesweeper_service import (
     PolicyMinesweeperInputError,
@@ -37,14 +37,10 @@ from src.services.policy_minesweeper_service import (
 )
 from src.services.report_filename import format_stock_report_pdf_filename
 from src.services.stock_code_utils import normalize_code
-from src.services.task_queue import try_submit_long_task
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-STREAM_QUEUE_TIMEOUT_S = 960.0  # 略低于 nginx proxy_read_timeout(≥960s)
-HEARTBEAT_INTERVAL_S = 30.0
 
 # report_id 白名单：{6位A股代码}_{YYYYMMDDHHmm}，可选 _序号 后缀
 _REPORT_ID_RE = re.compile(r"^\d{6}_\d{12}(_\d+)?$")
@@ -171,7 +167,8 @@ async def generate_stream(request: PolicyMinesweeperRequest) -> StreamingRespons
 
     入口先同步校验 A 股代码（非 A 股直接 400，不浪费 SSE 连接），
     通过后在线程池跑 ``policy_minesweeper_service.generate_report``，
-    progress_callback 把事件塞入 asyncio.Queue，event_generator 消费并加 30s 心跳。
+    progress_callback 把事件塞入 asyncio.Queue，由 ``api.sse.report_event_stream``
+    共用事件流消费并加 30s 心跳。
     """
     config = get_config()
     _require_agent(config)
@@ -205,58 +202,10 @@ async def generate_stream(request: PolicyMinesweeperRequest) -> StreamingRespons
                 queue.put({"type": "error", "message": f"生成失败：{exc}"}), loop
             )
 
-    async def event_generator():
-        import time
-
-        fut_sync = try_submit_long_task(run_sync)
-        if fut_sync is None:
-            yield (
-                "data: "
-                + json.dumps(
-                    {"type": "error", "message": "长任务线程池已满，请稍后重试"},
-                    ensure_ascii=False,
-                )
-                + "\n\n"
-            )
-            return
-        fut = asyncio.wrap_future(fut_sync)
-        last_event_time = time.time()
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        queue.get(), timeout=HEARTBEAT_INTERVAL_S
-                    )
-                except asyncio.TimeoutError:
-                    if time.time() - last_event_time >= HEARTBEAT_INTERVAL_S:
-                        yield (
-                            "data: "
-                            + json.dumps({"type": "heartbeat"}, ensure_ascii=False)
-                            + "\n\n"
-                        )
-                    continue
-                last_event_time = time.time()
-                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-                if event.get("type") in ("done", "error"):
-                    break
-        finally:
-            try:
-                await asyncio.wait_for(fut, timeout=5.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-            except Exception as exc:
-                logger.debug(
-                    "[PolicyMinesweeper] executor cleanup error (ignored): %s", exc
-                )
-
     return StreamingResponse(
-        event_generator(),
+        report_event_stream(run_sync, queue, log_tag="[PolicyMinesweeper]"),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # nginx 关缓冲，配合 proxy_read_timeout >= 960s
-            "Connection": "keep-alive",
-        },
+        headers=dict(SSE_RESPONSE_HEADERS),
     )
 
 

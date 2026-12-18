@@ -1,5 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
+# Shared PyInstaller hidden-import list, one module per line (see pyinstaller-hidden-imports.txt).
+# Read and validated up front so an unusable list fails before dependency
+# installation or removal of the previous packaged binary.
+$hiddenImportsFile = Join-Path $PSScriptRoot 'pyinstaller-hidden-imports.txt'
+if (!(Test-Path -LiteralPath $hiddenImportsFile -PathType Leaf)) {
+  throw "PyInstaller hidden imports list not found: $hiddenImportsFile"
+}
+$hiddenImports = @(Get-Content -LiteralPath $hiddenImportsFile | Where-Object { $_ -and -not $_.StartsWith('#') })
+if ($hiddenImports.Count -eq 0) {
+  throw "PyInstaller hidden imports list is empty: $hiddenImportsFile"
+}
+$hiddenImportArgs = $hiddenImports | ForEach-Object { "--hidden-import=$_" }
+
 Write-Host 'Building React UI (static assets)...'
 Push-Location 'apps\dsa-web'
 if (!(Test-Path 'node_modules')) {
@@ -69,51 +82,6 @@ if (Test-Path 'build\stock_analysis') {
   Remove-Item -Recurse -Force 'build\stock_analysis'
 }
 
-$hiddenImports = @(
-  'multipart',
-  'multipart.multipart',
-  'json_repair',
-  'tiktoken',
-  'tiktoken_ext',
-  'tiktoken_ext.openai_public',
-  'api',
-  'api.app',
-  'api.deps',
-  'api.v1',
-  'api.v1.router',
-  'api.v1.endpoints',
-  'api.v1.endpoints.analysis',
-  'api.v1.endpoints.history',
-  'api.v1.endpoints.stocks',
-  'api.v1.endpoints.health',
-  'api.v1.endpoints.alphasift',
-  'alphasift',
-  'alphasift.dsa_adapter',
-  'api.v1.schemas',
-  'api.v1.schemas.analysis',
-  'api.v1.schemas.history',
-  'api.v1.schemas.stocks',
-  'api.v1.schemas.common',
-  'api.middlewares',
-  'api.middlewares.error_handler',
-  'src.services',
-  'src.services.task_queue',
-  'src.services.analysis_service',
-  'src.services.history_service',
-  'src.services.alphasift_service',
-  'uvicorn.logging',
-  'uvicorn.loops',
-  'uvicorn.loops.auto',
-  'uvicorn.protocols',
-  'uvicorn.protocols.http',
-  'uvicorn.protocols.http.auto',
-  'uvicorn.protocols.websockets',
-  'uvicorn.protocols.websockets.auto',
-  'uvicorn.lifespan',
-  'uvicorn.lifespan.on'
-)
-$hiddenImportArgs = $hiddenImports | ForEach-Object { "--hidden-import=$_" }
-
 $pyInstallerArgs = @(
   '-m', 'PyInstaller',
   '--name', 'stock_analysis',
@@ -122,6 +90,7 @@ $pyInstallerArgs = @(
   '--noconsole',
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
+  '--add-data', 'templates;templates',
   '--collect-data', 'litellm',
   '--collect-data', 'tiktoken',
   '--collect-all', 'alphasift'
@@ -189,4 +158,36 @@ if ($packagedStrategyCount -ne $sourceStrategyCount) {
   throw "Packaged strategies count mismatch: expected $sourceStrategyCount, got $packagedStrategyCount."
 }
 
+Write-Host 'Verifying packaged report templates...'
+$sourceTemplateCount = @(Get-ChildItem -Path 'templates' -Filter '*.j2' -File).Count
+$packagedTemplates = Join-Path 'dist\backend\stock_analysis' '_internal\templates'
+if (-not (Test-Path $packagedTemplates)) {
+  $packagedTemplates = Join-Path 'dist\backend\stock_analysis' 'templates'
+}
+if (-not (Test-Path $packagedTemplates)) {
+  throw 'Packaged templates directory not found under dist\backend\stock_analysis.'
+}
+$packagedTemplateCount = @(Get-ChildItem -Path $packagedTemplates -Filter '*.j2' -File).Count
+if ($packagedTemplateCount -ne $sourceTemplateCount) {
+  throw "Packaged templates count mismatch: expected $sourceTemplateCount, got $packagedTemplateCount."
+}
+
 Write-Host 'Backend build completed.'
+
+Write-Host 'Building desktop DB guard helper (onefile, stdlib only)...'
+$guardPyInstallerArgs = @(
+  '-m', 'PyInstaller',
+  '--name', 'desktop_db_guard',
+  '--onefile',
+  '--noconfirm',
+  '--console',
+  "${PSScriptRoot}\desktop_db_guard_entry.py"
+)
+Write-Host "Running: $pythonBin $($guardPyInstallerArgs -join ' ')"
+& $pythonBin @guardPyInstallerArgs
+if ($LASTEXITCODE -ne 0) {
+  throw "PyInstaller desktop_db_guard helper failed with exit code $LASTEXITCODE."
+}
+if (!(Test-Path 'dist\desktop_db_guard.exe')) {
+  throw 'desktop_db_guard.exe was not generated.'
+}

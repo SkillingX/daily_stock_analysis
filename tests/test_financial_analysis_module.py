@@ -64,12 +64,12 @@ class TestScoreDims:
 
 class TestService:
     def test_generate_with_fake(self, monkeypatch, tmp_path):
+        import re
+
         import src.services.financial_analysis_service as svc
         from src.storage import get_db
 
-        get_db().delete_financial_analysis_report("fa_test001")
         monkeypatch.setattr(svc, "_REPORT_DIR", tmp_path)
-        monkeypatch.setattr(svc, "_resolve_unique_id", lambda base: "fa_test001")
         monkeypatch.setattr(svc, "_score_dims", lambda series, fund, quarterly=None: FAKE_ANALYSIS)
         monkeypatch.setattr(svc, "_fetch_annual_series", lambda code: {"years": []})
         monkeypatch.setattr(svc, "_fetch_quarterly_current", lambda code, **kwargs: None)
@@ -83,7 +83,10 @@ class TestService:
         FAKE_ANALYSIS["annual_source"] = _annual_source_expectation("600519")
         FAKE_ANALYSIS["annual_routing"] = _annual_source_expectation("600519")
         out = svc.generate_report("SS600519", "贵州茅台")
-        assert out["report_id"] == "fa_test001"
+        # 真实分配器（issue #125）：随机后缀 ID 满足既有端点 pattern 与 max_length。
+        report_id = out["report_id"]
+        assert report_id and re.fullmatch(r"fa_\d{14}(_\d+)?", report_id) and len(report_id) <= 32
+        assert (tmp_path / f"{report_id}.md").read_text(encoding="utf-8") == out["markdown"]
         md = out["markdown"]
         for kw in ["盈利质量", "剪刀差", "资产负债率", "PB", "PE(TTM) 19.09", "🔴 **盈利质量**"]:
             assert kw in md, kw
@@ -93,7 +96,8 @@ class TestService:
         # 完整同日复用
         repeated = svc.generate_report("600519", "贵州茅台")
         assert repeated["status"] == "already_exists"
-        get_db().delete_financial_analysis_report("fa_test001")
+        assert get_db().get_financial_analysis_report(report_id) is not None
+        get_db().delete_financial_analysis_report(report_id)
 
     def test_non_a_share(self):
         import pytest

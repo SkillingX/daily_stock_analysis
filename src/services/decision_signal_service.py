@@ -16,12 +16,18 @@ from src.repositories.portfolio_repo import PortfolioRepository
 from src.report_language import normalize_report_language
 from src.schemas.decision_action import DecisionAction, localize_action_label
 from src.services.portfolio_service import VALID_MARKETS
+from src.services.score_reanchor import (
+    legacy_score_summary_candidate,
+    project_reanchored_summary,
+    reanchor_log_from_raw_result,
+)
 from src.storage import (
     DatabaseManager,
     DecisionSignalRecord,
     to_utc_naive_datetime,
     utc_naive_now,
 )
+from src.utils.data_processing import parse_json_field
 from src.utils.sanitize import (
     sanitize_decision_signal_payload,
     sanitize_decision_signal_text,
@@ -74,6 +80,83 @@ class DecisionSignalService:
     ):
         self.repo = repo or DecisionSignalRepository(db_manager)
         self.portfolio_repo = portfolio_repo or PortfolioRepository(db_manager)
+        self._db_manager = db_manager
+
+    @property
+    def db(self) -> DatabaseManager:
+        """注入的 DB 优先；仅注入 repo 时懒取 repo 持有的 DB（不用单例）。"""
+        return self._db_manager or self.repo.db
+
+    def _load_report_reanchor_audit(
+        self, report_id: Any
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        """(audit log, persisted analysis summary) of the linked report, or None.
+
+        摘要源与报告历史读回同源（``record.analysis_summary`` 列）——
+        不用规范化后的 signal 文本或可能不同的 ``raw_result.analysis_summary``。
+        """
+        try:
+            record = self.db.get_analysis_history_by_id(int(report_id))
+        except (TypeError, ValueError):
+            return None
+        if record is None:
+            return None
+        raw_result = parse_json_field(getattr(record, "raw_result", None))
+        log = reanchor_log_from_raw_result(raw_result)
+        if log is None:
+            return None
+        summary = getattr(record, "analysis_summary", None)
+        if not isinstance(summary, str) or not summary:
+            return None
+        return log, summary
+
+    def _project_legacy_signal_reasons(
+        self, rows: List[DecisionSignalRecord]
+    ) -> Dict[int, str]:
+        """存档分析信号的 reason 复制自旧算式摘要；读取时按来源报告审计投影。
+
+        PR #189：仅对 reason 以旧算式 head 开头、``source_type=analysis`` 且
+        带来源报告的行查证，每个 distinct 报告一次查询——现代正常信号零额外
+        查询。比较与输出都走既有 signal writer 的规范化（strip/空白归一/
+        secret redact），且要求规范化后的 reason 与来源报告存储摘要相等
+        （extractor 的原样复制契约），因此以相似 score 语法开头的手写 reason
+        即便挂在关联信号上也原样保留；缺失报告/审计同样不动。返回
+        ``{signal_id: projected_reason}`` 由序列化层应用——ORM 行从不修改。
+        """
+        audits: Dict[int, Optional[Tuple[Dict[str, Any], str]]] = {}
+        projected: Dict[int, str] = {}
+        for row in rows:
+            reason = getattr(row, "reason", None)
+            # 先按 writer 规范化（strip/空白归一/redact）再判旧算式 head 候选：
+            # 实际存储形状可能带多余空白。
+            canonical_reason = self._optional_signal_text(reason)
+            if not canonical_reason or not legacy_score_summary_candidate(
+                canonical_reason
+            ):
+                continue
+            if getattr(row, "source_type", None) != "analysis":
+                continue
+            report_id = getattr(row, "source_report_id", None)
+            if report_id is None:
+                continue
+            if report_id not in audits:
+                audits[report_id] = self._load_report_reanchor_audit(report_id)
+            audit = audits[report_id]
+            if audit is None:
+                continue
+            log, stored_summary = audit
+            # 规范化仅用于复制匹配；投影从与报告历史同源的完整持久化摘要出发，
+            # 只有同一报告投影确实改变文本时才设置 override（空投影是合法
+            # 显示值，sanitizer 不得把它变回陈旧原文）。
+            if canonical_reason != self._optional_signal_text(stored_summary):
+                continue
+            projected_summary = project_reanchored_summary(stored_summary, log)
+            if projected_summary == stored_summary:
+                continue
+            projected[cast(int, row.id)] = (
+                self._optional_signal_text(projected_summary) or ""
+            )
+        return projected
 
     def create_signal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         fields, lifecycle = self._normalize_payload(payload)
@@ -88,13 +171,26 @@ class DecisionSignalService:
                 result.row,
                 reference_at=result.invalidation_reference_at,
             )
-        return {"item": self._serialize(result.row), "created": result.created}
+        return {
+            "item": self._serialize_projected(result.row),
+            "created": result.created,
+        }
+
+    def _serialize_projected(self, row: DecisionSignalRecord) -> Dict[str, Any]:
+        """单行读取/变更响应的共享序列化：同一只读 reason 投影
+        （每个候选至多一次来源报告查询；ORM 行不动）。
+
+        覆盖 get/create/duplicate/status mutation——DecisionSignalsPage 直接
+        消费 PATCH 响应，与 GET 共用同一投影出口。
+        """
+        override = self._project_legacy_signal_reasons([row]).get(cast(int, row.id))
+        return self._serialize(row, reason_override=override)
 
     def get_signal(self, signal_id: int) -> Dict[str, Any]:
         row = self.repo.get(signal_id)
         if row is None:
             raise DecisionSignalNotFoundError(f"Decision signal not found: {signal_id}")
-        return self._serialize(row)
+        return self._serialize_projected(row)
 
     def list_signals(
         self,
@@ -183,8 +279,14 @@ class DecisionSignalService:
             page=safe_page,
             page_size=safe_page_size,
         )
+        reason_overrides = self._project_legacy_signal_reasons(rows)
         return {
-            "items": [self._serialize(row) for row in rows],
+            "items": [
+                self._serialize(
+                    row, reason_override=reason_overrides.get(cast(Any, row).id)
+                )
+                for row in rows
+            ],
             "total": total,
             "page": safe_page,
             "page_size": safe_page_size,
@@ -204,8 +306,14 @@ class DecisionSignalService:
             market=market_norm,
             limit=limit,
         )
+        reason_overrides = self._project_legacy_signal_reasons(rows)
         return {
-            "items": [self._serialize(row) for row in rows],
+            "items": [
+                self._serialize(
+                    row, reason_override=reason_overrides.get(cast(Any, row).id)
+                )
+                for row in rows
+            ],
             "total": len(rows),
             "page": 1,
             "page_size": max(1, min(int(limit), 100)),
@@ -240,7 +348,7 @@ class DecisionSignalService:
         )
         if row is None:
             raise DecisionSignalNotFoundError(f"Decision signal not found: {signal_id}")
-        return self._serialize(row)
+        return self._serialize_projected(row)
 
     def _normalize_payload(
         self, payload: Dict[str, Any]
@@ -796,7 +904,11 @@ class DecisionSignalService:
                 f"invalid persisted JSON for decision signal {signal_id} field {field_name}"
             ) from exc
 
-    def _serialize(self, row: DecisionSignalRecord) -> Dict[str, Any]:
+    def _serialize(
+        self,
+        row: DecisionSignalRecord,
+        reason_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
         row_any = cast(Any, row)
         return {
             "id": row_any.id,
@@ -820,7 +932,9 @@ class DecisionSignalService:
             "target_price": row_any.target_price,
             "invalidation": row_any.invalidation,
             "watch_conditions": row_any.watch_conditions,
-            "reason": row_any.reason,
+            "reason": (
+                reason_override if reason_override is not None else row_any.reason
+            ),
             "risk_summary": row_any.risk_summary,
             "catalyst_summary": row_any.catalyst_summary,
             "evidence": self._json_loads(

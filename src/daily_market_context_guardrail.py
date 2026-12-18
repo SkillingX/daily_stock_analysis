@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Mapping
-from typing import Any, List
+from typing import Any, List, Optional
 
 from src.report_language import normalize_report_language
+from src.schemas.decision_action import build_action_fields, normalize_decision_action
 
 
 _CONSERVATIVE_TAGS = {"high_risk", "market_cooling", "conservative", "low_position_cap"}
@@ -26,9 +29,18 @@ _AGGRESSIVE_BUY_MARKERS_ZH = (
 )
 _AGGRESSIVE_BUY_MARKERS_EN = ("buy now", "strong buy", "aggressive buy", "chase", "add aggressively")
 _NEGATION_HINTS_ZH = ("暂不", "不建议", "不应", "不宜", "不能", "无法", "不允许", "禁止", "避免", "不要", "别", "先不")
-_NEGATION_HINTS_EN = (" not ", "do not", "don't", "no ", "never", "avoid")
+_NEGATION_HINTS_EN = ("not", "do not", "don't", "don’t", "no", "never", "avoid", "avoids", "avoided", "avoiding")
+_CLAUSE_SEPARATOR_RE = re.compile(r"[\r\n，,。；;:：？?!！）（()]|(?:(?<!\d)\.|(?<=\d)\.(?!\d))")
+_ENGLISH_NON_NEGATION_NOT_RE = re.compile(
+    r"(?<![a-z0-9_])not(?!\s+(?:only|just|merely|simply)(?![a-z0-9_]))(?![a-z0-9_])"
+)
 _NEGATION_LOOKBACK = 16
+_NEGATION_LOOKBACK_EN = 24
 _GUARDRAIL_SENTIMENT_SCORE = 52
+_SOFTENING_LIMITATION_ZH = "大盘环境偏谨慎/高风险，已软化激进买入建议。"
+_SOFTENING_LIMITATION_EN = (
+    "Daily market context is conservative/high risk; aggressive buy advice was softened."
+)
 
 
 def _softened_operation_advice(language: str) -> str:
@@ -59,12 +71,20 @@ def apply_daily_market_context_guardrail(
 
     softened_advice = _softened_operation_advice(language)
     result.operation_advice = softened_advice
+    action_fields = build_action_fields(
+        operation_advice=softened_advice,
+        report_language=language,
+    )
+    result.action = action_fields["action"]
+    result.action_label = action_fields["action_label"]
 
     if _is_high_confidence(getattr(result, "confidence_level", "")):
         result.confidence_level = "Medium" if language == "en" else "中"
         adjustments.append("confidence_capped_daily_market_context")
 
-    result.sentiment_score = _cap_conservative_sentiment_score(
+    # Issue #172: one authoritative finite capped score shared by the report
+    # top level and its dashboard, so read-back never observes two caps drift.
+    capped_score = _cap_conservative_sentiment_score(
         getattr(result, "sentiment_score", 0)
     )
 
@@ -74,9 +94,11 @@ def apply_daily_market_context_guardrail(
         result.dashboard = dashboard
 
     _sync_softened_dashboard_fields(
+        result,
         dashboard,
         softened_advice=softened_advice,
         language=language,
+        capped_score=capped_score,
     )
 
     phase_decision = dashboard.get("phase_decision")
@@ -89,16 +111,27 @@ def apply_daily_market_context_guardrail(
 
 
 def _sync_softened_dashboard_fields(
+    result: Any,
     dashboard: dict[str, Any],
     *,
     softened_advice: str,
     language: str,
+    capped_score: int = _GUARDRAIL_SENTIMENT_SCORE,
 ) -> None:
-    dashboard["sentiment_score"] = _cap_conservative_sentiment_score(
-        dashboard.get("sentiment_score", _GUARDRAIL_SENTIMENT_SCORE)
+    dashboard_score = _cap_conservative_sentiment_score(
+        dashboard.get("sentiment_score", capped_score)
     )
+    authoritative_score = min(capped_score, dashboard_score)
+    result.sentiment_score = authoritative_score
+    dashboard["sentiment_score"] = authoritative_score
     dashboard["operation_advice"] = softened_advice
     dashboard["decision_type"] = "hold"
+    # Issue #172: keep structured dashboard action mirrors coherent with the
+    # softened result so later readers never see a stale buy in the dashboard.
+    if "action" in dashboard:
+        dashboard["action"] = getattr(result, "action", None)
+    if "action_label" in dashboard:
+        dashboard["action_label"] = getattr(result, "action_label", None)
 
     core = dashboard.get("core_conclusion")
     if isinstance(core, dict):
@@ -178,16 +211,36 @@ def _is_conservative_context(context: Any) -> bool:
 
 def _has_aggressive_buy_signal(result: Any, *, language: str) -> bool:
     decision_type = str(getattr(result, "decision_type", "") or "").lower()
+    advice = str(getattr(result, "operation_advice", "") or "")
+    markers = _buy_markers(language)
     if decision_type == "buy":
-        advice = str(getattr(result, "operation_advice", "") or "")
-        markers = _buy_markers(language)
         if _contains_any(advice, markers, language=language):
             return True
         if _contains_any(advice, markers, language=language, require_negation=True):
+            if language == "en":
+                return _resolves_to_bullish_advice(result, advice)
             return False
         return True
-    advice = str(getattr(result, "operation_advice", "") or "")
-    return _contains_any(advice, _buy_markers(language), language=language)
+    if _contains_any(advice, markers, language=language):
+        return True
+    if language == "en" and _contains_any(
+        advice, markers, language=language, require_negation=True
+    ):
+        return _resolves_to_bullish_advice(result, advice)
+    return False
+
+
+def _resolves_to_bullish_advice(result: Any, advice: str) -> bool:
+    """Whether a negation-clause advice still resolves to a bullish public action.
+
+    English negations such as "Not a strong buy" describe genuinely non-buy
+    advice and must stay untouched; only advice whose structured action (or
+    explicit action) remains bullish triggers the conservative softening.
+    """
+    raw_action = normalize_decision_action(advice) or normalize_decision_action(
+        getattr(result, "action", None)
+    )
+    return raw_action in {"buy", "add"}
 
 
 def _buy_markers(language: str) -> tuple[str, ...]:
@@ -203,6 +256,7 @@ def _contains_any(
 ) -> bool:
     lowered = text.lower()
     negation_hints = _NEGATION_HINTS_ZH if language == "zh" else _NEGATION_HINTS_EN
+    lookback = _NEGATION_LOOKBACK_EN if language == "en" else _NEGATION_LOOKBACK
     for marker in markers:
         marker_lower = marker.lower()
         marker_pos = 0
@@ -210,8 +264,14 @@ def _contains_any(
             marker_pos = lowered.find(marker_lower, marker_pos)
             if marker_pos == -1:
                 break
-            context = lowered[max(0, marker_pos - _NEGATION_LOOKBACK):marker_pos]
-            has_negation = _contains_negation_near_marker(context, negation_hints)
+            start = max(0, marker_pos - lookback)
+            if language == "en" and start > 0 and lowered[start - 1].isalnum():
+                while start < marker_pos and lowered[start].isalnum():
+                    start += 1
+            context = lowered[start:marker_pos]
+            has_negation = _contains_negation_near_marker(
+                context, negation_hints, language=language
+            )
             if require_negation:
                 if has_negation:
                     return True
@@ -221,25 +281,197 @@ def _contains_any(
     return False
 
 
-def _contains_negation_near_marker(context: str, negation_hints: tuple[str, ...]) -> bool:
-    separators = ("，", ",", "。", "；", ";", "：", ":", "？", "!", "！", "）", ")", "（", "(")
+def _contains_negation_near_marker(
+    context: str,
+    negation_hints: tuple[str, ...],
+    *,
+    language: str = "zh",
+) -> bool:
     tail = context
-    sep_pos = -1
-    for separator in separators:
-        candidate = context.rfind(separator)
-        if candidate > sep_pos:
-            sep_pos = candidate
-    if sep_pos >= 0:
-        tail = context[sep_pos + 1 :]
+    sep_match = None
+    for match in _CLAUSE_SEPARATOR_RE.finditer(context):
+        sep_match = match
+    if sep_match is not None:
+        tail = context[sep_match.end() :]
+    if language == "en":
+        for raw_hint in negation_hints:
+            hint = raw_hint.strip()
+            if not hint:
+                continue
+            if hint == "not":
+                if _ENGLISH_NON_NEGATION_NOT_RE.search(tail):
+                    return True
+                continue
+            if re.search(rf"(?<![a-z0-9_]){re.escape(hint)}(?![a-z0-9_])", tail):
+                return True
+        return False
     return any(hint in tail for hint in negation_hints)
 
 
 def _cap_conservative_sentiment_score(value: Any) -> int:
-    try:
-        score = int(float(value))
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return _GUARDRAIL_SENTIMENT_SCORE
-    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, score))
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    if not math.isfinite(numeric):
+        return _GUARDRAIL_SENTIMENT_SCORE
+    return min(_GUARDRAIL_SENTIMENT_SCORE, max(0, int(numeric)))
+
 
 def _is_high_confidence(value: Any) -> bool:
     return str(value or "").strip().lower() in {"高", "high"}
+
+
+def dashboard_softening_evidenced(dashboard: Any) -> bool:
+    """Whether a dashboard carries the guardrail softening limitation.
+
+    The same evidence gate as the read projection, usable on the live
+    dashboard after the guardrail ran (issue #172 review scope).
+    """
+
+    if not isinstance(dashboard, Mapping):
+        return False
+    phase_decision = dashboard.get("phase_decision")
+    if not isinstance(phase_decision, Mapping):
+        return False
+    limitations = phase_decision.get("data_limitations")
+    if not isinstance(limitations, list):
+        return False
+    return any(
+        item in (_SOFTENING_LIMITATION_ZH, _SOFTENING_LIMITATION_EN)
+        for item in limitations
+        if isinstance(item, str)
+    )
+
+
+def guardrail_softening_evidenced(raw_result: Any) -> bool:
+    """Whether a persisted report carries the guardrail softening limitation."""
+
+    if not isinstance(raw_result, Mapping):
+        return False
+    return dashboard_softening_evidenced(raw_result.get("dashboard"))
+
+
+_SELL_HELD_POSITION_ADVICE = {
+    "zh": "按卖出信号卖出离场。",
+    "en": "Exit the position on the sell signal.",
+}
+_SELL_SUGGESTED_POSITION = {
+    "zh": "卖出离场/空仓",
+    "en": "Exit / flat",
+}
+
+
+def align_guarded_sell_position_fields(
+    dashboard: dict[str, Any],
+    *,
+    action: Any,
+    language: Any = None,
+) -> None:
+    """Align held-position guidance and the suggested-position field to a
+    final sell (issue #172 review). Only the two actionable fields move;
+    no-new-entry guidance, risk evidence and user-authored generic prose stay
+    untouched, and watch/other actions never receive sell instructions.
+    """
+
+    if normalize_decision_action(action) != "sell":
+        return
+    normalized_language = normalize_report_language(language)
+    core = dashboard.get("core_conclusion")
+    if isinstance(core, dict):
+        position_advice = core.get("position_advice")
+        if isinstance(position_advice, dict) and "has_position" in position_advice:
+            position_advice["has_position"] = _SELL_HELD_POSITION_ADVICE[
+                normalized_language
+            ]
+    battle_plan = dashboard.get("battle_plan")
+    if isinstance(battle_plan, dict):
+        strategy = battle_plan.get("position_strategy")
+        if isinstance(strategy, dict) and "suggested_position" in strategy:
+            strategy["suggested_position"] = _SELL_SUGGESTED_POSITION[
+                normalized_language
+            ]
+
+
+def _bounded_readback_score(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    score = int(numeric)
+    return score if 0 <= score <= 100 else None
+
+
+def project_guardrail_readback(raw_result: Any) -> Optional[int]:
+    """Project a persisted guarded report onto its canonical read-back shape.
+
+    Issue #172: rows written before the shared-cap fix may carry a top-level
+    score and a dashboard score capped independently in either orientation
+    (top 0/dashboard 52, or top 52/dashboard 0), and a final Compass action
+    may sit above a stale dashboard watch core. When the guardrail softening
+    limitation evidences the guarded status, the in-memory view is aligned to
+    one authoritative (lowest bounded) score and the actionable core is
+    aligned to the final action/advice. The persisted SQLite row is never
+    rewritten. Returns the canonical score, or ``None`` when no guarded
+    projection applied (unguarded rows keep their stored semantics).
+    """
+
+    if not guardrail_softening_evidenced(raw_result) or not isinstance(
+        raw_result, dict
+    ):
+        return None
+    dashboard = raw_result.get("dashboard")
+    if not isinstance(dashboard, dict):
+        return None
+
+    top_score = _bounded_readback_score(raw_result.get("sentiment_score"))
+    dashboard_score = _bounded_readback_score(dashboard.get("sentiment_score"))
+    canonical_score: Optional[int] = None
+    candidates = [score for score in (top_score, dashboard_score) if score is not None]
+    if candidates:
+        canonical_score = min(candidates)
+        raw_result["sentiment_score"] = canonical_score
+        dashboard["sentiment_score"] = canonical_score
+
+    # Align the actionable dashboard fields to the final public action; the
+    # record-level operation_advice/action are the final projected truth the
+    # pipeline wrote after the guardrail/Compass ordering. Generic advisory
+    # text (position advice, risk wording) is not rewritten.
+    final_action = normalize_decision_action(
+        raw_result.get("action")
+    ) or normalize_decision_action(raw_result.get("operation_advice"))
+    if final_action is not None:
+        dashboard_action = normalize_decision_action(
+            dashboard.get("action")
+        ) or normalize_decision_action(dashboard.get("operation_advice"))
+        if dashboard_action != final_action:
+            final_advice = str(raw_result.get("operation_advice") or "").strip()
+            if final_advice:
+                dashboard["operation_advice"] = final_advice
+                core = dashboard.get("core_conclusion")
+                if isinstance(core, dict):
+                    core["one_sentence"] = final_advice
+            final_decision_type = str(
+                raw_result.get("decision_type") or ""
+            ).strip()
+            if final_decision_type:
+                dashboard["decision_type"] = final_decision_type
+            if "action" in dashboard:
+                dashboard["action"] = raw_result.get("action")
+            if "action_label" in dashboard:
+                dashboard["action_label"] = raw_result.get("action_label")
+
+    if final_action == "sell":
+        align_guarded_sell_position_fields(
+            dashboard,
+            action=raw_result.get("action") or final_action,
+            language=raw_result.get("report_language"),
+        )
+
+    return canonical_score

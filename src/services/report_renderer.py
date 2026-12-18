@@ -184,7 +184,8 @@ def render(
     sorted_enriched: List[Dict[str, Any]] = []
     for r in sorted_results:
         st, se, _ = get_signal_level(
-            r.operation_advice, r.sentiment_score, report_language
+            r.operation_advice, r.sentiment_score, report_language,
+            action=getattr(r, "action", None),
         )
         rn = get_localized_stock_name(r.name, r.code, report_language)
         sorted_enriched.append(
@@ -220,6 +221,15 @@ def render(
 
     def failed_checks(checklist: List[str]) -> List[str]:
         return [c for c in (checklist or []) if c.startswith("❌") or c.startswith("⚠️")]
+
+    def news_status_line(result: AnalysisResult) -> str:
+        """issue #173：新闻检索状态行（失败/零命中/不可用披露，成功为空）。
+
+        委托共享入口，与通知/历史 Markdown 同一契约。
+        """
+        from src.services.report_input_status import news_status_line_for_result
+
+        return news_status_line_for_result(result, report_language)
 
     def phase_pack_excerpt(result: AnalysisResult) -> str:
         return format_public_phase_pack_excerpt(
@@ -277,6 +287,7 @@ def render(
         "escape_md": _escape_md,
         "clean_sniper": _clean_sniper_value,
         "failed_checks": failed_checks,
+        "news_status_line": news_status_line,
         "phase_pack_excerpt": phase_pack_excerpt,
         "data_freshness_line": data_freshness_line,
         "history_by_code": {},

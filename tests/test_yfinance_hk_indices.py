@@ -13,6 +13,11 @@ import unittest
 from unittest.mock import MagicMock, patch
 import pandas as pd
 
+import pytest
+
+# 港股大盘指数（region=hk）非 A 股专用，默认门禁排除（策略见 setup.cfg markers）。
+pytestmark = pytest.mark.non_a_share
+
 # 在导入 data_provider 前 mock 可能缺失的依赖，避免环境差异导致测试无法运行
 if 'fake_useragent' not in sys.modules:
     sys.modules['fake_useragent'] = MagicMock()

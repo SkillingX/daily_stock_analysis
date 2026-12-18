@@ -12,12 +12,16 @@ import os
 import sys
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+from requests import Response
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from data_provider.akshare_fetcher import AkshareFetcher
 from data_provider.realtime_types import UnifiedRealtimeQuote, RealtimeSource
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult, TrendStatus
 from src.core.pipeline import StockAnalysisPipeline
@@ -131,7 +135,10 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
         df = _make_historical_df(last_date=today - timedelta(days=1))
-        quote = _make_realtime_quote(price=15.72)
+        # issue #169 起 Tencent 报价须通过当日 session 准入：给当日盘中时间。
+        quote = _make_realtime_quote(
+            price=15.72, provider_timestamp=f"{today.isoformat()}T07:01:00+00:00"
+        )
         result = self.pipeline._augment_historical_with_realtime(df, quote, "600519")
         self.assertEqual(len(result), len(df) + 1)
         last = result.iloc[-1]
@@ -152,7 +159,9 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
         )
         df = _make_historical_df(last_date=today, days=25)
         df.loc[df.index[-1], "date"] = today
-        quote = _make_realtime_quote(price=16.0)
+        quote = _make_realtime_quote(
+            price=16.0, provider_timestamp=f"{today.isoformat()}T07:01:00+00:00"
+        )
         result = self.pipeline._augment_historical_with_realtime(df, quote, "600519")
         self.assertEqual(len(result), len(df))
         self.assertEqual(result.iloc[-1]["close"], 16.0)
@@ -172,6 +181,189 @@ class TestComputeMaStatus(unittest.TestCase):
     def test_consolidation(self) -> None:
         status = StockAnalysisPipeline._compute_ma_status(10, 10, 10, 10)
         self.assertIn("震荡", status)
+
+
+class TestTencentEfinanceVolumeNormalization(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        self.pipeline.config = SimpleNamespace()
+        self.pipeline.search_service = None
+        self.trend = TrendAnalysisResult(code="600408", ma5=3.8)
+        self.quote = UnifiedRealtimeQuote(
+            code="600408",
+            source=RealtimeSource.TENCENT,
+            price=3.8,
+            volume=114_302_600,
+            provider_timestamp="2026-12-04T15:00:00+08:00",
+        )
+
+    def test_tencent_adapter_date_selects_the_previous_session(self) -> None:
+        fields = [""] * 88
+        for index, value in {
+            1: "sample", 2: "600408", 3: "3.8", 4: "3.9", 5: "3.9", 6: "1200000",
+            30: "20261204135900", 33: "3.9", 34: "3.7", 35: "3.8/1200000/456000000",
+            36: "1200000", 37: "45600",
+        }.items():
+            fields[index] = value
+        response = Response()
+        response.status_code = 200
+        response._content = f'v_sh600408="{"~".join(fields)}";'.encode("gbk")
+        with patch("data_provider.akshare_fetcher.requests.get", return_value=response):
+            quote = AkshareFetcher(sleep_min=0, sleep_max=0)._get_stock_realtime_quote_tencent("600408")
+        self.assertEqual(quote.provider_timestamp, "2026-12-04T13:59:00+08:00")
+
+        now = datetime(2026, 12, 4, 14, tzinfo=ZoneInfo("Asia/Shanghai"))
+        phase = {"phase": "intraday", "is_trading_day": True, "session_date": "2026-12-04"}
+        context = {
+            "code": "600408",
+            "today": {"date": "2026-12-03", "close": 3.9, "volume": 100000, "data_source": "EfinanceFetcher"},
+            "yesterday": {"date": "2026-12-02", "close": 4.0, "volume": 1500000, "data_source": "EfinanceFetcher"},
+        }
+        with patch("src.core.pipeline.get_market_now", return_value=now):
+            enhanced = self.pipeline._enhance_context(
+                context, quote, self.trend, fundamental_context={}, market_phase_context=phase,
+            )
+            quote.provider_timestamp = None
+            without_date = self.pipeline._enhance_context(
+                context, quote, self.trend, fundamental_context={}, market_phase_context=phase,
+            )
+        self.assertEqual(enhanced["yesterday"]["date"], "2026-12-03")
+        self.assertEqual(enhanced["volume_change_ratio"], 12.0)
+        self.assertNotIn("volume_change_ratio", without_date)
+
+    def test_realtime_trend_overlay_compares_history_in_shares(self) -> None:
+        frame = _make_historical_df(last_date=date(2026, 12, 3))
+        frame["volume"] = 1_368_966
+        frame["data_source"] = "EfinanceFetcher"
+        frame.loc[frame.index[-1], ["volume", "data_source"]] = [136_896_600, "TushareFetcher"]
+        frame["amount"] = 0
+        for idx, volume in zip(frame.index[-3:-1], (1_368_966, 136_896_600)):
+            frame.loc[idx, ["volume", "data_source", "low", "high", "amount"]] = [
+                volume, "AkshareFetcher", 9, 11, 1_368_966_000,
+            ]
+        now = datetime(2026, 12, 4, 16, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        with patch("src.core.pipeline.get_market_now", return_value=now), patch(
+            "src.core.pipeline.is_market_open", return_value=True
+        ):
+            result = self.pipeline._augment_historical_with_realtime(frame, self.quote, "600408")
+            ambiguous = frame.copy()
+            ambiguous.loc[ambiguous.index[-2], "amount"] = 0
+            without_volume = self.pipeline._augment_historical_with_realtime(ambiguous, self.quote, "600408")
+
+        self.assertEqual(list(result["volume"].tail(6)), [136_896_600] * 5 + [114_302_600])
+        self.assertEqual(frame.iloc[0]["volume"], 1_368_966)
+        # 单位不明时不用整窗置 0 的哨兵：历史量保留原样，当日量不写入。
+        self.assertTrue(bool(without_volume.attrs.get("volume_unverified")))
+        self.assertEqual(without_volume.iloc[0]["volume"], 1_368_966)
+        self.assertTrue(pd.isna(without_volume.iloc[-1]["volume"]))
+        self.assertEqual(without_volume.iloc[-1]["close"], self.quote.price)
+        verified_trend = StockTrendAnalyzer().analyze(result, "600408")
+        self.assertIsNotNone(verified_trend.volume_ratio_5d)
+        trend = StockTrendAnalyzer().analyze(without_volume, "600408")
+        self.assertIsNone(trend.volume_ratio_5d)
+        self.assertNotIn("缩量", trend.volume_trend)
+
+    def test_ratio_denominator_requires_previous_completed_session(self) -> None:
+        # 真实 2026-12-17 午休报价 + 两周前的缓存：分母不得取 12-04 旧 bar，
+        # 必须是 quote session（12-17）的上一实际交易日（12-16）。
+        lunch_quote = UnifiedRealtimeQuote(
+            code="600408",
+            source=RealtimeSource.TENCENT,
+            price=3.7,
+            volume=44_661_300,
+            provider_timestamp="2026-12-17T12:04:26+08:00",
+        )
+        now = datetime(2026, 12, 17, 12, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        phase = {
+            "phase": "lunch_break", "is_trading_day": True,
+            "session_date": "2026-12-17", "effective_daily_bar_date": "2026-12-16",
+        }
+        stale_context = {
+            "code": "600408",
+            "today": {"date": "2026-12-04", "close": 3.8, "volume": 1_143_026, "data_source": "EfinanceFetcher"},
+            "yesterday": {"date": "2026-12-03", "close": 3.92, "volume": 1_368_966, "data_source": "EfinanceFetcher"},
+        }
+        with patch("src.core.pipeline.get_market_now", return_value=now):
+            stale = self.pipeline._enhance_context(
+                stale_context, lunch_quote, self.trend, fundamental_context={}, market_phase_context=phase,
+            )
+        self.assertNotIn("volume_change_ratio", stale)
+
+        prev_session_context = {
+            "code": "600408",
+            "today": {"date": "2026-12-16", "close": 3.8, "volume": 1_368_966, "data_source": "EfinanceFetcher"},
+            "yesterday": {"date": "2026-12-15", "close": 3.9, "volume": 1_200_000, "data_source": "EfinanceFetcher"},
+        }
+        with patch("src.core.pipeline.get_market_now", return_value=now):
+            matched = self.pipeline._enhance_context(
+                prev_session_context, lunch_quote, self.trend, fundamental_context={}, market_phase_context=phase,
+            )
+        self.assertEqual(matched["yesterday"]["date"], "2026-12-16")
+        self.assertEqual(matched["volume_change_ratio"], round(44_661_300 / 136_896_600, 2))
+
+    def test_stale_tencent_quote_does_not_overlay_next_session(self) -> None:
+        # 12-17 午休报价回放到 12-18 盘中：不加 12-18 伪 bar，也不覆盖 today。
+        stale_quote = UnifiedRealtimeQuote(
+            code="600408",
+            source=RealtimeSource.TENCENT,
+            price=3.7,
+            volume=44_661_300,
+            provider_timestamp="2026-12-17T12:04:26+08:00",
+        )
+        frame = _make_historical_df(last_date=date(2026, 12, 17))
+        frame["data_source"] = "EfinanceFetcher"
+        now = datetime(2026, 12, 18, 13, 1, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with patch("src.core.pipeline.get_market_now", return_value=now), patch(
+            "src.core.pipeline.is_market_open", return_value=True
+        ):
+            augmented = self.pipeline._augment_historical_with_realtime(frame, stale_quote, "600408")
+        self.assertEqual(len(augmented), len(frame))
+        self.assertEqual(str(augmented["date"].max())[:10], "2026-12-17")
+        self.assertEqual(augmented.iloc[0]["volume"], frame.iloc[0]["volume"])
+
+        context = {
+            "code": "600408",
+            "today": {"date": "2026-12-17", "close": 3.84, "volume": 1_143_026, "data_source": "EfinanceFetcher"},
+            "yesterday": {"date": "2026-12-16", "close": 3.9, "volume": 1_368_966, "data_source": "EfinanceFetcher"},
+        }
+        phase = {
+            "phase": "intraday", "is_trading_day": True,
+            "session_date": "2026-12-18", "effective_daily_bar_date": "2026-12-17",
+        }
+        with patch("src.core.pipeline.get_market_now", return_value=now):
+            enhanced = self.pipeline._enhance_context(
+                context, stale_quote, self.trend, fundamental_context={}, market_phase_context=phase,
+            )
+        self.assertEqual(enhanced["today"]["date"], "2026-12-17")
+        self.assertEqual(enhanced["today"]["close"], 3.84)
+        self.assertNotIn("volume_change_ratio", enhanced)
+
+    def test_missing_and_zero_quote_volume_differ_in_augment(self) -> None:
+        # 真零（停牌）照常写入；缺失（None）不伪造为零，量维度 fail closed。
+        frame = _make_historical_df(last_date=date(2026, 12, 17))
+        frame["data_source"] = "EfinanceFetcher"
+        now = datetime(2026, 12, 18, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        phase_stamp = "2026-12-18T02:00:00+00:00"
+        zero_quote = UnifiedRealtimeQuote(
+            code="600408", source=RealtimeSource.TENCENT, price=3.8,
+            volume=0, provider_timestamp=phase_stamp,
+        )
+        missing_quote = UnifiedRealtimeQuote(
+            code="600408", source=RealtimeSource.TENCENT, price=3.8,
+            volume=None, provider_timestamp=phase_stamp,
+        )
+        with patch("src.core.pipeline.get_market_now", return_value=now), patch(
+            "src.core.pipeline.is_market_open", return_value=True
+        ):
+            zero = self.pipeline._augment_historical_with_realtime(frame, zero_quote, "600408")
+            missing = self.pipeline._augment_historical_with_realtime(frame, missing_quote, "600408")
+        self.assertEqual(len(zero), len(frame) + 1)
+        self.assertEqual(float(zero.iloc[-1]["volume"]), 0.0)
+        self.assertEqual(len(missing), len(frame) + 1)
+        self.assertTrue(pd.isna(missing.iloc[-1]["volume"]))
+        self.assertTrue(bool(missing.attrs.get("volume_unverified")))
+        self.assertEqual(float(missing.iloc[0]["volume"]), frame.iloc[0]["volume"])
 
 
 class TestEnhanceContextRealtimeOverride(unittest.TestCase):
@@ -205,7 +397,12 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             "today": {"close": 15.0, "ma5": 14.8, "ma10": 14.5},
             "yesterday": {"close": 14.5, "volume": 1000000},
         }
-        quote = _make_realtime_quote(price=15.72, volume=2000000)
+        # issue #169：Tencent 报价须通过当日 session 准入才覆盖 today。
+        quote = _make_realtime_quote(
+            price=15.72,
+            volume=2000000,
+            provider_timestamp=f"{today.isoformat()}T07:01:00+00:00",
+        )
         trend = TrendAnalysisResult(
             code="600519",
             trend_status=TrendStatus.BULL,
@@ -226,7 +423,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         self.assertEqual(enhanced["today"]["data_source"], "realtime:tencent")
         self.assertEqual(enhanced["today"]["realtime_source"], "tencent")
         self.assertIn("price_change_ratio", enhanced)
-        self.assertIn("volume_change_ratio", enhanced)
+        self.assertNotIn("volume_change_ratio", enhanced)
 
     @patch("src.core.pipeline.get_market_now")
     @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
@@ -244,10 +441,14 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                 "close": 128.46,
                 "volume": 19512753,
                 "amount": 2487341983,
-                "date": (today - timedelta(days=1)).isoformat(),
+                "date": today.isoformat(),
                 "dataSource": "AkshareFetcher",
             },
-            "yesterday": {"close": 128.46, "volume": 19512753},
+            "yesterday": {
+                "close": 128.46, "volume": 19512753, "amount": 2487341983,
+                "low": 125.0, "high": 130.0, "data_source": "AkshareFetcher",
+                "date": (today - timedelta(days=1)).isoformat(),
+            },
         }
         quote = UnifiedRealtimeQuote(
             code="688691",
@@ -260,6 +461,7 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             volume=10931723,
             amount=1327404280,
             change_pct=3.40,
+            provider_timestamp=mock_now.return_value.isoformat(),
         )
         trend = TrendAnalysisResult(
             code="688691",
@@ -301,11 +503,14 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             },
             "yesterday": {"close": 14.5, "volume": 1000000},
         }
+        # provider_timestamp 必须与当日 session 一致且不超前时钟：issue #169
+        # 起，前一交易日、盘前或无时间的腾讯报价不再覆盖 today。
+        quote_session = today.isoformat()
         quote = _make_realtime_quote(
             price=15.72,
             amount=None,
-            fetched_at="2026-05-31T10:00:05+00:00",
-            provider_timestamp="2026-05-31T10:00:00+00:00",
+            fetched_at=f"{quote_session}T07:01:05+00:00",
+            provider_timestamp=f"{quote_session}T07:01:00+00:00",
             is_stale=False,
             stale_seconds=5,
             fallback_from="efinance",
@@ -327,8 +532,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         )
 
         self.assertEqual(enhanced["realtime"]["source"], "tencent")
-        self.assertEqual(enhanced["realtime"]["fetched_at"], "2026-05-31T10:00:05+00:00")
-        self.assertEqual(enhanced["realtime"]["provider_timestamp"], "2026-05-31T10:00:00+00:00")
+        self.assertEqual(enhanced["realtime"]["fetched_at"], f"{quote_session}T07:01:05+00:00")
+        self.assertEqual(enhanced["realtime"]["provider_timestamp"], f"{quote_session}T07:01:00+00:00")
         self.assertIs(enhanced["realtime"]["is_stale"], False)
         self.assertEqual(enhanced["realtime"]["stale_seconds"], 5)
         self.assertEqual(enhanced["realtime"]["fallback_from"], "efinance")
@@ -338,8 +543,8 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             enhanced["today"]["estimated_fields"],
             ["close", "open", "high", "low", "ma5", "ma10", "ma20", "volume", "pct_chg"],
         )
-        self.assertEqual(enhanced["today"]["fetched_at"], "2026-05-31T10:00:05+00:00")
-        self.assertEqual(enhanced["today"]["provider_timestamp"], "2026-05-31T10:00:00+00:00")
+        self.assertEqual(enhanced["today"]["fetched_at"], f"{quote_session}T07:01:05+00:00")
+        self.assertEqual(enhanced["today"]["provider_timestamp"], f"{quote_session}T07:01:00+00:00")
         self.assertEqual(enhanced["today"]["fallback_from"], "efinance")
         self.assertNotIn("amount", enhanced["today"])
         self.assertNotIn("dataSource", enhanced["today"])
@@ -365,7 +570,11 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             },
             "yesterday": {"close": 14.5, "volume": 1000000},
         }
-        quote = _make_realtime_quote(price=15.72, amount=None)
+        quote = _make_realtime_quote(
+            price=15.72,
+            amount=None,
+            provider_timestamp=f"{today.isoformat()}T07:01:00+00:00",
+        )
         trend = TrendAnalysisResult(
             code="600519",
             trend_status=TrendStatus.BULL,

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
@@ -14,29 +14,19 @@ vi.mock('../../api/supplyChainReports', () => ({
 }));
 
 import SupplyChainReportPage from '../SupplyChainReportPage';
+import {
+  SAMPLE_DONE_SSE,
+  SAMPLE_PROGRESS_SSE,
+  byteChunks,
+  eventResponse,
+  stalledResponse,
+  timedResponse,
+} from '../../test/sseStream';
 
-const encoder = new TextEncoder();
-
-function createStreamResponse(lines: string[]): Response {
-  return new Response(
-    new ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode(lines.map((l) => l + '\n\n').join('')));
-        controller.close();
-      },
-    }),
-    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
-  );
-}
-
-function data(line: object): string {
-  return `data: ${JSON.stringify(line)}`;
-}
+const TIMEOUT_ERROR = '连接超时中断。若报告已生成，可在左侧历史列表查看。';
 
 function doneStream(markdown = '# 供应链分析报告', reportId = 'sc_202606271530_1'): Response {
-  return createStreamResponse([
-    data({ type: 'done', success: true, report_id: reportId, status: 'success', markdown }),
-  ]);
+  return eventResponse([{ type: 'done', success: true, report_id: reportId, status: 'success', markdown }]);
 }
 
 const topicInput = () => screen.getByPlaceholderText(/分析主题/);
@@ -56,6 +46,7 @@ describe('SupplyChainReportPage', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('挂载时加载历史列表', async () => {
@@ -110,14 +101,57 @@ describe('SupplyChainReportPage', () => {
     );
   });
 
-  it('SSE error → 展示错误', async () => {
-    api.generateStream.mockResolvedValueOnce(
-      createStreamResponse([data({ type: 'error', message: '后端错误' })]),
+  it('分块字节流：生成中显示中文进度，完成后展示报告并刷新历史', async () => {
+    vi.useFakeTimers();
+    // 进度每 5 字节一块（切在中文与 JSON 中间）先到，终态分块稍后到
+    api.generateStream.mockImplementationOnce((_payload, { signal }) =>
+      timedResponse(signal, [
+        [0, ...byteChunks(SAMPLE_PROGRESS_SSE, 5)],
+        [1000, ...byteChunks(SAMPLE_DONE_SSE, 5)],
+      ]),
     );
+    render(<SupplyChainReportPage />);
+    fireEvent.change(topicInput(), { target: { value: '光模块产业链' } });
+    fireEvent.click(generateBtn());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // 心跳、非 data 行与畸形 JSON 不入进度列表
+    expect(screen.getByText('调研步骤（3）')).toBeInTheDocument();
+    expect(screen.getByText('调研中：光模块产业链')).toBeInTheDocument();
+    expect(screen.getByText('调用工具：瓶颈打分')).toBeInTheDocument();
+    expect(screen.getByText('撰写报告正文')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /复制 Markdown/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+
+    expect(screen.getByRole('heading', { level: 1, name: '报告正文' })).toBeInTheDocument();
+    expect(api.getReports).toHaveBeenCalledTimes(2);
+  });
+
+  it('SSE error → 展示错误', async () => {
+    api.generateStream.mockResolvedValueOnce(eventResponse([{ type: 'error', message: '后端错误' }]));
     render(<SupplyChainReportPage />);
     fireEvent.change(topicInput(), { target: { value: '主题' } });
     fireEvent.click(generateBtn());
     await waitFor(() => expect(screen.getByText('后端错误')).toBeInTheDocument());
+  });
+
+  it('90s 无数据行超时 → 展示超时文案，不回到空状态', async () => {
+    vi.useFakeTimers();
+    api.generateStream.mockImplementationOnce((_payload, { signal }) => stalledResponse(signal));
+    render(<SupplyChainReportPage />);
+    fireEvent.change(topicInput(), { target: { value: '光模块产业链' } });
+    fireEvent.click(generateBtn());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(90_000);
+    });
+
+    expect(screen.getByText(TIMEOUT_ERROR)).toBeInTheDocument();
+    expect(screen.queryByText(/输入分析主题/)).not.toBeInTheDocument();
   });
 
   it('报告生成后 → 下载 PDF 按钮调用 downloadPdf', async () => {

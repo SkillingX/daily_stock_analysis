@@ -1222,8 +1222,17 @@ def _provider_component(
     )
 
 
-def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
+def _news_component(
+    context_snapshot: Dict[str, Any],
+    raw_result: Dict[str, Any],
+    run_metadata: Optional[Dict[str, Any]] = None,
+) -> RunDiagnosticComponent:
     label = "新闻搜索"
+    # issue #173：run_metadata（独立于快照持久化）优先——失败、零命中、
+    # 不可用按本次运行的真实检索结果区分；旧记录无元数据时保持既有判断。
+    outcome = _as_dict((run_metadata or {}).get("news"))
+    if outcome.get("status"):
+        return _news_component_from_outcome(label, outcome)
     input_block = _analysis_input_block(context_snapshot, "news")
     input_message = _analysis_input_status_message(input_block)
     has_retrieval_news = "news_retrieval_content" in context_snapshot
@@ -1273,6 +1282,37 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
     if has_snapshot_news and not has_retrieval_news:
         return _component("news", label, "unknown", "新闻检索未记录原始证据，可能未尝试或未启用")
     return _component("news", label, "unknown", "新闻搜索未记录诊断信息")
+
+
+# issue #173：run_metadata.news 状态 → 诊断组件状态的投影。
+_NEWS_OUTCOME_DIAGNOSTIC_STATUS = {
+    "success_with_results": "ok",
+    "success_empty": "degraded",
+    "partial_failure": "degraded",
+    "all_failed": "failed",
+    "unavailable": "unknown",
+}
+
+
+def _news_component_from_outcome(
+    label: str,
+    outcome: Dict[str, Any],
+) -> RunDiagnosticComponent:
+    from src.services.report_input_status import render_news_status_text
+
+    status = _NEWS_OUTCOME_DIAGNOSTIC_STATUS.get(
+        str(outcome.get("status")), "unknown"
+    )
+    message = render_news_status_text(outcome)
+    if not message:
+        return _component("news", label, "unknown", "新闻搜索未记录诊断信息")
+    details = {
+        "news_status": str(outcome.get("status")),
+        "record_count": outcome.get("total_results"),
+        "attempted_dimensions": outcome.get("attempted_dimensions"),
+        "evidence_scope": "run_metadata",
+    }
+    return _component("news", label, status, message, details)
 
 
 def _llm_component(diagnostics: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
@@ -1412,6 +1452,7 @@ def build_run_diagnostic_summary(
     *,
     context_snapshot: Optional[Any] = None,
     raw_result: Optional[Any] = None,
+    run_metadata: Optional[Any] = None,
     report_saved: Optional[bool] = None,
     query_id: Optional[str] = None,
     stock_code: Optional[str] = None,
@@ -1446,7 +1487,7 @@ def build_run_diagnostic_summary(
             daily_data_component,
             snapshot,
         ),
-        "news": _news_component(snapshot, raw),
+        "news": _news_component(snapshot, raw, _as_dict(run_metadata)),
         "llm": _llm_component(diagnostics, raw),
         "notification": _notification_component(diagnostics),
         "history": _history_component(diagnostics, report_saved),

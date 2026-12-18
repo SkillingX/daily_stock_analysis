@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
+from time import monotonic
 from pathlib import Path
 
 import pandas as pd
@@ -205,6 +206,168 @@ class TestBoundedCall:
         assert budget.remaining() > 299.0  # 预算几乎未消耗，错误非预算耗尽
 
 
+    def test_parent_cancel_rejects_new_dispatch_without_executing(self):
+        """派发边界核对父取消（#123/#126）：停止后不再发起新出站。
+
+        ``ResearchStopped`` 原样穿透（不是 ``BudgetExhausted``）——不当预算
+        终态进缺口/重试路径；独立入口（无 cancel_check）行为不变。
+        """
+        from src.core.research_run import ResearchStopped
+
+        calls: list[str] = []
+
+        def _fn() -> str:
+            calls.append("called")
+            return "done"
+
+        independent = ReportBudget(5.0)
+        assert bounded_call(_fn, budget=independent) == "done"
+        assert calls == ["called"]
+
+        def _stopped() -> None:
+            raise ResearchStopped("父轮已停止")
+
+        cancelled = ReportBudget(5.0, cancel_check=_stopped)
+        with pytest.raises(ResearchStopped):
+            bounded_call(_fn, budget=cancelled)
+        assert calls == ["called"]  # 新派发在 submit 前被拒，fn 零执行
+
+    def test_cancelled_budget_retries_do_not_mask_stop_as_vendor_failure(self):
+        """线程内重试循环（``_ak_with_retry``）的派发边界取消不当供应商失败
+        重试/退避——ResearchStopped 直接穿透。"""
+        from src.core.research_run import ResearchStopped
+
+        attempts: list[int] = []
+
+        def _vendor() -> str:
+            attempts.append(len(attempts))
+            return "wire"
+
+        def _stopped() -> None:
+            raise ResearchStopped("父轮已停止")
+
+        budget = ReportBudget(5.0, cancel_check=_stopped)
+        with pytest.raises(ResearchStopped):
+            bounded_call(svc_module._ak_with_retry, _vendor, retries=2, delay=0.01,
+                         budget=budget, retry_budget=budget)
+        assert attempts == []  # 重试循环内的首个边界即拒绝，供应商零出站
+
+
+    def test_saturated_queue_rechecks_cancel_before_real_dispatch(self, monkeypatch):
+        """池饱和确定性反例（#123/#126）：真实单线程池先占 worker，经提交钩子
+        确认供应商任务已入队，再真实 ``run.stop``、放行——worker 开头复用同一
+        派发边界，物理供应商零调用，caller 收 ``ResearchStopped``（取消经
+        parent_cancel_check 注入该 worker，线程内 LLM 准入的既有守卫同样生效）。
+        """
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from src.core.research_run import ResearchRun, ResearchStopped
+
+        run = ResearchRun(5)
+        budget = ReportBudget(3, cancel_check=run.check)
+        busy = threading.Event()
+        release = threading.Event()
+        submitted = threading.Event()
+        requests: list = []
+        outcome: list = []
+
+        def occupy_worker() -> None:
+            busy.set()
+            assert release.wait(5)
+
+        def provider() -> None:
+            requests.append(run.stop_reason)
+
+        def call_sector() -> None:
+            try:
+                outcome.append(bounded_call(provider, budget=budget))
+            except ResearchStopped as exc:
+                outcome.append(type(exc).__name__)
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        monkeypatch.setattr(svc_module, "_FETCH_EXECUTOR", pool)
+        try:
+            occupied = pool.submit(occupy_worker)
+            assert busy.wait(2)
+
+            def submit_hook(fn, *args, **kwargs):
+                queued = pool.submit(fn, *args, **kwargs)
+                submitted.set()  # 供应商任务已真实入队
+                return queued
+
+            monkeypatch.setattr(svc_module, "_FETCH_EXECUTOR",
+                                type("ExecutorSeam", (), {"submit": staticmethod(submit_hook)})())
+            caller = threading.Thread(target=call_sector)
+            caller.start()
+            try:
+                assert submitted.wait(2)
+                run.stop("cancelled")  # 排队期间真实父停止
+            finally:
+                release.set()
+            occupied.result(timeout=2)
+            caller.join(timeout=2)
+            assert not caller.is_alive()
+        finally:
+            release.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+        assert requests == []  # 物理供应商零调用
+        assert outcome == ["ResearchStopped"]
+
+
+    def test_akshare_pagination_stops_after_parent_cancel_in_first_page(self):
+        """真实板块分页实证（#123/#126）：仅替换 HTTPAdapter.send——第一页
+        响应内父停止，AkShare 内部分页不再发第二页 wire（patched_request
+        的窄父检查在实际派发前拒绝；独立入口无父回调行为不变）。"""
+        from json import dumps
+        from urllib.parse import parse_qs, urlsplit
+        from unittest.mock import patch
+
+        import akshare
+        import requests
+
+        from src.core.research_run import ResearchRun, ResearchStopped
+
+        run = ResearchRun(10)
+        attempts: list = []
+
+        def fake_send(adapter, request, **kwargs):
+            query = parse_qs(urlsplit(request.url).query)
+            page = int(query["pn"][0])
+            attempts.append((page, run.stop_reason))
+            row = {field: i for i, field in enumerate(query["fields"][0].split(","))}
+            response = requests.Response()
+            response.status_code = 200
+            response.url = request.url
+            response._content = dumps({"data": {"total": 2, "diff": [row]}}).encode()
+            if page == 1:
+                run.stop("cancelled")
+            return response
+
+        import requests as _rq
+
+        from src.core.research_run import (
+            parent_cancel_check,
+            standalone_specialty_scope,
+        )
+
+        with (
+            patch.object(_rq.adapters.HTTPAdapter, "send", fake_send),
+            standalone_specialty_scope(run, monotonic() + 9),
+        ):
+            try:
+                # _bounded_ak 与生产一致：_ak_with_retry 内幂等安装 eastmoney_patch
+                # （Session.request 的窄父检查由此激活），纯 bounded_call 不装
+                from src.services.sector_analysis_service import _bounded_ak
+
+                _bounded_ak(
+                    akshare.stock_board_industry_name_em,
+                    budget=ReportBudget(8, cancel_check=parent_cancel_check.get()),
+                )
+            except ResearchStopped:
+                pass
+        assert attempts == [(1, None)], attempts
+
+
 class TestRetryBudgetClamp:
     """重试器与新出站全部钳制同一取数截止（第一轮审查反例）。"""
 
@@ -306,7 +469,10 @@ class TestSwConstituentWorkerStartDeadline:
             def submit(self, fn, *args, **kwargs):  # noqa: ANN001
                 def run():
                     # RUNNING 后、真正调用供应商之前的调度暂停（0.3s > 0.15s 预算）。
-                    if fn is vendor or fn is svc._ak_with_retry:
+                    # bounded_call 现经 _gated_worker 包裹派发（worker 内先复核
+                    # 派发边界），同样计为「供应商启动前」。
+                    if fn is vendor or fn is svc._ak_with_retry \
+                            or getattr(fn, "__name__", "") == "_gated_worker":
                         time.sleep(0.3)
                     return fn(*args, **kwargs)
 

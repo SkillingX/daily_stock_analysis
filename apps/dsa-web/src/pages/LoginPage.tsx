@@ -4,7 +4,6 @@ import { motion, useMotionValue, useTransform, useSpring } from "motion/react";
 import { Lock, Loader2, Cpu, TrendingUp, Network, ShieldCheck } from "lucide-react";
 import { Button, Input, ParticleBackground } from '../components/common';
 import { UiLanguageToggle } from '../components/i18n/UiLanguageToggle';
-import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ParsedApiError } from '../api/error';
 import { isParsedApiError } from '../api/error';
 import { useAuth } from '../hooks';
@@ -14,16 +13,11 @@ import { SettingsAlert } from '../components/settings';
 const LoginPage: React.FC = () => {
   const { login, passwordSet, setupState } = useAuth();
   const { t } = useUiLanguage();
-  const navigate = useNavigate();
 
   // Set page title
   useEffect(() => {
     document.title = t('login.pageTitle');
   }, [t]);
-  const [searchParams] = useSearchParams();
-  const rawRedirect = searchParams.get('redirect') ?? '';
-  const redirect =
-    rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/';
 
   const [password, setPassword] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
@@ -61,11 +55,11 @@ const LoginPage: React.FC = () => {
     setIsSubmitting(true);
     try {
       const result = await login(password, isFirstTime ? passwordConfirm : undefined);
-      if (result.success) {
-        navigate(redirect, { replace: true });
-      } else {
+      if (!result.success) {
         setError(result.error ?? t('login.loginFailed'));
       }
+      // 登录成功不在此导航：认证状态翻转后由 AppContent 的 /login guard 按
+      // redirect 查询参数统一跳转（issue #124，避免两处导航互相覆盖）。
     } finally {
       setIsSubmitting(false);
     }

@@ -14,7 +14,6 @@ import sys
 import time
 import unittest
 from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -205,20 +204,6 @@ class TestSearchComprehensiveIntelBenchmark(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_keyless_html_provider_enters_scraper(monkeypatch):
-    from src.services import html_scrape_news
-    calls = []
-    def fetch(code, days):
-        calls.append(code)
-        return []
-    monkeypatch.setattr(html_scrape_news, '_fetch_eastmoney_announcements', fetch)
-    provider = html_scrape_news.HTMLScrapeNewsProvider()
-    assert provider.is_available
-    response = provider.search('300260 公告')
-    assert calls == ['300260']
-    assert response.error_message != 'html_scrape 未配置 API Key'
 
 
 def test_retired_html_scrape_provider_is_not_registered():

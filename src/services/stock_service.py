@@ -10,13 +10,11 @@
 """
 
 import logging
-from datetime import datetime, timedelta
+import math
+from datetime import datetime
 from typing import Optional, Dict, Any, List
 
-import pandas as pd
 from pandas import isna as pd_isna
-
-from src.repositories.stock_repo import StockRepository
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +25,6 @@ class StockService:
 
     封装股票数据获取的业务逻辑
     """
-
-    def __init__(self):
-        """初始化股票数据服务"""
-        self.repo = StockRepository()
 
     def get_realtime_quote(self, stock_code: str) -> Optional[Dict[str, Any]]:
         """
@@ -133,32 +127,59 @@ class StockService:
             stock_name = manager.get_stock_name(stock_code)
 
             # 转换为响应格式
+            def _opt_float(value: Any) -> Optional[float]:
+                if value is None or pd_isna(value):
+                    return None
+                parsed = float(value)
+                # 非有限值（±inf）不是测量结果：缺失/不可用统一输出 null，
+                # 避免响应体出现 JSON Infinity（issue #170）。
+                return parsed if math.isfinite(parsed) else None
+
+            def _typed_price(value: Any) -> Optional[float]:
+                """价格字段：None/NaN/±inf/非正都不可用，不伪造 0（issue #170）。"""
+                if value is None or pd_isna(value):
+                    return None
+                parsed = float(value)
+                return parsed if math.isfinite(parsed) and parsed > 0 else None
+
             data: List[Dict[str, Any]] = []
             for _, row in df.iterrows():
                 row_dict: Dict[str, Any] = dict(row)
+                # 日期缺失/NaT 的异型行整行跳过（strftime 前判定），有效兄弟行保留；
+                # 不伪造日期（issue #170）。
                 raw_date = row_dict.get("date")
-                if raw_date is not None and hasattr(raw_date, "strftime"):
-                    date_str: str = raw_date.strftime("%Y-%m-%d")
-                else:
-                    date_str = str(raw_date) if raw_date is not None else ""
+                if raw_date is None or pd_isna(raw_date):
+                    logger.warning(
+                        "获取 %s 历史数据: 日期缺失的 K 线行已跳过", stock_code
+                    )
+                    continue
+                date_str: str = (
+                    raw_date.strftime("%Y-%m-%d")
+                    if hasattr(raw_date, "strftime")
+                    else str(raw_date)
+                )
 
-                def _opt_float(value: Any) -> Optional[float]:
-                    if value is None or pd_isna(value):
-                        return None
-                    return float(value)
-
-                def _req_float(value: Any) -> float:
-                    if value is None or pd_isna(value):
-                        return 0.0
-                    return float(value)
+                prices = {
+                    field: _typed_price(row_dict.get(field))
+                    for field in ("open", "high", "low", "close")
+                }
+                # 价格 K 线四字段必须同为有限正值：任一坏字段会使整根 K 线失真
+                # （孤儿 OHLC 造出错误蜡烛），整行跳过；量/额缺失不影响保留。
+                if any(price is None for price in prices.values()):
+                    logger.warning(
+                        "获取 %s 历史数据: 价格字段无效的 K 线行(%s)已跳过",
+                        stock_code,
+                        date_str,
+                    )
+                    continue
 
                 data.append(
                     {
                         "date": date_str,
-                        "open": _req_float(row_dict.get("open")),
-                        "high": _req_float(row_dict.get("high")),
-                        "low": _req_float(row_dict.get("low")),
-                        "close": _req_float(row_dict.get("close")),
+                        "open": prices["open"],
+                        "high": prices["high"],
+                        "low": prices["low"],
+                        "close": prices["close"],
                         "volume": _opt_float(row_dict.get("volume")),
                         "amount": _opt_float(row_dict.get("amount")),
                         "change_percent": _opt_float(row_dict.get("pct_chg")),

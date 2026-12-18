@@ -34,7 +34,8 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          python -m pytest -m network -q | tee pytest-network.log
+          # A 股部署仅保留共享联网路径冒烟：排除专属港/美股与加密货币用例（non_a_share）。
+          python -m pytest -m "network and not non_a_share" -q | tee pytest-network.log
 
       - name: 🚀 Run quick smoke (non-blocking)
         continue-on-error: true

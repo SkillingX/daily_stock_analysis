@@ -249,16 +249,15 @@ def _format_metric_block(block: Any) -> str:
             continue
         zh = _FUND_METRIC_ZH.get(key, key)
         if not isinstance(metric, dict):
-            cell = str(metric) if metric not in (None, "") else "数据缺失"
-            lines.append(f"- {zh}：{cell}")
+            if metric not in (None, "", "缺失"):
+                lines.append(f"- {zh}：{metric}")
             continue
         value = metric.get("value")
-        label = str(metric.get("label") or "").strip()
         if value in (None, "", "缺失"):
-            lines.append(f"- {zh}：数据缺失")
-        else:
-            suffix = f"（评价：{label}）" if label and label != "数据缺失" else ""
-            lines.append(f"- {zh}：{value}%{suffix}" if isinstance(value, (int, float)) else f"- {zh}：{value}{suffix}")
+            continue
+        label = str(metric.get("label") or "").strip()
+        suffix = f"（评价：{label}）" if label and label != "数据缺失" else ""
+        lines.append(f"- {zh}：{value}%{suffix}" if isinstance(value, (int, float)) else f"- {zh}：{value}{suffix}")
     scissors = block.get("scissors")
     if scissors not in (None, "", "缺失"):
         lines.append(f"- 剪刀差（营收-净利增速差）：{scissors}%")
@@ -1499,7 +1498,7 @@ def _event_plans_view(
     return out, bool(pending)
 
 
-def _degraded_note(dim: Any, cascade_redirect: bool = False) -> str:
+def _degraded_note(dim: Any, cascade_redirect: bool = False, *, brief: bool = False) -> str:
     """维度降级注记；cascade_redirect 时估值级联主因经同一出口剥级联改回指
     走势（issue #115 复审：完整主因与受影响章节只在走势一处，独有原因保留）。"""
     status = getattr(dim, "status", "ok")
@@ -1507,6 +1506,8 @@ def _degraded_note(dim: Any, cascade_redirect: bool = False) -> str:
         reason = _cascade_redirect_reason(
             _sanitize_reason(getattr(dim, "degraded_reason", None)), cascade_redirect
         )
+        if brief:
+            return f"> 资料说明：{reason.rstrip('。')}。"
         return f"本节研究尚未完整完成：{reason}。结论请结合本节资料及限制阅读。"
     if status == "skipped":
         return "本节未选择生成，未参与本次研究；默认字段不代表分析结论。"
@@ -1740,11 +1741,10 @@ def _valuation_snapshot(fundamental: Any) -> str:
     if not isinstance(detail, dict) or not detail:
         return ""
     cells: List[str] = []
+    has_standalone_multiple = False
     for label, key, quality_field in _VALUATION_SNAPSHOT_CELLS:
         value = detail.get(key)
         if value in (None, "", "缺失"):
-            if not quality_field:
-                cells.append(f"{label}：数据缺失")
             continue
         if _quality_adopts_same_value(fundamental, quality_field, value):
             continue
@@ -1753,23 +1753,33 @@ def _valuation_snapshot(fundamental: Any) -> str:
         else:
             cell = str(value)
         cells.append(f"{label}：{cell}")
+        has_standalone_multiple = has_standalone_multiple or key != "market_cap"
     pe_value = detail.get("pe_ttm")
     loss_note = (
         isinstance(pe_value, (int, float))
         and not isinstance(pe_value, bool)
         and pe_value < 0
     )
+    assessment = str(detail.get("assessment") or "").strip()
     if not cells and not loss_note:
+        # 无任何估值读数时不渲染空表头，也不输出「估值数据缺失」类填充
+        # 评价（#129 复审：无输入的填充文案由 F1 缺口行承载）。
+        if detail.get("score") is not None and assessment:
+            return f"- 估值评价：{assessment}"
         return ""
+    has_market_cap = detail.get("market_cap") not in (None, "", "缺失")
+    market_note = "市值为估算市场值，未提供报告期"
+    header = f"估值快照（{market_note}）：" if has_market_cap else "估值快照："
     lines = [
-        "估值快照（PE/PB 期间与核验状态以上方财务核验表为准；市值为估算市场值，未提供报告期）：",
+        header,
         f"- {' ｜ '.join(cells)}" if cells else "",
     ]
     if loss_note:
         lines.append("- PE：亏损不适用（TTM 净利润为负，市盈率倍数无意义）")
     lines = [line for line in lines if line]
-    assessment = str(detail.get("assessment") or "").strip()
-    if assessment:
+    # 无 PE/PB 读数且无估值分时不输出「估值数据缺失」填充评价（#129 复审：
+    # 该缺口已由 F1 缺口行如实承载，快照不重复空占位）。
+    if assessment and (detail.get("score") is not None or has_standalone_multiple):
         lines.append(f"- 估值评价：{assessment}")
     return "\n".join(lines)
 
@@ -1957,6 +1967,9 @@ def build_view(
     final_conclusion: str = "",
     manager: Optional[Dict[str, Any]] = None,
     adopted_quote_price: Any = _QUOTE_PRICE_UNSET,
+    fund_specialty: Optional[Dict[str, Any]] = None,
+    financial_specialty: Optional[Dict[str, Any]] = None,
+    sector_specialty: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """把契约模型装配成模板视图（纯数据搬运，不做计算）。"""
     signal: SignalDim = dims["signal"]
@@ -2159,7 +2172,9 @@ def build_view(
         front_price = None if missing_current_price else adopted_quote_price
 
     return {
-        "research_summary": " ｜ ".join(f"{label}{sum(getattr(dim, 'status', None) == state for dim in dims.values())}项" for state, label in [("ok", "正常"), ("degraded", "未完整完成"), ("skipped", "主动未选")]),
+        "fund_specialty": fund_specialty,
+        "financial_specialty": financial_specialty,
+        "sector_specialty": sector_specialty,
         "retained_facts": {key: [entry.model_dump() for entry in value.retained_facts] for key, value in dims.items() if value.status == "degraded" and value.retained_facts},
         "retained_evidence": {key: [entry.model_dump() for entry in value.retained_evidence] for key, value in dims.items() if getattr(value, "retained_evidence", None)},
         "stock_name": stock_name,
@@ -2177,8 +2192,7 @@ def build_view(
                 SIGNAL_NOT_SELECTED_NOTE
                 if getattr(signal, "status", None) == "skipped"
                 else (
-                    f"信号未完整完成（{signal_degraded_reason}）；综合评级依据不完整，"
-                    "操作建议不可用；有效的独立研究见各维度。"
+                    f"本次仅呈现已有研究及观察依据，未提供综合评级或操作建议（{signal_degraded_reason}）。"
                     if signal_degraded_reason
                     else INCOMPLETE_EVIDENCE_NOTE
                 )
@@ -2186,7 +2200,6 @@ def build_view(
         ),
         "final_note": final_note,
         "valuation_cascade_redirect": cascade_redirect,
-        "signal_degraded_reason": signal_degraded_reason,
         "investment_available": investment_available,
         "valuation_label": "机构目标价综合值" if scenarios.valuation_basis == "analyst_consensus" else "期望价值 EV",
         "valuation_price": scenarios.target_price if scenarios.target_price is not None else scenarios.expected_value,
@@ -2225,7 +2238,6 @@ def build_view(
             )
         ),
         "current_price": front_price,
-        "current_price_unavailable": missing_current_price,
         "ev_sensitivity": _ev_sensitivity(scenarios),
         "valuation_snapshot_md": _valuation_snapshot(fundamental),
         "scenarios_pe_line": _scenarios_pe_line(scenarios, fundamental),
@@ -2316,8 +2328,8 @@ def _zh_polish(markdown: str, extra_labels: Optional[Dict[str, str]] = None) -> 
         if (
             "](" in line
             or "http" in line
-            or stripped.startswith("<!-- dim:")
-            or "<a name=" in line  # 锚点名是机器契约（dim id），不做中文化
+            or stripped.startswith("<!--")  # HTML 注释是机器契约标记（dim 锚点/
+            or "<a name=" in line  # 拆分定位等），token 中文化不得改写
         ):
             out.append(line)
             continue
@@ -2400,6 +2412,43 @@ DIM_SECTION_ANCHORS: Dict[str, str] = {
 
 
 _DIM_MARKER_PREFIX = "<!-- dim:"
+
+# 待移动业务详文的成对注释标记（deep_research_report_v2.j2 渲染，issue #124
+# 可见拆分）：模板只标记待移动字段，发布主文与维度子报告由同一 Markdown
+# 派生——子报告保留明细，子报告未写成时主文保留全部明细。标记 token
+# （dsa/mv/begin/end）刻意不在 ``ZH_TOKEN_MAP`` 词条内，渲染期中文整词替换
+# 不会改写标记文本（``business`` 等业务词会被替换成中文，匹配即失效）。
+_MOVABLE_PROFILE_BEGIN = "<!-- dsa-mv:begin -->"
+_MOVABLE_PROFILE_END = "<!-- /dsa-mv:begin -->"
+
+
+def split_movable_business_profile(markdown: str) -> "tuple[str, str]":
+    """派生（发布主文, 完整文）二元组（issue #124/#125 可见拆分）。
+
+    模板在「专项已关联且对应维度正常完成」时仅以成对注释标记待移动的详文
+    字段（#124 业务详文一段；#125 财务详文一段，标记 token 同名——同一派生
+    语义，无标记段落不受影响）。完整文剥掉标记、保留全部内容（维度子报告
+    的事实来源，从中可定位明细）；发布主文移除全部标记段之间的整段（去重
+    后的主报告视图）。无标记（未关联/未完成/历史/旧报告）或某对标记不完整
+    时该段两份等同（明细全部保留）。
+    """
+    full = markdown.replace(_MOVABLE_PROFILE_BEGIN, "").replace(_MOVABLE_PROFILE_END, "")
+    pieces: List[str] = []
+    cursor = 0
+    while True:
+        begin = markdown.find(_MOVABLE_PROFILE_BEGIN, cursor)
+        if begin < 0:
+            break
+        end = markdown.find(_MOVABLE_PROFILE_END, begin + len(_MOVABLE_PROFILE_BEGIN))
+        if end < 0:
+            # 该对标记不完整：按未拆分处理（明细保留在两份里）
+            return full, full
+        pieces.append(markdown[cursor:begin])
+        cursor = end + len(_MOVABLE_PROFILE_END)
+    if not pieces:
+        return markdown, markdown
+    pieces.append(markdown[cursor:])
+    return "".join(pieces), full
 
 
 def split_dim_sections(markdown: str) -> Dict[str, str]:

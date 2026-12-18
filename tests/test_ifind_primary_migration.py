@@ -1734,7 +1734,8 @@ def test_capital_tool_note_labels_actual_ifind_source(probe_transport):
 def test_failed_flow_note_keeps_original_reason_and_fallback_source(choice_transport, monkeypatch):
     """iFinD 失败回退 Choice（issue #73 后仅限非深研 scope）：失败 note 标实际
     回退来源，iFinD 原始失败原因保留；深研 scope（include_sector_flows=False）
-    不再回退 Choice，按缺口如实披露（零 Choice 出站）。"""
+    不再回退 Choice，按缺口如实披露（零 Choice 出站）；全部窗口失败且零已
+    验证事实时顶层如实 failed（issue #174 全失败语义，不伪装 partial）。"""
     from data_provider.cross_source_validator import SourceReadError
     from src.agent.tools.data_tools import _handle_get_capital_flow
 
@@ -1763,12 +1764,12 @@ def test_failed_flow_note_keeps_original_reason_and_fallback_source(choice_trans
 
     monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(native))
     # 深研身份（run + false-scope 开关，issue #73）：零 Choice 出站，iFinD 失败
-    # 如实披露（块 partial + 原始失败原因随块保留，不回退 Choice 补窗）。
+    # 如实披露（块 failed + 原始失败原因随块保留，不回退 Choice 补窗）。
     from src.core.research_run import ResearchRun as _FlowRun
     with _FlowRun(120).bind():
         deep_result = _handle_get_capital_flow("300398", include_sector_flows=False)
     assert deep_result["source"] == "ifind"
-    assert deep_result["status"] == "partial"
+    assert deep_result["status"] == "failed"
     assert any("timeout" in str(item) for item in deep_result.get("errors", [])), "iFinD 原始失败原因必须随块保留"
     # 非深研消费者（无 run）：既有有界回退保持原行为
     result = _handle_get_capital_flow("300398", include_sector_flows=True)

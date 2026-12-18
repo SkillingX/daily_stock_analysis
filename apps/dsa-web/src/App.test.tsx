@@ -48,6 +48,10 @@ vi.mock('./pages/TokenUsagePage', () => ({
   default: () => <div data-testid="token-usage-page">Usage</div>,
 }));
 
+vi.mock('./pages/StockScreeningPage', () => ({
+  default: () => <div data-testid="screening-page">Screening</div>,
+}));
+
 vi.mock('./pages/SettingsPage', () => ({
   default: () => <div data-testid="settings-page">Settings</div>,
 }));
@@ -120,13 +124,18 @@ describe('App routing behavior', () => {
     expect(screen.queryByTestId('home-page')).not.toBeInTheDocument();
   });
 
-  it('routes /usage to the token usage page after auth is ready', async () => {
-    window.history.pushState({}, '', '/usage');
+  it.each([
+    ['/usage', 'token-usage-page'],
+    ['/screening', 'screening-page'],
+    ['/settings', 'settings-page'],
+  ])('routes %s to its page after auth is ready', async (pathname, testId) => {
+    // 选股/用量/设置仅从导航隐藏，旧路由 URL 必须继续可达
+    window.history.pushState({}, '', pathname);
 
     render(<App />);
 
-    expect(await screen.findByTestId('token-usage-page')).toBeInTheDocument();
-    expect(setCurrentRoute).toHaveBeenCalledWith('/usage');
+    expect(await screen.findByTestId(testId)).toBeInTheDocument();
+    expect(setCurrentRoute).toHaveBeenCalledWith(pathname);
     expect(screen.queryByTestId('home-page')).not.toBeInTheDocument();
   });
 

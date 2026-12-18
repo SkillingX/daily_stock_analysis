@@ -475,7 +475,7 @@ class TestFinalConclusion:
         assert "见「三、走势」" not in result.final_conclusion
         # 报告语义：正文首屏按真实状态渲染降级说明（真实原因 + 回指走势），
         # 模型终读文本不进正文。
-        assert "综合评级依据不完整" in result.markdown
+        assert "未提供综合评级或操作建议" in result.markdown
         assert "主缺口与受影响章节见「三、走势」" in result.markdown
         assert "总评分 50 分" not in result.markdown
         assert "## 一、结论" in result.markdown
