@@ -534,9 +534,9 @@ class AnalysisTaskQueue:
                     )
                 except Exception:
                     # Roll back the current batch to avoid partial submission.
-                    self._rollback_submitted_tasks_locked(
-                        created_task_ids + [task_info.task_id]
-                    )
+                    # task_info.task_id 已在创建循环内记入 created_task_ids，
+                    # 直接整表回滚即可（重复条目幂等但语义上属重复记账）。
+                    self._rollback_submitted_tasks_locked(created_task_ids)
                     raise
 
                 self._futures[task_info.task_id] = future

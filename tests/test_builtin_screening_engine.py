@@ -693,6 +693,120 @@ class RawPrecisionAndFlagTest(unittest.TestCase):
         self.assertNotIn("600001", codes)
         self.assertIn("000002", codes)
 
+    def test_mixed_market_flag_forms_classified_exact(self) -> None:
+        """混合 JSON 形态的 f13 行：真缺失跳过、数值等价归一、显式畸形计数。
+
+        缺失（键缺省/null/"nan"）不猜；0/0.0/1/1.0/Decimal 等价；域矛盾、
+        域外数值（2、"2"、"0.5"）与布尔（false）判不合格并计入
+        market_mismatch_rows。
+        """
+        from decimal import Decimal
+
+        def raw_row(code: str, name: str, **overrides: Any) -> Dict[str, Any]:
+            row: Dict[str, Any] = {
+                "f12": code,
+                "f14": name,
+                "f2": 10.0,
+                "f3": 0.5,
+                "f6": 200_000_000.0,
+                "f8": 2.0,
+                "f10": 1.2,
+                "f20": 20_000_000_000.0,
+                "f21": 18_000_000_000.0,
+                "f23": 1.0,
+                "f100": "银行",
+                "f115": 6.0,
+                "f124": 1797561000,
+            }
+            row.update(overrides)
+            return row
+
+        raw = pd.DataFrame(
+            [
+                raw_row("600101", "键缺省缺失"),  # f13 缺键 → pandas 缺失
+                raw_row("600102", "null缺失", f13=None),
+                raw_row("600103", "float等价", f13=1.0),
+                raw_row("600104", "Decimal等价", f13=Decimal("1")),
+                raw_row("600105", "沪码深标", f13=0),
+                raw_row("600106", "域外整数", f13=2),
+                raw_row("600107", "域外文本", f13="2"),
+                raw_row("600108", "布尔标志", f13=False),
+                raw_row("600109", "域外小数", f13="0.5"),
+                raw_row("600110", "nan文本哨兵", f13="nan"),
+            ]
+        )
+        df = builtin_engine.normalize_snapshot(raw, source="eastmoney_clist")
+        result = _run(df, now=_BASE_OBSERVED)
+        codes = {item["code"] for item in result["candidates"]}
+        self.assertEqual({"600101", "600102", "600103", "600104", "600110"}, codes)
+        counts = result["qualification_counts"]
+        self.assertEqual(5, counts.get("market_mismatch_rows"))
+
+
+class EmptyResultConvergenceTest(unittest.TestCase):
+    """空结果与非空结果共用同一 payload 结构：漏斗恒含 returned 阶段；
+    空因按准入/标志全剔、矛盾重复清空、必需字段缺失、真实越界区分披露。"""
+
+    def _assert_converged_payload(self, result: Dict[str, Any]) -> None:
+        self.assertEqual([], result["candidates"])
+        self.assertEqual(0, result["returned_count"])
+        self.assertEqual(0, result["candidate_count"])
+        self.assertEqual({}, result["factor_data_coverage"])
+        self.assertEqual([], result["portfolio_concentration_notes"])
+        returned = result["funnel"][-1]
+        self.assertEqual("returned", returned["stage"])
+        self.assertEqual(0, returned["count_in"])
+        self.assertEqual(0, returned["count_out"])
+
+    def test_all_malformed_flags_disclose_admission_empty(self) -> None:
+        rows = [
+            _snapshot_row("600001", "畸形甲", market_flag=2),
+            _snapshot_row("600002", "畸形乙", market_flag="2"),
+            _snapshot_row("600003", "畸形丙", market_flag=False),
+        ]
+        result = _run(_snapshot(rows))
+        self._assert_converged_payload(result)
+        degradation = " ".join(result["degradation"])
+        self.assertIn("a_share_admission_empty", degradation)
+        self.assertNotIn("hard_filter_empty", degradation)
+        self.assertNotIn("insufficient_data", degradation)
+        self.assertEqual(3, result["qualification_counts"].get("market_mismatch_rows"))
+
+    def test_all_out_of_threshold_discloses_hard_filter_empty(self) -> None:
+        rows = [
+            _snapshot_row("600001", "价格越界甲", price=100.0),
+            _snapshot_row("600002", "价格越界乙", price=90.0),
+        ]
+        result = _run(_snapshot(rows))
+        self._assert_converged_payload(result)
+        degradation = " ".join(result["degradation"])
+        self.assertIn("hard_filter_empty", degradation)
+        self.assertNotIn("insufficient_data", degradation)
+        self.assertNotIn("a_share_admission_empty", degradation)
+
+    def test_all_non_equity_codes_disclose_admission_empty(self) -> None:
+        rows = [
+            _snapshot_row("110001", "可转债"),
+            _snapshot_row("510300", "ETF"),
+        ]
+        result = _run(_snapshot(rows))
+        self._assert_converged_payload(result)
+        self.assertIn("a_share_admission_empty", " ".join(result["degradation"]))
+        self.assertEqual(
+            2, result["qualification_counts"].get("admission_rejected_rows")
+        )
+
+    def test_all_conflict_duplicates_disclose_dedup_conflict_empty(self) -> None:
+        rows = [
+            _snapshot_row("600061", "矛盾甲", pe_ttm=9.0),
+            _snapshot_row("600061", "矛盾乙", pe_ttm=12.0),
+        ]
+        result = _run(_snapshot(rows))
+        self._assert_converged_payload(result)
+        degradation = " ".join(result["degradation"])
+        self.assertIn("dedup_conflict_empty", degradation)
+        self.assertNotIn("a_share_admission_empty", degradation)
+
 
 class SessionWindowTest(unittest.TestCase):
     """会话窗口资格：过期会话行剔除、全过期拒绝、盘前窗口回退。"""

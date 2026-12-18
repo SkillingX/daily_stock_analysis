@@ -28,6 +28,7 @@ import multiprocessing
 import os
 import random
 import time
+from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Optional, Dict, Any, List, Set, Tuple, cast
@@ -474,7 +475,12 @@ def _fetch_eastmoney_clist_page(page: int, *, deadline: float) -> Dict[str, Any]
                 },
             )
             response.raise_for_status()
-            payload = response.json()
+            # 浮点字面量按 Decimal 解析：默认 float 解析会在供应商边界丢
+            # 超精度（如 f115=15.000000000000000001 被舍入为 15.0，越过
+            # pe_ttm_max=15 硬阈值的行被误判合格）。下游 normalize_snapshot
+            # 以原始十进制文本做阈值判定，Decimal 在 DataFrame/to_numeric
+            # 中按既有 float 路径收敛，评分语义不变。
+            payload = response.json(parse_float=Decimal)
             if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
                 raise RuntimeError("eastmoney clist 响应形状异常（缺 data 对象）")
             return cast(Dict[str, Any], payload)

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 内置选股 provider 边界保精度：东财 clist 响应以 `response.json(parse_float=Decimal)` 解析——修复前默认 float 解析在供应商边界就把超精度字面量舍入（`f115=15.000000000000000001` 被舍为 15.0，越过 `pe_ttm_max=15` 硬阈值的行被误判合格），现在原始十进制在进入 DataFrame 前不丢精度，硬过滤精确文本判定、去重签名、持久化与重启重放全程一致（回归使用真实 `requests.Response` 原始未加引号字节经公共取数适配与服务链路，含精确最大值 15 与超精度 >15 对照）。
+- [修复] 内置选股 f13 市场标志三态分类：真缺失（null/缺键/pandas NaN/空串/"nan" 占位）跳过一致性判定不计数；数值等价（0/0.0/1/1.0、Decimal 与 "0"/"1"/"0.0"/"1.0" 文本，直接与 Decimal 0/1 精确比较）正常校验；显式畸形（2、"2"、略大于 1 的超精度字面量、false/true 布尔、±Inf）与域矛盾一并剔除并计入 `market_mismatch_rows` 披露——修复前显式 2/"2"/false 被当作缺失混过一致性检查、float 2.0 被当作域内深市标志；落库对未数值化列中的 Decimal 保留精确十进制文本（此前 float 舍入会让「略大于 1 的显式标志」原始运行拒绝、重启重放却合格）。
+- [修复] 内置选股空结果与非空结果收敛为单一 payload 构造：漏斗恒含 `returned` 阶段（空结果 `count_in=count_out=0`）；空因区分披露 `a_share_admission_empty`（全部行在准入/市场标志判定被剔除）、`dedup_conflict_empty`（全部行同码矛盾重复）、`insufficient_data`（必需字段缺失）、`hard_filter_empty`（数据齐备但均不满足阈值）——修复前空结果省略 returned 阶段，且全部行在准入前被剔时误报为"数据齐备但均不满足阈值"。
+- [修复] 晋升 flow fixture setup 失败窗口：原 DB/队列单例的恢复清理注册前移到 detach 边界（模型 loopback 绑定等 setup 中途失败不再丢失原单例），uvicorn stop 清理在服务线程启动后立即注册（就绪等待超时不泄漏服务线程）；新增哨兵单例回归证明注入的 `ThreadingHTTPServer` OSError 在旧注册顺序下确实丢失单例、修复后恢复一致。
+- [改进] 收敛 `SystemConfigService.get_config` 与 `mutate_stock_list` 共用的 effective 快照合并（saved-first + runtime fallback）为单一私有入口，消除 Docker 运行时注入值解析规则在两个入口间的漂移面；任务队列批量回滚移除重复 task_id（失败任务已在创建循环记入回滚集合）。
+- [文档] `docs/builtin-screening.md`：候选全选控件位置更正为晋升工具栏（非表格表头）；补充 f13 三态分类与 `market_mismatch_rows` 计数口径、provider 边界 `parse_float=Decimal` 保精度链路、漏斗 returned 阶段与空因四分披露。
 - [修复] STOCK_LIST 突变（自选 add/remove 与候选晋升共用）基准列表改用与设置 GET 一致的 effective 值解析：显式保存值优先（显式保存的空列表覆盖运行时注入），`STOCK_LIST` 未持久化时回退 Docker 进程环境注入的运行时值——修复前突变只读原始 `.env`，remove 对注入列表报 200 但不生效、add 把注入列表整体替换成只含新码（issue #181 review）。
 - [修复] 候选晋升 analysis 动作对终态（FAILED/CANCELLED）已记录任务不再凭内存状态直接重开，与重启后共用同一持久化历史判定：报告已落库（真实管线先存历史后组装响应，组装失败会显示 FAILED）的重试复用原报告 task_id 且零队列重提交，确认无历史才重放；晋升账本初始读取失败同样以 503 `promotion_ledger_unavailable` 拒绝且零队列请求；候选规范形匹配正则显式 ASCII（`[0-9]{6}`）；移除 unreachable 的 `submit_lost` 拒绝原因契约枚举与文档引用（issue #181 review）。
 - [测试] 晋升 flow fixture 全量隔离进程状态：整体快照/还原 os.environ（修复 setup_env dotenv 注入与 ENABLED_MARKETS 等键跨文件泄漏）、关闭 fixture 引擎并恢复原 DatabaseManager 单例后才删除临时 DB（自检断言恢复一致）、新增 loopback socket guard 阻断可选开关之外的残余出站；移除无调用者的 `ScreeningPromotionRepository.record`（issue #181 review）。

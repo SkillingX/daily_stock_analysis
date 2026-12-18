@@ -291,36 +291,57 @@ def _parse_vendor_timestamp(value: Any) -> Optional[pd.Timestamp]:
         return None
 
 
-def _market_flag_value(market_flag: Any) -> Optional[int]:
-    """显式市场标志归一化为 0/1；数值型（0/0.0/1/1.0）均接受，缺失返回 None。
+def _classify_market_flag(market_flag: Any) -> Tuple[str, Optional[int]]:
+    """f13 显式市场标志三态分类：``("missing"|"valid"|"malformed", 归一值)``。
 
-    字符串 "0"/"1" 同样接受；其他无法明确解释的值返回 None（按缺失处理，
-    不猜测）。 None/NaN 与缺列走缺失路径，数值化避免 0.0 这类跨行 dtype
-    副作用把显式标志误判为缺失。
+    - ``missing``：真缺失哨兵（None、pandas 缺失填充 NaN、空串/"nan"/
+      "none"/"<na>" 占位）——一致性判定不猜，按跳过处理；
+    - ``valid``：可明确解释为 0/1 的数值等价（int/float/Decimal 与
+      "0"/"1"/"0.0"/"1.0" 等数值文本），直接与 Decimal 0/1 精确比较；
+    - ``malformed``：显式给出但无法解释或超出 0/1 域（如 2、"2"、
+      1.000000000000000001、false/true 布尔、±Inf）——按市场标志不合格
+      剔除并计入 ``market_mismatch_rows`` 披露，不得当作缺失混过一致性
+      检查；重放判定与原始运行一致。
     """
     if market_flag is None:
-        return None
-    if isinstance(market_flag, float):
-        if math.isnan(market_flag):
-            return None
-        if market_flag.is_integer():
-            return int(market_flag)
-        return None
+        return "missing", None
     if isinstance(market_flag, bool):
-        return None
-    if isinstance(market_flag, int):
-        return market_flag if market_flag in (0, 1) else None
-    text = str(market_flag).strip()
-    if text in ("0", "1"):
-        return int(text)
-    return None
+        # bool 是 int 子类，必须先于数值分支：显式 false/true 是畸形标志。
+        return "malformed", None
+    if isinstance(market_flag, (int, float, Decimal)):
+        number = Decimal(str(market_flag))
+    else:
+        text = str(market_flag).strip()
+        if not text or text.lower() in {"nan", "none", "<na>"}:
+            return "missing", None
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return "malformed", None
+    if not number.is_finite():
+        if number.is_nan():
+            # NaN 是 pandas 缺失填充哨兵（如 dict 行缺键），与真缺失同路径。
+            return "missing", None
+        # ±Inf 是显式非有限供应商值：不合格计数，不按缺失跳过。
+        return "malformed", None
+    if number == 0:
+        return "valid", 0
+    if number == 1:
+        return "valid", 1
+    return "malformed", None
 
 
 def _market_flag_matches_code(market_flag: Any, code: str) -> bool:
-    """f13 市场标志（1=沪，0=深/北）与 6 位代码前缀一致性；缺失不猜。"""
-    flag = _market_flag_value(market_flag)
-    if flag is None:
+    """f13 市场标志（1=沪，0=深/北）与 6 位代码前缀一致性。
+
+    缺失不猜（跳过）；显式畸形或域外值判为不匹配，与域矛盾一并计入
+    ``market_mismatch_rows`` 披露。
+    """
+    status, flag = _classify_market_flag(market_flag)
+    if status == "missing":
         return True
+    if status == "malformed":
+        return False
     if flag == 1:
         return code.startswith("6")
     return not code.startswith("6")
@@ -1203,6 +1224,8 @@ def run_screen(
             lambda row: not _market_flag_matches_code(row.get("market_flag"), str(row.get("code") or "")),
             axis=1,
         )
+        # 计数口径：域矛盾（沪码深标）与显式畸形/域外标志（如 2、false、
+        # "2"）都计入 market_mismatch_rows；真缺失（None/NaN）跳过不计数。
         counts["market_mismatch_rows"] = int(mismatch_mask.sum())
         admitted = admitted[~mismatch_mask].reset_index(drop=True)
     admitted_count = len(admitted)
@@ -1224,102 +1247,84 @@ def run_screen(
     ]
     qualification_counts = {key: value for key, value in counts.items() if value}
 
+    # 5. 全队列评分 → 排序 → 风险软扣分 → 组合约束 → 重排（封顶保持前缀）；
+    #    空结果与非空结果共用同一 payload 结构（漏斗恒含 returned 阶段）。
+    returned: List[Dict[str, Any]] = []
+    coverage: Dict[str, int] = {}
+    portfolio_notes: List[str] = []
     if after_filter_count == 0:
-        missing_removed_total = sum(
-            int(step.get("removed_missing") or 0) for step in waterfall
-        )
-        if missing_removed_total > 0:
-            degradation.append(
-                f"insufficient_data: {missing_removed_total} 行因必需字段缺失被剔除，"
-                "当前数据不足以支撑有效筛选；越界剔除另有计数"
-            )
+        if deduped_count == 0:
+            # 无输入进入硬过滤：区分准入/标志全剔与矛盾重复清空，不得把
+            # "无合格输入"误报为"数据齐备但均不满足阈值"。
+            if admitted_count == 0:
+                degradation.append(
+                    f"a_share_admission_empty: 全部 {clocked_count} 行在 A 股准入/市场标志"
+                    "判定中被剔除（非股票证券段或不合格市场标志），无可筛输入"
+                )
+            else:
+                degradation.append(
+                    f"dedup_conflict_empty: 全部 {admitted_count} 行为同码矛盾重复，"
+                    "整组排除后无可筛输入"
+                )
         else:
-            degradation.append("hard_filter_empty: 硬过滤后无合格候选（数据齐备但均不满足阈值）")
-        return {
-            "engine": ENGINE_ID,
-            "strategy": STRATEGY_ID,
-            "strategy_version": STRATEGY_VERSION,
-            "market": STRATEGY_MARKET,
-            "run_id": "",
-            "snapshot_count": snapshot_count,
-            "eligible_count": deduped_count,
-            "after_filter_count": 0,
-            "returned_count": 0,
-            "funnel": funnel,
-            "filter_waterfall": waterfall,
-            "qualification_counts": qualification_counts,
-            "candidates": [],
-            "candidate_count": 0,
-            "factor_data_coverage": {},
-            "snapshot_source": snapshot_source,
-            "snapshot_observed_at": snapshot_observed_at,
-            "snapshot_fetched_at": snapshot_fetched_at,
-            "snapshot_as_of": effective_now.isoformat(),
-            "snapshot_phase": snapshot_phase,
-            "session_date": session_date,
-            "data_scope": _data_scope_note(
-                snapshot_source=snapshot_source,
-                snapshot_observed_at=snapshot_observed_at,
-                snapshot_phase=snapshot_phase,
-                session_date=session_date,
-            ),
-            "effective_factor_weights": normalized_factor_weights(),
-            "llm_ranked": False,
-            "ranking_mode": "factor",
-            "degradation": degradation,
-            "risk_enabled": True,
-            "portfolio_diversity_enabled": True,
-            "portfolio_concentration_notes": [],
-        }
+            missing_removed_total = sum(
+                int(step.get("removed_missing") or 0) for step in waterfall
+            )
+            if missing_removed_total > 0:
+                degradation.append(
+                    f"insufficient_data: {missing_removed_total} 行因必需字段缺失被剔除，"
+                    "当前数据不足以支撑有效筛选；越界剔除另有计数"
+                )
+            else:
+                degradation.append("hard_filter_empty: 硬过滤后无合格候选（数据齐备但均不满足阈值）")
+    else:
+        scored = _sort_screened_candidates(compute_screen_scores(filtered))
+        coverage = _factor_data_coverage(filtered)
+        ranked = list(scored.iterrows())
+        picks: List[Dict[str, Any]] = []
+        for _, row in ranked:
+            factor_scores = {
+                factor: float(row.get(f"factor_{factor}_score"))
+                for factor in FACTOR_WEIGHTS
+                if f"factor_{factor}_score" in row.index
+            }
+            risk_points, risk_flags = assess_pick_risk(row)
+            screen_score = round(float(row.get("screen_score") or 0.0), 4)
+            pick: Dict[str, Any] = {
+                "rank": 0,
+                "code": str(row.get("code") or ""),
+                "name": _safe_name(row.get("name")),
+                "screen_score": screen_score,
+                "final_score": screen_score,
+                "price": _finite_or_none(row.get("price")),
+                "change_pct": _finite_or_none(row.get("change_pct")),
+                "amount": _finite_or_none(row.get("amount")),
+                "total_mv": _finite_or_none(row.get("total_mv")),
+                "turnover_rate": _finite_or_none(row.get("turnover_rate")),
+                "volume_ratio": _finite_or_none(row.get("volume_ratio")),
+                "pe_ttm": _finite_or_none(row.get("pe_ttm")),
+                "pb_ratio": _finite_or_none(row.get("pb_ratio")),
+                "industry": _safe_name(row.get("industry")),
+                "factor_scores": factor_scores,
+                "missing_factors": _candidate_missing_factors(row),
+                "reason": _format_reason(factor_scores),
+                "risk_level": "",
+                "risk_score": 0.0,
+                "risk_penalty": 0.0,
+                "risk_flags": [],
+                "portfolio_penalty": 0.0,
+                "portfolio_flags": [],
+                "llm_ranked": False,
+            }
+            pick["_risk_points"] = risk_points
+            pick["_risk_flags"] = risk_flags
+            picks.append(pick)
 
-    # 5. 全队列评分 → 排序 → 风险软扣分 → 组合约束 → 重排（封顶保持前缀）
-    scored = _sort_screened_candidates(compute_screen_scores(filtered))
-    coverage = _factor_data_coverage(filtered)
-    ranked = list(scored.iterrows())
-    picks: List[Dict[str, Any]] = []
-    for _, row in ranked:
-        factor_scores = {
-            factor: float(row.get(f"factor_{factor}_score"))
-            for factor in FACTOR_WEIGHTS
-            if f"factor_{factor}_score" in row.index
-        }
-        risk_points, risk_flags = assess_pick_risk(row)
-        screen_score = round(float(row.get("screen_score") or 0.0), 4)
-        pick: Dict[str, Any] = {
-            "rank": 0,
-            "code": str(row.get("code") or ""),
-            "name": _safe_name(row.get("name")),
-            "screen_score": screen_score,
-            "final_score": screen_score,
-            "price": _finite_or_none(row.get("price")),
-            "change_pct": _finite_or_none(row.get("change_pct")),
-            "amount": _finite_or_none(row.get("amount")),
-            "total_mv": _finite_or_none(row.get("total_mv")),
-            "turnover_rate": _finite_or_none(row.get("turnover_rate")),
-            "volume_ratio": _finite_or_none(row.get("volume_ratio")),
-            "pe_ttm": _finite_or_none(row.get("pe_ttm")),
-            "pb_ratio": _finite_or_none(row.get("pb_ratio")),
-            "industry": _safe_name(row.get("industry")),
-            "factor_scores": factor_scores,
-            "missing_factors": _candidate_missing_factors(row),
-            "reason": _format_reason(factor_scores),
-            "risk_level": "",
-            "risk_score": 0.0,
-            "risk_penalty": 0.0,
-            "risk_flags": [],
-            "portfolio_penalty": 0.0,
-            "portfolio_flags": [],
-            "llm_ranked": False,
-        }
-        pick["_risk_points"] = risk_points
-        pick["_risk_flags"] = risk_flags
-        picks.append(pick)
-
-    picks = _apply_risk_overlay(picks)
-    picks, portfolio_notes = apply_portfolio_overlay(picks)
-    returned = picks[:max_results]
-    for index, pick in enumerate(returned, start=1):
-        pick["rank"] = index
+        picks = _apply_risk_overlay(picks)
+        picks, portfolio_notes = apply_portfolio_overlay(picks)
+        returned = picks[:max_results]
+        for index, pick in enumerate(returned, start=1):
+            pick["rank"] = index
 
     funnel.append({"stage": "returned", "count_in": after_filter_count, "count_out": len(returned)})
 
@@ -1421,6 +1426,13 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(item) for item in value]
     if isinstance(value, pd.Timestamp):
         return value.isoformat()
+    if isinstance(value, Decimal):
+        # 供应商 parse_float=Decimal 只让数值列的精确文本伴随列承担资格
+        # 判定；数值列本身在归一化时已收敛 float64。这里兜底 market_flag
+        # 等未数值化列中的 Decimal：存储精确十进制文本（分类器按数值文本
+        # 同精度解析），float 舍入会让「略大于 1 的显式标志」在重放翻转
+        # 判定（原始运行拒绝、重放却合格）。
+        return str(value) if value.is_finite() else None
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, (np.integer,)):

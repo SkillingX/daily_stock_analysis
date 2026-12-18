@@ -24,7 +24,8 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
+from unittest.mock import patch
 
 
 import pandas as pd
@@ -49,7 +50,7 @@ _CANDIDATE = "600000"
 _SESSION_DATE = "2026-12-18"
 
 
-def _install_provider_fixture() -> None:
+def _install_provider_fixture() -> Callable[[], None]:
     """合成日线回放 + 限定本地行情源（真实分析管线其余不变）。
 
     返回还原函数：恢复被覆盖的类方法原实现，避免同进程后续测试继承
@@ -214,6 +215,10 @@ class PromotionFlowTestCase(unittest.TestCase):
         # _tasks.clear() 不得清到全局队列。
         DatabaseManager._instance = None
         AnalysisTaskQueue._instance = None
+        # 恢复注册在 detach 边界：后续任何 setup 失败（如模型 loopback
+        # 绑定 OSError）也必须还原原 DB/队列单例，不得让单例丢失。LIFO
+        # 顺序不变——后注册的服务停止、fixture 还原仍先于本清理执行。
+        cls.addClassCleanup(cls._restore_singletons_and_verify)
         cls.addClassCleanup(cls._restore_env_and_verify)
 
         model_server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelFixtureHandler)
@@ -282,16 +287,14 @@ class PromotionFlowTestCase(unittest.TestCase):
         cls.addClassCleanup(cls._install_race_patch())
         cls.addClassCleanup(cls._install_loopback_socket_guard())
         # 清理为 LIFO：服务先停、Config 单例重置，然后关闭 fixture 引擎与
-        # 线程池并恢复原 DB/队列单例，最后才删除临时目录（含临时 DB 文件）。
-        cls.addClassCleanup(cls._restore_singletons_and_verify)
-
+        # 线程池并恢复原 DB/队列单例（注册在上方 detach 边界），最后才删除
+        # 临时目录（含临时 DB 文件）。
         from src.config import Config
 
         Config.reset_instance()
         cls.addClassCleanup(Config.reset_instance)
         cls._seed_run()
         cls._start_server()
-        cls.addClassCleanup(cls._stop_server)
 
         # 真实登录：首次设置管理员密码，取得会话 cookie。
         cls.auth = requests.Session()
@@ -407,6 +410,9 @@ class PromotionFlowTestCase(unittest.TestCase):
             target=cls.server.run, kwargs={"sockets": [listener]}, daemon=True
         )
         cls.server_thread.start()
+        # 停止清理在启动后立即注册（先于就绪等待）：健康检查超时抛出时
+        # uvicorn 也必须被停掉，不得泄漏服务线程。
+        cls.addClassCleanup(cls._stop_server)
         cls.base = f"http://127.0.0.1:{cls.port}"
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -677,6 +683,51 @@ class PromotionFlowTestCase(unittest.TestCase):
         self.assertEqual("already_promoted", repeat_item["status"])
         self.assertEqual(task_id, repeat_item["existing_task_id"])
         self.assertEqual(0, len(queue._analyzing_stocks))
+
+
+class PromotionFlowSetupFailureIsolationTest(unittest.TestCase):
+    """setUpClass 中途失败不得丢失进程级状态（回归：单例 detach 与清理注册
+    之间曾存在窗口——注入的模型 loopback 绑定 OSError 会让 doClassCleanups
+    丢失原 DB/队列单例）。哨兵单例使断言与套件上下文无关。"""
+
+    def test_setup_failure_restores_singletons_and_env(self) -> None:
+        from src.services.task_queue import AnalysisTaskQueue
+        from src.storage import DatabaseManager
+
+        class _SentinelDB:
+            _engine = None
+
+        class _SentinelQueue:
+            def shutdown(self) -> None:
+                pass
+
+        saved_db = DatabaseManager._instance
+        saved_queue = AnalysisTaskQueue._instance
+        sentinel_db = _SentinelDB()
+        sentinel_queue = _SentinelQueue()
+        env_snapshot = dict(os.environ)
+        DatabaseManager._instance = sentinel_db
+        AnalysisTaskQueue._instance = sentinel_queue
+
+        def injected_bind_failure(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("injected model loopback bind failure")
+
+        try:
+            with patch(
+                "tests.test_screening_promotion_flow.ThreadingHTTPServer",
+                injected_bind_failure,
+            ):
+                with self.assertRaises(OSError):
+                    PromotionFlowTestCase.setUpClass()
+                # unittest 在 setUpClass 失败后正是执行 doClassCleanups。
+                PromotionFlowTestCase.doClassCleanups()
+
+            self.assertIs(sentinel_db, DatabaseManager._instance)
+            self.assertIs(sentinel_queue, AnalysisTaskQueue._instance)
+            self.assertEqual(env_snapshot, dict(os.environ))
+        finally:
+            DatabaseManager._instance = saved_db
+            AnalysisTaskQueue._instance = saved_queue
 
 
 if __name__ == "__main__":

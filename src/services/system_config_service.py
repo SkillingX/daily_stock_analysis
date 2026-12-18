@@ -420,11 +420,15 @@ class SystemConfigService:
 
         return cls._build_display_config_map(runtime_map)
 
-    def get_config(
-        self, include_schema: bool = True, mask_token: str = "******"
-    ) -> Dict[str, Any]:
-        """Return display config values with mask metadata for server-masked fields."""
-        # 内容与版本/更新时间在同一次锁内快照；schema/items 构建在锁外。
+    def _read_effective_config_snapshot(
+        self,
+    ) -> Tuple[Dict[str, str], Dict[str, str], str, Optional[str]]:
+        """一次 ``read_snapshot`` 快照上的 effective 合并（saved-first + runtime fallback）。
+
+        返回（合并后 config_map, 仅保存值 saved_config_map, config_version,
+        updated_at）。设置页 GET 显示与 ``mutate_stock_list`` 基准列表共用
+        同一合并语义，避免 Docker 运行时注入值的解析规则在两个入口间漂移。
+        """
         saved_raw_map, config_version, updated_at = self._manager.read_snapshot(
             interpolate=False
         )
@@ -434,6 +438,16 @@ class SystemConfigService:
             **runtime_config_map,
             **saved_config_map,
         }
+        return config_map, saved_config_map, config_version, updated_at
+
+    def get_config(
+        self, include_schema: bool = True, mask_token: str = "******"
+    ) -> Dict[str, Any]:
+        """Return display config values with mask metadata for server-masked fields."""
+        # 内容与版本/更新时间在同一次锁内快照；schema/items 构建在锁外。
+        config_map, saved_config_map, config_version, updated_at = (
+            self._read_effective_config_snapshot()
+        )
         registered_keys = set(get_registered_field_keys())
         all_keys = set(config_map.keys()) | registered_keys
         if include_schema:
@@ -1808,15 +1822,9 @@ class SystemConfigService:
             # 突变配对「旧列表 + 新版本」绕过 CAS。列表用与 get_config
             # 相同的 effective 合并（saved-first + runtime fallback），
             # 避免只读 .env 的突变把运行时注入的列表整体替换掉。
-            saved_raw_map, config_version, _updated_at = self._manager.read_snapshot(
-                interpolate=False
+            current_map, _saved_map, config_version, _updated_at = (
+                self._read_effective_config_snapshot()
             )
-            saved_config_map = self._build_display_config_map(saved_raw_map)
-            runtime_config_map = self._build_runtime_display_config_map(saved_config_map)
-            current_map = {
-                **runtime_config_map,
-                **saved_config_map,
-            }
             current = self._split_csv(current_map.get("STOCK_LIST", ""))
             keys: Dict[str, int] = {}
             for index, code in enumerate(current):

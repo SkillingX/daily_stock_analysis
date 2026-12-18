@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -466,6 +467,126 @@ class PrecisionReplayContractTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 svc.screen(max_results=5)
         self.assertEqual([], _service_with_db(self.db).list_runs(limit=10))
+
+
+class ProviderBoundaryPrecisionTest(unittest.TestCase):
+    """真实 requests.Response 原始字节（未加引号数字字面量）经公共取数适配
+    进入服务链路：超精度硬阈值与显式市场标志的资格判定、持久化与重启重放
+    全程一致。取数只注入 HTTP 传输层（requests.get），无人工 dict 注入。"""
+
+    def setUp(self) -> None:
+        DatabaseManager.reset_instance()
+        import tempfile
+        from pathlib import Path
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'provider_boundary.db'}"
+        self.db = DatabaseManager(db_url=db_url)
+
+    def tearDown(self) -> None:
+        DatabaseManager.reset_instance()
+        self._tmpdir.cleanup()
+
+    @staticmethod
+    def _response() -> Any:
+        import requests as requests_lib
+
+        # 未加引号数字字面量的原始供应商 JSON（单页，total 与行数一致）。
+        raw_page = (
+            '{"data":{"total":5,"diff":['
+            # 超精度 PE：float 舍入会把 >15 字面量误判为合格 15.0
+            '{"f12":"600001","f13":1,"f14":"超精度PE","f2":10.0,"f3":0.5,"f6":200000000.0,'
+            '"f8":2.0,"f10":1.2,"f20":20000000000.0,"f21":18000000000.0,"f23":1.0,'
+            '"f100":"银行","f115":15.000000000000000001,"f124":1797561000},'
+            # 精确最大值 15（整数字面量）：合格对照
+            '{"f12":"600002","f13":1,"f14":"精确上界","f2":10.0,"f3":0.5,"f6":200000000.0,'
+            '"f8":2.0,"f10":1.2,"f20":20000000000.0,"f21":18000000000.0,"f23":1.0,'
+            '"f100":"银行","f115":15,"f124":1797561000},'
+            # 小数形态市场标志 1.0：数值等价，合格
+            '{"f12":"600003","f13":1.0,"f14":"小数标志","f2":10.0,"f3":0.5,"f6":200000000.0,'
+            '"f8":2.0,"f10":1.2,"f20":20000000000.0,"f21":18000000000.0,"f23":1.0,'
+            '"f100":"银行","f115":6.0,"f124":1797561000},'
+            # 略大于 1 的显式标志：原始运行判畸形拒绝，重放必须同判
+            '{"f12":"600004","f13":1.000000000000000001,"f14":"超精度标志","f2":10.0,"f3":0.5,'
+            '"f6":200000000.0,"f8":2.0,"f10":1.2,"f20":20000000000.0,"f21":18000000000.0,'
+            '"f23":1.0,"f100":"银行","f115":6.0,"f124":1797561000},'
+            # null 标志：真缺失，跳过一致性判定
+            '{"f12":"600005","f13":null,"f14":"空标志","f2":10.0,"f3":0.5,"f6":200000000.0,'
+            '"f8":2.0,"f10":1.2,"f20":20000000000.0,"f21":18000000000.0,"f23":1.0,'
+            '"f100":"银行","f115":6.0,"f124":1797561000}]}}'
+        ).encode("utf-8")
+        response = requests_lib.Response()
+        response.status_code = 200
+        response.encoding = "utf-8"
+        response._content = raw_page
+        return response
+
+    def _patch_transport(self) -> Any:
+        return patch(
+            "data_provider.akshare_fetcher.requests.get",
+            return_value=self._response(),
+        )
+
+    def test_raw_transport_frame_keeps_decimal_literals(self) -> None:
+        """provider 边界解析：浮点字面量以 Decimal 原值进入原始帧。"""
+        from data_provider.akshare_fetcher import AkshareFetcher
+
+        with self._patch_transport():
+            frame = AkshareFetcher().get_market_snapshot()
+        self.assertEqual(5, len(frame))
+        self.assertIsInstance(frame.iloc[0]["f115"], Decimal)
+        self.assertEqual("15.000000000000000001", str(frame.iloc[0]["f115"]))
+        self.assertEqual(15, frame.iloc[1]["f115"])  # 整数字面量不经 parse_float
+        self.assertIsInstance(frame.iloc[3]["f13"], Decimal)
+        self.assertEqual("1.000000000000000001", str(frame.iloc[3]["f13"]))
+
+    def _restarted_service(self) -> screening_service.BuiltinScreeningService:
+        from pathlib import Path
+
+        DatabaseManager.reset_instance()
+        db_url = f"sqlite:///{Path(self._tmpdir.name) / 'provider_boundary.db'}"
+        restarted_db = DatabaseManager(db_url=db_url)
+        return _service_with_db(restarted_db)
+
+    def test_overprecision_threshold_and_flag_replay_consistently(self) -> None:
+        """超精度 PE 与超精度标志行：live 与持久化重放同判、计数一致。"""
+        svc = _service_with_db(self.db)
+        with patch.object(
+            screening_service, "resolve_snapshot_session", return_value=dict(_FROZEN_SESSION)
+        ), self._patch_transport():
+            original = svc.screen(max_results=10)
+
+        codes = {item["code"] for item in original["candidates"]}
+        self.assertIn("600002", codes)  # 精确上界 15 合格
+        self.assertIn("600003", codes)  # 小数形态标志 1.0 合格
+        self.assertIn("600005", codes)  # null 标志真缺失跳过
+        self.assertNotIn("600001", codes)  # 超精度 PE >15 拒收
+        self.assertNotIn("600004", codes)  # 超精度标志判畸形拒收
+        self.assertEqual(1, original["qualification_counts"].get("market_mismatch_rows"))
+        pe_step = next(
+            step for step in original["filter_waterfall"] if step["filter"] == "pe_ttm_max"
+        )
+        self.assertEqual(1, pe_step["removed_out_of_range"])
+
+        # 持久化载荷保留精确文本（含 f13 的精确十进制文本）
+        payload = svc._ensure_repo().get_snapshot_payload(original["run_id"])
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        flat_rows = {repr(cell) for row in payload["rows"] for cell in row}
+        self.assertIn("'15.000000000000000001'", flat_rows)
+        self.assertIn("'1.000000000000000001'", flat_rows)
+
+        replay = self._restarted_service().recompute_run(original["run_id"])
+        self.assertIsNotNone(replay)
+        assert replay is not None
+        self.assertEqual(
+            [(item["code"], item["rank"]) for item in original["candidates"]],
+            [(item["code"], item["rank"]) for item in replay["candidates"]],
+        )
+        self.assertNotIn("600004", {item["code"] for item in replay["candidates"]})
+        self.assertEqual(
+            original["qualification_counts"], replay["qualification_counts"]
+        )
 
 
 class FetcherPaginationContractTest(unittest.TestCase):
