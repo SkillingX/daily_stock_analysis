@@ -123,6 +123,9 @@ class BuiltinScreeningService:
         normalized = builtin_engine.normalize_snapshot(raw, source=SNAPSHOT_SOURCE)
         run_id = uuid.uuid4().hex[:12]
         captured = _CapturingDailyFetch(self._daily_fetch_factory())
+        daily_enrich_max_candidates = int(
+            getattr(self.config, "screening_daily_enrich_max_candidates", 100)
+        )
         result = builtin_engine.run_screen(
             normalized,
             max_results=max_results,
@@ -130,9 +133,7 @@ class BuiltinScreeningService:
             snapshot_fetched_at=session["fetched_at"].isoformat(),
             strategy=strategy,
             daily_fetch_factory=captured.factory,
-            daily_enrich_max_candidates=int(
-                getattr(self.config, "screening_daily_enrich_max_candidates", 100)
-            ),
+            daily_enrich_max_candidates=daily_enrich_max_candidates,
         )
         result["run_id"] = run_id
         result["requested_max_results"] = max_results
@@ -141,7 +142,12 @@ class BuiltinScreeningService:
         # 结果契约先于存储与成功：结构不合格的运行不落库、不返回成功，
         # 不得制造能经历史读回把 GET /runs 打挂的 completed 行。
         payload = BuiltinScreeningRunResultPayload(**result).model_dump()
-        payload["persisted"] = self._persist_run(payload, normalized, captured.captured)
+        payload["persisted"] = self._persist_run(
+            payload,
+            normalized,
+            captured.captured,
+            daily_enrich_max_candidates=daily_enrich_max_candidates,
+        )
         return payload
 
     def _daily_fetch_factory(
@@ -165,6 +171,11 @@ class BuiltinScreeningService:
                             code,
                             days=daily_features.DAILY_LOOKBACK_DAYS,
                             target_date=date.fromisoformat(session_date),
+                            # 特征需要 SMA60 / 60 日涨幅：DB 只刷新了短窗口
+                            # （如 30 根）时提高命中阈值，经现有 fetcher 补齐
+                            # 完整历史；真实较短的 provider 响应（IPO 等）仍
+                            # 按既有资格规则如实分级。
+                            min_records=61,
                         )
                     except Exception as exc:  # noqa: BLE001 — 单源失败按缺失披露
                         logger.warning("内置选股日线读取失败 %s: %s", code, exc)
@@ -232,6 +243,8 @@ class BuiltinScreeningService:
         result: Dict[str, Any],
         normalized: pd.DataFrame,
         daily_features: Optional[Dict[str, Dict[str, Any]]] = None,
+        *,
+        daily_enrich_max_candidates: Optional[int] = None,
     ) -> bool:
         """持久化运行与归一化输入；失败如实返回 False，不伪装成功。
 
@@ -239,10 +252,15 @@ class BuiltinScreeningService:
         值）。persisted 状态先写入 result 再序列化，读回的 stored result
         含 persisted=true；落库失败时翻转内存对象的 persisted 并披露。
         ``daily_features`` 是引擎本次实际消费的日线特征（快照策略为空）。
+        ``daily_enrich_max_candidates`` 冻结本次实际应用的日线富化上限到
+        params：重启复算与配置变更后的重放使用同一边界，保证存储输入的
+        精确入围与诊断可复现；缺省（直接调用方）不写该键。
         """
         result["persisted"] = True
         params = builtin_engine.effective_params(result["strategy"])
         params["requested_max_results"] = result.get("requested_max_results")
+        if daily_enrich_max_candidates is not None:
+            params["daily_enrich_max_candidates"] = int(daily_enrich_max_candidates)
         run = ScreeningRun(
             run_id=result["run_id"],
             engine=result["engine"],
@@ -321,6 +339,11 @@ class BuiltinScreeningService:
             now=pd.Timestamp(stored["snapshot_as_of"]),
             strategy=stored["strategy"],
             daily_fetch_factory=stored_fetch,
+            # 冻结的日线富化上限随 run 复放：配置变更后的重放仍与 live 的
+            # 存储输入精确一致；旧记录无该键时回落引擎默认（100）。
+            daily_enrich_max_candidates=int(
+                stored["params"].get("daily_enrich_max_candidates", 100)
+            ),
         )
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:

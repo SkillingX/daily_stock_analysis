@@ -35,6 +35,7 @@ import {
   type AlphaSiftHotspotsResponse,
   type AlphaSiftScreenResponse,
   type AlphaSiftScreenTaskStatus,
+  type AlphaSiftStatus,
   type AlphaSiftStrategy,
   type BuiltinScreeningStatusBlock,
   type PromotionAction,
@@ -502,8 +503,26 @@ const StockScreeningPage: React.FC = () => {
   const selectedStrategyTitle = selectedStrategy?.name || selectedStrategy?.title || '自定义策略';
   const selectedStrategyTag = selectedStrategy?.category || selectedStrategy?.tag || selectedStrategy?.tags?.[0] || '自定义';
   const displayedStrategy = selectedStrategy ? selectedStrategyTitle : `自定义策略 (${strategy})`;
+  // 结果标题反映已完成任务/结果的策略身份（而非表单当前值）。
+  const resultStrategy = useMemo(() => {
+    const resultStrategyId = screenMeta?.strategy;
+    if (!resultStrategyId) {
+      return displayedStrategy;
+    }
+    return (
+      strategies.find((item) => item.id === resultStrategyId)?.name ||
+      strategies.find((item) => item.id === resultStrategyId)?.title ||
+      resultStrategyId
+    );
+  }, [displayedStrategy, screenMeta?.strategy, strategies]);
   const builtinEnabled = Boolean(builtinStatus?.enabled);
   const isBuiltinRun = screeningEngine === 'builtin';
+  // 旧配置兼容回退生效时外部适配层已确认缺失：external 选择器不可选
+  // （显式 external 会被服务端 424 拒绝）。builtin 档位下外部探测不可用
+  // （显式开关未装外部 / broken-external，含 enabled=false 的 flag-only
+  // 形态）同样不可选；已装外部（探测可用）保留双选。
+  const externalUnavailableForSelection =
+    engineSource === 'alphasift_builtin_compat' || (isBuiltinRun && !available);
   const screenMessages = useMemo(() => getScreenMessages(screenMeta), [screenMeta]);
   const builtinDegradations = useMemo(
     () => (screenMeta?.degradation || []).map((value) => String(value || '').trim()).filter(Boolean),
@@ -654,25 +673,44 @@ const StockScreeningPage: React.FC = () => {
     }
   }, []);
 
-  const loadStrategies = useCallback(async () => {
+  const strategiesRequestIdRef = useRef(0);
+  const loadStrategies = useCallback(async (engine?: ScreeningEngine) => {
+    // 目录请求与引擎切换绑定：过期响应不覆盖当前选择（防竞态）。
+    const requestId = strategiesRequestIdRef.current + 1;
+    strategiesRequestIdRef.current = requestId;
+    const isCurrent = () => strategiesRequestIdRef.current === requestId;
     setLoadingStrategies(true);
     try {
       setStrategyLoadError('');
-      const result = await alphasiftApi.getStrategies();
+      const result = await alphasiftApi.getStrategies(engine ? { engine } : {});
+      if (!isCurrent()) {
+        return;
+      }
       const loadedStrategies = result.strategies || [];
       setStrategies(loadedStrategies);
       if (loadedStrategies.length > 0) {
         setStrategy((currentStrategy) =>
-          loadedStrategies.some((item) => item.id === currentStrategy) ? currentStrategy : loadedStrategies[0].id,
+          // 恢复中的活动任务保留其自定义策略身份（不在新目录时不清除）；
+          // 常规路径下不在目录的选择回落到目录第一项。
+          restoredTask?.taskId && currentStrategy === restoredTask.strategy
+            ? currentStrategy
+            : loadedStrategies.some((item) => item.id === currentStrategy)
+              ? currentStrategy
+              : loadedStrategies[0].id,
         );
       }
     } catch (err) {
+      if (!isCurrent()) {
+        return;
+      }
       setStrategies([]);
       setStrategyLoadError(err instanceof Error ? err.message : 'AlphaSift 策略列表加载失败');
     } finally {
-      setLoadingStrategies(false);
+      if (isCurrent()) {
+        setLoadingStrategies(false);
+      }
     }
-  }, []);
+  }, [restoredTask?.taskId, restoredTask?.strategy]);
 
   const loadHotspots = useCallback(async (refresh = false) => {
     setLoadingHotspots(true);
@@ -764,7 +802,30 @@ const StockScreeningPage: React.FC = () => {
     void loadHotspotDetail(selectedHotspotTopic);
   }, [loadHotspotDetail, selectedHotspotTopic]);
 
+  // status 应用（mount 与 handleEnable 共用同一份）：enabled/available、
+  // 生效引擎与来源、内置块一次落账。``respectRestoredTask`` 由挂载期
+  // status 捕获显式传入（按不可变的 restoredTask 初值判定）：恢复中任务
+  // 保持任务自身引擎，不被状态默认覆盖，且对 GET task 先于 GET status
+  // 返回的顺序同样成立；handleEnable 用默认对齐服务端生效引擎。
+  const applyStatus = useCallback(
+    (status: AlphaSiftStatus, options: { respectRestoredTask?: boolean } = {}) => {
+      setEnabled(status.enabled);
+      setAvailable(status.available);
+      setBuiltinStatus(status.builtin || null);
+      setEngineSource(String(status.engineSource || ''));
+      if (options.respectRestoredTask) {
+        return;
+      }
+      setScreeningEngine(status.engine === 'builtin' ? 'builtin' : 'external');
+    },
+    [],
+  );
+
   useEffect(() => {
+    // 挂载初值捕获（restoredTask 是 useState 初值，引用不可变）：无论
+    // GET task 与 GET status 哪个先返回，恢复任务的引擎与目录归属不变。
+    const restoredTaskId = restoredTask?.taskId ?? null;
+    const restoredEngine = restoredTask?.engine;
     let active = true;
     alphasiftApi
       .getStatus()
@@ -772,17 +833,17 @@ const StockScreeningPage: React.FC = () => {
         if (!active) {
           return;
         }
-        setEnabled(status.enabled);
-        setAvailable(status.available);
-        setBuiltinStatus(status.builtin || null);
-        setEngineSource(String(status.engineSource || ''));
-        // 页面挂载时的默认引擎跟随服务端生效状态；有恢复中任务时保持
-        // 任务自身引擎（结果 engine 到达后再对齐），不被状态默认覆盖。
-        if (!activeTaskId) {
-          setScreeningEngine(status.engine === 'builtin' ? 'builtin' : 'external');
-        }
-        if (status.enabled && status.available) {
-          void loadStrategies();
+        applyStatus(status, { respectRestoredTask: restoredTaskId !== null });
+        // 内置可用（显式开关或兼容回退）同样加载已披露的策略/热点目录：
+        // builtin-only 显式 flag 部署不因外部适配层缺失而空转。恢复中
+        // 任务按任务自身引擎请求目录，而非配置默认引擎目录。
+        if ((status.enabled && status.available) || status.builtin?.enabled) {
+          const mountedEngine = restoredTaskId
+            ? restoredEngine || 'external'
+            : status.engine === 'builtin'
+              ? 'builtin'
+              : 'external';
+          void loadStrategies(mountedEngine);
           void loadHotspots(false);
         }
       })
@@ -795,9 +856,7 @@ const StockScreeningPage: React.FC = () => {
     return () => {
       active = false;
     };
-    // activeTaskId 仅取挂载初值：恢复中任务的引擎不被状态加载覆盖。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadHotspots, loadStrategies]);
+  }, [applyStatus, loadHotspots, loadStrategies, restoredTask]);
 
   useEffect(() => {
     if (!activeTaskId) {
@@ -889,15 +948,22 @@ const StockScreeningPage: React.FC = () => {
     setEnabling(true);
     setError('');
     try {
-      await alphasiftApi.enable();
-      setEnabled(true);
-      setAvailable(true);
-      await loadStrategies();
+      // 与挂载共用同一 status 应用；直接复用 enable() 取得的同一份
+      // status（不重复 GET）：生效引擎、来源与内置块一次落账，避免启用
+      // 后仍按挂载前的默认引擎提交（compat 下 external 424）。
+      const status = await alphasiftApi.enable();
+      applyStatus(status);
+      if ((status.enabled && status.available) || status.builtin?.enabled) {
+        await loadStrategies(status.engine === 'builtin' ? 'builtin' : 'external');
+        void loadHotspots(false);
+      }
     } catch (err) {
       try {
         const status = await alphasiftApi.getStatus();
         setEnabled(status.enabled);
         setAvailable(status.available);
+        setBuiltinStatus(status.builtin || null);
+        setEngineSource(String(status.engineSource || ''));
       } catch {
         setEnabled(false);
         setAvailable(false);
@@ -963,6 +1029,8 @@ const StockScreeningPage: React.FC = () => {
       if (nextEngine === 'builtin') {
         setStrategy(BUILTIN_STRATEGY.id);
       }
+      // 引擎切换加载所选目录（省略参数的生效默认只对应挂载初态）。
+      void loadStrategies(nextEngine);
     }
   };
 
@@ -985,7 +1053,7 @@ const StockScreeningPage: React.FC = () => {
         </div>
       </div>
 
-      {!enabled ? (
+      {!enabled && !builtinEnabled ? (
         <InlineAlert
           variant="info"
           title="AlphaSift 未开启"
@@ -998,7 +1066,7 @@ const StockScreeningPage: React.FC = () => {
         />
       ) : null}
 
-      {enabled && !available ? (
+      {enabled && !available && !builtinEnabled ? (
         <InlineAlert
           variant="warning"
           title="AlphaSift 适配层不可用"
@@ -1266,7 +1334,7 @@ const StockScreeningPage: React.FC = () => {
             <h2 className="text-sm font-semibold text-foreground">选择策略</h2>
             <p className="mt-1 text-xs text-secondary-text">
               {isBuiltinRun
-                ? '内置规则引擎：确定性评分、零模型调用；候选来自固定双低策略。'
+                ? `内置规则引擎：确定性评分、零模型调用；当前策略 ${selectedStrategyTitle}。`
                 : '策略来自 AlphaSift；DSA 会对候选补充行情、基本面和新闻上下文。'}
             </p>
           </div>
@@ -1278,9 +1346,10 @@ const StockScreeningPage: React.FC = () => {
         <div className="mb-4 inline-flex rounded-xl border border-border bg-surface/80 p-1 text-xs font-medium">
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || externalUnavailableForSelection}
             onClick={() => handleEngineChange('external')}
-            className={`rounded-lg px-3 py-1.5 transition-colors ${
+            title={externalUnavailableForSelection ? '外部 AlphaSift 适配层当前不可用：内置引擎已承接' : undefined}
+            className={`rounded-lg px-3 py-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
               !isBuiltinRun ? 'bg-cyan/15 text-cyan' : 'text-secondary-text hover:text-foreground'
             }`}
           >
@@ -1402,7 +1471,10 @@ const StockScreeningPage: React.FC = () => {
             className="h-11 min-w-40"
             isLoading={loading}
             loadingText="筛选中..."
-            disabled={!canRunScreening || loading}
+            // external 目录切换的加载窗口内禁止提交：避免用旧引擎目录的
+            // 过期策略 ID 以新引擎落单（服务端将 422/424）。builtin 切换
+            // 已显式 pin dual_low，不依赖目录加载完成。
+            disabled={!canRunScreening || loading || (loadingStrategies && !isBuiltinRun)}
             onClick={() => void handleSubmit()}
           >
             <Play className="h-4 w-4" />
@@ -1428,7 +1500,7 @@ const StockScreeningPage: React.FC = () => {
               <p className="mt-1 text-xs text-secondary-text">
                 {loading
                   ? `${taskMessage || '正在执行 AlphaSift 选股'} · ${taskProgress}%`
-                  : `当前策略：${displayedStrategy} · ${MARKETS.find((item) => item.id === market)?.label}`}
+                  : `当前策略：${resultStrategy} · ${MARKETS.find((item) => item.id === market)?.label}`}
               </p>
             </div>
           </div>

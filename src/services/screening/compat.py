@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 from src.config import Config
 
@@ -33,12 +33,24 @@ SOURCE_BUILTIN_COMPAT = "alphasift_builtin_compat"
 SOURCE_DISABLED_DEFAULT = "disabled_default"
 
 
-def resolve_screening_engine(config: Config) -> Dict[str, Any]:
-    """省略 engine 字段的请求实际生效的引擎与来源（各入口共享一次判定）。"""
+def resolve_screening_engine(
+    config: Config,
+    *,
+    external_probe: Optional[Tuple[bool, bool]] = None,
+) -> Dict[str, Any]:
+    """省略 engine 字段的请求实际生效的引擎与来源（各入口共享一次判定）。
+
+    ``external_probe`` 允许入口传入一次已有的外部探测结论
+    ``(available, expected_missing)``：status / hotspots 等入口探测外部
+    一次后把结论共享给本判定与可用性门，返回的 external/builtin 与生效
+    标志不可能互相矛盾；None 时本函数自行探测一次。
+    """
     if bool(getattr(config, "screening_builtin_enabled", False)):
         return {"engine": ENGINE_BUILTIN, "source": SOURCE_SCREENING_FLAG}
     if bool(getattr(config, "alphasift_enabled", False)):
-        external_available, compat_active = _probe_external()
+        if external_probe is None:
+            external_probe = _probe_external()
+        external_available, compat_active = external_probe
         if external_available:
             return {"engine": ENGINE_EXTERNAL, "source": SOURCE_EXTERNAL_ADAPTER}
         if compat_active:
@@ -76,9 +88,17 @@ def compat_install_allowed(config: Config) -> bool:
     return builtin_gate_active(config)
 
 
-def compat_status_payload(config: Config, external_payload: Dict[str, Any]) -> Dict[str, Any]:
-    """在既有 status 载荷上补兼容语义（additive，不改旧字段名）。"""
-    resolved = resolve_screening_engine(config)
+def compat_status_payload(
+    config: Config,
+    external_payload: Dict[str, Any],
+    *,
+    resolved: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """在既有 status 载荷上补兼容语义（additive，不改旧字段名）。
+
+    ``resolved`` 由入口传入单次共享判定结果，避免对同一请求重复探测外部。
+    """
+    resolved = resolved or resolve_screening_engine(config)
     payload = dict(external_payload)
     payload["engine"] = resolved["engine"]
     payload["engine_source"] = resolved["source"]

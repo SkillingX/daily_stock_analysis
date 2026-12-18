@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import unittest
 from typing import Any, Dict
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+
+from src.config import Config
+from src.storage import DatabaseManager, ScreeningRun
 
 from src.services.screening import builtin_engine as be
 from src.services.screening.daily_features import compute_daily_features
@@ -414,6 +418,290 @@ class DailyStrategyEngineTestCase(unittest.TestCase):
         )
         self.assertTrue(
             any("theme_heat_neutral" in note for note in replay_plain["degradation"])
+        )
+
+
+class DailyEnrichCapFreezeTestCase(unittest.TestCase):
+    """日线富化上限冻结到 params 并在重放复用（#182 review 修复）。
+
+    live 以配置的非默认 cap 运行：params 冻结实际应用值，存储的 daily
+    输入即为该 cap 下的精确入围；配置变更后的重放使用冻结值，输入、排序
+    与诊断与 live 一致。无该键的 #180 旧记录按引擎默认（100）重放。
+    """
+
+    _FEATURE_CODES = ["600001", "600005", "600002", "600010", "600009"]
+
+    def _frozen_service(self, config: Any, db: Any) -> Any:
+        from src.services.screening import service as screening_service
+
+        service = screening_service.BuiltinScreeningService(config, db_manager=db)
+
+        def fake_factory(_self):
+            def factory(session_date: str) -> Any:
+                def fetch(codes: list[str]) -> Dict[str, Dict[str, Any]]:
+                    # 真实 fetcher 只返回请求代码的特征：cap 界定精确入围。
+                    features = _daily_features_fixture(session_date, list(codes))
+                    return features
+
+                return fetch
+
+            return factory
+
+        factory_patcher = patch.object(
+            screening_service.BuiltinScreeningService,
+            "_daily_fetch_factory",
+            fake_factory,
+        )
+        factory_patcher.start()
+        self.addCleanup(factory_patcher.stop)
+        return service
+
+    def _open_db(self, tmp_dir: Any):
+        from pathlib import Path
+
+        from src.storage import DatabaseManager
+
+        DatabaseManager.reset_instance()
+        return DatabaseManager(f"sqlite:///{Path(tmp_dir) / 'cap-freeze.db'}")
+
+    def _run_frozen(self, db: Any, cap: int) -> Dict[str, Any]:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from src.services.screening import service as screening_service
+
+        try:
+            config = Config(
+                screening_builtin_enabled=True,
+                enabled_markets=("cn",),
+                screening_daily_enrich_max_candidates=cap,
+            )
+            service = self._frozen_service(config, db)
+            frozen_session = {
+                "fetched_at": datetime(
+                    2026, 12, 19, 10, 31, tzinfo=ZoneInfo("Asia/Shanghai")
+                )
+            }
+            with (
+                patch.object(
+                    screening_service,
+                    "resolve_snapshot_session",
+                    return_value=dict(frozen_session),
+                ),
+                patch.object(
+                    screening_service,
+                    "_fetch_snapshot_frame",
+                    return_value=_snapshot_frame(daily_mode=True),
+                ),
+            ):
+                return service.screen(max_results=20, strategy="volume_breakout")
+        finally:
+            DatabaseManager.reset_instance()
+
+    def test_nondefault_cap_frozen_inputs_and_replay_survive_config_change(self) -> None:
+        import tempfile
+
+        from src.services.screening import service as screening_service
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = self._open_db(tmp_dir)
+            live = self._run_frozen(db, cap=2)
+            self.assertTrue(live["persisted"])
+            self.assertTrue(live["daily_enriched"])
+            db = self._open_db(tmp_dir)
+            try:
+                svc = screening_service.BuiltinScreeningService(
+                    Config(screening_builtin_enabled=True), db_manager=db
+                )
+                stored = svc._ensure_repo().get(live["run_id"])
+                payload = svc._ensure_repo().get_snapshot_payload(live["run_id"])
+            finally:
+                DatabaseManager.reset_instance()
+            # 非默认 cap 冻结进 params。
+            self.assertEqual(stored["params"]["daily_enrich_max_candidates"], 2)
+            # 存储的 daily 输入恰为 cap 界定的精确入围（非全量合格队列）。
+            stored_features = (payload or {}).get("daily", {}).get("features", {})
+            self.assertGreaterEqual(len(stored_features), 1)
+            self.assertLessEqual(len(stored_features), 2)
+
+            # 配置 cap 变更（放大到 5）：重放仍用冻结 cap，输入/排序/诊断一致。
+            db = self._open_db(tmp_dir)
+            try:
+                replayer = screening_service.BuiltinScreeningService(
+                    Config(
+                        screening_builtin_enabled=True,
+                        enabled_markets=("cn",),
+                        screening_daily_enrich_max_candidates=5,
+                    ),
+                    db_manager=db,
+                )
+                replay = replayer.recompute_run(live["run_id"])
+            finally:
+                DatabaseManager.reset_instance()
+            self.assertIsNotNone(replay)
+            self.assertEqual(
+                [(c["code"], c["final_score"]) for c in replay["candidates"]],
+                [(c["code"], c["final_score"]) for c in live["candidates"]],
+            )
+            self.assertEqual(replay["daily_as_of"], live["daily_as_of"])
+            self.assertEqual(replay["daily_enrich_count"], live["daily_enrich_count"])
+            live_enrich_notes = [
+                note for note in live["degradation"] if note.startswith("daily_enrich:")
+            ]
+            replay_enrich_notes = [
+                note
+                for note in replay["degradation"]
+                if note.startswith("daily_enrich:")
+            ]
+            self.assertEqual(live_enrich_notes, replay_enrich_notes)
+
+    def test_legacy_record_without_cap_key_replays_with_engine_default(self) -> None:
+        """#180 旧记录（params 无 cap 键）按引擎默认重放，历史仍可读。"""
+        import json
+        import tempfile
+
+        from src.storage import DatabaseManager, ScreeningRun
+        from src.services.screening import service as screening_service
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = self._open_db(tmp_dir)
+            live = self._run_frozen(db, cap=2)
+            db = self._open_db(tmp_dir)
+            try:
+                # 模拟 #180 旧记录：params 无 daily_enrich_max_candidates 键。
+                with db.session_scope() as session:
+                    row = session.get(ScreeningRun, live["run_id"])
+                    self.assertIsNotNone(row)
+                    params = json.loads(row.params_json)
+                    params.pop("daily_enrich_max_candidates", None)
+                    row.params_json = json.dumps(params, ensure_ascii=False)
+                replay = screening_service.BuiltinScreeningService(
+                    Config(screening_builtin_enabled=True), db_manager=db
+                ).recompute_run(live["run_id"])
+            finally:
+                DatabaseManager.reset_instance()
+            self.assertIsNotNone(replay)
+            self.assertEqual(
+                [c["code"] for c in replay["candidates"]],
+                [c["code"] for c in live["candidates"]],
+            )
+            self.assertEqual(replay["daily_as_of"], live["daily_as_of"])
+
+    def test_daily_fetch_requests_full_feature_window(self) -> None:
+        """真实 SQLite 短窗口（如 30 根）不再抑制供应商补齐：min_records=61。"""
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from zoneinfo import ZoneInfo
+
+        from src.storage import DatabaseManager
+        from src.services.screening import service as screening_service
+
+        captured: Dict[str, Any] = {}
+
+        def fake_load_history_df(code, days=60, target_date=None, **kwargs):
+            captured["days"] = days
+            captured["min_records"] = kwargs.get("min_records")
+            return None, "none"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            DatabaseManager.reset_instance()
+            db = DatabaseManager(f"sqlite:///{Path(tmp_dir) / 'min-records.db'}")
+            try:
+                config = Config(
+                    screening_builtin_enabled=True, enabled_markets=("cn",)
+                )
+                service = screening_service.BuiltinScreeningService(
+                    config, db_manager=db
+                )
+                frozen_session = {
+                    "fetched_at": datetime(
+                        2026, 12, 19, 10, 31, tzinfo=ZoneInfo("Asia/Shanghai")
+                    )
+                }
+                with (
+                    patch.object(
+                        screening_service,
+                        "resolve_snapshot_session",
+                        return_value=dict(frozen_session),
+                    ),
+                    patch.object(
+                        screening_service,
+                        "_fetch_snapshot_frame",
+                        return_value=_snapshot_frame(daily_mode=True),
+                    ),
+                    patch(
+                        "src.services.history_loader.load_history_df",
+                        side_effect=fake_load_history_df,
+                    ),
+                ):
+                    result = service.screen(
+                        max_results=20, strategy="volume_breakout"
+                    )
+                self.assertEqual(captured["min_records"], 61)
+                self.assertEqual(captured["days"], 120)
+                # 特征全部缺失按 fail-closed 资格披露，不伪装成功候选。
+                self.assertEqual(result["candidates"], [])
+                self.assertTrue(
+                    any(
+                        note.startswith("daily_enrich:")
+                        for note in result["degradation"]
+                    )
+                )
+            finally:
+                DatabaseManager.reset_instance()
+
+
+class ObservationBoundDailyHistoryTestCase(unittest.TestCase):
+    """日线历史以行级观测时钟为界，不随抓取墙钟后移（#165 时点约束）。
+
+    同一盘中观测（周五 14:30）的快照，14:30 抓取与 17:00 盘后抓取必须
+    得到同一日线 as-of 与同一候选集合；盘后墙钟不得泄漏当日收盘 bar。
+    观测已过收盘（>=15:00）的会话日线使用不受影响（既有用例覆盖）。
+    """
+
+    def _run(self, fetched_at: str, now: Any) -> Dict[str, Any]:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        intraday = datetime(2026, 12, 18, 14, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        normalized = be.normalize_snapshot(
+            _snapshot_frame(daily_mode=True, quote_time=intraday)
+        )
+
+        def factory(as_of: str) -> Any:
+            def fetch(codes: list[str]) -> Dict[str, Dict[str, Any]]:
+                return _daily_features_fixture(as_of, list(codes))
+
+            return fetch
+
+        return be.run_screen(
+            normalized,
+            max_results=20,
+            snapshot_source="eastmoney_clist",
+            enabled_markets=("cn",),
+            snapshot_fetched_at=fetched_at,
+            now=now,
+            strategy="volume_breakout",
+            daily_fetch_factory=factory,
+        )
+
+    def test_afterhours_fetch_keeps_intraday_daily_bound(self) -> None:
+        intraday = self._run(
+            "2026-12-18T14:30:00+08:00", pd.Timestamp("2026-12-18T14:30:00+08:00")
+        )
+        afterhours = self._run(
+            "2026-12-18T17:00:00+08:00", pd.Timestamp("2026-12-18T17:00:00+08:00")
+        )
+        # 同一观测快照：盘后抓取不改变日线 as-of（仍为周四 2026-12-17）。
+        self.assertEqual(intraday["daily_as_of"], "2026-12-17")
+        self.assertEqual(afterhours["daily_as_of"], "2026-12-17")
+        self.assertEqual(
+            [(c["code"], c["final_score"]) for c in intraday["candidates"]],
+            [(c["code"], c["final_score"]) for c in afterhours["candidates"]],
+        )
+        self.assertEqual(
+            intraday["daily_enrich_count"], afterhours["daily_enrich_count"]
         )
 
 

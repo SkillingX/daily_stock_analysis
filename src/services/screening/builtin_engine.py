@@ -1787,9 +1787,12 @@ def run_screen(
     daily_source = ""
     daily_as_of = ""
     if daily_needed and after_filter_count > 0:
-        # 日线 as-of 独立于快照会话日：盘中抓取时快照会话是当日，但已完成
-        # 日线只到上一交易日；用冻结评估时钟推导，重放不得暗示另一个日期。
-        daily_as_of = _daily_as_of_session(effective_now)
+        # 日线 as-of 独立于快照会话日，以入围行行级观测时钟最早值为公共
+        # 保守边界（#165）：_qualify_snapshot_clock 已逐行保证观测时钟有效
+        # 且不晚于评估时钟，盘中观测的快照即使盘后墙钟抓取，当日收盘 bar
+        # 在快照时点不可见；观测已过收盘（>=15:00）时保留当日收盘日线。
+        # live 与重放由同一存储输入与同一时钟推导，不暗示另一个日期。
+        daily_as_of = _daily_as_of_session(filtered["observed_at"].min())
         provisional = _sort_screened_candidates(
             compute_screen_scores(filtered, definition), definition.factor_weights
         )

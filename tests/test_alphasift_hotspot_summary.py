@@ -113,7 +113,15 @@ class HotspotSummaryRoutingTestCase(unittest.TestCase):
 
 
 class HotspotDetailLoopbackTestCase(unittest.TestCase):
-    """物理 loopback：native 摘要成功→503 拒绝→本地回退如实披露。"""
+    """物理 loopback：native 摘要成功→503 拒绝→本地回退如实披露。
+
+    fixture 显式 ``SCREENING_BUILTIN_ENABLED=true``：无论外部 AlphaSift
+    是否安装在当前 Python 环境，都确定走 compat 内置 provider（DSA 板块
+    输入 + 本地搜索），外部 helper 不参与。全部东财/THS 成分与信息源按
+    provider 方法密封；``requests.Session.request`` 整体熔断兜底（native
+    走 httpx 实际打到本机 loopback 网关）。attempt 审计经
+    ``database_path`` 绑定临时 DB，不触碰共享 cwd 存储。
+    """
 
     def setUp(self) -> None:
         import threading
@@ -122,18 +130,24 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
         from pathlib import Path
 
         self._tmpdir = tempfile.TemporaryDirectory()
-        # 缓存命名空间隔离：详情缓存写入临时目录。
+        tmp_path = Path(self._tmpdir.name)
+        # 缓存命名空间与 attempt 审计 DB 均绑定临时目录（不写共享 cwd 存储）。
         self._data_dir_patcher = patch.dict(
-            "os.environ", {"ALPHASIFT_DATA_DIR": str(Path(self._tmpdir.name) / "alpha-cache")}
+            "os.environ",
+            {
+                "ALPHASIFT_DATA_DIR": str(tmp_path / "alpha-cache"),
+                "DATABASE_PATH": str(tmp_path / "loopback-db" / "stock_analysis.db"),
+            },
         )
         self._data_dir_patcher.start()
 
-        state = {"reject": False}
+        state = {"reject": False, "posts": 0}
         self._state = state
         summary_text = "材料替代推动钼产业，深加工订单增长得到本机模型核验。"
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                state["posts"] += 1
                 length = int(self.headers.get("Content-Length", 0))
                 self.rfile.read(length)
                 if state["reject"]:
@@ -162,6 +176,9 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
         gateway = f"http://127.0.0.1:{self._server.server_port}/v1"
         self._config = Config(
             alphasift_enabled=True,
+            # 显式内置路径：compat 内置 provider 不依赖外部包安装状态。
+            screening_builtin_enabled=True,
+            database_path=str(tmp_path / "loopback-db" / "stock_analysis.db"),
             litellm_model="openai/local-probe",
             llm_native_transport="native",
             llm_model_list=[
@@ -224,6 +241,9 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
                 "fixture",
             )
 
+        def sealed_outbound(*_args, **_kwargs):
+            raise AssertionError("hermetic fixture：不得出现 requests 出站请求")
+
         return (
             patch.object(
                 alphasift_service.DsaEastMoneyHotspotProvider,
@@ -245,10 +265,22 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
                 "_fetch_ths_info",
                 no_info,
             ),
+            patch.object(
+                alphasift_service.DsaEastMoneyHotspotProvider,
+                "_fallback_constituents",
+                no_rows,
+            ),
+            patch.object(
+                alphasift_service.DsaEastMoneyHotspotProvider,
+                "_related_hotspot_constituents",
+                no_rows,
+            ),
             patch(
                 "src.search_service.SearchService.search_stock_news",
                 search_news,
             ),
+            # 兜底密封：任何绕过 provider 方法 patch 的 requests 出站都失败。
+            patch("requests.Session.request", side_effect=sealed_outbound),
         )
 
     def test_native_success_then_rejection_discloses_fallback(self) -> None:
@@ -262,8 +294,14 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
             "completion",
             side_effect=AssertionError("native 路由不得触达 LiteLLM"),
         )
+        # 外部 helper 保险丝：compat 内置路径不得导入 alphasift.hotspot。
+        external_helper_guard = patch.object(
+            alphasift_service,
+            "_import_alphasift_hotspot",
+            side_effect=AssertionError("compat 内置路径不得导入外部 AlphaSift helper"),
+        )
         with contextlib.ExitStack() as stack:
-            for entry in (*patches, guard):
+            for entry in (*patches, guard, external_helper_guard):
                 stack.enter_context(entry)
             detail = service.hotspot_detail(topic="钼", provider="akshare", refresh=True)
         events = [
@@ -283,7 +321,7 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
         # provider 拒绝（503）：直落本地摘要并如实披露，不经 LiteLLM 二次尝试。
         self._state["reject"] = True
         with contextlib.ExitStack() as stack:
-            for entry in (*patches, guard):
+            for entry in (*patches, guard, external_helper_guard):
                 stack.enter_context(entry)
             rejected = service.hotspot_detail(topic="钼", provider="akshare", refresh=True)
         local_events = [
@@ -297,6 +335,8 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
         self.assertTrue(
             any("hotspot_summary_fallback" in e for e in rejected.get("source_errors") or [])
         )
+        # 物理模型恰好收到两次预期调用（成功一次 + 拒绝一次）。
+        self.assertEqual(self._state["posts"], 2)
 
 
 if __name__ == "__main__":

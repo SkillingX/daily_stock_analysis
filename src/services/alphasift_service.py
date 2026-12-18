@@ -191,15 +191,37 @@ def _load_alphasift_hotspot_detail_cache(
     allow_stale: bool = False,
     builtin: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    cache_path = _alphasift_hotspot_detail_cache_path(
-        provider=provider, topic=topic, builtin=builtin
+    cached = _load_alphasift_hotspot_detail_cache_file(
+        path=_alphasift_hotspot_detail_cache_path(
+            provider=provider, topic=topic, builtin=builtin
+        ),
+        provider=provider,
+        allow_stale=allow_stale,
     )
-    raw = _read_json_file(cache_path)
-    if raw is None and builtin:
-        # 内置命名空间未命中：旧外部缓存文件只读回退（不覆写、不迁移）。
-        raw = _read_json_file(
-            _alphasift_hotspot_detail_cache_path(provider=provider, topic=topic)
+    if cached is not None:
+        return cached
+    if builtin:
+        # 内置命名空间未命中或已过期：旧外部缓存只读回退（不覆写、不迁
+        # 移），legacy 在有效（未过期）时承接，两个文件保持原位。
+        return _load_alphasift_hotspot_detail_cache_file(
+            path=_alphasift_hotspot_detail_cache_path(
+                provider=provider, topic=topic
+            ),
+            provider=provider,
+            allow_stale=allow_stale,
         )
+    return None
+
+
+def _load_alphasift_hotspot_detail_cache_file(
+    *,
+    path: Path,
+    provider: str,
+    allow_stale: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """单缓存文件读取与 TTL 校验；缺失、无效 schema 或过期（未放行陈旧）
+    均返回 None。"""
+    raw = _read_json_file(path)
     if raw is None:
         return None
 
@@ -268,12 +290,32 @@ def _write_alphasift_hotspot_detail_cache(
 def _load_alphasift_hotspot_cache(
     *, provider: str, top: int, builtin: bool = False
 ) -> Optional[Dict[str, Any]]:
-    cache_path = _alphasift_hotspot_cache_path(builtin=builtin)
-    raw = _read_json_file(cache_path)
-    if raw is None and builtin:
-        # 内置命名空间未命中：旧外部缓存只读回退（不覆写、不迁移），
-        # 保留已装外部包用户回退时的旧缓存文件。
-        raw = _read_json_file(_alphasift_hotspot_cache_path())
+    cached = _load_alphasift_hotspot_cache_file(
+        path=_alphasift_hotspot_cache_path(builtin=builtin),
+        provider=provider,
+        top=top,
+    )
+    if cached is not None:
+        return cached
+    if builtin:
+        # 内置命名空间未命中、行数不足或 schema 无效：旧外部缓存只读回退
+        # （不覆写、不迁移），保留两个文件；内置可用时保持优先。
+        return _load_alphasift_hotspot_cache_file(
+            path=_alphasift_hotspot_cache_path(),
+            provider=provider,
+            top=top,
+        )
+    return None
+
+
+def _load_alphasift_hotspot_cache_file(
+    *,
+    path: Path,
+    provider: str,
+    top: int,
+) -> Optional[Dict[str, Any]]:
+    """单缓存文件读取与行数校验；缺失、无效 schema 或行数不足均返回 None。"""
+    raw = _read_json_file(path)
     if raw is None:
         return None
 
@@ -965,8 +1007,13 @@ class AlphaSiftService:
     def __init__(self, config: Config):
         self.config = config
 
-    def status(self) -> Dict[str, Any]:
-        adapter_status, available, diagnostics = _get_alphasift_status_snapshot()
+    def status(
+        self,
+        *,
+        snapshot: Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]],
+    ) -> Dict[str, Any]:
+        """状态载荷；``snapshot`` 由入口传入单次探测结论，不重复探测。"""
+        adapter_status, available, diagnostics = snapshot
         payload = {
             "enabled": bool(self.config.alphasift_enabled),
             "available": available,
@@ -981,19 +1028,21 @@ class AlphaSiftService:
             payload["diagnostics"] = diagnostics
         return payload
 
-    def _compat_active(self) -> bool:
-        """热点入口的生效内置选择器：显式开关与旧配置兼容回退共用。
-
-        外部适配层可用（engine=external）时保持外部路径，已装外部包的
-        回退不受影响；判定复用共享解析，不重复导入探测。
-        """
-        from src.services.screening.compat import builtin_gate_active
-
-        return builtin_gate_active(self.config)
-
-    def strategies(self) -> Dict[str, Any]:
+    def strategies(
+        self,
+        *,
+        resolved: Dict[str, Any],
+        snapshot: Optional[Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]]],
+    ) -> Dict[str, Any]:
+        """外部默认目录（omitted engine 语义）；判定结论由端点单次共享。"""
         _ensure_alphasift_enabled(self.config)
-        _ensure_alphasift_available_or_compat(self.config)
+        _ensure_alphasift_available_or_compat(
+            self.config, resolved=resolved, snapshot=snapshot
+        )
+        return self.strategies_payload()
+
+    def strategies_payload(self) -> Dict[str, Any]:
+        """外部引擎策略目录载荷（严格外部语义，不落入兼容回退）。"""
         strategies = _list_strategies()
         return {
             "enabled": True,
@@ -1026,9 +1075,12 @@ class AlphaSiftService:
         refresh: bool = False,
         include_details: bool = False,
     ) -> Dict[str, Any]:
-        builtin = self._compat_active()
-        _ensure_hotspot_entry_allowed(self.config)
-        _ensure_alphasift_available_or_compat(self.config)
+        resolved, snapshot = _resolve_entry_engine(self.config)
+        builtin = str(resolved.get("engine")) == "builtin"
+        _ensure_hotspot_entry_allowed(self.config, resolved=resolved)
+        _ensure_alphasift_available_or_compat(
+            self.config, resolved=resolved, snapshot=snapshot
+        )
         provider_name, provider_arg = _resolve_hotspot_provider(provider)
         top_count = max(1, min(int(top or 12), 50))
         if not refresh:
@@ -1224,12 +1276,31 @@ class AlphaSiftService:
     ) -> Dict[str, Any]:
         """内置兼容路径的热点刷新：复用现有 DSA provider 与缓存语义。
 
-        跳过外部 discover_hotspots；连接失败按既有 unavailable 语义返回
-        空载荷并区分 source_errors，不吞掉非连接类异常。
+        跳过外部 discover_hotspots；刷新失败与外部路径共用同一缓存回退
+        语义：按 provider 读取内置命名空间（未命中只读回退旧外部缓存），
+        附实时失败诊断返回缓存，不写入任何缓存文件（两个文件保持原位）。
+        无缓存时连接类失败按既有 unavailable 语义返回空载荷，不吞掉非
+        连接类异常。
         """
         try:
             rows = provider.hotspot_rows(top=top)
         except Exception as exc:
+            cached = _load_alphasift_hotspot_cache(
+                provider=provider_label, top=top, builtin=True
+            )
+            if cached is not None:
+                errors = list(cached.get("source_errors") or [])
+                errors.append(f"live refresh failed: {exc}")
+                cached["source_errors"] = errors
+                cached["fallback_used"] = True
+                cached["cache_used"] = True
+                return (
+                    _attach_cached_hotspot_details(
+                        cached, provider=provider_label, top=top, builtin=True
+                    )
+                    if include_details
+                    else cached
+                )
             if _should_return_eastmoney_hotspot_unavailable(provider, exc):
                 logger.warning(
                     "Compat hotspot live refresh failed without cache: %s", exc
@@ -1275,9 +1346,12 @@ class AlphaSiftService:
     def hotspot_detail(
         self, *, topic: str, provider: str = "", refresh: bool = False
     ) -> Dict[str, Any]:
-        builtin = self._compat_active()
-        _ensure_hotspot_entry_allowed(self.config)
-        _ensure_alphasift_available_or_compat(self.config)
+        resolved, snapshot = _resolve_entry_engine(self.config)
+        builtin = str(resolved.get("engine")) == "builtin"
+        _ensure_hotspot_entry_allowed(self.config, resolved=resolved)
+        _ensure_alphasift_available_or_compat(
+            self.config, resolved=resolved, snapshot=snapshot
+        )
         topic_text = _env_text(topic)
         if not topic_text:
             raise HTTPException(
@@ -1806,16 +1880,21 @@ def _ensure_alphasift_available_for_use() -> None:
     )
 
 
-def _ensure_hotspot_entry_allowed(config: Config) -> None:
+def _ensure_hotspot_entry_allowed(
+    config: Config,
+    *,
+    resolved: Dict[str, Any],
+) -> None:
     """热点入口启用判定：外部启用或任何生效内置引擎均放行。
 
-    未启用任何引擎的部署保持旧 403 语义（alphasift_disabled）。
+    未启用任何引擎的部署保持旧 403 语义（alphasift_disabled）。``resolved``
+    为入口单次共享判定（``_resolve_entry_engine``），不重复探测外部。
     """
     if bool(getattr(config, "alphasift_enabled", False)):
         return
-    from src.services.screening.compat import builtin_gate_active
+    from src.services.screening.compat import ENGINE_BUILTIN
 
-    if builtin_gate_active(config):
+    if str(resolved.get("engine")) == ENGINE_BUILTIN:
         return
     raise HTTPException(
         status_code=403,
@@ -1826,19 +1905,26 @@ def _ensure_hotspot_entry_allowed(config: Config) -> None:
     )
 
 
-def _ensure_alphasift_available_or_compat(config: Config) -> None:
+def _ensure_alphasift_available_or_compat(
+    config: Config,
+    *,
+    resolved: Dict[str, Any],
+    snapshot: Optional[Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]]],
+) -> None:
     """生效内置引擎直接放行（不要求外部包）；其余保持外部可用性行为。
 
     只有「预期缺失」（``alphasift`` / ``alphasift.dsa_adapter`` 的
     ModuleNotFoundError）视为包缺失并进入兼容路径；无关的
-    ImportError/RuntimeError 保持异常诊断，不吞成兼容可用。
+    ImportError/RuntimeError 保持异常诊断，不吞成兼容可用。``resolved``
+    与 ``snapshot`` 为入口单次共享判定与探测结论（``_resolve_entry_engine``）；
+    snapshot 为 None 仅出现在未探测外部的判定形态（显式内置开关短路）。
     """
-    from src.services.screening.compat import builtin_gate_active
+    from src.services.screening.compat import ENGINE_BUILTIN
 
-    if builtin_gate_active(config):
+    if str(resolved.get("engine")) == ENGINE_BUILTIN:
         logger.info("热点入口按生效内置引擎承接（DSA provider 直连）")
         return
-    _, available, diagnostics = _get_alphasift_status_snapshot()
+    _, available, diagnostics = snapshot if snapshot is not None else (None, False, None)
     if available:
         return
     if _is_missing_alphasift_module(diagnostics) and bool(
@@ -1883,6 +1969,39 @@ def _get_alphasift_status_snapshot() -> Tuple[
         return {}, False, diagnostics
 
     return adapter_status, _is_adapter_available(adapter_status), None
+
+
+def _compat_probe_of(
+    snapshot: Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]],
+) -> Tuple[bool, bool]:
+    """把一次外部状态快照折算为共享解析探测结论 (available, expected_missing)。"""
+    _, available, diagnostics = snapshot
+    return available, (False if available else _is_missing_alphasift_module(diagnostics))
+
+
+def _resolve_entry_engine(
+    config: Config,
+) -> Tuple[Dict[str, Any], Optional[Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]]]]:
+    """入口级引擎解析：需要外部状态时探测一次，快照随判定共享。
+
+    返回 ``(resolved, snapshot)``。``snapshot`` 为 None 表示本次判定未探测
+    外部（显式内置开关短路，或未启用旧配置走 disabled 默认），可用性门
+    需要时自行探测。同一入口内的引擎判定与可用性门共享同一探测结论，
+    返回的 external/builtin 与生效标志不会互相矛盾。
+    """
+    from src.services.screening.compat import resolve_screening_engine
+
+    if not bool(getattr(config, "alphasift_enabled", False)) or bool(
+        getattr(config, "screening_builtin_enabled", False)
+    ):
+        return resolve_screening_engine(config), None
+    snapshot = _get_alphasift_status_snapshot()
+    return (
+        resolve_screening_engine(
+            config, external_probe=_compat_probe_of(snapshot)
+        ),
+        snapshot,
+    )
 
 
 def _ensure_alphasift_install_access(request: Request) -> None:

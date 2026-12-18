@@ -81,11 +81,14 @@ class AlphaSiftScreenRequest(BaseModel):
         return data
 
 
-def _resolved_engine(request: AlphaSiftScreenRequest, config: Config) -> str:
-    """本请求实际生效的引擎：显式指定优先，否则用共享的兼容解析。"""
+def _resolved_engine(
+    request: AlphaSiftScreenRequest,
+    resolved: Dict[str, Any],
+) -> str:
+    """本请求实际生效的引擎：显式指定优先，否则用共享的兼容解析结论。"""
     if request.engine_explicit:
         return str(request.engine)
-    return str(compat.resolve_screening_engine(config)["engine"])
+    return str(resolved["engine"])
 
 
 class AlphaSiftStrategyResponse(BaseModel):
@@ -172,10 +175,27 @@ def _ensure_builtin_target(request: AlphaSiftScreenRequest) -> None:
         )
 
 
-def _ensure_builtin_request(request: AlphaSiftScreenRequest, config: Config) -> None:
-    """builtin 请求前置校验：目标、启用开关与市场政策，先于取数与入队。"""
+def _ensure_builtin_request(
+    request: AlphaSiftScreenRequest,
+    resolved: Dict[str, Any],
+    config: Config,
+) -> None:
+    """builtin 请求前置校验：目标、执行门与市场政策，先于取数与入队。
+
+    执行门（同步 screen 与排队任务共用）：共享解析判定内置实际生效
+    （显式 ``SCREENING_BUILTIN_ENABLED`` 或旧配置兼容回退）。历史读回入口
+    的任一 flag 宽门（``_ensure_builtin_enabled(allow_compat=True)``）不
+    授权执行：外部已装或异常的 legacy-only 部署（仅 ``ALPHASIFT_ENABLED``）
+    下 status 如实报告内置不可用，显式 ``engine=builtin`` 在此 403，不产生
+    运行记录。``resolved`` 为端点单次共享判定。
+    """
     _ensure_builtin_target(request)
-    _ensure_builtin_enabled(config, allow_compat=True)
+    if str(resolved.get("engine")) != "builtin":
+        raise api_error(
+            403,
+            "screening_builtin_disabled",
+            "内置选股未启用：设置 SCREENING_BUILTIN_ENABLED=true 后可用",
+        )
     try:
         require_market(STRATEGY_MARKET, config.enabled_markets)
     except MarketDisabledError as exc:
@@ -228,11 +248,12 @@ def _project_builtin_result(result: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def _builtin_status_block(config: Config) -> Dict[str, Any]:
+def _builtin_status_block(resolved: Dict[str, Any]) -> Dict[str, Any]:
     # enabled 报告生效态：显式开关或旧配置兼容回退均视为内置入口可用；
-    # 真实的市场准入拒绝仍由各执行入口独立给出。
+    # 真实的市场准入拒绝仍由各执行入口独立给出。``resolved`` 为入口单次
+    # 共享判定，避免重复探测外部。
     return {
-        "enabled": compat.builtin_gate_active(config),
+        "enabled": str(resolved.get("engine")) == "builtin",
         "engine": ENGINE_ID,
         "strategy": STRATEGY_ID,
         "strategy_version": STRATEGY_VERSION,
@@ -250,22 +271,63 @@ def _screening_task_not_found(task_id: str) -> HTTPException:
 
 @router.get("/status")
 def alphasift_status(config: Config = Depends(get_config_dep)) -> Dict[str, Any]:
-    payload = _service(config).status()
-    payload["builtin"] = _builtin_status_block(config)
+    # 入口级单次探测：status 载荷、内置块与兼容语义共享同一外部快照，
+    # 返回的 external/builtin 与生效标志不会互相矛盾。
+    from src.services.alphasift_service import (
+        _compat_probe_of,
+        _get_alphasift_status_snapshot,
+    )
+
+    snapshot = _get_alphasift_status_snapshot()
+    resolved = compat.resolve_screening_engine(
+        config, external_probe=_compat_probe_of(snapshot)
+    )
+    payload = _service(config).status(snapshot=snapshot)
+    payload["builtin"] = _builtin_status_block(resolved)
     # 兼容语义（additive）：engine 为省略 engine 字段请求的生效引擎；
     # 旧配置下外部包缺失时 available 描述「启用入口可服务」并披露原因。
-    return compat.compat_status_payload(config, payload)
+    return compat.compat_status_payload(config, payload, resolved=resolved)
 
 
 @router.get("/strategies")
 def alphasift_strategies(
     request: Request,
+    engine: Optional[ScreeningEngine] = Query(None),
     config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
-    resolved = compat.resolve_screening_engine(config)
-    if resolved["engine"] == "builtin":
+    """策略目录：省略 engine 返回生效默认引擎目录（additive）。
+
+    显式 ``engine=builtin`` 要求内置执行门（显式开关或实际兼容生效），
+    返回 pinned 内置清单；显式 ``engine=external`` 保持严格外部语义（不
+    落入兼容回退），外部不可用时按既有 424 诊断失败，与显式 external
+    screen 一致。
+    """
+    # 直接函数调用（非路由解析）时 Query 默认值是 Field 对象，与既有
+    # hotspots 入口一致地按实际字符串值收敛。
+    engine_value = engine if isinstance(engine, str) else None
+    if engine_value is None:
+        from src.services.alphasift_service import _resolve_entry_engine
+
+        resolved, snapshot = _resolve_entry_engine(config)
+        if resolved["engine"] == "builtin":
+            return _builtin_strategies_payload()
+        return _service(config).strategies(resolved=resolved, snapshot=snapshot)
+    if engine_value == "builtin":
+        if not compat.builtin_gate_active(config):
+            raise api_error(
+                403,
+                "screening_builtin_disabled",
+                "内置选股未启用：设置 SCREENING_BUILTIN_ENABLED=true 后可用",
+            )
         return _builtin_strategies_payload()
-    return _service(config).strategies()
+    from src.services.alphasift_service import (
+        _ensure_alphasift_available_for_use,
+        _ensure_alphasift_enabled,
+    )
+
+    _ensure_alphasift_enabled(config)
+    _ensure_alphasift_available_for_use()
+    return _service(config).strategies_payload()
 
 
 @router.get("/hotspots")
@@ -315,9 +377,10 @@ def alphasift_start_screen_task(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> AlphaSiftScreenAccepted:
-    use_builtin = _resolved_engine(request, config) == "builtin"
+    resolved = compat.resolve_screening_engine(config)
+    use_builtin = _resolved_engine(request, resolved) == "builtin"
     if use_builtin:
-        _ensure_builtin_request(request, config)
+        _ensure_builtin_request(request, resolved, config)
     # 同一判定结论经不可变闭包传入执行层：兼容生效时服务层放行，不再
     # 重复探测；显式开关路径行为不变。
     compat_allowed = use_builtin
@@ -514,8 +577,9 @@ def alphasift_screen(
     http_request: Request,
     config: Config = Depends(get_config_dep),
 ) -> Any:
-    if _resolved_engine(request, config) == "builtin":
-        _ensure_builtin_request(request, config)
+    resolved = compat.resolve_screening_engine(config)
+    if _resolved_engine(request, resolved) == "builtin":
+        _ensure_builtin_request(request, resolved, config)
         try:
             result = _builtin_service(config).screen(
                 max_results=request.max_results,

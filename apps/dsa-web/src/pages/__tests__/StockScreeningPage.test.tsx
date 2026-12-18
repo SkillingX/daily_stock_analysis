@@ -71,7 +71,7 @@ vi.mock('../../api/alphasift', () => ({
     getStatus: () => getAlphaSiftStatus(),
     getHotspotDetail: (payload: unknown) => getHotspotDetail(payload),
     getHotspots: (payload: unknown) => getHotspots(payload),
-    getStrategies: () => getStrategies(),
+    getStrategies: (payload?: { engine?: string }) => getStrategies(payload),
     getScreenTask: (taskId: string) => getScreenTask(taskId),
     promoteCandidates: (payload: unknown) => promoteCandidates(payload),
     screen: (payload: unknown) => screenStocks(payload),
@@ -1503,5 +1503,186 @@ describe('StockScreeningPage', () => {
     expect(screen.queryByText(/新增 1 条/)).not.toBeInTheDocument();
     // 新 run 的选择已重置。
     expect(screen.getByRole('checkbox', { name: '选择 000001' })).not.toBeChecked();
+  });
+
+  const COMPAT_ENABLED_STATUS = {
+    enabled: true,
+    available: true,
+    installSpecIsDefault: true,
+    engine: 'builtin' as const,
+    engineSource: 'alphasift_builtin_compat',
+    builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+  };
+
+  it('applies effective status on enable so compat sessions submit builtin without external selector', async () => {
+    // 真实 no-package 会话：初始 disabled，点击开启后仍按挂载前默认引擎
+    // 提交会让 compat 下的 populated 策略以 engine=external 落到 424。
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: false,
+      available: false,
+      installSpecIsDefault: true,
+      builtin: { enabled: false, strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    // enable() 内部已取得开启后 status 并返回：页面直接应用，无重复 GET。
+    enableAlphaSift.mockResolvedValue(COMPAT_ENABLED_STATUS);
+
+    render(<StockScreeningPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '开启 AlphaSift' }));
+
+    // 开启后 status 应用生效：compat 下 external 选择器不可选。
+    await waitFor(() => expect(enableAlphaSift).toHaveBeenCalledTimes(1));
+    expect(getAlphaSiftStatus).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'AlphaSift 引擎' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /内置引擎/ })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await waitFor(() => expect(startScreenTask).toHaveBeenCalledTimes(1));
+    expect(startScreenTask.mock.calls[0][0]).toMatchObject({ engine: 'builtin' });
+    expect(getStrategies).toHaveBeenCalledWith({ engine: 'builtin' });
+  });
+
+  it('loads the selected engine catalog on switch with genuinely distinct ids', async () => {
+    // 双 flag + 已装外部：基线从 /strategies 取真实外部目录，切换引擎后
+    // 各自目录（ID 相异）都要保留渲染。
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      engine: 'external',
+      engineSource: 'external_adapter',
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    getStrategies.mockImplementation(async (options?: { engine?: string }) =>
+      options?.engine === 'builtin'
+        ? {
+            enabled: true,
+            strategies: [{ id: 'dual_low', name: 'Dual Low', title: 'Dual Low', description: '内置', category: 'value', tag: 'value', tags: ['value'], marketScope: ['cn'] }],
+            strategyCount: 1,
+          }
+        : {
+            enabled: true,
+            strategies: [{ id: 'custom_market_2026', name: 'Custom Market', title: 'Custom Market', description: '外部目录', category: 'custom', tag: 'custom', tags: ['custom'], marketScope: ['cn'] }],
+            strategyCount: 1,
+          },
+    );
+
+    render(<StockScreeningPage />);
+    expect(await screen.findByText('Custom Market')).toBeInTheDocument();
+    expect(getStrategies).toHaveBeenCalledWith({ engine: 'external' });
+
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    expect(await screen.findByText('Dual Low')).toBeInTheDocument();
+    expect(screen.queryByText('Custom Market')).not.toBeInTheDocument();
+    expect(getStrategies).toHaveBeenCalledWith({ engine: 'builtin' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'AlphaSift 引擎' }));
+    expect(await screen.findByText('Custom Market')).toBeInTheDocument();
+    expect(getStrategies).toHaveBeenLastCalledWith({ engine: 'external' });
+  });
+
+  it('builtin-only explicit flag loads catalogs without external-disabled warning', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: false,
+      available: false,
+      installSpecIsDefault: true,
+      engine: 'builtin',
+      engineSource: 'screening_builtin_enabled',
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+
+    render(<StockScreeningPage />);
+
+    await waitFor(() => expect(getStrategies).toHaveBeenCalled());
+    expect(await screen.findByText('Dual Low')).toBeInTheDocument();
+    expect(screen.queryByText('AlphaSift 适配层不可用')).not.toBeInTheDocument();
+    expect(screen.queryByText(/内置选股未启用/)).not.toBeInTheDocument();
+    // builtin-only 显式 flag：内置已可用，不再显示旧 intro banner 与开启按钮。
+    expect(screen.queryByText('AlphaSift 未开启')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '开启 AlphaSift' })).not.toBeInTheDocument();
+    // builtin 档位下外部探测不可用（含 enabled=false 的 flag-only 形态）：
+    // external 选择器同样不可选。
+    expect(screen.getByRole('button', { name: 'AlphaSift 引擎' })).toBeDisabled();
+  });
+
+  it('restored task keeps engine and strategy even when status resolves after the task', async () => {
+    // GET task 先于 GET status 返回（已完成的外部自定义任务）：挂载期
+    // status 处理不得按服务端默认覆盖任务引擎与目录归属。
+    window.sessionStorage.setItem(
+      'dsa.alphasift.activeScreenTask.v1',
+      JSON.stringify({ taskId: 'restore-task-2', market: 'cn', strategy: 'custom_market_2026', maxResults: 3, engine: 'external' }),
+    );
+    getScreenTask.mockResolvedValue({
+      taskId: 'restore-task-2',
+      traceId: 'restore-task-2',
+      status: 'completed',
+      progress: 100,
+      message: '任务执行完成',
+      result: {
+        engine: 'external',
+        strategy: 'custom_market_2026',
+        candidateCount: 1,
+        candidates: [{ rank: 1, code: '000002', name: '样本', score: 60, reason: '外部目录候选', riskFlags: [], factorScores: {} }],
+      },
+    });
+    getAlphaSiftStatus.mockResolvedValue({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      engine: 'builtin',
+      engineSource: 'alphasift_builtin_compat',
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    getStrategies.mockResolvedValue({
+      enabled: true,
+      strategies: [{ id: 'dual_low', name: 'Dual Low', title: 'Dual Low', description: '内置', category: 'value', tag: 'value', tags: ['value'], marketScope: ['cn'] }],
+      strategyCount: 1,
+    });
+
+    render(<StockScreeningPage />);
+
+    // status 后到：目录请求仍是任务引擎（external），策略身份保持自定义。
+    await waitFor(() => expect(getStrategies).toHaveBeenCalled());
+    expect(getStrategies).toHaveBeenCalledWith({ engine: 'external' });
+    await waitFor(() => expect(screen.getByText('选股完成')).toBeInTheDocument());
+    const strategyInput = screen.getByLabelText('策略参数') as HTMLInputElement;
+    expect(strategyInput.value).toBe('custom_market_2026');
+    expect(screen.getByText(/custom_market_2026/)).toBeInTheDocument();
+  });
+
+  it('keeps a restored custom task strategy while catalog loading replaces the list', async () => {
+    window.sessionStorage.setItem(
+      'dsa.alphasift.activeScreenTask.v1',
+      JSON.stringify({ taskId: 'restore-task-1', market: 'cn', strategy: 'custom_market_2026', maxResults: 3, engine: 'external' }),
+    );
+    getAlphaSiftStatus.mockResolvedValueOnce({
+      enabled: true,
+      available: true,
+      installSpecIsDefault: true,
+      engine: 'external',
+      engineSource: 'external_adapter',
+      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+    });
+    // 当前目录不含恢复任务的自定义策略 ID：身份不被重置为第一项。
+    getStrategies.mockResolvedValue({
+      enabled: true,
+      strategies: [{ id: 'dual_low', name: 'Dual Low', title: 'Dual Low', description: '内置', category: 'value', tag: 'value', tags: ['value'], marketScope: ['cn'] }],
+      strategyCount: 1,
+    });
+    getScreenTask.mockResolvedValue({
+      taskId: 'restore-task-1',
+      traceId: 'restore-task-1',
+      status: 'running',
+      progress: 40,
+      message: '执行中',
+      result: null,
+    });
+
+    render(<StockScreeningPage />);
+
+    await waitFor(() => expect(getStrategies).toHaveBeenCalled());
+    const strategyInput = screen.getByLabelText('策略参数') as HTMLInputElement;
+    await waitFor(() => expect(strategyInput).not.toBeDisabled());
+    expect(strategyInput.value).toBe('custom_market_2026');
   });
 });
