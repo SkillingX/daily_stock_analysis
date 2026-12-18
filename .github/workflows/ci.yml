@@ -234,8 +234,12 @@ jobs:
           if ($bundledTemplates.Count -ne $sourceTemplates.Count) { throw "Electron bundle template count mismatch: expected $($sourceTemplates.Count), got $($bundledTemplates.Count)." }
           Write-Host "Electron bundle templates OK: $($bundledTemplates.Count) .j2 files."
       - name: Desktop node tests
+        # 真实 SQLite guard 测试默认调 python3；GitHub Windows runner 只有
+        # setup-python 提供的 python.exe，经 DSA_TEST_PYTHON 显式指给测试。
         run: npm test
         working-directory: apps/dsa-desktop
+        env:
+          DSA_TEST_PYTHON: ${{ env.pythonLocation }}/python.exe
       - name: Verify updater artifacts
         run: powershell -ExecutionPolicy Bypass -File scripts/verify-desktop-updater-artifacts.ps1 -DistDir apps/dsa-desktop/dist
       - name: Checkout old baseline (5ec71aad) into sibling directory
@@ -414,7 +418,10 @@ jobs:
         run: |
           # 白名单证据：验收状态 JSON 与操作日志；绝不上传旧安装树、
           # 生成的 .env、SQLite 库或任何密钥材料。
+          # 上游验收步骤被 skip 时目录不存在：先显式建目录再枚举，
+          # 避免收集器自身失败盖过原始结果（上传保持 if-no-files-found: ignore）。
           $evidenceDir = Join-Path $env:RUNNER_TEMP 'dsa-acceptance-evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
           if (Test-Path 'acceptance-stdout.log') {
             Copy-Item 'acceptance-stdout.log' (Join-Path $evidenceDir 'acceptance-stdout.log') -Force
           }

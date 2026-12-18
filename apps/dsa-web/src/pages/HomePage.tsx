@@ -186,13 +186,16 @@ const HomePage: React.FC = () => {
     }
     // URL 是首页日筛的唯一入口：每次挂载以合法 ?date= 为准，无参数即清除
     // （全局 store 里上次会话残留的筛选不得带进无参数的首页 URL）。
-    // 直接落 store，不触发 setHistoryReportDay 的独立请求——随后的初始
-    // 加载会按该筛选执行。
+    // 复用 store 的原子作用域切换（reload=false，不发独立请求）：SPA 生命周期
+    // 内带着不同 ?date 重新进入首页时，旧日期的行/选中/页链与筛选一并清空，
+    // 之后的初始加载按该筛选执行（深链 autoSelect 行为不变）。
     const dateParam = params.get('date');
-    useStockPoolStore.setState({
-      historyReportDay:
+    void useStockPoolStore
+      .getState()
+      .setHistoryReportDay(
         dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : null,
-    });
+        { reload: false },
+      );
     // 仅挂载时执行一次（location.search 的后续变化来自本组件自身的同步）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

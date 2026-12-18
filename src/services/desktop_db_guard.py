@@ -12,8 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -64,11 +66,14 @@ def invalid_report(database_path: Path, reason: str) -> DesktopDbIdentityReport:
 
 
 def _open_read_only(db_path: Path) -> sqlite3.Connection:
-    """以 URI ``mode=ro`` 打开库，绝不创建或改写被校验文件。
+    """以 URI ``mode=ro`` 打开库，绝不写库页或改其 WAL。
 
     ``Path.as_uri()`` 由标准库处理 Windows 盘符、空格与 URI 转义。
     现代 SQLite 在目录与 sidecar 允许时能以只读方式恢复读取有效
     WAL；目录不可写导致的打开失败按无效处理，由调用方走恢复提示。
+    注意：``mode=ro`` 仍可能在库旁创建/改写 ``-shm`` 共享内存索引
+    ——需要原始组字节零改动时（快照源），调用方必须先复制本模块的
+    私有工作副本并对副本打开，而不是打开原件。
     """
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     return sqlite3.connect(uri, uri=True)
@@ -81,6 +86,11 @@ def cleanup_tmp_sidecars(sidecars: list[Path]) -> None:
             residue.unlink()
         except FileNotFoundError:
             pass
+
+
+def _is_windows() -> bool:
+    """发布路径的宿主判定（快照发布在 Windows 上用 os.rename 而非 os.link）。"""
+    return os.name == "nt"
 
 
 def _iter_identity_rows(connection: sqlite3.Connection) -> Iterator[Any]:
@@ -156,12 +166,13 @@ def create_logical_snapshot(source_db: Path, output_db: Path) -> DesktopDbIdenti
     """把源库（含已提交 WAL）合并备份为单文件逻辑快照并校验身份。
 
     调用契约：源库已停止写入（桌面端都在后端退出后调用）。
-    使用 sqlite3 ``Connection.backup`` 产出完整逻辑快照——不是逐文件
-    物理复制，输出没有 sidecar，不存在半恢复组。输出先写临时名再
-    ``os.replace`` 原子落位；任何失败都不产出输出文件，也不改动源。
-    输出已存在或旁边有其他 sidecar 时拒绝执行，防止覆盖既有独立
-    快照或让逻辑快照落在无关 WAL 旁；输出库在备份后转为 DELETE
-    journal 模式，读回校验不留临时 sidecar 残留。
+    任何 SQLite 打开只作用于**私有工作副本**（``mode=ro`` 打开原始源也会
+    重建/改写其 SHM）：先复制完整物理组再备份与校验，复制失败如实报
+    ``source-copy-failed``（可重试）。输出是验证过的单文件逻辑快照，
+    原子不覆盖发布（POSIX ``os.link`` / Windows ``os.rename``，绝不
+    ``os.replace``）——``FileExistsError`` 与其他写失败如实区分；任何
+    失败都不产出输出文件、不改动源。工作副本与临时输出在所有句柄关闭
+    后由单一外层 finally 统一清理（Windows 打开句柄拒绝删除）。
     """
     source_db = Path(source_db)
     output_db = Path(output_db)
@@ -186,7 +197,7 @@ def create_logical_snapshot(source_db: Path, output_db: Path) -> DesktopDbIdenti
             )
 
     output_db.parent.mkdir(parents=True, exist_ok=True)
-    # 同目录唯一临时名：并发调用互不覆盖；发布用硬链接占位保证排他。
+    # 同目录唯一临时名：并发调用互不覆盖；发布用原子不覆盖落位保证排他。
     tmp_output = output_db.parent / f"{output_db.name}.snapshot-tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
     tmp_sidecars = [Path(f"{tmp_output}{suffix}") for suffix in ("-wal", "-shm")]
 
@@ -197,61 +208,88 @@ def create_logical_snapshot(source_db: Path, output_db: Path) -> DesktopDbIdenti
             except FileNotFoundError:
                 pass
 
-    cleanup_tmp()
-
-    source: Optional[sqlite3.Connection] = None
-    destination: Optional[sqlite3.Connection] = None
+    # 私有源工作副本：在任何 SQLite 打开之前复制完整物理组；SQLite 只
+    # 读副本，原始源 main/WAL/SHM 字节全程零改动。上下文在发布前结束
+    # （此时全部句柄已关）：私有副本清理失败会在任何发布发生前传播，
+    # 保持「清理失败 → 不产出已发布输出」。
     try:
-        # 源连接用只读 URI 打开：避免普通连接关闭时把源 WAL
-        # checkpoint 合并回源库、改动被备份的原始文件。
-        source = _open_read_only(source_db)
-        destination = sqlite3.connect(str(tmp_output))
-        source.backup(destination)
-        # 输出转 DELETE journal 模式：单文件产物，读回不再产生 sidecar。
-        destination.execute("PRAGMA journal_mode=DELETE")
-        destination.commit()
-    except sqlite3.Error as exc:
-        cleanup_tmp()
-        return invalid_report(source_db, f"snapshot-failed: {exc}")
-    finally:
-        for connection in (destination, source):
-            if connection is not None:
-                connection.close()
-    cleanup_tmp_sidecars(tmp_sidecars)
-
-    snapshot_report = check_database_identity(tmp_output)
-    if not snapshot_report.valid:
-        cleanup_tmp()
-        return invalid_report(source_db, f"snapshot-identity-invalid: {snapshot_report.reason}")
-
-    source_report = check_database_identity(source_db)
-    if (
-        not source_report.valid
-        or source_report.analysis_history_count != snapshot_report.analysis_history_count
-        or source_report.identity_digest != snapshot_report.identity_digest
-    ):
-        cleanup_tmp()
-        return invalid_report(
-            source_db,
-            "snapshot-identity-mismatch: "
-            f"source={source_report.reason}/{source_report.analysis_history_count}/{source_report.identity_digest[:16]} "
-            f"snapshot={snapshot_report.analysis_history_count}/{snapshot_report.identity_digest[:16]}",
-        )
-
-    try:
-        # 硬链接发布：输出已存在时失败（排他），不覆盖既有独立快照。
-        os.link(tmp_output, output_db)
+        work_dir = tempfile.TemporaryDirectory(prefix="dsa-snapshot-source-")
     except OSError as exc:
+        return invalid_report(source_db, f"source-copy-failed: {exc}")
+
+    # 外层 try/finally 恒清 tmp 产物：copy/SQLite/身份校验任何一步失败
+    # （含上下文内的结构化返回）都不残留 snapshot-tmp；私有副本清理失败
+    # 在发布前传播 → 绝无「已发布输出 + 失败异常」的掩盖。
+    try:
+        with work_dir:
+            work_source = Path(work_dir.name) / source_db.name
+            try:
+                shutil.copyfile(source_db, work_source)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{source_db}{suffix}")
+                    if sidecar.exists():
+                        shutil.copyfile(sidecar, Path(f"{work_source}{suffix}"))
+            except OSError as exc:
+                return invalid_report(source_db, f"source-copy-failed: {exc}")
+
+            source: Optional[sqlite3.Connection] = None
+            destination: Optional[sqlite3.Connection] = None
+            try:
+                # 工作副本同样以只读 URI 打开：避免普通连接关闭时把副本 WAL
+                # checkpoint 合并回副本、影响与源组的一致性读。
+                source = _open_read_only(work_source)
+                destination = sqlite3.connect(str(tmp_output))
+                source.backup(destination)
+                # 输出转 DELETE journal 模式：单文件产物，读回不再产生 sidecar。
+                destination.execute("PRAGMA journal_mode=DELETE")
+                destination.commit()
+            except sqlite3.Error as exc:
+                return invalid_report(source_db, f"snapshot-failed: {exc}")
+            finally:
+                for connection in (destination, source):
+                    if connection is not None:
+                        connection.close()
+            cleanup_tmp_sidecars(tmp_sidecars)
+
+            snapshot_report = check_database_identity(tmp_output)
+            if not snapshot_report.valid:
+                return invalid_report(source_db, f"snapshot-identity-invalid: {snapshot_report.reason}")
+
+            # 源身份校验读同一工作副本（不再打开原始源）。
+            source_report = check_database_identity(work_source)
+            if (
+                not source_report.valid
+                or source_report.analysis_history_count != snapshot_report.analysis_history_count
+                or source_report.identity_digest != snapshot_report.identity_digest
+            ):
+                return invalid_report(
+                    source_db,
+                    "snapshot-identity-mismatch: "
+                    f"source={source_report.reason}/{source_report.analysis_history_count}/{source_report.identity_digest[:16]} "
+                    f"snapshot={snapshot_report.analysis_history_count}/{snapshot_report.identity_digest[:16]}",
+                )
+
+        # 私有副本已随上下文清理。发布唯一一次状态转换：原子不覆盖落位。
+        try:
+            if _is_windows():
+                # Windows（含 exFAT/FAT32 用户目录）：os.link 不可用；os.rename
+                # 在 Windows 上目标已存在即失败（不覆盖竞态语义保持）。
+                os.rename(tmp_output, output_db)
+            else:
+                os.link(tmp_output, output_db)
+        except FileExistsError:
+            return invalid_report(source_db, "output-exists: refusing to overwrite an existing snapshot")
+        except OSError as exc:
+            return invalid_report(source_db, f"snapshot-publish-failed: {exc}")
+        return DesktopDbIdentityReport(
+            database_path=str(output_db),
+            valid=True,
+            reason=OK_REASON,
+            analysis_history_count=snapshot_report.analysis_history_count,
+            identity_digest=snapshot_report.identity_digest,
+        )
+    finally:
         cleanup_tmp()
-        return invalid_report(source_db, f"output-exists: refusing to overwrite an existing snapshot ({exc})")
-    cleanup_tmp()
-    return DesktopDbIdentityReport(
-        database_path=str(output_db),
-        valid=True,
-        reason=OK_REASON,
-        analysis_history_count=snapshot_report.analysis_history_count,
-        identity_digest=snapshot_report.identity_digest,
-    )
 
 
 def _write_cli_report(report: DesktopDbIdentityReport, report_path: Optional[str]) -> bool:

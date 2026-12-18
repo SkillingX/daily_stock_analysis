@@ -400,34 +400,11 @@ function resolveUpdateBackupRoot() {
   return path.join(app.getPath('userData'), DESKTOP_UPDATE_BACKUP_DIR);
 }
 
-function resolveUpdateBackupManifestPath() {
-  return path.join(resolveUpdateBackupRoot(), DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
-}
-
 function resolveRuntimeFileEntries(baseDir = resolveAppDir()) {
   return DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.map((relativePath) => ({
     relativePath,
     absolutePath: path.join(baseDir, relativePath),
-    backupPath: path.join(resolveUpdateBackupRoot(), relativePath),
   }));
-}
-
-function readUpdateBackupManifest() {
-  const manifestPath = resolveUpdateBackupManifestPath();
-  if (!fs.existsSync(manifestPath)) {
-    return null;
-  }
-
-  try {
-    const manifestText = fs.readFileSync(manifestPath, 'utf-8');
-    const manifest = JSON.parse(manifestText);
-    if (!manifest || typeof manifest !== 'object') {
-      return null;
-    }
-    return manifest;
-  } catch (_error) {
-    return null;
-  }
 }
 
 function writeUpdateBackupManifest(manifest, directory = resolveUpdateBackupRoot()) {
@@ -1561,20 +1538,6 @@ function resolveActiveRestoreIntent() {
   return null;
 }
 
-function cleanupUpdateBackupRoot() {
-  try {
-    fs.rmSync(resolveUpdateBackupRoot(), { recursive: true, force: true });
-  } catch (_error) {
-  }
-}
-
-function normalizeBackupFileList(manifest) {
-  if (manifest && Array.isArray(manifest.files) && manifest.files.length) {
-    return manifest.files.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim());
-  }
-  return DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.slice();
-}
-
 function copyRuntimeStatePathSync(source, target) {
   const stats = fs.statSync(source);
   if (stats.isDirectory()) {
@@ -1926,123 +1889,71 @@ async function restorePackagedRuntimeStateFromBackup() {
       return result;
     }
 
-    // legacy 兼容位置（无 raw/ 证据）保持原始目录完全不动：guard
-    // 的全部读（身份校验与快照源）走一次性临时工作副本。这样原始
-    // 三件字节零改动（连只读打开会重建的 SHM 也保持原样），且每次
-    // 重试都从原始字节重建工作副本——之前「先保留后校验 + 目录
-    // 存在即跳过」会发布残缺的 main-only 保留组并让修复后的完整
-    // 组永远进不了证据。工作副本任何复制失败 → fail closed 阻断
-    // 重试，绝不带残缺副本恢复。
-    let guardSourcePath = backupDatabasePath;
-    let legacyGuardWorkDir = null;
-    if (!fs.existsSync(path.join(sourceDir, 'raw'))) {
-      ensureDirectory(archiveRoot);
-      legacyGuardWorkDir = fs.mkdtempSync(path.join(archiveRoot, 'legacy-guard-work-'));
-      try {
-        DATABASE_GROUP_SUFFIXES.forEach((suffix) => {
-          const sourcePath = `${backupDatabasePath}${suffix}`;
-          if (fs.existsSync(sourcePath)) {
-            copyFileSyncSafe(
-              sourcePath,
-              path.join(legacyGuardWorkDir, `${path.basename(DESKTOP_DATABASE_RELATIVE)}${suffix}`)
-            );
-          }
-        });
-        guardSourcePath = path.join(
-          legacyGuardWorkDir,
-          path.basename(DESKTOP_DATABASE_RELATIVE)
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        try {
-          fs.rmSync(legacyGuardWorkDir, { recursive: true, force: true });
-        } catch (_error) {
-        }
-        result.blocked = true;
-        result.blockedReason = `failed to stage a working copy of the legacy database group (${message}); kept archive at ${sourceDir} for retry`;
-        logLine(`[update] ${result.blockedReason}`);
-        return result;
-      }
-    }
+    // 身份校验与源组保全下沉到 Python 快照入口（create_logical_snapshot）：
+    // 它在任何 SQLite 打开前把源完整物理组复制为私有工作副本，从副本做
+    // 逻辑备份与身份校验，原始 main/WAL/SHM 字节零改动；复制/校验失败
+    // 如实报错并 fail closed。JS 侧不再做 legacy 工作副本与档案侧预读
+    // （此前重复劳动），只保留声明文件检查与既有有效目标优先语义。
+    // 唯一一次数据库状态转换：逻辑快照 → 目标旁临时名 → 原子落位。
+    const stagedTarget = `${targetDatabasePath}.restore-new`;
     try {
-      const backupCheck = await runBackendDbIdentityCheck(guardSourcePath);
-      if (!backupCheck.ok) {
-        result.blocked = true;
-        result.blockedReason = `restore archive database failed identity check (${backupCheck.reason}); kept archive at ${sourceDir}`;
-        logLine(`[update] ${result.blockedReason}`);
-        return result;
-      }
-
-      // 唯一一次数据库状态转换：逻辑快照 → 目标旁临时名 → 原子落位。
-      const stagedTarget = `${targetDatabasePath}.restore-new`;
+      fs.rmSync(stagedTarget, { force: true });
+    } catch (_error) {
+    }
+    const snapshotCheck = await runBackendDbSnapshot(backupDatabasePath, stagedTarget);
+    if (!snapshotCheck.ok) {
       try {
         fs.rmSync(stagedTarget, { force: true });
       } catch (_error) {
       }
-      const snapshotCheck = await runBackendDbSnapshot(guardSourcePath, stagedTarget);
-      if (!snapshotCheck.ok) {
-        try {
-          fs.rmSync(stagedTarget, { force: true });
-        } catch (_error) {
+      result.blocked = true;
+      result.blockedReason = `restore archive database could not be verified and snapshotted (${snapshotCheck.reason}); kept archive at ${sourceDir}`;
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+    // 既有目标库组移入目标同卷的隔离目录（跨卷 rename 会 EXDEV），
+    // 保留字节不删除；恢复成功且消费完成后随清理移除。
+    const quarantineDir = path.join(
+      path.dirname(targetDatabasePath),
+      `quarantine-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    );
+    try {
+      DATABASE_GROUP_SUFFIXES.forEach((suffix) => {
+        const existingPath = `${targetDatabasePath}${suffix}`;
+        if (!fs.existsSync(existingPath)) {
+          return;
         }
-        result.blocked = true;
-        result.blockedReason = `restore archive database could not be verified and snapshotted (${snapshotCheck.reason}); kept archive at ${sourceDir}`;
-        logLine(`[update] ${result.blockedReason}`);
-        return result;
-      }
-      // 既有目标库组移入目标同卷的隔离目录（跨卷 rename 会 EXDEV），
-      // 保留字节不删除；恢复成功且消费完成后随清理移除。
-      const quarantineDir = path.join(
-        path.dirname(targetDatabasePath),
-        `quarantine-${new Date().toISOString().replace(/[:.]/g, '-')}`
-      );
+        ensureDirectory(quarantineDir);
+        const quarantinedPath = path.join(quarantineDir, path.basename(existingPath));
+        fs.renameSync(existingPath, quarantinedPath);
+        result.isolatedSidecars.push(quarantinedPath);
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       try {
-        DATABASE_GROUP_SUFFIXES.forEach((suffix) => {
-          const existingPath = `${targetDatabasePath}${suffix}`;
-          if (!fs.existsSync(existingPath)) {
-            return;
-          }
-          ensureDirectory(quarantineDir);
-          const quarantinedPath = path.join(quarantineDir, path.basename(existingPath));
-          fs.renameSync(existingPath, quarantinedPath);
-          result.isolatedSidecars.push(quarantinedPath);
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        try {
-          fs.rmSync(stagedTarget, { force: true });
-        } catch (_error) {
-        }
-        result.blocked = true;
-        result.blockedReason = `failed to quarantine existing target database (${message}); kept archive at ${sourceDir}`;
-        logLine(`[update] ${result.blockedReason}`);
-        return result;
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
       }
+      result.blocked = true;
+      result.blockedReason = `failed to quarantine existing target database (${message}); kept archive at ${sourceDir}`;
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
+    }
+    try {
+      ensureDirectory(path.dirname(targetDatabasePath));
+      fs.renameSync(stagedTarget, targetDatabasePath);
+      result.restored.push(DESKTOP_DATABASE_RELATIVE);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       try {
-        ensureDirectory(path.dirname(targetDatabasePath));
-        fs.renameSync(stagedTarget, targetDatabasePath);
-        result.restored.push(DESKTOP_DATABASE_RELATIVE);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        try {
-          fs.rmSync(stagedTarget, { force: true });
-        } catch (_error) {
-        }
-        result.blocked = true;
-        result.blockedReason = `failed to place restored database (${message}); previous target files kept at ${quarantineDir}`;
-        result.failed.push(`${DESKTOP_DATABASE_RELATIVE} (${message})`);
-        logLine(`[update] ${result.blockedReason}`);
-        return result;
+        fs.rmSync(stagedTarget, { force: true });
+      } catch (_error) {
       }
-    } finally {
-      // 工作副本是一次性证据（部署走逻辑快照产物）：成功与阻断路径
-      // 都在这里清理，原始 legacy 目录自始至终未被触碰。
-      if (legacyGuardWorkDir) {
-        try {
-          fs.rmSync(legacyGuardWorkDir, { recursive: true, force: true });
-        } catch (_error) {
-        }
-      }
+      result.blocked = true;
+      result.blockedReason = `failed to place restored database (${message}); previous target files kept at ${quarantineDir}`;
+      result.failed.push(`${DESKTOP_DATABASE_RELATIVE} (${message})`);
+      logLine(`[update] ${result.blockedReason}`);
+      return result;
     }
   }
 

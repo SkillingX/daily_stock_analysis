@@ -15,7 +15,10 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
 from src.services.desktop_db_guard import check_database_identity, create_logical_snapshot
+from src.services import desktop_db_guard
 
 MAIN_PY = Path(__file__).resolve().parent.parent / "main.py"
 
@@ -258,6 +261,30 @@ def test_logical_snapshot_fails_for_corrupt_source_and_leaves_no_output(tmp_path
     assert not output.exists()
 
 
+def test_logical_snapshot_identity_failure_leaves_no_temporary_output(tmp_path: Path) -> None:
+    """复审实锤回归：身份校验失败不残留 snapshot-tmp 临时产物、不产出输出。
+
+    真实 SQLite 库但无业务历史表：备份成功而身份校验失败（identity-invalid），
+    外层 try/finally 必须清掉同目录唯一临时输出。
+    """
+    database = tmp_path / "unrelated.db"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+    output = tmp_path / "out" / "should-not-publish.sqlite"
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    report = create_logical_snapshot(database, output)
+
+    assert report.valid is False
+    assert "snapshot-identity-invalid" in report.reason
+    assert not output.exists()
+    assert not [p.name for p in output.parent.iterdir() if "snapshot-tmp" in p.name]
+
+
 def test_cli_logical_snapshot_writes_validated_output(tmp_path: Path) -> None:
     source = build_wal_fixture(tmp_path / "source", "legacy")
     output = tmp_path / "out" / "stock_analysis.db"
@@ -352,6 +379,154 @@ def test_logical_snapshot_uses_unique_temp_name_and_exclusive_publish(tmp_path: 
     snapshot_report = check_database_identity(output)
     assert snapshot_report.identity_digest == published_digest
     # 目录中不残留任何 snapshot-tmp 系列文件。
+    assert not [p.name for p in output.parent.iterdir() if "snapshot-tmp" in p.name]
+
+
+def test_logical_snapshot_preserves_source_group_bytes_and_merges_committed_wal(tmp_path: Path) -> None:
+    """复审实锤回归：快照前后原始 main/WAL/SHM 字节零改动。
+
+    真实双记录 SQLite 组（main 已 checkpoint 一条 + WAL 一条）：
+    ``mode=ro`` 打开原件会在其旁重建/改写 SHM——中央快照入口必须先复制
+    私有工作副本、只对副本打开，缺失 SHM 不被创建、过期 SHM 不被改写，
+    且两条已提交记录（main+committed WAL）都进快照。
+    """
+    source = build_wal_fixture(tmp_path / "source", "raw-keep")
+    source_wal = source.with_name(source.name + "-wal")
+    source_shm = source.with_name(source.name + "-shm")
+    main_sha = file_sha256(source)
+    wal_sha = file_sha256(source_wal)
+    # 过期 SHM 原件：内容任意（真实场景为上次读写残留）。
+    source_shm.write_bytes(b"stale-shm-bytes-0123456789abcdef")
+    shm_sha = file_sha256(source_shm)
+    output = tmp_path / "staging" / "snapshot.db"
+
+    report = create_logical_snapshot(source, output)
+
+    assert report.valid is True
+    assert report.analysis_history_count == 2
+    # main + 已提交 WAL 两条身份完整进入快照。
+    snapshot_report = check_database_identity(output)
+    assert snapshot_report.identity_digest == report.identity_digest
+    # 原始组字节零改动：main/WAL 不变、过期 SHM 保持原样。
+    assert file_sha256(source) == main_sha
+    assert file_sha256(source_wal) == wal_sha
+    assert file_sha256(source_shm) == shm_sha
+
+
+def test_logical_snapshot_never_creates_missing_source_shm(tmp_path: Path) -> None:
+    """缺失 SHM 的源组在快照后保持缺失，不在源旁新建 sidecar。"""
+    source = build_wal_fixture(tmp_path / "source", "no-shm")
+    source_shm = source.with_name(source.name + "-shm")
+    assert not source_shm.exists()
+    main_sha = file_sha256(source)
+    output = tmp_path / "staging" / "snapshot.db"
+
+    report = create_logical_snapshot(source, output)
+
+    assert report.valid is True
+    assert report.analysis_history_count == 2
+    assert not source_shm.exists()
+    assert file_sha256(source) == main_sha
+
+
+def test_logical_snapshot_reports_copy_failure_and_leaves_no_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """工作副本复制失败如实报 source-copy-failed，不产出输出、源不动、无临时残留。"""
+    source = build_wal_fixture(tmp_path / "source", "copy-fault")
+    source_wal = source.with_name(source.name + "-wal")
+    main_sha = file_sha256(source)
+    pre_fault_wal_sha = file_sha256(source_wal)
+    output = tmp_path / "staging" / "snapshot.db"
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    real_copyfile = shutil.copyfile
+
+    def failing_copyfile(src, dst, **kwargs):
+        if str(src).endswith("-wal"):
+            raise OSError("simulated transient copy fault")
+        return real_copyfile(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfile", failing_copyfile)
+    report = create_logical_snapshot(source, output)
+
+    assert report.valid is False
+    assert "source-copy-failed" in report.reason
+    assert not output.exists()
+    assert file_sha256(source) == main_sha
+    assert file_sha256(source_wal) == pre_fault_wal_sha
+    # 不残留 snapshot-tmp 系列临时产物。
+    assert not [p.name for p in output.parent.iterdir() if "snapshot-tmp" in p.name]
+
+
+def test_logical_snapshot_windows_publish_uses_rename_and_keeps_no_clobber(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows 发布路径（模拟宿主判定）：Windows 语义 rename 落位、os.link 不被调用。
+
+    exFAT/FAT32 用户目录不支持硬链接；stdlib Windows ``os.rename`` 拒绝
+    已存在目标（模拟实现按同语义），保持不覆盖竞态，绝不 ``os.replace``。
+    """
+    import os as os_module
+
+    source = build_wal_fixture(tmp_path / "source", "win-publish")
+    output = tmp_path / "staging" / "snapshot.db"
+
+    calls = {"rename": 0, "link": 0, "replace": 0}
+    real_rename = os_module.rename
+    real_link = os_module.link
+    real_replace = os_module.replace
+
+    def windows_semantics_rename(src, dst):
+        calls["rename"] += 1
+        if os_module.path.exists(dst):
+            raise FileExistsError(17, "File exists", str(dst))
+        return real_rename(src, dst)
+
+    def spy_link(src, dst):
+        calls["link"] += 1
+        return real_link(src, dst)
+
+    def spy_replace(src, dst):
+        calls["replace"] += 1
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(desktop_db_guard, "_is_windows", lambda: True)
+    monkeypatch.setattr(os_module, "rename", windows_semantics_rename)
+    monkeypatch.setattr(os_module, "link", spy_link)
+    monkeypatch.setattr(os_module, "replace", spy_replace)
+    report = create_logical_snapshot(source, output)
+    assert report.valid is True
+    assert report.analysis_history_count == 2
+    assert calls == {"rename": 1, "link": 0, "replace": 0}
+
+    # 已确立输出后重跑必须拒绝（Windows rename 不覆盖语义保持）。
+    second = create_logical_snapshot(source, output)
+    assert second.valid is False
+    assert "output-exists" in second.reason
+    snapshot_report = check_database_identity(output)
+    assert snapshot_report.identity_digest == report.identity_digest
+
+
+def test_logical_snapshot_classifies_publish_race_as_output_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """发布竞态（目标在发布瞬间出现）按 output-exists 如实分类，临时产物清空。"""
+    import os as os_module
+
+    source = build_wal_fixture(tmp_path / "source", "race")
+    output = tmp_path / "staging" / "snapshot.db"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    raced_bytes = b"raced-in snapshot"
+
+    def forced_race_link(src, dst):
+        # 并发对手在发布前抢先占位：link 无论如何都失败（与宿主无关的
+        # 确定性强制竞态）。
+        output.write_bytes(raced_bytes)
+        raise FileExistsError(17, "File exists", str(dst))
+
+    monkeypatch.setattr(os_module, "link", forced_race_link)
+    report = create_logical_snapshot(source, output)
+
+    assert report.valid is False
+    assert "output-exists" in report.reason
+    # 抢先占位的既有输出字节原样保留，未被覆盖。
+    assert file_sha256(output) == sha256(raced_bytes).hexdigest()
+    # 不残留 snapshot-tmp 系列临时产物。
     assert not [p.name for p in output.parent.iterdir() if "snapshot-tmp" in p.name]
 
 

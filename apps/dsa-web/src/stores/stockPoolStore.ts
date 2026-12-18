@@ -110,8 +110,13 @@ export interface StockPoolState {
     options?: { reconcile?: boolean },
   ) => Promise<void>;
   loadMoreHistory: () => Promise<void>;
-  /** issue #176：设置首页按日筛选并重开第一页（day=null 清除筛选） */
-  setHistoryReportDay: (day: string | null) => Promise<void>;
+  /** issue #176：设置首页按日筛选并重开第一页（day=null 清除筛选）。
+   * reload=false 仅做原子作用域切换、不发请求——挂载/URL 入口在既有
+   * 初始加载前落筛选时使用，避免重复首屏请求。 */
+  setHistoryReportDay: (
+    day: string | null,
+    options?: { reload?: boolean },
+  ) => Promise<void>;
   loadMarketReviewHistory: () => Promise<void>;
   refreshMarketReviewHistory: (silent?: boolean) => Promise<void>;
   loadMoreMarketReviewHistory: () => Promise<void>;
@@ -690,11 +695,27 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     await fetchHistory(get, set, { reset: false });
   },
 
-  setHistoryReportDay: async (day) => {
-    // 显式筛选交互：无论值是否变化都复位快照失效反馈；值变化时重开第一页。
+  setHistoryReportDay: async (day, options) => {
+    // 显式筛选交互：日期变化时在同一原子 set 内落新筛选并清空旧日期作用域
+    // 的列表状态（行/选中/页链），订阅者不会观察到“新日期+旧行”中间态，
+    // 新日期请求失败同样不回显；选中报告详情（selectedReport）按契约独立
+    // 保留。值不变时仅复位快照失效反馈。reload=false（挂载/URL 入口）只做
+    // 作用域切换，请求交给随后的既有初始加载，避免重复首屏请求。
     const changed = get().historyReportDay !== day;
-    set({ historyReportDay: day, historySnapshotExpired: false });
-    if (changed) {
+    set({
+      historyReportDay: day,
+      historySnapshotExpired: false,
+      ...(changed
+        ? {
+            historyItems: [],
+            selectedHistoryIds: [],
+            historyNextCursor: null,
+            hasMore: false,
+            currentPage: 1,
+          }
+        : {}),
+    });
+    if (changed && options?.reload !== false) {
       await fetchHistory(get, set, { reset: true });
     }
   },

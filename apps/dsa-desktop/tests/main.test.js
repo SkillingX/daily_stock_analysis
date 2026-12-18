@@ -2391,6 +2391,11 @@ function buildRealSqliteFixture(tempRoot, stem) {
 }
 
 test('end-to-end real SQLite archive-only recovery with the dev python guard', async (t) => {
+  // t.skip 不会中止用例体（Node 20）：平台检查必须最先执行并 return，
+  // 避免 Windows 上先生成 fixture 再尝试执行 shell 文本 .exe。
+  if (process.platform === 'win32') {
+    return t.skip('shebang wrapper requires a POSIX executable-launch boundary');
+  }
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-e2e-archive-'));
   const fixture = createWindowsRestoreFixture(tempRoot);
   // 真实旧库形态：主库 checkpoint 一条 + WAL 一条（生成器在连接
@@ -2406,9 +2411,6 @@ test('end-to-end real SQLite archive-only recovery with the dev python guard', a
   // 不 mock child_process：把打包 backend 位置替换为可执行 wrapper
   //（真实 python stdlib guard 子进程），spawn 边界保持 fail-closed 语义；
   // packaged 可执行文件本体由 Windows 验收作业单独覆盖。
-  if (process.platform === 'win32') {
-    t.skip('shebang wrapper requires a POSIX executable-launch boundary');
-  }
   const resourcesPath = fixture.resourcesPath;
   const pythonPath = resolveTestPython();
   const repoRoot = path.join(__dirname, '..', '..', '..');
@@ -2878,8 +2880,9 @@ test('target-valid retry blocks on .env copy failure without consuming', async (
 
 // R5 回归：真实 SQLite markerless 孤立 WAL（dev python guard 端到端）。
 test('end-to-end real SQLite markerless orphan WAL blocks with the dev python guard', async (t) => {
+  // t.skip 不会中止用例体（Node 20）：必须 return 才能在 Windows 跳过。
   if (process.platform === 'win32') {
-    t.skip('shebang wrapper requires a POSIX executable-launch boundary');
+    return t.skip('shebang wrapper requires a POSIX executable-launch boundary');
   }
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-e2e-orphan-wal-'));
   const fixture = createWindowsRestoreFixture(tempRoot);
@@ -2971,7 +2974,8 @@ test('legacy declared-missing first blocks without residue then repair restores 
     0
   );
 
-  // 第二次：修复提供确切 WAL/SHM → 从未动过的原始字节恢复。
+  // 第二次：修复提供确切 WAL/SHM → 从未动过的原始字节恢复
+  //（身份校验与源组保全下沉到 Python 快照入口）。
   fs.renameSync(`${tempRoot}-recovered-wal`, backupWalPath);
   fs.renameSync(`${tempRoot}-recovered-shm`, backupShmPath);
   const retryModule = createWindowsRestoreModule(t, fixture, createGuardSpawner());
@@ -2979,10 +2983,12 @@ test('legacy declared-missing first blocks without residue then repair restores 
   assert.equal(retryResult.blocked, false, retryResult.blockedReason);
   const targetDbPath = path.join(fixture.appDir, 'data', 'stock_analysis.db');
   assert.ok(fs.existsSync(targetDbPath));
-  // 原始三件字节零改动（main/WAL 本就不变，工作副本方案连 SHM 都不再重建）。
+  // 原始三件字节零改动（main/WAL 本就不变，私有工作副本方案连 SHM 都不改写）。
   assert.deepEqual([backupDbPath, backupWalPath, backupShmPath].map(fileSha256), originalHashes);
   assert.equal(
-    fs.readdirSync(fixture.archiveRoot).filter((entry) => entry.startsWith('legacy-guard-work-')).length,
+    fs.existsSync(fixture.archiveRoot)
+      ? fs.readdirSync(fixture.archiveRoot).filter((entry) => entry.startsWith('legacy-guard-work-')).length
+      : 0,
     0
   );
   t.after(() => {
@@ -2990,9 +2996,11 @@ test('legacy declared-missing first blocks without residue then repair restores 
   });
 });
 
-// R6 回归（反例 1）：工作副本复制失败 fail closed——阻断、原地三件
-// 字节不变、无半成品残留。
-test('legacy guard working-copy failure blocks and leaves the original group untouched', async (t) => {
+// R6 回归（反例 1）：恢复快照失败 fail closed——阻断、原地三件
+// 字节不变、无库落位、无工作副本残留。复制故障断言已下沉到 Python
+// （tests/test_desktop_db_guard.py 的 source-copy-failed 回归），此处
+// 守住 JS 侧对快照失败的阻断语义（snapshotFailAll 模拟快照侧故障）。
+test('restore snapshot failure blocks and leaves the original group untouched', async (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-restore-legacy-workfail-'));
   const fixture = createWindowsRestoreFixture(tempRoot);
   const backupDbPath = path.join(fixture.backupRoot, 'data', 'stock_analysis.db');
@@ -3007,27 +3015,21 @@ test('legacy guard working-copy failure blocks and leaves the original group unt
   );
   const originalHashes = [backupDbPath, `${backupDbPath}-wal`, `${backupDbPath}-shm`].map(fileSha256);
 
-  const mainModule = createWindowsRestoreModule(t, fixture);
-  const originalCopyFileSync = fs.copyFileSync;
-  fs.copyFileSync = (source, target, ...args) => {
-    if (String(target).includes('legacy-guard-work-') && String(target).endsWith('-shm')) {
-      throw new Error('synthetic working-copy I/O failure');
-    }
-    return originalCopyFileSync(source, target, ...args);
-  };
+  const mainModule = createWindowsRestoreModule(t, fixture, createGuardSpawner({ snapshotFailAll: true }));
   t.after(() => {
-    fs.copyFileSync = originalCopyFileSync;
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   const result = await mainModule.restorePackagedRuntimeStateFromBackup();
   assert.equal(result.blocked, true, result.blockedReason);
-  assert.match(result.blockedReason, /working copy of the legacy database group/);
+  assert.match(result.blockedReason, /could not be verified and snapshotted/);
   // 原地三件字节保持原样（包括 SHM），无库落位，无工作副本残留。
   assert.deepEqual([backupDbPath, `${backupDbPath}-wal`, `${backupDbPath}-shm`].map(fileSha256), originalHashes);
   assert.equal(fs.existsSync(path.join(fixture.appDir, 'data', 'stock_analysis.db')), false);
   assert.equal(
-    fs.readdirSync(fixture.archiveRoot).filter((entry) => entry.startsWith('legacy-guard-work-')).length,
+    fs.existsSync(fixture.archiveRoot)
+      ? fs.readdirSync(fixture.archiveRoot).filter((entry) => entry.startsWith('legacy-guard-work-')).length
+      : 0,
     0
   );
 });

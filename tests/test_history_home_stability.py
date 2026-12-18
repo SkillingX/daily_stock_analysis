@@ -957,6 +957,72 @@ class HomeSnapshotPaginationApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "invalid_request")
 
+    def test_cursor_protocol_tampering_returns_400_not_500(self) -> None:
+        """复审返修：游标协议损坏一律 400，不进入 SQL 绑定误报 500。
+
+        覆盖公共契约反例：越界 SQLite 有符号 64 位整数（此前绑定
+        OverflowError 误报 500）、宽松解码可接受的非规范 Base64、
+        非整数/非规范签发时刻字段；规范下发游标续页链保持可用。
+        """
+        import base64 as b64
+        from src.services.history_service import decode_history_cursor
+
+        self._seed_five_reports()
+        page1 = self._page1()
+        self.assertTrue(page1["next_cursor"])
+        valid_cursor = page1["next_cursor"]
+
+        def tamper_field(token: str, field_index: int, value: str) -> str:
+            raw = b64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+            parts = raw.split("|")
+            parts[field_index] = value
+            return b64.urlsafe_b64encode(
+                "|".join(parts).encode("utf-8")
+            ).decode("ascii")
+
+        def expect_400(token: str) -> None:
+            response = self.client.get(
+                "/api/v1/history",
+                params={"normal_only": "true", "cursor": token},
+            )
+            self.assertEqual(response.status_code, 400, token)
+            self.assertEqual(response.json()["error"], "invalid_request")
+
+        # record_id/watermark 超出 SQLite 有符号 64 位绑定范围
+        expect_400(tamper_field(valid_cursor, 2, str(2**63)))
+        expect_400(tamper_field(valid_cursor, 3, str(2**64 + 5)))
+        # 规范超大签发时刻：TTL 减法转 float 会 OverflowError，须在解码层拒绝
+        expect_400(tamper_field(valid_cursor, 5, str(10**309)))
+        # 负值与规范化后不一致的字段形状（浮点/前导零/加号）
+        expect_400(tamper_field(valid_cursor, 2, "-1"))
+        expect_400(tamper_field(valid_cursor, 5, "1.5"))
+        expect_400(tamper_field(valid_cursor, 5, "01"))
+        expect_400(tamper_field(valid_cursor, 5, "+1"))
+        # 非规范编码：宽松解码器接受的多余填充位，解码结果与原 token
+        # 相同，但规范重编码不一致仍拒收
+        non_canonical = valid_cursor + "=="
+        self.assertEqual(
+            b64.urlsafe_b64decode(non_canonical.encode("ascii")),
+            b64.urlsafe_b64decode(valid_cursor.encode("ascii")),
+        )
+        expect_400(non_canonical)
+
+        # 规范签发游标解码为整数字段；续页链在严格解码下保持可用
+        decoded = decode_history_cursor(valid_cursor)
+        self.assertIsInstance(decoded["issued_at"], int)
+        self.assertIsInstance(decoded["record_id"], int)
+        page2 = self.client.get(
+            "/api/v1/history",
+            params={
+                "normal_only": "true",
+                "limit": 2,
+                "cursor": valid_cursor,
+            },
+        )
+        self.assertEqual(page2.status_code, 200)
+        self.assertFalse(page2.json()["snapshot_expired"])
+        self.assertTrue(page2.json()["items"])
+
     def test_legacy_offset_callers_keep_old_contract(self) -> None:
         """旧 page/limit 偏移分页（大盘等）行为不变；快照字段仅 normal_only 路径。"""
         from datetime import datetime as dt

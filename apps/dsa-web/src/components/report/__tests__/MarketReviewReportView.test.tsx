@@ -177,7 +177,8 @@ describe('MarketReviewReportView', () => {
   });
 
   it('renders partial breadth with dashes for missing fields and keeps real zeros', () => {
-    // issue #171：缺失字段以 null 下发渲染 '-'，真实零保留，部分字段不被整体隐藏。
+    // issue #177 复审：真实旧 #171 基线包形状（invalid-price-positive-amount）
+    // ——仅成交额、无涨跌家数、整包一个中性统计观测时点（无分组键）。
     const partialBreadthPayload: MarketReviewPayload = {
       version: 1,
       kind: 'market_review',
@@ -185,14 +186,8 @@ describe('MarketReviewReportView', () => {
       language: 'en',
       title: 'A股市场',
       breadth: {
-        upCount: 1,
-        downCount: 1,
-        flatCount: 1,
-        limitUpCount: 0,
-        limitDownCount: 0,
-        totalAmount: null,
-        turnoverUnit: 'CNY 100m',
-        missing: ['total_amount'],
+        totalAmount: 12,
+        turnoverUnit: '亿',
         observedTradeDate: '2026-12-16',
         observedAt: null,
       },
@@ -215,12 +210,13 @@ describe('MarketReviewReportView', () => {
     );
 
     expect(screen.getByText('Advancers')).toBeInTheDocument();
-    expect(screen.getAllByText('1').length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText('0 / 0')).toBeInTheDocument();
-    // 缺失成交额只显示占位符，不得出现 "值 缺失" 形如 "- CNY 100m" 的假数值。
-    expect(screen.queryByText('- CNY 100m')).not.toBeInTheDocument();
-    // 源端观测日/时点一行对显式可空元数据披露（未知也明示）。
-    expect(screen.getByText('Breadth observed date: 2026-12-16 · Breadth observed time: unknown')).toBeInTheDocument();
+    expect(screen.getByText('12 亿')).toBeInTheDocument();
+    // 缺失家数逐项占位符，不伪造数值。
+    expect(screen.getByText('- / -')).toBeInTheDocument();
+    // 缺失成交额只显示占位符，不得出现单位跟随占位符的假数值。
+    expect(screen.queryByText('- 亿')).not.toBeInTheDocument();
+    // 旧整包统计时钟（无 firstObservedAt 分组键）用中性「统计」标签披露。
+    expect(screen.getByText('Stats observed date: 2026-12-16 · Stats observed time: unknown')).toBeInTheDocument();
     expect(screen.queryByText('No data')).not.toBeInTheDocument();
   });
 
@@ -254,7 +250,43 @@ describe('MarketReviewReportView', () => {
       />,
     );
 
+    expect(screen.getByText('Stats observed date: unknown · Stats observed time: unknown')).toBeInTheDocument();
+  });
+
+  it('uses group labels for the modern packet whose grouped clock is explicitly null', () => {
+    // 显式 null 亦为新分组包：用家数组组标签，未知如实披露，不夸大证据。
+    const modernNullPayload: MarketReviewPayload = {
+      version: 1,
+      kind: 'market_review',
+      region: 'cn',
+      language: 'en',
+      title: 'A股市场',
+      breadth: {
+        upCount: 1,
+        downCount: 1,
+        flatCount: 1,
+        limitUpCount: 0,
+        limitDownCount: 0,
+        totalAmount: null,
+        turnoverUnit: 'CNY 100m',
+        missing: ['total_amount'],
+        observedTradeDate: null,
+        observedAt: null,
+        firstObservedAt: null,
+      },
+      indices: [],
+    };
+
+    render(
+      <MarketReviewReportView
+        payload={modernNullPayload}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
     expect(screen.getByText('Breadth observed date: unknown · Breadth observed time: unknown')).toBeInTheDocument();
+    expect(screen.queryByText(/Stats observed date:/)).not.toBeInTheDocument();
   });
 
   it('hides observation metadata for legacy payloads without the fields', () => {
@@ -323,6 +355,7 @@ describe('MarketReviewReportView issue #177 field provenance', () => {
       turnoverUnit: '亿',
       observedTradeDate: '2026-12-17',
       observedAt: '2026-12-17T10:43:00+08:00',
+      firstObservedAt: '2026-12-17T10:43:00+08:00',
       amountObservedTradeDate: '2026-12-17',
       amountObservedAt: '2026-12-17T14:03:00+08:00',
     },

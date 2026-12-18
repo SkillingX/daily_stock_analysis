@@ -1338,6 +1338,55 @@ describe('HomePage', () => {
       expect(useStockPoolStore.getState().historyReportDay).toBeNull();
     });
 
+    it('clears stale rows atomically on remount with a different date and keeps failure from resurfacing them', async () => {
+      // SPA 生命周期内带不同 ?date 重新进入首页：挂载即原子切换作用域，
+      // 旧日期的行/页链不得在新日期名下暴露（含初始请求失败路径）；
+      // 挂载切换不发独立请求，初始加载按新筛选恰好执行一次。
+      useStockPoolStore.setState({
+        historyItems: [{ ...historyItem, id: 21, queryId: 'q-21' }],
+        selectedHistoryIds: [21],
+        historyNextCursor: 'cursor-17th',
+        hasMore: true,
+        currentPage: 2,
+        historyReportDay: '2026-12-17',
+      });
+
+      vi.mocked(historyApi.getList).mockRejectedValue({
+        response: { status: 503, data: { detail: { message: '服务暂不可用' } } },
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/?date=2026-12-18']}>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // 挂载同步清空：不等待网络即不得回显旧行。
+      expect(useStockPoolStore.getState().historyItems).toEqual([]);
+      expect(useStockPoolStore.getState().historyNextCursor).toBeNull();
+
+      await waitFor(() => {
+        expect(vi.mocked(historyApi.getList)).toHaveBeenCalledWith(
+          expect.objectContaining({ normalOnly: true, reportDay: '2026-12-18', limit: 20 }),
+        );
+      });
+      // 恰好一次首页列表初始请求：挂载切换不重复发请求
+      // （同 mock 上的大盘复盘列表调用不计入）。
+      const homeCalls = vi
+        .mocked(historyApi.getList)
+        .mock.calls.filter(([params]) => (params as { normalOnly?: boolean }).normalOnly === true);
+      expect(homeCalls).toHaveLength(1);
+      expect(homeCalls[0][0]).toEqual(
+        expect.objectContaining({ normalOnly: true, reportDay: '2026-12-18', limit: 20 }),
+      );
+      // 初始请求失败：错误如实可见，旧数据不回显。
+      await waitFor(() => {
+        expect(useStockPoolStore.getState().error).not.toBeNull();
+      });
+      expect(useStockPoolStore.getState().historyItems).toEqual([]);
+      expect(useStockPoolStore.getState().selectedHistoryIds).toEqual([]);
+    });
+
     it('updates the day filter and URL from the date input', async () => {
       vi.mocked(historyApi.getList).mockResolvedValue({
         total: 0,

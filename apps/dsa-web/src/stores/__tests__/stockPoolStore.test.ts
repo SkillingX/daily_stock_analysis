@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
 import { historyApi } from '../../api/history';
-import type { TaskInfo, TaskListResponse } from '../../types/analysis';
+import type {
+  HistoryListResponse,
+  TaskInfo,
+  TaskListResponse,
+} from '../../types/analysis';
 import { getRecentStartDate, getTodayInShanghai } from '../../utils/format';
 import { useStockPoolStore } from '../stockPoolStore';
 
@@ -989,6 +993,63 @@ describe('stockPoolStore', () => {
       limit: 20,
     });
     expect(useStockPoolStore.getState().historyReportDay).toBeNull();
+  });
+
+  it('clears old day-scoped history synchronously on date change and keeps failure from resurfacing old rows', async () => {
+    // issue #176 R2：切到 18th 失败后，旧 17th 的行/选中/页链不得继续以
+    // 18th 名义暴露；迟到的旧日期请求按世代守卫丢弃；选中报告详情按
+    // 契约独立保留。
+    const deferred17 = createDeferred<HistoryListResponse>();
+    useStockPoolStore.setState({
+      historyItems: [{ ...historyItem, id: 11, queryId: 'q-11' }],
+      selectedHistoryIds: [11],
+      selectedReport: historyReport,
+      currentPage: 2,
+      historyNextCursor: 'cursor-17th',
+      hasMore: true,
+      historyReportDay: '2026-12-17',
+    });
+
+    vi.mocked(historyApi.getList)
+      .mockImplementationOnce(() => deferred17.promise)
+      .mockRejectedValueOnce({
+        response: { status: 503, data: { detail: { message: '服务暂不可用' } } },
+      });
+
+    const loadMore17 = useStockPoolStore.getState().loadMoreHistory();
+    // 日期切换在发起新请求前同步清空旧日期作用域状态。
+    const dayChange = useStockPoolStore
+      .getState()
+      .setHistoryReportDay('2026-12-18');
+    const cleared = useStockPoolStore.getState();
+    expect(cleared.historyItems).toEqual([]);
+    expect(cleared.selectedHistoryIds).toEqual([]);
+    expect(cleared.historyNextCursor).toBeNull();
+    expect(cleared.hasMore).toBe(false);
+    expect(cleared.currentPage).toBe(1);
+    // 选中报告详情独立于列表筛选，不随清空丢失。
+    expect(cleared.selectedReport?.meta.id).toBe(1);
+
+    // 迟到的旧 17th 续页响应按世代守卫丢弃，不回写旧行。
+    deferred17.resolve({
+      total: 3,
+      page: 2,
+      limit: 20,
+      items: [{ ...historyItem, id: 12, queryId: 'q-12' }],
+      watermark: 12,
+      nextCursor: null,
+    });
+    await loadMore17;
+    expect(useStockPoolStore.getState().historyItems).toEqual([]);
+
+    // 18th 请求失败：真实失败态保留（error），旧数据不回显。
+    await dayChange;
+    const failed = useStockPoolStore.getState();
+    expect(failed.error).not.toBeNull();
+    expect(failed.historyItems).toEqual([]);
+    expect(failed.selectedHistoryIds).toEqual([]);
+    expect(failed.historyNextCursor).toBeNull();
+    expect(failed.hasMore).toBe(false);
   });
 
   it('suppresses auto-select-first when the initial load opts out', async () => {

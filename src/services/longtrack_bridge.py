@@ -17,7 +17,10 @@ web 历史列表），失败时回退内嵌路径并标注来源。
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from src.analyzer import AnalysisResult
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +81,9 @@ def _mapping_complete(mapped: Dict[str, Any]) -> bool:
     return True
 
 
-def _fallback_embedded(result: Any, context: Dict[str, Any]) -> Any:
+def _fallback_embedded(
+    result: "AnalysisResult", context: Dict[str, Any]
+) -> "AnalysisResult":
     """回退：现有内嵌五段式路径（research_framework_integration）。"""
     from src.services.research_framework_integration import (
         integrate_research_framework as rf_integrate,
@@ -91,11 +96,13 @@ def _fallback_embedded(result: Any, context: Dict[str, Any]) -> Any:
         return result
 
 
-def integrate_longtrack_dual(result: Any, context: Dict[str, Any]) -> Any:
+def integrate_longtrack_dual(
+    result: "AnalysisResult", context: Dict[str, Any]
+) -> "AnalysisResult":
     """A 股：双轨长线子集 → 五段式字段；非 A 股/失败/降级 → 内嵌回退。
 
     调用方（pipeline）在开关开启且为 A 股时调用本函数；本函数内部完成回退，
-    调用方无需二次分支。
+    调用方无需二次分支。全部路径返回同一 AnalysisResult（原样或五段式增强）。
     """
     code = str(getattr(result, "code", "") or "").strip()
     if not code:

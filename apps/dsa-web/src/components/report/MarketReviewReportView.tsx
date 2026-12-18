@@ -241,6 +241,8 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   highLow: string;
   observedDate: string;
   observedTime: string;
+  statsObservedDate: string;
+  statsObservedTime: string;
   amountObservedTime: string;
   indexObservedTime: string;
   unknown: string;
@@ -265,6 +267,8 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     highLow: '高/低',
     observedDate: '家数组观测日',
     observedTime: '家数组观测时点',
+    statsObservedDate: '统计观测日',
+    statsObservedTime: '统计观测时点',
     amountObservedTime: '成交额组观测时点',
     indexObservedTime: '指数观测时点',
     unknown: '未知',
@@ -289,6 +293,8 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     highLow: 'High/Low',
     observedDate: 'Breadth observed date',
     observedTime: 'Breadth observed time',
+    statsObservedDate: 'Stats observed date',
+    statsObservedTime: 'Stats observed time',
     amountObservedTime: 'Turnover observed at',
     indexObservedTime: 'Index observed at',
     unknown: 'unknown',
@@ -557,9 +563,17 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
                   </div>
                   {'observedTradeDate' in marketData.breadth || 'observedAt' in marketData.breadth ? (
                     <p className="text-xs text-secondary-text">
-                      {marketReviewText.observedDate}: {marketData.breadth.observedTradeDate ?? marketReviewText.unknown}
+                      {/* issue #177 复审：firstObservedAt 键存在（显式 null 亦算）才是
+                          家数组分组包；缺键的旧 #171 整包统计时钟用中性「统计」标签。 */}
+                      {'firstObservedAt' in marketData.breadth
+                        ? marketReviewText.observedDate
+                        : marketReviewText.statsObservedDate}
+                      : {marketData.breadth.observedTradeDate ?? marketReviewText.unknown}
                       {' · '}
-                      {marketReviewText.observedTime}: {marketData.breadth.observedAt ?? marketReviewText.unknown}
+                      {'firstObservedAt' in marketData.breadth
+                        ? marketReviewText.observedTime
+                        : marketReviewText.statsObservedTime}
+                      : {marketData.breadth.observedAt ?? marketReviewText.unknown}
                       {marketData.breadth.amountObservedAt || marketData.breadth.amountObservedTradeDate ? (
                         <>
                           {' · '}

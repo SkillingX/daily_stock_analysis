@@ -173,6 +173,9 @@ export interface MarketReviewBreadth {
   // issue #171：新格式 payload 始终携带观测元数据键（值可空）；旧 payload 无键。
   observedTradeDate?: string | null;
   observedAt?: string | null;
+  // issue #177 复审：键存在即分组包（显式 null 亦为分组、时间未知）；
+  // 旧 #171 整包统计时钟无此键，读侧须用中性「统计」标签而非家数组组标签。
+  firstObservedAt?: string | null;
   // issue #177：成交额字段组自己的观测时点（null/缺省为未知），与家数组分开呈现。
   amountObservedTradeDate?: string | null;
   amountObservedAt?: string | null;

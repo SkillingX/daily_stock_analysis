@@ -96,10 +96,14 @@ NORMAL_REPORT_TYPES: Tuple[str, ...] = ("simple", "full", "brief", "detailed")
 
 # 快照游标版本与有效期。TTL 从首页第一页快照创建时刻起算，翻页链传递
 # 原始签发时刻；过期后由服务端显式标记 snapshot_expired，客户端重开第一页。
-# v2：排序键改为 (tier, 固定秒精度 sort_ts)，与存储 ORDER BY 同一口径
-# （R1：跨宿主同刻并列与旧秒精度文本不再产生幽灵游标）。
+# v2：排序键为整型微秒 sort_us，同刻由 record_id 决胜，与存储 ORDER BY
+# 完全同一口径（跨宿主同刻并列不再产生幽灵游标）。
 _HISTORY_CURSOR_VERSION = "v2"
 SNAPSHOT_CURSOR_TTL_SECONDS = 30 * 60
+
+# SQLite INTEGER 有符号 64 位绑定边界；越界值会在参数绑定时抛
+# sqlite3.OverflowError 被端点误报成 500，协议损坏必须在此先拒（400）。
+_SQLITE_INT64_MAX = 2**63 - 1
 
 
 _HISTORY_TIME_EPOCH = datetime(1970, 1, 1)
@@ -179,13 +183,20 @@ def encode_history_cursor(
 def decode_history_cursor(cursor: str) -> Dict[str, Any]:
     """解码快照游标；畸形 token 抛 ``HistoryCursorError``。
 
-    时间键必须是固定秒精度格式且真实可解析（不信任未定界的损坏片段）；
+    只接受服务端下发形状：严格 URL-safe Base64（解码后按原字节重编码必须
+    逐字节一致，拒收替代填充/多余位的宽松解码）+ 规范十进制整数字段
+    （``encode_history_cursor`` 只发 ``str(int(x))``，拒收 ``+5``、前导零、
+    下划线分隔与浮点 issued_at）。record_id/watermark 在 SQL 绑定前限制
+    在 SQLite 有符号 64 位范围内，越界协议损坏按 400 拒绝而非误报 500。
     这是客户端分页协议校验，不做签名/鉴权类基础设施。
     """
     try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        token = cursor.encode("ascii")
+        raw = base64.urlsafe_b64decode(token).decode("utf-8")
     except Exception as exc:
         raise HistoryCursorError("cursor 无法解码") from exc
+    if base64.urlsafe_b64encode(raw.encode("utf-8")) != token:
+        raise HistoryCursorError("cursor 编码不合规")
     parts = raw.split("|")
     if len(parts) != 6 or parts[0] != _HISTORY_CURSOR_VERSION:
         raise HistoryCursorError("cursor 版本或结构不识别")
@@ -193,11 +204,26 @@ def decode_history_cursor(cursor: str) -> Dict[str, Any]:
         sort_us = int(parts[1])
         record_id = int(parts[2])
         watermark = int(parts[3])
-        issued_at = float(parts[5])
+        issued_at = int(parts[5])
     except ValueError as exc:
         raise HistoryCursorError("cursor 字段损坏") from exc
+    if (
+        str(sort_us) != parts[1]
+        or str(record_id) != parts[2]
+        or str(watermark) != parts[3]
+        or str(issued_at) != parts[5]
+    ):
+        raise HistoryCursorError("cursor 字段损坏")
     if record_id < 0 or watermark < 0 or issued_at < 0:
         raise HistoryCursorError("cursor 字段取值非法")
+    if (
+        record_id > _SQLITE_INT64_MAX
+        or watermark > _SQLITE_INT64_MAX
+        or issued_at > _SQLITE_INT64_MAX
+    ):
+        # 签发时刻同样封顶：规范整数 10**309 会在 TTL 减法转 float 时
+        # OverflowError 被端点误报成 500。
+        raise HistoryCursorError("cursor 字段取值超出可绑定范围")
     if abs(sort_us) > 99_999_999_999_999_999:
         raise HistoryCursorError("cursor 时间键取值非法")
     if not re.fullmatch(r"[0-9a-f]{40}", parts[4]):
@@ -433,7 +459,7 @@ class HistoryService:
                 items.append(self._record_to_list_item_dict(record))
 
             # 续页游标（仅快照路径）：确有后续行才发；键投影与存储排序/
-            # 比较完全同一口径（tier + 秒精度键 + id 决胜），自包含权威水位。
+            # 比较完全同一口径（整型微秒键 + id 决胜），自包含权威水位。
             next_cursor = None
             if has_more:
                 next_cursor = encode_history_cursor(
