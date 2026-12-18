@@ -2048,17 +2048,34 @@ print("USAGE-ROWS:" + json.dumps(rows))
     assert usage_rows[0][2] == "600002"
 
 
+@pytest.mark.parametrize(
+    "gate_target",
+    ["persist", "publication"],
+    ids=["persist-in-flight", "publication-mid-sanitized"],
+)
 def test_stream_finalize_and_close_race_writes_single_usage_row(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], gate_target: str
 ) -> None:
-    """流终结采纳与并发早关的持久化竞争：一次物理请求只写一行用量。
+    """流终结采纳与并发早关的两个竞争交错：一次物理请求恰好一行已知用量。
 
-    普通分析器泵线程消费流、消费方主线程 close（analyzer 流消费 finally），
-    两线程可能在首写仍在进行时先后通过 usage_record_id 首写守卫。回归固定
-    该交错：读者线程自然耗尽 SSE（真实 usage 尾帧 total_tokens=3），首写
-    被闸门扣在真实 persist 入口（"写库进行中"的确定性等效现场）；并发
-    close 在未修复构建上越过守卫、发起第二次真实 persist 并写第二行独立
-    记录。终结必须有界收敛，且一次物理请求恰好落一行真实用量记录。
+    普通分析器泵线程消费流、消费方主线程 close（analyzer 流消费 finally）。
+    已知用量的「发布」（presence + sanitized payload）与「持久化审计」必须
+    是同一个临界区——否则并发 close 在窗口内写未知行并占住 usage_record_id，
+    读者之后无法纠正，一行 (NULL/no_usage) 取代了 (3/known)。两个交错各自
+    用闸门固定：
+
+    - persist-in-flight：首写已进真实 persist 入口仍被扣住（写库进行中）；
+      无首写守卫临界区的构建上 close 越过守卫写第二行独立记录。
+    - publication-mid-sanitized：闸门扣在 sanitized_provider_usage 上
+      （presence 已 provided、payload 未赋值的发布中间态）；close 看到
+      provided + 空 payload，走未知行分支抢先占住 row id，读者放行后
+      首写守卫直接跳过——已知用量永久丢失。
+
+    两条 case 共用同一事件链显式驱动：读者先卡进窗口（usage 尾帧已
+    观察、发布进行中）才启动 closer；closer 到达审计入口（未修复构建
+    上确定事件；修复后被持久化锁挡住、退化为有界等待）并在闸门仍扣住
+    时先行收敛，然后才放行闸门——红绿判定只落在最终 SQLite 行与账本
+    事实上。
     """
     base, observed = provider
     observed["script"] = [
@@ -2079,26 +2096,48 @@ def test_stream_finalize_and_close_race_writes_single_usage_row(
         '''
 import json as _json, os, sqlite3, threading
 import src.storage as storage
+import src.llm.usage as usage_mod
+import src.llm.concurrency as concurrency_mod
 from src.core.research_run import ResearchRun
 from src.analyzer import GeminiAnalyzer
 from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope
 
-real_persist = storage.persist_llm_usage
-first_gate = threading.Event()
-first_entered = threading.Event()
-second_entered = threading.Event()
+gate_entered = threading.Event()
+gate_release = threading.Event()
+audit_entered = threading.Event()
+audit_release = threading.Event()
+closer_handle = []
 
-def gated_persist(usage, model, **kw):
-    # 扣住第一次真实 persist（等效首写进行中的现场）；close 侧若越过守卫
-    # 会发起第二次真实 persist，second_entered 即竞争越过守卫的实锤。
-    if first_entered.is_set():
-        second_entered.set()
-        return real_persist(usage, model, **kw)
-    first_entered.set()
-    first_gate.wait(30)
-    return real_persist(usage, model, **kw)
+real_audit = concurrency_mod._persist_attempt_audit
+def gated_audit(attempt):
+    # 只扣住 closer 线程：读者的持久化在 gated DB 之前就进入审计入口，
+    # 不作为 closer 到达信号。
+    if closer_handle and threading.current_thread() is closer_handle[0]:
+        audit_entered.set()
+        audit_release.wait(30)
+    return real_audit(attempt)
+concurrency_mod._persist_attempt_audit = gated_audit
 
-storage.persist_llm_usage = gated_persist
+if "__GATE__" == "persist":
+    real_gate_call = storage.persist_llm_usage
+    def gated_first(usage, model, **kw):
+        # 扣住第一次真实 persist（等效首写进行中的现场）。
+        if gate_entered.is_set():
+            return real_gate_call(usage, model, **kw)
+        gate_entered.set()
+        gate_release.wait(30)
+        return real_gate_call(usage, model, **kw)
+    storage.persist_llm_usage = gated_first
+else:
+    real_gate_call = usage_mod.sanitized_provider_usage
+    def gated_first(raw):
+        # 扣住发布中间态：presence 已 provided、payload 未赋值。
+        if gate_entered.is_set():
+            return real_gate_call(raw)
+        gate_entered.set()
+        gate_release.wait(30)
+        return real_gate_call(raw)
+    usage_mod.sanitized_provider_usage = gated_first
 
 run = ResearchRun(60)
 with run.bind(), attempt_scope(ENTRY_ANALYSIS, "race_regression", stock_code="600002"):
@@ -2118,34 +2157,44 @@ with run.bind(), attempt_scope(ENTRY_ANALYSIS, "race_regression", stock_code="60
 
     pump = threading.Thread(target=reader, name="race-reader", daemon=True)
     pump.start()
-    assert first_entered.wait(20), "first persist never entered"
-
-    close_done = threading.Event()
+    # 读者先卡进窗口（usage 尾帧已观察、发布进行中）才启动 closer：
+    # close 不得先于 tail 观察，否则未知行是合法结果而非竞争反例。
+    assert gate_entered.wait(20), "gated call never entered"
+    guard_done = threading.Event()
 
     def closer() -> None:
+        closer_handle.append(threading.current_thread())
         stream.close()
-        close_done.set()
+        guard_done.set()
 
     guard = threading.Thread(target=closer, name="race-closer", daemon=True)
     guard.start()
-    # 未修复构建：close 在首写仍被扣住时越过守卫并触发第二次真实 persist
-    # （几乎立即）；已修复构建：close 阻塞在 per-attempt 持久化锁上直到
-    # 首写完成，等待超时后放开首写闸门让其收敛。
-    raced_past = second_entered.wait(2.0)
-    first_gate.set()
+    # 未修复构建上 closer 到达审计入口是确定事件（audit_entered 由 closer
+    # 线程触发）；修复后 closer 被持久化锁挡住，此等待有界超时。
+    closer_reached_audit = audit_entered.wait(2.0)
+    audit_release.set()
+    if closer_reached_audit:
+        # 原始闸门仍扣住期间让 closer 的审计先行收敛（未修复构建在此
+        # 写下竞争结果）；修复构建上 closer 被锁挡住，此等待有界超时。
+        guard_done.wait(2.0)
+    gate_release.set()
     pump.join(20)
     guard.join(20)
-    assert not pump.is_alive() and not guard.is_alive() and close_done.is_set(), (
+    assert not pump.is_alive() and not guard.is_alive() and guard_done.is_set(), (
         "concurrent finalization did not settle in bounded time"
     )
-    attempts = [[a.status, a.usage_presence, a.usage_record_id] for a in run.attempts]
-print("RACE:" + _json.dumps({"raced_past": raced_past, "attempts": attempts}))
+    attempts = [
+        [a.status, a.usage_presence, a.usage_record_id, dict(a.usage_provided)]
+        for a in run.attempts
+    ]
+print("RACE:" + _json.dumps({"closer_reached_audit": closer_reached_audit, "attempts": attempts}))
 conn = sqlite3.connect(os.environ["DATABASE_PATH"])
 rows = conn.execute(
-    "SELECT call_type, model, total_tokens FROM llm_usage ORDER BY id"
+    "SELECT call_type, model, total_tokens, normalized_total_tokens, cache_observation"
+    " FROM llm_usage ORDER BY id"
 ).fetchall()
 print("USAGE-ROWS:" + _json.dumps(rows))
-''',
+'''.replace('"__GATE__"', repr(gate_target)),
         timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -2156,11 +2205,17 @@ print("USAGE-ROWS:" + _json.dumps(rows))
     assert race_line, result.stdout[-2000:]
     race = json.loads(race_line[-1][len("RACE:"):])
     assert race["attempts"], race
-    # 首写完成且 id 已赋值；并发早关的终结语义保持（truncated）。
-    assert race["attempts"][0][2] is not None, race
-    assert race["attempts"][0][0] == "truncated", race
+    # 首写完成且 id 已赋值；并发早关的终结语义保持（truncated）；
+    # 已知 payload 完整发布且不被未知行抢占。
+    status, presence, record_id, usage_provided = race["attempts"][0]
+    assert status == "truncated", race
+    assert presence == "provided", race
+    assert record_id is not None, race
+    assert usage_provided.get("total_tokens") == 3, race
     usage_lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
     assert usage_lines, result.stdout[-2000:]
     usage_rows = json.loads(usage_lines[-1][len("USAGE-ROWS:"):])
     assert len(usage_rows) == 1, usage_rows  # 一次物理请求 = 一行持久化记录
-    assert usage_rows[0] == ["analysis", "openai/fixture", 3], usage_rows  # 真实用量行而非未知行
+    # 已知用量行而非未知行：normalized 列 3、cache_observation 非 no_usage。
+    assert usage_rows[0][:3] == ["analysis", "openai/fixture", 3], usage_rows
+    assert usage_rows[0][3] == 3 and usage_rows[0][4] != "no_usage", usage_rows

@@ -167,16 +167,10 @@ class _LimitedStream(Iterator[Any]):
             return
         if not getattr(chunk, "usage", None):
             return
-        # Presence from the raw SDK iterator observation, never the
-        # synthesized outer chunk: only keys the provider actually sent.
-        if not self._raw_usage:
-            self._attempt.usage_presence = "absent"
-            return
-        from src.llm.usage import sanitized_provider_usage
-
-        self._attempt.usage_presence = "provided"
-        self._attempt.usage_provided = sanitized_provider_usage(self._raw_usage)
-        _persist_attempt_audit(self._attempt)
+        # The chunk claims usage; adopt strictly from the raw SDK iterator
+        # observation (never the synthesized outer chunk) through the shared
+        # adoption boundary — same presence rule, same lock, same audit write.
+        adopt_raw_stream_usage(self._attempt, self._raw_usage, observed=True)
 
     def _wrap_raw_iterator(self) -> None:
         """Observe provider usage at the raw SDK chunk iterator.
@@ -549,6 +543,18 @@ def _adopt_response(attempt: ModelAttempt, response: Any) -> None:
 def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     """Persist this attempt's per-call audit row from inside its lifetime.
 
+    The row decision and write run under the attempt's persist lock — the
+    same lock :func:`adopt_raw_stream_usage` holds while it publishes known
+    usage — so concurrent finalizers (stream reader, consumer/timeout close)
+    cannot interleave an unknown write into a known publication.
+    """
+    with attempt.persist_lock:
+        _write_attempt_audit_locked(attempt)
+
+
+def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
+    """Audit-row decision and write for one attempt; caller holds ``persist_lock``.
+
     Exactly one row per attempt: rows with real provider usage (including
     failures that carried provider usage and each parameter-recovery/
     fallback retry) keep their normalized fields; for the ordinary report
@@ -558,7 +564,9 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     cache_observation stays ``no_usage``, so dashboards can distinguish an
     explicit known zero from an unreported outbound. Pre-outbound
     terminations (queue timeout, stopped before outbound) and in-flight
-    cancellations write nothing and never fabricate a row id.
+    cancellations write nothing and never fabricate a row id. A db failure
+    leaves the id None (the row was not written), so a later finalize may
+    retry — unchanged failure semantics.
     """
     # The attempt's entry snapshot, not the ContextVar: streams may be
     # consumed after the business scope that created them has exited.
@@ -589,29 +597,20 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
         if row_id is not None:
             attempt.usage_record_id = row_id
 
-    # Exactly one row per physical request even when the stream reader (raw
-    # usage adoption) and the consumer/timeout close finalize the same
-    # attempt on different threads: the guard check, the durable write and
-    # the id assignment must be one critical section. Without the lock the
-    # close-side finalize passes the usage_record_id check while the
-    # reader-side write is still in flight and persists a second row. A db
-    # failure still leaves the id None (the row was not written), so a later
-    # finalize may retry — unchanged failure semantics.
-    with attempt.persist_lock:
-        if attempt.usage_record_id is not None:
-            return
-        if attempt.usage_presence == "provided" and attempt.usage_provided:
-            _write(attempt.usage_provided)
-            return
-        # Per-physical-outbound audit: an outbound attempt whose provider never
-        # reported usage still gets its row at final state — never earlier, so
-        # late raw usage adoption (stream tail, error body) cannot be masked by
-        # the usage_record_id guard. Other entries keep usage-only rows.
-        if entry != ENTRY_ANALYSIS or not attempt.outbound:
-            return
-        if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
-            return
-        _write({})
+    if attempt.usage_record_id is not None:
+        return
+    if attempt.usage_presence == "provided" and attempt.usage_provided:
+        _write(attempt.usage_provided)
+        return
+    # Per-physical-outbound audit: an outbound attempt whose provider never
+    # reported usage still gets its row at final state — never earlier, so
+    # late raw usage adoption (stream tail, error body) cannot be masked by
+    # the usage_record_id guard. Other entries keep usage-only rows.
+    if entry != ENTRY_ANALYSIS or not attempt.outbound:
+        return
+    if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
+        return
+    _write({})
 
 
 def adopt_raw_stream_usage(
@@ -622,24 +621,37 @@ def adopt_raw_stream_usage(
 ) -> None:
     """Adopt provider-actual usage observed at a raw stream iterator.
 
-    Async stream consumption cannot reuse the sync wrapper's chunk hook, so
-    the consumer calls this once its raw observation is complete — always
-    before the response-level adoption, so the per-attempt ledger sees only
-    the keys the provider actually sent. ``observed`` marks that a raw
-    iterator was really attached and consumed: without it the call never
-    reached the stream (e.g. an HTTP error before the first chunk) and the
-    absence must stay unset so error-body usage can still be adopted.
+    Sole adoption boundary for raw stream observations: the sync wrapper's
+    chunk hook (:meth:`_LimitedStream._adopt_chunk`) and the async/native
+    finalization path both land here, so presence publication, payload
+    shaping and the durable audit row share one lock and one code path.
+
+    ``observed`` marks that a raw iterator was really attached and consumed:
+    without it the call never reached the stream (e.g. an HTTP error before
+    the first chunk) and the absence must stay unset so error-body usage can
+    still be adopted.
+
+    Publication (presence + sanitized payload) and the durable audit row are
+    one critical section under the attempt's persist lock — the same lock the
+    close-side finalize holds for its own row decision — so a concurrent
+    close observes either the fully published known payload (its row already
+    persisted) or nothing published yet; it can never win the row id with an
+    unknown write while a known observation is mid-publication. The sanitizer
+    is pure in-memory shaping: no blocking I/O is added inside the lock.
     """
-    if not observed or attempt is None or attempt.usage_presence != "unset":
-        return
-    if not raw_usage:
-        attempt.usage_presence = "absent"
+    if not observed or attempt is None:
         return
     from src.llm.usage import sanitized_provider_usage
 
-    attempt.usage_presence = "provided"
-    attempt.usage_provided = sanitized_provider_usage(raw_usage)
-    _persist_attempt_audit(attempt)
+    with attempt.persist_lock:
+        if attempt.usage_presence != "unset":
+            return
+        if not raw_usage:
+            attempt.usage_presence = "absent"
+            return
+        attempt.usage_presence = "provided"
+        attempt.usage_provided = sanitized_provider_usage(raw_usage)
+        _write_attempt_audit_locked(attempt)
 
 
 def limited_completion(call: Callable[..., Any], **kwargs: Any) -> Any:
