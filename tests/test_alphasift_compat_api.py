@@ -837,6 +837,35 @@ class StrategiesEngineQueryTestCase(unittest.TestCase):
                 )
         self.assertEqual(caught.exception.status_code, 424)
 
+    def test_omitted_engine_reuses_single_probe_on_unexpected_failure(self) -> None:
+        """同请求共享一次探测：首探异常、二探健康不得把外部目录放行为 200。
+
+        判定按首探结论走 external 后，可用性门复用同一份快照，不得二次
+        探测并以健康结论翻转判定；失败诊断保持既有 424 外部语义。
+        """
+        from fastapi import HTTPException
+
+        config = self._config(alphasift_enabled=True, screening_builtin_enabled=False)
+        unexpected_failure = (
+            {},
+            False,
+            {
+                "reason": "runtime_error",
+                "stage": "status_probe",
+                "error_type": "RuntimeError",
+            },
+        )
+        probe = MagicMock(side_effect=[unexpected_failure, ({}, True, None)])
+        with patch(
+            "src.services.alphasift_service._get_alphasift_status_snapshot", probe
+        ):
+            with self.assertRaises(HTTPException) as caught:
+                alphasift_endpoint.alphasift_strategies(
+                    request=MagicMock(), config=config
+                )
+        self.assertEqual(caught.exception.status_code, 424)
+        self.assertEqual(probe.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

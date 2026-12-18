@@ -1037,7 +1037,7 @@ class AlphaSiftService:
         """外部默认目录（omitted engine 语义）；判定结论由端点单次共享。"""
         _ensure_alphasift_enabled(self.config)
         _ensure_alphasift_available_or_compat(
-            self.config, resolved=resolved, snapshot=snapshot
+            resolved=resolved, snapshot=snapshot
         )
         return self.strategies_payload()
 
@@ -1079,7 +1079,7 @@ class AlphaSiftService:
         builtin = str(resolved.get("engine")) == "builtin"
         _ensure_hotspot_entry_allowed(self.config, resolved=resolved)
         _ensure_alphasift_available_or_compat(
-            self.config, resolved=resolved, snapshot=snapshot
+            resolved=resolved, snapshot=snapshot
         )
         provider_name, provider_arg = _resolve_hotspot_provider(provider)
         top_count = max(1, min(int(top or 12), 50))
@@ -1350,7 +1350,7 @@ class AlphaSiftService:
         builtin = str(resolved.get("engine")) == "builtin"
         _ensure_hotspot_entry_allowed(self.config, resolved=resolved)
         _ensure_alphasift_available_or_compat(
-            self.config, resolved=resolved, snapshot=snapshot
+            resolved=resolved, snapshot=snapshot
         )
         topic_text = _env_text(topic)
         if not topic_text:
@@ -1864,8 +1864,17 @@ def _ensure_alphasift_ready(config: Config, *, request: Request) -> None:
     _ensure_alphasift_available_for_use()
 
 
-def _ensure_alphasift_available_for_use() -> None:
-    _, available, diagnostics = _get_alphasift_status_snapshot()
+def _ensure_alphasift_available_for_use(
+    snapshot: Optional[Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]]] = None,
+) -> None:
+    """外部可用性严格门；传入 ``snapshot`` 时复用入口已取得的探测结论。
+
+    缺省（显式调用方）保持自行探测；同一入口内已探测过外部的路径必须
+    传入快照，避免同一请求出现「首探异常、二探健康」的矛盾结论。
+    """
+    _, available, diagnostics = (
+        snapshot if snapshot is not None else _get_alphasift_status_snapshot()
+    )
     if available:
         return
     normalized_diagnostics = _include_alphasift_diagnostic_suffix(diagnostics)
@@ -1906,35 +1915,27 @@ def _ensure_hotspot_entry_allowed(
 
 
 def _ensure_alphasift_available_or_compat(
-    config: Config,
     *,
     resolved: Dict[str, Any],
     snapshot: Optional[Tuple[Dict[str, Any], bool, Optional[Dict[str, str]]]],
 ) -> None:
     """生效内置引擎直接放行（不要求外部包）；其余保持外部可用性行为。
 
-    只有「预期缺失」（``alphasift`` / ``alphasift.dsa_adapter`` 的
-    ModuleNotFoundError）视为包缺失并进入兼容路径；无关的
-    ImportError/RuntimeError 保持异常诊断，不吞成兼容可用。``resolved``
-    与 ``snapshot`` 为入口单次共享判定与探测结论（``_resolve_entry_engine``）；
-    snapshot 为 None 仅出现在未探测外部的判定形态（显式内置开关短路）。
+    「预期缺失」（``alphasift`` / ``alphasift.dsa_adapter`` 的
+    ModuleNotFoundError）在共享解析（``_resolve_entry_engine``）已折算为
+    内置兼容档位，到达此门时 ``resolved`` 为 external 且快照不可用的组合
+    只剩未探测外部（snapshot 为 None）与外部运行时异常两种形态；严格门
+    复用同一份快照，不对同一请求二次探测。
     """
     from src.services.screening.compat import ENGINE_BUILTIN
 
     if str(resolved.get("engine")) == ENGINE_BUILTIN:
         logger.info("热点入口按生效内置引擎承接（DSA provider 直连）")
         return
-    _, available, diagnostics = snapshot if snapshot is not None else (None, False, None)
+    _, available, _ = snapshot if snapshot is not None else (None, False, None)
     if available:
         return
-    if _is_missing_alphasift_module(diagnostics) and bool(
-        getattr(config, "alphasift_enabled", False)
-    ):
-        logger.info(
-            "AlphaSift 外部包未安装：ALPHASIFT_ENABLED 旧配置走内置兼容路径"
-        )
-        return
-    _ensure_alphasift_available_for_use()
+    _ensure_alphasift_available_for_use(snapshot=snapshot)
 
 
 def _is_missing_alphasift_module(diagnostics: Optional[Dict[str, str]]) -> bool:

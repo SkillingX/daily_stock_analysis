@@ -1581,28 +1581,139 @@ describe('StockScreeningPage', () => {
     expect(getStrategies).toHaveBeenLastCalledWith({ engine: 'external' });
   });
 
-  it('builtin-only explicit flag loads catalogs without external-disabled warning', async () => {
-    getAlphaSiftStatus.mockResolvedValueOnce({
-      enabled: false,
-      available: false,
-      installSpecIsDefault: true,
-      engine: 'builtin',
-      engineSource: 'screening_builtin_enabled',
-      builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+  const expiredTaskError = (taskId: string) =>
+    Object.assign(new Error('Request failed with status code 404'), {
+      response: {
+        status: 404,
+        data: {
+          detail: {
+            error: 'alphasift_screen_task_not_found',
+            message: `选股任务 ${taskId} 不存在或已过期`,
+          },
+        },
+      },
     });
+
+  it.each([
+    { label: 'no external package installed', available: false },
+    { label: 'external package installed while flag off', available: true },
+  ])(
+    'builtin-only flag keeps hotspot controls usable and locks the external selector ($label)',
+    async ({ available }) => {
+      getAlphaSiftStatus.mockResolvedValueOnce({
+        enabled: false,
+        available,
+        installSpecIsDefault: true,
+        engine: 'builtin',
+        engineSource: 'screening_builtin_enabled',
+        builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+      });
+      getHotspots.mockResolvedValue({
+        enabled: true,
+        provider: 'akshare',
+        providerUsed: 'akshare',
+        hotspots: [{ topic: 'AI算力', name: 'AI算力', heatScore: 88, stage: '加速主升' }],
+        hotspotCount: 1,
+      });
+
+      render(<StockScreeningPage />);
+
+      // 聚合可用性：flag-only 下状态与热点目录预载不因外部形态缺位而禁用。
+      expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+      await waitFor(() => expect(getStrategies).toHaveBeenCalled());
+      expect(await screen.findByText('Dual Low')).toBeInTheDocument();
+      await waitFor(() =>
+        expect(getHotspots).toHaveBeenCalledWith({ provider: 'akshare', top: 12, refresh: false })
+      );
+      expect(screen.queryByText('AlphaSift 适配层不可用')).not.toBeInTheDocument();
+      expect(screen.queryByText(/内置选股未启用/)).not.toBeInTheDocument();
+      // builtin-only 显式 flag：内置已可用，不再显示旧 intro banner 与开启按钮。
+      expect(screen.queryByText('AlphaSift 未开启')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '开启 AlphaSift' })).not.toBeInTheDocument();
+      // 外部选择器锁定：flag-only 下 enabled=false，即使适配层已装
+      // （available=true，adapter installed）也不允许切到注定 424 的外部档位。
+      expect(screen.getByRole('button', { name: 'AlphaSift 引擎' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /内置引擎/ })).toBeEnabled();
+
+      // 热点控件按聚合可用性开放：展开 + 刷新发出真实请求。
+      fireEvent.click(screen.getByRole('button', { name: /展开热点题材/ }));
+      const refreshButton = await screen.findByRole('button', { name: /刷新热点题材/ });
+      expect(refreshButton).toBeEnabled();
+      fireEvent.click(refreshButton);
+      await waitFor(() =>
+        expect(getHotspots).toHaveBeenCalledWith({ provider: 'akshare', top: 12, refresh: true })
+      );
+      expect(await screen.findByText('AI算力')).toBeInTheDocument();
+    },
+  );
+
+  it('returns the form to the effective builtin profile when a restored external task expires', async () => {
+    // 重启后 compat 会话：挂载恢复的 external 任务 404 过期。404 到达后
+    // 表单回落到生效 builtin 档位与目录，禁止注定失败的 engine=external
+    // 提交；外部选择器在 compat 下全程锁定。
+    window.sessionStorage.setItem(
+      'dsa.alphasift.activeScreenTask.v1',
+      JSON.stringify({
+        taskId: 'expired-ext-task',
+        market: 'cn',
+        strategy: 'custom_market_2026',
+        maxResults: 3,
+        engine: 'external',
+      }),
+    );
+    getAlphaSiftStatus.mockResolvedValue(COMPAT_ENABLED_STATUS);
+    getScreenTask.mockRejectedValue(expiredTaskError('expired-ext-task'));
 
     render(<StockScreeningPage />);
 
-    await waitFor(() => expect(getStrategies).toHaveBeenCalled());
-    expect(await screen.findByText('Dual Low')).toBeInTheDocument();
-    expect(screen.queryByText('AlphaSift 适配层不可用')).not.toBeInTheDocument();
-    expect(screen.queryByText(/内置选股未启用/)).not.toBeInTheDocument();
-    // builtin-only 显式 flag：内置已可用，不再显示旧 intro banner 与开启按钮。
-    expect(screen.queryByText('AlphaSift 未开启')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '开启 AlphaSift' })).not.toBeInTheDocument();
-    // builtin 档位下外部探测不可用（含 enabled=false 的 flag-only 形态）：
-    // external 选择器同样不可选。
+    expect(await screen.findByText(/服务端没有找到这次选股任务/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(getStrategies).toHaveBeenLastCalledWith({ engine: 'builtin' })
+    );
+    expect(screen.getByDisplayValue('dual_low')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'AlphaSift 引擎' })).toBeDisabled();
+    const submit = screen.getByRole('button', { name: /运行选股/ });
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith(
+        expect.objectContaining({ engine: 'builtin', strategy: 'dual_low' })
+      )
+    );
+  });
+
+  it('aligns the form when status arrives after an expired restored task 404', async () => {
+    // GET task 404 先到（生效档位未知，仅登记释放，不猜测档位）；status
+    // 后到时按生效 builtin 档位对齐表单并加载正确目录。
+    window.sessionStorage.setItem(
+      'dsa.alphasift.activeScreenTask.v1',
+      JSON.stringify({
+        taskId: 'expired-ext-task',
+        market: 'cn',
+        strategy: 'custom_market_2026',
+        maxResults: 3,
+        engine: 'external',
+      }),
+    );
+    const statusGate = createDeferred<unknown>();
+    getAlphaSiftStatus.mockImplementation(() => statusGate.promise);
+    getScreenTask.mockRejectedValue(expiredTaskError('expired-ext-task'));
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText(/服务端没有找到这次选股任务/)).toBeInTheDocument();
+    // status 未到：外部提交能力未解锁，不得按过期任务引擎放行落单。
+    expect(screen.getByRole('button', { name: /运行选股/ })).toBeDisabled();
+
+    await act(async () => {
+      statusGate.resolve(COMPAT_ENABLED_STATUS);
+    });
+    await waitFor(() =>
+      expect(getStrategies).toHaveBeenLastCalledWith({ engine: 'builtin' })
+    );
+    expect(screen.getByDisplayValue('dual_low')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'AlphaSift 引擎' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /运行选股/ })).toBeEnabled();
   });
 
   it('restored task keeps engine and strategy even when status resolves after the task', async () => {
