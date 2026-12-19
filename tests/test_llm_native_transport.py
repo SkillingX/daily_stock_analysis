@@ -2621,3 +2621,95 @@ def test_invalid_wire_or_port_rejected_before_dispatch(model: str, base: str) ->
     assert native_draft_block_reason(model=model, base_url=base)
     entries = [{"model_name": "fixture", "litellm_params": {"model": model, "api_base": base}}]
     assert resolve_native_plan("fixture", entries) is None
+
+
+@pytest.mark.parametrize("case", ["429", "json", "sse", "agent", "partial", "auth", "both", "market"])
+def test_quota_only_backup(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], case: str
+) -> None:
+    base, observed = provider
+    backup = tmp_path / "backup.yaml"
+    backup.write_text(
+        "model_list:\n  - model_name: reserve\n    litellm_params:\n"
+        f"      model: openai/alternate\n      api_base: {base}/reserve\n      api_key: reserve-key\n"
+    )
+    quota = {"error": {"code": "insufficient_quota"}, "usage": {"total_tokens": 3}}
+    first: dict[str, Any] = {"mode": "status", "code": 429}
+    if case == "429":
+        first["payload"] = {"error": {"message": "unsupported parameter temperature"}}
+    elif case == "auth":
+        first.update(code=401)
+    elif case == "json":
+        first.update(code=200, payload=json.dumps(quota, indent=2).encode())
+    elif case in {"sse", "agent", "partial"}:
+        prefix = [_metadata_frame()]
+        if case == "partial":
+            prefix[0]["choices"][0]["delta"]["content"] = [{"text": "started"}]
+        first = {"mode": "sse", "frames": [*prefix, quota]}
+    success = {"mode": "sse", "frames": [_content_frame("report" * 40), _finish_frame(), _usage_frame()]}
+    if case == "market":
+        first.update(code=200, payload=json.dumps(quota, indent=2).encode())
+        success = {"mode": "json"}
+    observed["script"] = [first, first if case == "both" else success]
+    result = run_native(
+        tmp_path, base,
+        f'''
+from src.agent.llm_adapter import LLMToolAdapter
+from src.analyzer import _AllModelsFailedError
+from src.llm.native_transport import NativePartialDeliveryError
+run = ResearchRun(30)
+case = {case!r}
+with run.bind():
+    if case == "agent":
+        response = LLMToolAdapter().call_text([{{"role":"user", "content":"hello"}}], timeout=10)
+        assert response.content == "report" * 40, response
+    elif case == "market":
+        assert GeminiAnalyzer().generate_text("market") == '{{"status":"ok"}}'
+    else:
+        try:
+            text, model, usage = GeminiAnalyzer()._call_litellm("hello", {{}}, stream=True)
+        except NativePartialDeliveryError:
+            assert case == "partial"
+        except _AllModelsFailedError:
+            assert case in ("auth", "both")
+        else:
+            assert case not in ("partial", "auth", "both")
+            assert text == "report" * 40 and model == "reserve", (text, model)
+{print_attempts_expr()}''',
+        extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(backup)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = attempt_rows(result)
+    switched = case not in {"partial", "auth"}
+    assert [r["body"]["model"] for r in observed["requests"]] == (
+        ["fixture", "alternate"] if switched else ["fixture"]
+    )
+    assert len(rows) == observed["count"]
+    assert rows[0]["status"] == ("truncated" if case == "partial" else "rejected")
+    if case in {"sse", "json", "agent", "market"}:
+        assert rows[0]["usage_provided"]["total_tokens"] == 3
+    if switched:
+        assert observed["requests"][1]["auth_values"] == ["Bearer reserve-key"]
+        assert rows[1]["status"] == ("rejected" if case == "both" else "ok")
+
+
+def test_quota_route_not_discoverable_by_legacy_vision_or_hotspots(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, observed = provider
+    backup = tmp_path / "backup.yaml"
+    backup.write_text(
+        "model_list:\n  - model_name: openai/vision\n    litellm_params:\n"
+        f"      model: openai/alternate\n      api_base: {base}/reserve\n      api_key: reserve-key\n"
+    )
+    result = run_native(tmp_path, base, '''
+from src.config import get_config, get_configured_llm_models
+from src.llm.native_transport import resolve_opted_in_native_plan
+from src.services.alphasift_service import _resolve_alphasift_llm_models
+cfg = get_config()
+assert not get_configured_llm_models(cfg.llm_model_list)
+assert _resolve_alphasift_llm_models(cfg)[0] == "openai/fixture"
+assert resolve_opted_in_native_plan(cfg.vision_model, cfg).deployments[0].api_base == base
+''', legacy=True, extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(backup), "VISION_MODEL": "openai/vision"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert observed["count"] == 0

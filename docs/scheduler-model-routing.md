@@ -23,7 +23,7 @@ Kimi Code 套餐 Key 与 Moonshot 开放平台按量计费 Key 不通用。
 
 Scheduler YAML 必须只有一个 deployment，包含非空 `model_name`、
 `litellm_params.model`、HTTP(S) `api_base` 和有效密钥引用。
-该 deployment 同时用于 Scheduler 的普通分析和 Agent，备用模型列表为空。
+该 deployment 同时用于 Scheduler 的普通分析和 Agent，常规备用列表为空。若授权在限额时切换，另设 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指向单独的单部署 YAML，见[限额备用模型](llm-native-transport.md#限额备用模型)。
 配置文件缺失、为空、多个 deployment 或密钥未解析时明确失败，避免退回 API 模型。
 未设置 `SCHEDULER_LITELLM_CONFIG` 时保留原有行为。
 
@@ -80,5 +80,5 @@ python scripts/probe_agent_model.py request.json --scheduler --timeout 120
 `request.json` 沿用该脚本原有的 `messages` / `tools` JSON 格式；不加
 `--scheduler` 则验证普通 API 模型配置。它验证模型链路，不替代完整业务报告验收。
 
-回滚时删除或清空 `SCHEDULER_LITELLM_CONFIG`，重启 Scheduler，恢复共用全局模型配置。
+关闭限额备用时清空 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG`。回滚独立主模型时删除或清空 `SCHEDULER_LITELLM_CONFIG`，重启 Scheduler，恢复共用全局模型配置。
 API 配置无需调整；无需修改数据库或报告历史。

@@ -10,6 +10,7 @@ A股自选股智能分析系统 - 配置管理模块
 3. 提供类型安全的配置访问接口
 """
 
+from copy import copy
 import ipaddress
 import json
 import logging
@@ -43,7 +44,7 @@ from src.llm import generation_params as llm_generation_params
 logger = logging.getLogger(__name__)
 
 
-class _SchedulerModelParams(BaseModel):
+class _SingleModelParams(BaseModel):
     model_config = ConfigDict(
         strict=True, frozen=True, validate_assignment=True,
         extra="allow", hide_input_in_errors=True,
@@ -53,13 +54,13 @@ class _SchedulerModelParams(BaseModel):
     api_key: Annotated[SecretStr, Field(min_length=8)]
 
 
-class _SchedulerModelDeployment(BaseModel):
+class _SingleModelDeployment(BaseModel):
     model_config = ConfigDict(
         strict=True, frozen=True, validate_assignment=True,
         extra="allow", hide_input_in_errors=True,
     )
     model_name: Annotated[str, Field(pattern=r"^\S+$")]
-    litellm_params: _SchedulerModelParams
+    litellm_params: _SingleModelParams
 
 
 DEFAULT_ALPHASIFT_INSTALL_SPEC = "git+https://github.com/ZhuLinsen/alphasift.git@14e74fc0819267f7c04c3117a0dd0fe3f9b19404"
@@ -953,6 +954,25 @@ def get_effective_agent_primary_model(config: "Config") -> str:
     return (getattr(config, "litellm_model", "") or "").strip()
 
 
+def queue_quota_backup(config: "Config", models: list[str], index: int) -> bool:
+    """Insert the quota-only route once into this call's private attempt order."""
+    backup = getattr(config, "quota_fallback_deployment", None)
+    if not isinstance(backup, dict) or backup["model_name"] in models:
+        return False
+    models.insert(index + 1, backup["model_name"])
+    return True
+
+
+def model_attempt_config(config: "Config", model: str) -> "Config":
+    """Keep the reserve out of normal routing, discovery and unrelated model calls."""
+    backup = getattr(config, "quota_fallback_deployment", None)
+    if not isinstance(backup, dict) or model != backup["model_name"]:
+        return config
+    attempt = copy(config)
+    attempt.llm_model_list = [backup]
+    return attempt
+
+
 def get_effective_agent_models_to_try(config: "Config") -> List[str]:
     """Return Agent model try-order: primary + global fallbacks (deduped)."""
     configured_router_models = set(
@@ -1084,6 +1104,8 @@ class Config:
     litellm_fallback_models: List[str] = field(
         default_factory=list
     )  # Cross-model fallback list
+
+    quota_fallback_deployment: dict[str, Any] | None = field(default=None, repr=False)
 
     # Unified temperature for all LLM calls (LLM_TEMPERATURE); legacy per-provider temps are fallback only.
     # C fix (2026-07-17): default lowered from 0.7 → 0.2 to reduce
@@ -1883,7 +1905,7 @@ class Config:
                     "refusing to fall back to the API process model"
                 )
             try:
-                deployment = _SchedulerModelDeployment.model_validate(llm_model_list[0])
+                deployment = _SingleModelDeployment.model_validate(llm_model_list[0])
             except ValueError:
                 raise ValueError(
                     "Invalid SCHEDULER_LITELLM_CONFIG: model_name, model, api_base "
@@ -1953,6 +1975,28 @@ class Config:
                 os.getenv("AGENT_LITELLM_MODEL", ""),
                 configured_models=set(get_configured_llm_models(llm_model_list)),
             )
+        quota_key = "SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG" if scheduler else "LLM_QUOTA_FALLBACK_CONFIG"
+        quota_path = os.getenv(quota_key, "").strip()
+        quota_fallback_deployment = None
+        if quota_path:
+            from src.llm.native_transport import resolve_native_plan
+
+            backups = cls._parse_litellm_yaml(quota_path)
+            if len(backups) != 1:
+                raise ValueError(f"{quota_key} requires one backup deployment")
+            try:
+                backup = _SingleModelDeployment.model_validate(backups[0])
+            except ValueError:
+                raise ValueError(f"Invalid {quota_key} deployment or unresolved API key") from None
+            quota_fallback_model = backup.model_name
+            reserved = {litellm_model, agent_litellm_model, *litellm_fallback_models,
+                        *get_configured_llm_models(llm_model_list)}
+            if quota_fallback_model in reserved or quota_fallback_model.startswith("__legacy_"):
+                raise ValueError(f"{quota_key} needs a distinct backup alias")
+            if resolve_native_plan(quota_fallback_model, backups) is None:
+                raise ValueError(f"{quota_key} requires an OpenAI-compatible deployment")
+            quota_fallback_deployment = backups[0]
+
         agent_context_compression_profile = normalize_agent_context_compression_profile(
             os.getenv("AGENT_CONTEXT_COMPRESSION_PROFILE")
         )
@@ -2160,6 +2204,7 @@ class Config:
             ),
             litellm_model=litellm_model,
             litellm_fallback_models=litellm_fallback_models,
+            quota_fallback_deployment=quota_fallback_deployment,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
             llm_native_transport=llm_native_transport,

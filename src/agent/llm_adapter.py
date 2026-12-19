@@ -25,6 +25,8 @@ from src.llm.attempt import (
 from src.config import (
     get_config,
     get_effective_agent_models_to_try,
+    model_attempt_config,
+    queue_quota_backup,
     get_effective_agent_primary_model,
 )
 from src.agent.provider_trace import (
@@ -549,7 +551,6 @@ class LLMToolAdapter:
             logger.error(error_msg)
             return LLMResponse(content=error_msg, provider="error")
         started_at = time.monotonic()
-        providers = [self._get_model_provider(model) for model in models_to_try]
 
         last_error: Optional[Exception] = None
         hit_rate_limit = False
@@ -625,12 +626,14 @@ class LLMToolAdapter:
                     logger.warning("Agent LLM rate-limited on %s: %s", model, e)
                     last_error = e
                     hit_rate_limit = True
+                    if queue_quota_backup(config, models_to_try, idx):
+                        continue
 
                     # Avoid blind backoff across different providers; cross-provider
                     # fallback usually means different accounts/rate-limit buckets.
                     should_backoff = (
                         idx + 1 < len(models_to_try)
-                        and providers[idx] == providers[idx + 1]
+                        and self._get_model_provider(model) == self._get_model_provider(models_to_try[idx + 1])
                     )
                     if should_backoff:
                         backoff_sleep = min(2.0, (time.monotonic() - started_at) * 0.1 + 0.5)
@@ -706,7 +709,8 @@ class LLMToolAdapter:
         if tools:
             call_kwargs["tools"] = tools
 
-        recovery_model_list = self._config.llm_model_list
+        config = model_attempt_config(self._config, model)
+        recovery_model_list = config.llm_model_list
         wire_models = resolve_fallback_litellm_wire_models(model, recovery_model_list)
         call_kwargs = apply_minimax_reasoning_params(
             call_kwargs,
@@ -720,7 +724,7 @@ class LLMToolAdapter:
             model_list=recovery_model_list,
         )
         native_plan = resolve_opted_in_native_plan(
-            model, self._config, labels_seen=self._native_plan_labels_seen
+            model, config, labels_seen=self._native_plan_labels_seen
         )
         # 请求级停止探针绑定到派发边界（原生与 LiteLLM 共用同一绑定，typed
         # 且 scoped）：准入排队的轮询切片与传输收尾读同一停止事实——排队等

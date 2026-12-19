@@ -622,7 +622,9 @@ class SupplyChainDataService:
                 "max_tokens": 800,
             }
             with attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_base_extraction", stock_code=stock_code):
-                content: str = native_completion_text(native_plan, base_kwargs, config=config, logger=logger)
+                content: str = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
 
             try:
                 import json_repair

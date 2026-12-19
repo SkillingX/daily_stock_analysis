@@ -161,7 +161,7 @@ class LLMSubjectiveScoringService:
                 return await asyncio.to_thread(
                     native_completion_text, plan,
                     {"messages": [{"role": "user", "content": prompt}], "temperature": 0.3},
-                    config=config, logger=logger,
+                    config=config, logger=logger, allow_quota_backup=True,
                 )
             finally:
                 stopped.set()

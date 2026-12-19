@@ -60,6 +60,11 @@ def gateway() -> Iterator[dict[str, Any]]:
                 hold = float(state["hold"])
                 content = str(state["content"])
             try:
+                if state.get("limit_primary") and request["model"] == "local-probe":
+                    self.send_response(429)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if hold:
                     # 停滞头控制：先写响应头再周期滴空白注释行（永不给出终
                     # 结载荷），客户端按策略上限收口断开后，下一次写以
@@ -195,11 +200,20 @@ _SUPPLY_CHAIN_CONTENT = json.dumps(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("limited", [False, True])
 def test_supply_chain_fetch_native_reaches_gateway(
+    limited: bool,
     tmp_path: Path, gateway: dict[str, Any], config_guard: None
 ) -> None:
     gateway["content"] = _SUPPLY_CHAIN_CONTENT
-    config = _install_config(tmp_path, gateway["base"], native=True)
+    gateway["limit_primary"] = limited
+    backup = tmp_path / "reserve.yaml"
+    backup.write_text(
+        "model_list:\n  - model_name: reserve\n    litellm_params:\n"
+        f"      model: openai/alternate\n      api_base: {gateway['base']}\n      api_key: alternate-key\n"
+    )
+    config = _install_config(tmp_path, gateway["base"], native=True,
+                             extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(backup)})
     assert getattr(config, "llm_native_transport", "") == "native"
 
     from src.services.supply_chain_data_service import SupplyChainDataService
@@ -216,6 +230,12 @@ def test_supply_chain_fetch_native_reaches_gateway(
     # 凭据来自部署配置而非 legacy env。
     assert request["body"]["model"] == "local-probe"
     assert request["authorization"] == "Bearer fixture-direct-key"
+    assert len(gateway["requests"]) == (2 if limited else 1)
+    if limited:
+        reserve = gateway["requests"][1]
+        assert reserve["body"]["model"] == "alternate"
+        assert reserve["authorization"] == "Bearer alternate-key"
+        assert reserve["body"]["messages"] == request["body"]["messages"]
 
 
 def test_supply_chain_fetch_native_partial_fields_normalized(

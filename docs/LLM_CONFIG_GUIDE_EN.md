@@ -2,7 +2,7 @@
 
 > Model calls now use the built-in OpenAI-compatible transport. Use an explicit API base. Legacy SDK and provider notes below apply to older releases. See [migration](llm-native-transport.md).
 
-For separate API and Scheduler processes, `SCHEDULER_LITELLM_CONFIG` selects a dedicated single-deployment YAML for scheduled model calls, while the API retains its regular model configuration. The Scheduler has no cross-model fallback and fails on invalid dedicated configuration. See [process model routing](./scheduler-model-routing.md) (Chinese) for configuration, restart, manual-trigger behavior, verification, and rollback.
+For separate API and Scheduler processes, `SCHEDULER_LITELLM_CONFIG` selects a dedicated single-deployment YAML for scheduled model calls, while the API retains its regular model configuration. The Scheduler ignores the regular API fallback list and rejects invalid dedicated configuration. Set `LLM_QUOTA_FALLBACK_CONFIG` for API/CLI or `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` for scheduled reports to opt in to a separate single-deployment YAML with a distinct alias. HTTP 429 or explicit quota errors before content or tool delivery allow one switch within the original time budget. Both options default to off. See [process model routing](./scheduler-model-routing.md) (Chinese) for configuration, restart, manual-trigger behavior, verification, and rollback.
 
 ## Quick start
 

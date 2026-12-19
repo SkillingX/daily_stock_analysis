@@ -785,7 +785,9 @@ class ResearchScoringService:
                 "max_tokens": 500,
             }
             with attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_annual_extraction", stock_code=stock_code):
-                content: str = native_completion_text(native_plan, base_kwargs, config=config, logger=logger)
+                content: str = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
             import json_repair
 
             result = json_repair.loads(content)
@@ -873,7 +875,9 @@ class ResearchScoringService:
                 "max_tokens": 500,
             }
             with attempt_scope_if_unbound(ENTRY_ANALYSIS, "research_scoring_enrichment", stock_code=stock_code):
-                content_raw: Any = native_completion_text(native_plan, base_kwargs, config=config, logger=logger)
+                content_raw: Any = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
             content = content_raw if isinstance(content_raw, str) else ""
 
             try:

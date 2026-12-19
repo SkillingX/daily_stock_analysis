@@ -4,6 +4,8 @@
 
 独立部署的 API 与 Scheduler 需要分别使用模型时，见 [按进程配置模型](./scheduler-model-routing.md)。Scheduler 可使用 `SCHEDULER_LITELLM_CONFIG` 指定单模型 YAML，API 保留普通配置。
 
+Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指定独立的[限额备用模型](llm-native-transport.md#限额备用模型)，默认关闭。
+
 ## 快速配置
 
 使用同一 OpenAI 兼容服务提供的地址、密钥和模型。将下例中的地址和模型替换为实际值。系统会拼接 /chat/completions，仅填写密钥不会自动选择官方端点。

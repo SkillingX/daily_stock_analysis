@@ -7,7 +7,31 @@
 - YAML 的 `LITELLM_CONFIG`、`model_list`、`litellm_params`、渠道和旧密钥配置继续有效。模型别名可自定，实际模型需为 `openai/<模型名>`，同时提供 OpenAI Chat Completions 兼容的绝对 HTTP(S) 地址 `api_base`。未指定主模型时，取生效列表的首个别名。旧 OpenAI 地址优先级为 `OPENAI_BASE_URL`、AIHubMix 专用默认地址、`OPENAI_API_BASE`。切换时保留套餐专用地址、密钥和附加头。
 - 一个别名下的部署须全部兼容。其他原生协议和缺失地址的部署不自动猜测端点。先向服务商确认兼容地址和协议，再使用设置页测试。未提供兼容接口时请保留上版环境。Gemini 暂不支持。
 - `LLM_NATIVE_TRANSPORT` 旧值不再切换实现。渠道测试兼容旧客户端的 `transport=litellm`，实际路由返回 `native`，无法接管的草稿返回 `unsupported_transport`，不会发送请求。
-- 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，保留单部署与禁用备用模型约束。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。
+- 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，主配置仍为单部署，不继承 API 常规备用列表。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。
+
+## 限额备用模型
+
+仅在允许备用渠道收到相同输入、使用其额度时启用。两个角色各自读取一个可选路径，互不继承。留空即关闭。相对路径以项目根目录为准。修改后重启对应服务，调度任务还会在执行前重载。
+
+| 入口 | 环境变量 |
+| --- | --- |
+| Web、API 手动触发、普通 CLI | `LLM_QUOTA_FALLBACK_CONFIG` |
+| 独立定时任务 | `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` |
+
+示例文件如下。将地址和实际模型替换为已验证的兼容渠道，密钥仅在私有环境设置。每个文件只允许一个部署，别名须与主模型、Agent 和常规备用不同。建议选用独立额度。运行 `python scripts/check_tool_deps.py --routes` 检查配置。
+
+```yaml
+model_list:
+  - model_name: report-reserve
+    litellm_params:
+      model: openai/your-model
+      api_base: https://gateway.example.com/v1
+      api_key: os.environ/REPORT_RESERVE_API_KEY
+```
+
+- 普通报告、大盘、问股与投研 Agent、产业链提取和研究评分在同别名部署用尽且最后一次遇到 HTTP 429 或明确额度错误（如 `error.code=insufficient_quota`）时切换。支持 JSON 和 SSE 的结构化错误。每次逻辑调用最多插入一次备用别名，共享原超时预算，每次出站独立记账。下一次请求仍从主模型开始。
+- 常规备用 `LITELLM_FALLBACK_MODELS` 仍按原规则处理其他失败。限额专用渠道不会因认证失败、超时、普通空回复或正文提及限额而启用。已交付正文或工具调用后遇到限额，中止该轮，避免重复输出和操作。
+- 图片识股、渠道连通测试、选股重排和热点摘要不自动使用此专用渠道。两个渠道都不可用时沿用各入口原有失败或降级提示。
 
 ## 部署与回滚
 

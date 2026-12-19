@@ -104,7 +104,7 @@ class NativeAuthenticationError(NativeHTTPError):
 
 
 class NativeRateLimitError(NativeHTTPError):
-    """限流（429）。"""
+    """HTTP 429 或供应商显式报告的额度、速率限制。"""
 
 
 class NativeHTTPStatusError(NativeHTTPError):
@@ -742,11 +742,10 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             pump.stop()
             client.close()
         parsed = _parse_json_object(error_body_text)
+        _raise_if_quota(response.status_code, parsed)
         error_cls: type[NativeHTTPError]
         if response.status_code == 401:
             error_cls = NativeAuthenticationError
-        elif response.status_code == 429:
-            error_cls = NativeRateLimitError
         else:
             error_cls = NativeHTTPStatusError
         raise error_cls(
@@ -780,6 +779,7 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             "native transport returned a non-JSON body",
             failoverable=True,
         )
+    _raise_if_quota(200, payload)
     _adopt_non_stream_response(attempt, payload)
     return payload
 
@@ -1193,6 +1193,21 @@ def _read_body_bounded(
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _raise_if_quota(status: int, payload: dict[str, Any] | None) -> None:
+    """Only explicit provider errors can authorize quota failover, never generated text."""
+    error = (payload or {}).get("error")
+    if status != 429:
+        if not isinstance(error, Mapping) or status == 401:
+            return
+        codes = {"429", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota",
+                 "quota_exceeded", "insufficient_balance", "usage_limit_reached"}
+        if not any(str(error.get(key)).lower() in codes for key in ("type", "code")):
+            return
+    raise NativeRateLimitError(
+        f"model quota or rate limit reached (HTTP {status})", status_code=status, body=payload
+    )
+
+
 def _parse_json_object(text: str) -> dict[str, Any] | None:
     stripped = text.strip()
     if not stripped or stripped[:1] in {"<", "["}:
@@ -1233,6 +1248,55 @@ def _adopt_non_stream_response(attempt: Any, payload: Mapping[str, Any]) -> None
 # SSE 流迭代：dict 块 + 结构化部分交付 + 共享单调预算。
 # ---------------------------------------------------------------------------
 
+
+def extract_stream_text(chunk: Any) -> str:
+    """Extract provider-agnostic text delta from a streaming chunk."""
+    choices = (
+        chunk.get("choices")
+        if isinstance(chunk, dict)
+        else getattr(chunk, "choices", None)
+    )
+    if not choices:
+        return ""
+
+    choice = choices[0]
+    delta = (
+        choice.get("delta")
+        if isinstance(choice, dict)
+        else getattr(choice, "delta", None)
+    )
+    message = (
+        choice.get("message")
+        if isinstance(choice, dict)
+        else getattr(choice, "message", None)
+    )
+
+    content: Any = None
+    if isinstance(delta, dict):
+        content = delta.get("content")
+    elif isinstance(delta, str):
+        content = delta
+    elif delta is not None:
+        content = getattr(delta, "content", None)
+
+    if content is None:
+        if isinstance(message, dict):
+            content = message.get("content")
+        elif message is not None:
+            content = getattr(message, "content", None)
+
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+
+    return content if isinstance(content, str) else ""
 
 class NativeStreamIterator:
     """消费 openai 兼容 SSE 流；由 ``_LimitedStream`` 包裹并持有名额。
@@ -1344,6 +1408,9 @@ class NativeStreamIterator:
             window=self._window if self._phase_windows else None,
         ):
             self._line_buffer += raw
+            if self._line_buffer.lstrip().startswith(b"{"):
+                # A JSON error body can span lines and network chunks.
+                continue
             while True:
                 newline = self._line_buffer.find(b"\n")
                 if newline < 0:
@@ -1364,6 +1431,12 @@ class NativeStreamIterator:
                 elif self._exhausted:
                     # _handle_line 遇到 [DONE] 时置位：立即结束。
                     return
+        # 有些网关对流式请求直接返回一个无换行的 JSON 错误体。
+        if self._line_buffer:
+            tail = self._line_buffer.decode("utf-8", errors="replace").strip()
+            frame = _parse_json_object(tail.removeprefix("data:"))
+            if frame and "error" in frame:
+                self._chunk_from_frame(frame)
         # 干净 EOF 无终结帧的终结判定在 _finalize_stop 统一执行。
 
     def _finalize_stop(self, exc: BaseException | None) -> None:
@@ -1456,6 +1529,7 @@ class NativeStreamIterator:
             # 首写守卫锁死；chunk 仍携带原始 usage 供消费方可见。
             self._usage = dict(raw_usage)
             chunk["usage"] = dict(raw_usage)
+        _raise_if_quota(200, frame)
         if choices and isinstance(choices[0], Mapping):
             finish = choices[0].get("finish_reason")
             if finish:
@@ -1465,9 +1539,7 @@ class NativeStreamIterator:
                 if self._attempt is not None:
                     self._attempt.finish_reason = str(finish)
             delta = choices[0].get("delta")
-            content = delta.get("content") if isinstance(delta, Mapping) else None
-            if isinstance(content, str) and content:
-                self._delivered_chars += len(content)
+            self._delivered_chars += len(extract_stream_text(chunk))
             tool_deltas = delta.get("tool_calls") if isinstance(delta, Mapping) else None
             if tool_deltas:
                 self._delivered_tool_calls = True
@@ -1580,6 +1652,7 @@ def native_completion_text(
     *,
     config: "Config",
     logger: Any | None = None,
+    allow_quota_backup: bool = False,
 ) -> str:
     """非流式原生请求的共享文本 shim（issue #186）。
 
@@ -1630,14 +1703,32 @@ def native_completion_text(
         effective_kwargs.get("temperature"),
         model_list=config.llm_model_list,
     )
-    payload = call_litellm_with_param_recovery(
-        lambda kwargs: dispatch_native_plan(plan, kwargs),
-        model=plan.alias,
-        call_kwargs=effective_kwargs,
-        model_list=config.llm_model_list,
-        logger=logger,
-        log_label="[NativeTransport]",
-    )
+    started_at = monotonic()
+    try:
+        payload = call_litellm_with_param_recovery(
+            lambda kwargs: dispatch_native_plan(plan, kwargs),
+            model=plan.alias,
+            call_kwargs=effective_kwargs,
+            model_list=config.llm_model_list,
+            logger=logger,
+            log_label="[NativeTransport]",
+        )
+    except NativeRateLimitError:
+        backup = getattr(config, "quota_fallback_deployment", None)
+        if not allow_quota_backup or not isinstance(backup, dict) or backup["model_name"] == plan.alias:
+            raise
+        reserve = resolve_native_plan(backup["model_name"], [backup])
+        if reserve is None:
+            raise
+        remaining = float(effective_kwargs["timeout"]) - (monotonic() - started_at)
+        if remaining <= 0:
+            raise NativeTimeoutError("no budget for quota backup", timeout_phase="call_budget") from None
+        from src.config import model_attempt_config
+
+        return native_completion_text(
+            reserve, dict(call_kwargs, model=reserve.alias, timeout=remaining),
+            config=model_attempt_config(config, reserve.alias), logger=logger,
+        )
     choices = payload.get("choices") if isinstance(payload, dict) else None
     if choices and isinstance(choices[0], dict):
         content = (choices[0].get("message") or {}).get("content")

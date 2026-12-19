@@ -22,9 +22,11 @@ from json_repair import repair_json
 
 from src.llm.native_transport import (
     NativePartialDeliveryError,
+    NativeRateLimitError,
     NativeStreamIncompleteError,
     NativeTransportError,
     dispatch_native_plan,
+    extract_stream_text,
 )
 from src.agent.llm_adapter import (
     get_thinking_extra_body,
@@ -36,6 +38,8 @@ from src.config import (
     Config,
     get_config,
     resolve_news_window_days,
+    model_attempt_config,
+    queue_quota_backup,
 )
 from src.llm.generation_params import (
     apply_litellm_generation_params,
@@ -2705,55 +2709,6 @@ class GeminiAnalyzer:
             return content.strip()
         return str(content).strip() if content is not None else ""
 
-    def _extract_stream_text(self, chunk: Any) -> str:
-        """Extract provider-agnostic text delta from a LiteLLM streaming chunk."""
-        choices = (
-            chunk.get("choices")
-            if isinstance(chunk, dict)
-            else getattr(chunk, "choices", None)
-        )
-        if not choices:
-            return ""
-
-        choice = choices[0]
-        delta = (
-            choice.get("delta")
-            if isinstance(choice, dict)
-            else getattr(choice, "delta", None)
-        )
-        message = (
-            choice.get("message")
-            if isinstance(choice, dict)
-            else getattr(choice, "message", None)
-        )
-
-        content: Any = None
-        if isinstance(delta, dict):
-            content = delta.get("content")
-        elif isinstance(delta, str):
-            content = delta
-        elif delta is not None:
-            content = getattr(delta, "content", None)
-
-        if content is None:
-            if isinstance(message, dict):
-                content = message.get("content")
-            elif message is not None:
-                content = getattr(message, "content", None)
-
-        if isinstance(content, list):
-            parts: List[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    text = item.get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-            return "".join(parts)
-
-        return content if isinstance(content, str) else ""
-
     def _consume_native_analyzer_stream(
         self,
         stream: Any,
@@ -2767,7 +2722,7 @@ class GeminiAnalyzer:
         """原生流的内联聚合（调用线程直接迭代，不另起队列泵线程）。
 
         逐块归一文本和用量
-        （``_extract_stream_text`` / ``_normalize_usage`` / 进度回调步进）；
+        （``extract_stream_text`` / ``_normalize_usage`` / 进度回调步进）；
         阶段窗口（header+首帧同窗、其后逐读闲时窗）与共享总预算由原生边界
         持有（``stream_windows`` 注入派发），不在此二次计时——已有文本后的
         闲时中断经原生边界抛 :class:`NativePartialDeliveryError`（结构化
@@ -2791,7 +2746,7 @@ class GeminiAnalyzer:
                 if normalized_usage:
                     usage = normalized_usage
 
-                delta_text = self._extract_stream_text(item)
+                delta_text = extract_stream_text(item)
                 if not delta_text:
                     continue
 
@@ -2894,15 +2849,16 @@ class GeminiAnalyzer:
                 native_call_deadline = time.monotonic() + call_budget
 
         models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
-        models_to_try = [m for m in models_to_try if m]
-
+        models_to_try = list(dict.fromkeys(m for m in models_to_try if m))
 
         last_error: Optional[Exception] = None
         last_response_text: Optional[str] = None
         last_model: Optional[str] = None
         last_usage: Dict[str, Any] = {}
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
-        for model in models_to_try:
+        base_config = config
+        for index, model in enumerate(models_to_try):
+            config = model_attempt_config(base_config, model)
             recovery_model_list = config.llm_model_list
             usage_model, usage_provider = resolved_model_provider_identity(
                 model, recovery_model_list
@@ -3005,6 +2961,8 @@ class GeminiAnalyzer:
                                 exc,
                             )
                         last_error = exc
+                    except NativeRateLimitError:
+                        raise  # 重发非流式请求仍会消耗同一额度。
                     except NativeTransportError as exc:
                         if getattr(exc, "stream_phase", "") == "consumed":
                             # 流内零交付失败（部署机会已用尽）：保持既有预算
@@ -3188,6 +3146,10 @@ class GeminiAnalyzer:
                 # 部分交付终局穿越别名循环：已交付有意义内容的回合不可被
                 # 下一别名（或非流式重试）当作可重放。
                 raise
+            except NativeRateLimitError as exc:
+                last_error = exc
+                queue_quota_backup(base_config, models_to_try, index)
+                logger.warning("[NativeTransport] %s quota or rate limit reached", model)
             except Exception as e:
                 logger.warning(f"[NativeTransport] {model} failed: {e}")
                 last_error = e
