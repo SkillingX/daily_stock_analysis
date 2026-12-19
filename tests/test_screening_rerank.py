@@ -821,11 +821,14 @@ class ScreeningServiceRerankTest(unittest.TestCase):
                 [item.code for item in reader.candidates],
             )
 
-    def test_corrupted_stored_summary_surfaces_rule_rows_across_reads(self) -> None:
-        # 独立复审真实反例：存储 applied 块的 summary 被替换成对象（order
-        # 仍精确）——修复前公共 get/list 在严格序列化处 HTTP 500。修复后
-        # 投影边界按现行严格状态块 schema 校验：详情/列表/复算一律规则行
-        # + 如实披露；DB/audit 证据不动，不做旧数据迁移。
+    def test_corrupted_stored_metadata_surfaces_rule_rows_across_reads(self) -> None:
+        # 独立复审真实反例语义族（参数化）：存储 applied 块的 supplemental
+        # 字段被替换成对象、status 变成域外值（42）、status 缺失、outer 块
+        # 整体换成非 dict（[]）——修复前 summary 对象让公共 get/list 在严
+        # 格序列化处 HTTP 500，outer/status 损坏则让复算绕过投影静默回规
+        # 则序。修复后 present 块一律按现行严格状态块 schema 集中校验：详
+        # 情/列表/复算一律规则行 + 如实披露；DB/audit 证据不动，不做旧数
+        # 据迁移。
         result = self._screen(
             enable_model_rerank=True,
             content=json.dumps(
@@ -835,65 +838,75 @@ class ScreeningServiceRerankTest(unittest.TestCase):
         )
         result.pop("_rerank_send_calls")
         run_id = result["run_id"]
+        applied_block = dict(self._stored_raw_result(run_id)["rerank"])
+        rule_order = ["600000", "000001", "600036"]
+        shapes: List[Tuple[str, Any]] = [
+            ("summary_replaced_with_object", {**applied_block, "summary": {"text": "对象摘要"}}),
+            ("status_out_of_domain", {**applied_block, "status": 42}),
+            ("missing_status", {k: v for k, v in applied_block.items() if k != "status"}),
+            ("outer_block_not_an_object", []),
+        ]
 
-        # scratch 库内直接改写存储行（绕过任何服务投影，模拟损坏）。
         from sqlalchemy import select as _select
 
         from src.storage import ScreeningRun as _ScreeningRun
 
-        with self.db.session_scope() as session:
-            row = session.get(_ScreeningRun, run_id)
-            assert row is not None
-            stored_json = json.loads(row.result_json)
-            stored_json["rerank"]["summary"] = {"text": "对象摘要"}
-            row.result_json = json.dumps(stored_json, ensure_ascii=False)
+        for shape, corrupted_block in shapes:
+            with self.subTest(shape=shape):
+                # scratch 库内直接改写存储行（绕过任何服务投影，模拟损坏）。
+                with self.db.session_scope() as session:
+                    row = session.get(_ScreeningRun, run_id)
+                    assert row is not None
+                    stored_json = json.loads(row.result_json)
+                    stored_json["rerank"] = corrupted_block
+                    row.result_json = json.dumps(stored_json, ensure_ascii=False)
 
-        svc = screening_service.BuiltinScreeningService(self.config, db_manager=self.db)
-        with patch.object(
-            screening_rerank,
-            "_send_rerank_content",
-            side_effect=AssertionError("读回/复算不得触发模型"),
-        ):
-            stored = svc.get_run(run_id)
-            listed = svc.list_runs()
-            replay = svc.recompute_run(run_id)
-        assert stored is not None and replay is not None
-        projected = stored["result"]
-        # 详情：规则行 + false 旗标 + applied 块清除 + 分叉披露。
-        self.assertIsNone(projected["rerank"])
-        self.assertFalse(projected["llm_ranked"])
-        self.assertEqual("factor", projected["ranking_mode"])
-        self.assertEqual(
-            ["600000", "000001", "600036"],
-            [item["code"] for item in projected["candidates"]],
-        )
-        self.assertTrue(
-            any("metadata_diverged" in note for note in projected["degradation"])
-        )
-        # 公共读回形状（get 与 list 同源）经现行严格载荷契约：API 序列化
-        # 不再打挂。
-        BuiltinScreeningRunPayload(**stored)
-        by_id = {run["run_id"]: run for run in listed}
-        self.assertIsNone(by_id[run_id]["result"]["rerank"])
-        self.assertFalse(by_id[run_id]["result"]["llm_ranked"])
-        # 复算：原始存储元数据经既有 overlay 投影——复算规则序 + 损坏原
-        # 因如实披露（不因投影清除而丢失）。
-        self.assertEqual(
-            ["600000", "000001", "600036"],
-            [item["code"] for item in replay["candidates"]],
-        )
-        self.assertFalse(replay.get("llm_ranked"))
-        self.assertTrue(
-            any("replay_diverged" in note for note in replay["degradation"])
-        )
-        # DB/audit 证据不动：存储行仍是损坏 applied 原样（未回写迁移）。
-        with self.db.session_scope() as session:
-            again = session.scalars(
-                _select(_ScreeningRun).where(_ScreeningRun.run_id == run_id)
-            ).one()
-            raw_again = json.loads(again.result_json)
-        self.assertEqual("applied", raw_again["rerank"]["status"])
-        self.assertEqual({"text": "对象摘要"}, raw_again["rerank"]["summary"])
+                svc = screening_service.BuiltinScreeningService(
+                    self.config, db_manager=self.db
+                )
+                with patch.object(
+                    screening_rerank,
+                    "_send_rerank_content",
+                    side_effect=AssertionError("读回/复算不得触发模型"),
+                ):
+                    stored = svc.get_run(run_id)
+                    listed = svc.list_runs()
+                    replay = svc.recompute_run(run_id)
+                assert stored is not None and replay is not None
+                projected = stored["result"]
+                # 详情：规则行 + false 旗标 + 状态块清除 + 分叉披露。
+                self.assertIsNone(projected["rerank"])
+                self.assertFalse(projected["llm_ranked"])
+                self.assertEqual("factor", projected["ranking_mode"])
+                self.assertEqual(
+                    rule_order, [item["code"] for item in projected["candidates"]]
+                )
+                self.assertTrue(
+                    any("metadata_diverged" in note for note in projected["degradation"])
+                )
+                # 公共读回形状（get 与 list 同源）经现行严格载荷契约：API
+                # 序列化不再打挂。
+                BuiltinScreeningRunPayload(**stored)
+                by_id = {run["run_id"]: run for run in listed}
+                self.assertIsNone(by_id[run_id]["result"]["rerank"])
+                self.assertFalse(by_id[run_id]["result"]["llm_ranked"])
+                # 复算：原始存储元数据经同一共享投影——复算规则序 + 损坏
+                # 原因如实披露（outer/status 损坏不再静默回规则序）。
+                self.assertEqual(
+                    rule_order, [item["code"] for item in replay["candidates"]]
+                )
+                self.assertFalse(replay.get("llm_ranked"))
+                self.assertTrue(
+                    any("replay_diverged" in note for note in replay["degradation"])
+                )
+                # DB/audit 证据不动：存储行仍是损坏原样（未回写迁移）。
+                with self.db.session_scope() as session:
+                    again = session.scalars(
+                        _select(_ScreeningRun).where(_ScreeningRun.run_id == run_id)
+                    ).one()
+                    self.assertEqual(
+                        corrupted_block, json.loads(again.result_json)["rerank"]
+                    )
 
     def test_corrupted_stored_order_surfaces_plain_rules_with_disclosure(self) -> None:
         # 存储元数据损坏（重复码顶替缺失码、长度不变）：投影清除 applied

@@ -4,6 +4,7 @@
 import os
 import sys
 import unittest
+from typing import Any, Dict, List
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -94,7 +95,7 @@ class RerankAdoptedOrderProjectionContractTest(unittest.TestCase):
     """
 
     @staticmethod
-    def _candidates() -> list:
+    def _candidates() -> List[Dict[str, Any]]:
         return [
             {"rank": 1, "code": "600000", "llm_ranked": False},
             {"rank": 2, "code": "000001", "llm_ranked": False},

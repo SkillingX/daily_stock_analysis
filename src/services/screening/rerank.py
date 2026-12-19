@@ -539,25 +539,28 @@ def restore_rerank_order_for_replay(
 ) -> Dict[str, Any]:
     """重启复算投影：确定性规则重放后按存储采用序恢复（零模型调用）。
 
-    复用与 live/历史相同的 order+flags 投影核心；replay 只附加存储的
-    ``rerank`` 元数据——复算不重新发送模型请求，也不假装重新决策。
-    复算集合与存储采用序不一致（数据漂移）时保持复算规则序并如实披
-    露，不伪装一致。
+    复用与 live/历史相同的 order+flags 投影核心；present 非 null 的原始
+    ``rerank`` 元数据块（含非 dict、域外 status 等任意损坏形状）一律进
+    该核心——校验与降级披露集中在 :func:`_project_stored_adoption`，replay
+    不再绕过它静默返回规则序：有效非 applied 块原样保留（无损坏披露、
+    无成功通知），损坏/漂移由核心清除块并如实披露。复算不重新发送模型
+    请求，也不假装重新决策；成功复算通知只在真正采纳时附加。
     """
     stored_rerank = stored_result.get("rerank")
-    if not isinstance(stored_rerank, dict) or stored_rerank.get("status") != "applied":
+    if stored_rerank is None:
+        # absent/null（旧记录、规则运行）：replay 原样，零附加语义。
         return replay
     candidate = dict(replay)
-    candidate["rerank"] = dict(stored_rerank)
+    candidate["rerank"] = stored_rerank
     projected = _project_stored_adoption(
         candidate,
         diverged_note=(
-            "model_rerank_replay_diverged: 存储采用序的候选集合与复算结果不一致，保持复算规则序"
+            "model_rerank_replay_diverged: 存储采用序元数据无效或与复算结果不一致，保持复算规则序"
         ),
     )
     if projected.get("llm_ranked") is not True:
-        # 漂移/损坏路径：applied 块已清除、replay_diverged 已披露，保持
-        # 复算规则序。
+        # 非采纳路径：有效非 applied 块已原样保留，损坏/漂移路径的块已
+        # 清除且 replay_diverged 已披露——都不附加成功复算通知。
         return projected
     projected["degradation"] = [
         *(projected.get("degradation") or []),
