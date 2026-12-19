@@ -52,7 +52,10 @@ def model_server() -> Iterator[tuple[str, list[str], dict[str, Any]]]:
                 "expected_key": self.headers.get("Authorization") == f"Bearer {_FIXTURE_KEY}",
             })
             failed = state["fail_scheduler"] and self.path.startswith("/scheduler/")
-            if failed:
+            if state.get("quota") and self.path.startswith("/scheduler"):
+                payload = b'{"error":{"code":"insufficient_quota"}}'
+                status, content_type = 429, "application/json"
+            elif failed:
                 payload = json.dumps({"error": {"message": "controlled rejection", "type": "authentication_error"}}).encode()
                 status, content_type = 401, "application/json"
             else:
@@ -643,9 +646,13 @@ status = db.execute(
     "ORDER BY id DESC LIMIT 1"
 ).fetchone()
 assert status and status[0] == "success", status
-assert db.execute(
-    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis'"
-).fetchall() == [("600519", 18)]
+usage = db.execute(
+    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis' ORDER BY id"
+).fetchall()
+expected = [("600519", 18)]
+if os.getenv("SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG"):
+    expected.insert(0, ("600519", 0))
+assert usage == expected, usage
 rows = db.execute(
     "SELECT code, raw_result, query_id FROM analysis_history WHERE code = '600519'"
 ).fetchall()
@@ -660,7 +667,9 @@ assert serenity_calls == [
 '''
 
 
+@pytest.mark.parametrize("quota", [False, True])
 def test_scheduler_registered_callback_runs_batch_through_reload(
+    quota: bool,
     tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
 ) -> None:
     """真实注册回调（issue #184）：Kimi 套餐形状专用 YAML 在任务前重载后生效，
@@ -671,13 +680,21 @@ def test_scheduler_registered_callback_runs_batch_through_reload(
     write_kimi_profile(tmp_path / "scheduler.yaml", base, "scheduler")
     extend_env_for_batch(tmp_path, env_file)
     state["serve_report"] = True
+    if quota:
+        state["quota"] = True
+        with env_file.open("a") as f:
+            f.write(f"\nSCHEDULER_LLM_QUOTA_FALLBACK_CONFIG={tmp_path / 'api.yaml'}\n")
     result = run_process(env_file, _SCHEDULER_CALLBACK_BATCH_SCRIPT, timeout=240)
     assert result.returncode == 0, result.stdout + result.stderr
     wire = state["requests"]
-    assert len(wire) == 1, wire
+    assert len(wire) == (2 if quota else 1), wire
     entry = wire[0]
     assert entry["path"] == "/scheduler-reloaded/v1/chat/completions", wire
     assert entry["model"] == "k3.1-pro" and entry["stream"], wire
     assert entry["reasoning_effort"] == "low", wire
     assert not entry["allowed_openai_params_on_wire"] and entry["expected_key"], wire
-    assert paths == ["/scheduler-reloaded/v1/chat/completions"]
+    if quota:
+        assert wire[1]["model"] == "api-fixture" and wire[1]["reasoning_effort"] is None
+        assert paths == ["/scheduler-reloaded/v1/chat/completions", "/api/v1/chat/completions"]
+    else:
+        assert paths == ["/scheduler-reloaded/v1/chat/completions"]

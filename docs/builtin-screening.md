@@ -1,15 +1,15 @@
 # 内置规则选股引擎（A 股 pinned 策略）
 
-内置规则选股是随应用发布的确定性选股路径，作为外部 AlphaSift 选股的显式可选补充（`SCREENING_BUILTIN_ENABLED` 默认关闭；#182 起旧配置 `ALPHASIFT_ENABLED=true` 且外部包可确认缺失时按兼容回退自动承接，见 `docs/alphasift-compat.md`）。#180 首版交付 A 股双低策略（`dual_low` v1.2）；#182 起扩展为旧 AlphaSift 的 pinned 八策略（注册表见 `src/services/screening/legacy_strategies.py`，语义见 `docs/alphasift-compat.md`），其中带日线硬过滤的策略经注入回调完成有界日线富化。规则模式**不发起任何模型生成调用**——同步接口与后台任务路径在已配置真实可用模型的环境下均保持零出站。
+内置规则选股随应用发布。旧开关和写入权限见 [兼容说明](alphasift-compat.md)。
 
 策略语义 pinned 自上游 `ZhuLinsen/daily_stock_analysis` `src/services/screening/strategies/dual_low.yaml`（version 1.2，派生自 AlphaSift revision `9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf`，Apache-2.0 许可，归因保留在 `src/services/screening/builtin_engine.py` 头部）。过滤、评分与风控公式按该 pinned 版本移植；本模块不复制外部 AlphaSift 包代码。许可证与归因：`src/services/screening/LICENSE`（上游同目录 Apache-2.0 副本）与根 `THIRD_PARTY_NOTICES.md`（AlphaSift 派生范围说明；仓库根 `LICENSE` 保持 MIT，仅覆盖本仓库原创代码）。快照源的 A 股市场过滤（fs 组合）与字段编号参考 akshare（MIT License）`stock_zh_a_spot_em` 的公开实现，归因见 `data_provider/akshare_fetcher.py` 注释。
 
 ## 启用与回滚
 
-- 启用：`.env` 设 `SCREENING_BUILTIN_ENABLED=true`（或设置页开关「内置规则选股」），重启服务。与外部 AlphaSift 的 `ALPHASIFT_ENABLED` 相互独立，互不依赖。
-- 使用：选股页切换到「内置引擎」，或 API 请求显式传 `engine: "builtin"`。#182 起未传 `engine` 的请求按服务端生效引擎执行（`SCREENING_BUILTIN_ENABLED` / 外部适配层可用性 / 旧配置兼容回退，见 `docs/alphasift-compat.md`）；显式 `engine=external` 保持外部路径不变。
+- 开启 `SCREENING_BUILTIN_ENABLED=true` 并重启服务，即可使用内置策略和候选晋升。
+- 仅保留 `ALPHASIFT_ENABLED=true` 时，省略 engine 也能选股和查询热点。显式 external 不可用，见 [旧配置兼容](alphasift-compat.md)。
 - 未启用任何引擎时内置路径返回 `403 screening_builtin_disabled`；部署 `ENABLED_MARKETS` 未含 `cn` 时在**任何取数或入队前**返回 `403 screening_market_disabled`。
-- 回滚：置 `SCREENING_BUILTIN_ENABLED=false` 并重启；不影响分析、报告与通知链路。**注意**：仅 `ALPHASIFT_ENABLED=true` 的旧配置部署在外部包**可确认缺失**时，#182 兼容回退仍会让内置引擎生效——此时只关内置开关不足以回切外部，需恢复外部包在位（见 `docs/alphasift-compat.md` 的引擎解析表）。运行历史读回在任一 screening 入口启用时保持可用（回切外部仍可读既有内置历史）。
+- 关闭两个开关即可停用选股。回退到外部引擎需恢复旧版代码和依赖环境，见 [部署与回滚](llm-native-transport.md)。
 
 ## 策略语义（pinned：dual_low v1.2）
 
@@ -82,7 +82,7 @@
 
 - **请求 opt-in**：`POST /screen` 与 `/screen/tasks` 请求的 `enable_model_rerank` 为 `StrictBool`（全引擎严格，`"true"`/`1` 等 lax 值一律 422——builtin 默认部署下省略 engine 的请求也不会因收敛误触付费请求）；默认 False，规则模式零模型调用不变。Web 选股页内置模式提供「模型重排」勾选（默认关，true-only 请求形状：未勾选不携带该字段）。`engine=external` 下 opt-in 显式 422（`screening_model_rerank_unsupported`），不静默忽略。
 - **候选集合**：规则轮最终 `candidates`（已过全部硬过滤[含 ST]、软风险叠加、组合约束与 `max_results` 截断）。当前 pinned 策略无已启用硬风险否决谓词（`RISK_VETO_HIGH=False` 仅为参数披露），全部现有硬约束天然先于模型 prompt；重排只接收该集合的精确排列，不查新数据、不发明分数（采纳时 `final_score`/`screen_score` 保持规则分，只有顺序与 `rank` 变化）。
-- **统一生成入口**：仅经原生传输（`LLM_NATIVE_TRANSPORT=native` 的已验证形态：openai 兼容 + 显式 api_base）发起**一次逻辑重排尝试**——沿用既有传输语义，传输 failover（同别名备用部署）与参数恢复重试可能产生多于一次物理请求，每个物理请求各有一条逐笔审计行；与既有路径共享并发名额与调用预算，不新增 LiteLLM 回退路径。路由不可用（传输未启用/模型别名缺失/形态不接管）时不出站，返回同轮规则序并披露 `unavailable`。审计 entry=`screen_rerank`：出站即有逐笔用量行，与普通报告入口同一规则。用量 presence 语义与全局一致：供应商显式零值与仅报 `total_tokens`（归一化 0 或正数）都是已知用量（行 `completeness=partial/known`），缺报=normalized NULL 的未知行；任一参与归一/落库的计数（入站接受字段或派生总量）超过 SQLite 有符号 64 位可存上限的供应商载荷同样归一为 unknown（`invalid_provider_usage`，normalized 全 NULL、原始载荷随行保留；无关明细字段保持原样，不使合法核心用量失效），审计行不因写入溢出丢失，也不冒充已知零。
+- **统一生成入口**：仅经原生传输（已验证形态：openai 兼容 + 显式 api_base）发起**一次逻辑重排尝试**——沿用既有传输语义，传输 failover（同别名备用部署）与参数恢复重试可能产生多于一次物理请求，每个物理请求各有一条逐笔审计行；与既有路径共享并发名额与调用预算，不新增 LiteLLM 回退路径。路由不可用（传输未启用/模型别名缺失/形态不接管）时不出站，返回同轮规则序并披露 `unavailable`。审计 entry=`screen_rerank`：出站即有逐笔用量行，与普通报告入口同一规则。用量 presence 语义与全局一致：供应商显式零值与仅报 `total_tokens`（归一化 0 或正数）都是已知用量（行 `completeness=partial/known`），缺报=normalized NULL 的未知行；任一参与归一/落库的计数（入站接受字段或派生总量）超过 SQLite 有符号 64 位可存上限的供应商载荷同样归一为 unknown（`invalid_provider_usage`，normalized 全 NULL、原始载荷随行保留；无关明细字段保持原样，不使合法核心用量失效），审计行不因写入溢出丢失，也不冒充已知零。
 - **紧凑响应与精确校验**：请求只带 `code/name/screen_score/industry/factor_scores`（既有字段）；prompt 向模型请求 `{"order": [全部候选代码的完整排列], "summary": "不超过100字的排序依据"}`，公共/存储侧的 `summary` 硬上界是 300 字符（有效时超长截断）。严格 `json.loads`（仅剥一层 Markdown 围栏，不用宽容修复；超过解析上界、病态深嵌套或**对象重复键**——任一键位出现两次，含 `order`/`summary`/嵌套对象——按畸形拒绝，不冒泡、不做「后键覆盖」的猜测采纳）；未知码、重复码、漏报、畸形 JSON/形状一律拒绝——**数量恰好等于候选数的表面满覆盖也不例外**（未知/重复可能顶替应出现的候选）。`summary` 是采纳条件的数据校验：缺失、空白、非字符串或含不可序列化字符（wire 转义的孤立代理对）都拒绝回退，不做清洗采纳。拒绝原因只报数量，不回显模型返回的外来标识。
 - **终结状态 fail-closed（只认 stop）**：只有 owning attempt（本次逻辑运行内产出返回内容的物理请求，返回后立即读取，无陈旧上下文）被供应商标记为观察到的 `finish_reason=stop` 才可能采纳。`length`/`content_filter`（截断）、缺失/null/`tool_calls`/未知终结状态一律拒绝——完整 JSON 不构成豁免，统一回退同轮规则序并披露 `fallback_truncated` 与稳定的脱敏原因。回退原因不携带供应商原始终结文本：只原样显示已知终结枚举（`length`/`content_filter`/`tool_calls`/`function_call`），缺失显示「缺失」，其余任何值（含 wire 转义的畸形 Unicode）一律显示「未知」，避免畸形字符经持久化/序列化打挂严格契约并丢掉已出站已记账的回退结果。
 - **回退语义**：超时（`fallback_timeout`）、供应商失败（`fallback_provider_error`）、校验失败（`fallback_invalid_response`）、非成功终结（`fallback_truncated`）、路由不可用（`unavailable`）、空池（`no_candidates`）都保留同轮规则顺序并附准确原因；**绝不为失败结果重跑规则引擎**。typed `rerank` 状态块是唯一权威的用户解释：模型回退不再向 generic `degradation` 追加机器编码条目，baseline 的市场/数据类披露与复算分叉披露不受影响。采用（`applied`）是成功结局，不追加 degradation。

@@ -86,7 +86,7 @@ describe('alphasiftApi', () => {
       },
     });
 
-    await expect(alphasiftApi.enable()).rejects.toThrow('pip install -r requirements.txt');
+    await expect(alphasiftApi.enable()).rejects.toThrow('请检查内置策略和后端服务状态');
 
     expect(updateConfig).toHaveBeenNthCalledWith(1, {
       configVersion: 'v1',

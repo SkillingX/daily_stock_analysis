@@ -220,8 +220,8 @@ class SystemConfigApiTestCase(unittest.TestCase):
         self.env_path.write_text(
             "\n".join(
                 [
-                    "LITELLM_MODEL=gemini/gemini-3-flash-preview",
-                    "GEMINI_API_KEY=secret-key-value",
+                    "OPENAI_BASE_URL=https://model.example/v1",
+                    "OPENAI_API_KEY=secret-key-value",
                     "STOCK_LIST=600519",
                     "ADMIN_AUTH_ENABLED=false",
                 ]

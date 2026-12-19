@@ -585,13 +585,6 @@ def test_native_vision_uses_deployment_credentials_without_legacy_keys(
     legacy litellm 请求方法零调用；图像字节按声明 MIME 原样上送。"""
     env, state = native_env
     import base64
-    import litellm
-
-    def unexpected_legacy_call(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("Legacy model method called in native verification")
-
-    monkeypatch.setattr(litellm, "completion", unexpected_legacy_call)
-
     config = env["config"]
     config.openai_api_keys = []  # Vision 专用 YAML 部署，无 legacy env key。
     config.openai_base_url = None
@@ -617,10 +610,10 @@ def test_native_vision_uses_deployment_credentials_without_legacy_keys(
     assert "股票代码" in text_part["text"]  # EXTRACT_PROMPT 未改动
 
 
-def test_unsupported_vision_protocol_keeps_litellm_with_one_time_label(
+def test_unsupported_vision_protocol_rejected_with_one_time_label(
     native_env: tuple[dict[str, Any], dict[str, Any]],
 ) -> None:
-    """不支持的原生协议（gemini/）：保持 LiteLLM 路径并记录一次性标签。"""
+    """不支持的原生协议（gemini/）：拒绝请求并记录一次性标签。"""
     env, state = native_env
     config = env["config"]
     config.vision_model = "gemini/gemini-2.0-flash"
@@ -628,7 +621,7 @@ def test_unsupported_vision_protocol_keeps_litellm_with_one_time_label(
 
     class _Capture(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
-            if "keeps the LiteLLM path" in record.getMessage():
+            if "has no supported deployment" in record.getMessage():
                 records.append(record)
 
     handler = _Capture(level=logging.WARNING)
@@ -651,15 +644,15 @@ def test_unsupported_vision_protocol_keeps_litellm_with_one_time_label(
         native_logger.removeHandler(handler)
 
 
-def test_default_transport_keeps_litellm_agent_path(
+def test_default_transport_rejects_missing_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """默认（未配置 native）：Agent 路径保持既有 LiteLLM 行为。"""
+    """默认原生路径拒绝没有地址的部署。"""
     from src.config import Config
     from src.storage import DatabaseManager
 
     config = Config()
-    config.llm_native_transport = ""
+    assert config.llm_native_transport == "native"
     config.llm_model_list = [
         {
             "model_name": "openai/fixture",
@@ -684,16 +677,9 @@ def test_default_transport_keeps_litellm_agent_path(
 
     assert resolve_opted_in_native_plan("openai/fixture", config) is None
     adapter = LLMToolAdapter(config)
-    # litellm 路径可被 monkeypatch 观测：未配置真实端点时返回聚合错误响应。
-    import litellm
-
-    def failing_acompletion(**_kwargs: Any) -> Any:
-        raise RuntimeError("legacy path observed")
-
-    monkeypatch.setattr(litellm, "acompletion", failing_acompletion)
     response = adapter.call_text([{"role": "user", "content": "hello"}])
     assert response.provider == "error"
-    assert "legacy path observed" in (response.content or "")
+    assert "No supported native deployment" in (response.content or "")
 
 
 def test_native_pre_stopped_request_sends_zero_outbound(
@@ -1202,3 +1188,46 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
         latch.set()
         primary.shutdown()
         primary.server_close()
+
+
+@pytest.mark.parametrize(("wire", "expected"), [
+    ("kimi-k2.6", 1.0),
+    ("kimi-k3.1-pro", None),
+    ("gpt-5", None),
+    ("custom", 0.2),
+])
+def test_agent_generation_params_follow_wire_model(native_env, wire: str, expected: float | None) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.llm_model_list[0]["litellm_params"]["model"] = f"openai/{wire}"
+    state["script_queue"] = [{"frames": _tool_frames()}]
+    response = LLMToolAdapter(config).call_completion([{"role": "user", "content": "hi"}], tools=[], temperature=0.2)
+    assert response.provider != "error"
+    [request] = state["requests"]
+    assert request["body"]["model"] == wire
+    if expected is None:
+        assert "temperature" not in request["body"]
+    else:
+        assert request["body"]["temperature"] == expected
+
+
+@pytest.mark.parametrize("second_id", ["call_native_1", "   ", 7])
+def test_bad_tool_identity_is_not_executable_or_replayed(native_env, second_id: object) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    frames = _tool_frames()
+    frames[1]["choices"][0]["delta"]["tool_calls"].append({
+        "index": 1, "id": second_id, "type": "function",
+        "function": {"name": "get_stock_backtest_summary", "arguments": "{}"},
+    })
+    state["script_queue"] = [{"frames": frames}]
+    response = LLMToolAdapter(env["config"]).call_with_tools(
+        [{"role": "user", "content": "test"}],
+        [{"type": "function", "function": {"name": "get_stock_backtest_summary"}}],
+    )
+    assert response.provider == "error"
+    assert not response.tool_calls
+    assert len(state["requests"]) == 1

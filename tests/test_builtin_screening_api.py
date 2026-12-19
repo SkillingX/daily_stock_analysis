@@ -659,13 +659,12 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         return TestClient(app)
 
     def test_sync_raw_fixture_excludes_non_equity_and_persists(self) -> None:
-        import litellm
 
         completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch.object(litellm, "completion", completion_sentinel):
+        ), patch("src.llm.native_transport.native_completion", completion_sentinel):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
@@ -695,13 +694,12 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         self.assertTrue(stored["result"].get("persisted"))
 
     def test_queued_raw_fixture_completes_zero_outbound(self) -> None:
-        import litellm
 
         completion_sentinel = MagicMock(side_effect=AssertionError("规则模式不得发起模型生成调用"))
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch.object(litellm, "completion", completion_sentinel):
+        ), patch("src.llm.native_transport.native_completion", completion_sentinel):
             client = self._client()
             accepted = client.post(
                 "/api/v1/alphasift/screen/tasks",
@@ -736,7 +734,6 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
 
     def test_real_service_loopback_model_zero_outbound_on_both_paths(self) -> None:
         """已配置本机 loopback 模型的真实服务：sync 与 queue 实际端点零出站。"""
-        import litellm
 
         requests_received: List[Any] = []
 
@@ -766,7 +763,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
             with _frozen_clock_patch(), patch(
                 "src.services.screening.service._fetch_snapshot_frame",
                 return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-            ), patch.object(litellm, "completion", completion_sentinel):
+            ), patch("src.llm.native_transport.native_completion", completion_sentinel):
                 client = self._client()
                 sync_response = client.post(
                     "/api/v1/alphasift/screen",
@@ -801,7 +798,6 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
 
     def test_all_valuations_missing_is_disclosed_as_insufficient_data(self) -> None:
         """必需估值字段全部缺失：明确 insufficient_data 披露，不与越界空结果混淆。"""
-        import litellm
 
         rows = [
             {"f12": "600000", "f13": 1, "f14": "缺失估值", "f2": 10.0, "f3": 0.5, "f6": 200_000_000.0, "f8": 2.0, "f10": 1.2, "f20": 20_000_000_000.0, "f23": 1.0, "f115": "-", "f124": 1797561000},
@@ -810,7 +806,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch.object(litellm, "completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion", MagicMock()):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
@@ -829,7 +825,6 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
 
     def test_all_future_clocks_surface_unavailable_not_generic_error(self) -> None:
         """全部 f124 在未来：返回文档化的上游数据不可用（424），非 500 或空成功。"""
-        import litellm
 
         rows = [
             {
@@ -848,7 +843,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch.object(litellm, "completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion", MagicMock()):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
@@ -866,7 +861,6 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         对应独立复审反例：此前超长行业产生 completed 行后把 GET /runs
         打成 500，且同步 500 / 后台 failed 仍各存一行 completed。
         """
-        import litellm
 
         rows = [
             {"f12": "600000", "f13": 1, "f14": "超长行业行", "f2": 10.0, "f3": 0.5,
@@ -878,7 +872,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch.object(litellm, "completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion", MagicMock()):
             sync = client.post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
@@ -920,13 +914,12 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
 
     def test_run_payload_distinguishes_observed_fetched_and_assessment_clocks(self) -> None:
         """运行载荷分开披露供应商观测、抓取与评估时钟，且读回保持时区。"""
-        import litellm
 
         client = self._client()
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch.object(litellm, "completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion", MagicMock()):
             sync = client.post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},

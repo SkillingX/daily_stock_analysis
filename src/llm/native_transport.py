@@ -1,26 +1,8 @@
 # -*- coding: utf-8 -*-
 """原生 HTTPX/SSE 模型传输边界（issue #183）。
 
-为普通分析报告与渠道测试提供直接连接已配置网关的原生生成边界，供后续
-工单（#182/#184/#185/#186）复用。范围刻意收窄：
-
-- 仅接管 wire 前缀为 ``openai/`` 且显式配置 ``api_base`` 的部署——这是当前
-  仓库已验证的渠道形态（YAML/Channels/网关的 OpenAI 兼容 Chat Completions）。
-- 其他渠道（gemini/、anthropic/、vertex_ai/、deepseek/ 等原生 provider、
-  缺少显式 api_base 的部署）保持既有 LiteLLM 路径，由 :func:`native_block_reason`
-  给出明确原因标签。
-- 复用现有 admission/名额（:mod:`src.llm.concurrency`）、逐请求审计
-  （:mod:`src.llm.attempt`）与用量归一（:mod:`src.llm.usage`）机制；
-  每个物理 HTTP 请求恰好一条审计事实，不新增第二套账本。
-- LiteLLM 依赖与默认行为不变；``LLM_NATIVE_TRANSPORT=native`` 显式启用，
-  默认/留空/``litellm`` 均走原 LiteLLM 路径，可随时回退。
-
-交付边界语义（供 #185 复用，不需猜测）：
-- 纯协议元数据帧（无内容 delta）后断流：允许调用方按剩余预算重试，
-  边界经 ``remaining_timeout`` 暴露共享单调预算余量。
-- 调用方已收到内容 delta 后断流：边界抛出带 ``delivered_chars`` 的
-  :class:`NativePartialDeliveryError`，自身从不重试已交付的调用；
-  工具等价的已交付事件同理（工具回合属 #185）。
+仅对显式配置端点的 OpenAI 兼容 Chat Completions 发送请求。
+别名下所有部署必须可解析，逐次物理出站复用现有限额和用量审计。
 """
 
 from __future__ import annotations
@@ -122,7 +104,7 @@ class NativeAuthenticationError(NativeHTTPError):
 
 
 class NativeRateLimitError(NativeHTTPError):
-    """限流（429）。"""
+    """HTTP 429 或供应商显式报告的额度、速率限制。"""
 
 
 class NativeHTTPStatusError(NativeHTTPError):
@@ -227,7 +209,7 @@ _stream_stop_probe: ContextVar[Any] = ContextVar(
 def stream_stop_probe_scope(check: Callable[[], bool] | None) -> Iterator[None]:
     """把请求级停止探针绑定到本调用上下文，退出时恢复（typed、scoped）。
 
-    原生与 LiteLLM 派发共用此绑定边界：准入排队的轮询切片与传输收尾的
+    原生请求共用此绑定边界：准入排队的轮询切片与传输收尾的
     停止核对读同一探针——排队等待期间断开的请求同样零出站及时终局。
     未绑定探针（普通报告/渠道测试）行为完全不变。
     """
@@ -272,22 +254,26 @@ class NativePlan:
 
 
 def native_block_reason(entry_params: Mapping[str, Any]) -> str | None:
-    """None 表示该部署可原生接管；否则返回明确的保持 LiteLLM 原因。"""
+    """None 表示该部署可原生接管；否则返回明确的拒绝请求 原因。"""
     wire_model = str(entry_params.get("model") or "").strip()
     api_base = str(entry_params.get("api_base") or "").strip()
-    if not wire_model:
+    if not wire_model or wire_model == "openai/":
         return "deployment has no wire model"
     if not wire_model.startswith("openai/"):
         prefix = wire_model.split("/", 1)[0]
         return (
             f"wire prefix '{prefix}/' is outside the verified native scope "
-            f"(OpenAI-compatible chat with explicit api_base); keeping LiteLLM"
+            f"(OpenAI-compatible chat with explicit api_base); configure an OpenAI-compatible deployment with api_base"
         )
     if not api_base:
         return (
             "openai-compatible deployment has no explicit api_base; "
-            "keeping LiteLLM (no invented provider defaults)"
+            "configure an OpenAI-compatible deployment with api_base (no invented provider defaults)"
         )
+    try:
+        build_chat_completions_url(api_base)
+    except ValueError:
+        return "invalid api_base; provide an absolute HTTP(S) URL"
     return None
 
 
@@ -302,13 +288,20 @@ def resolve_native_plan(
     model: str,
     model_list: Any | None,
 ) -> NativePlan | None:
-    """解析别名对应的原生部署计划；任一部署不可接管则整个别名保持 LiteLLM。"""
+    """解析别名对应的原生部署计划；任一部署不可接管则整个别名拒绝请求。"""
     from src.llm.generation_params import _resolve_litellm_model_list_entries
 
     normalized_model = (model or "").strip()
     if not normalized_model or not model_list:
         return None
     entries = _resolve_litellm_model_list_entries(normalized_model, model_list)
+    if not entries and normalized_model.startswith("openai/"):
+        # Legacy keys share the configured OpenAI endpoint and wire model.
+        entries = [
+            {"model_name": normalized_model,
+             "litellm_params": {**item["litellm_params"], "model": normalized_model}}
+            for item in model_list if item.get("model_name") == "__legacy_openai__"
+        ]
     if not entries:
         return None
     deployments: list[NativeDeployment] = []
@@ -316,6 +309,9 @@ def resolve_native_plan(
         params = entry.get("litellm_params")
         if not isinstance(params, Mapping):
             params = {}
+        if entry.get("missing_api_key_reference"):
+            logger.warning("[NativeTransport] Missing configured API key reference for %s", normalized_model)
+            return None
         reason = native_block_reason(params)
         if reason is not None:
             logger.warning(
@@ -341,22 +337,11 @@ def resolve_native_plan(
 
 def native_draft_block_reason(*, model: str, base_url: str) -> str | None:
     """渠道测试草稿的原生接管判定（无 model_list，直接看协议形态）。"""
-    wire_model = (model or "").strip()
-    if not wire_model:
-        return "draft model is empty"
-    if not wire_model.startswith("openai/"):
-        prefix = wire_model.split("/", 1)[0]
-        return (
-            f"resolved model prefix '{prefix}/' is outside the verified native "
-            "scope (OpenAI-compatible chat); keeping LiteLLM"
-        )
-    if not (base_url or "").strip():
-        return "draft has no base_url; native transport requires an explicit endpoint"
-    return None
+    return native_block_reason({"model": model, "api_base": base_url})
 
 
 def native_kept_reason(model: str, model_list: Any | None) -> str:
-    """`LLM_NATIVE_TRANSPORT=native` 下别名保持 LiteLLM 的明确原因。"""
+    """`LLM_NATIVE_TRANSPORT=native` 下别名拒绝请求 的明确原因。"""
     entries = [
         entry
         for entry in model_list or []
@@ -364,7 +349,7 @@ def native_kept_reason(model: str, model_list: Any | None) -> str:
         and str(entry.get("model_name") or "").strip() == model
     ]
     if not entries:
-        return "no matching model_list deployment (legacy/direct path keeps LiteLLM)"
+        return "no matching model_list deployment"
     params = entries[0].get("litellm_params") or {}
     return native_block_reason(params) or "unknown"
 
@@ -375,25 +360,33 @@ def resolve_opted_in_native_plan(
     *,
     labels_seen: set[str] | None = None,
 ) -> NativePlan | None:
-    """启用原生传输时解析可接管的部署计划；保持 LiteLLM 时记录一次性标签。
+    """Resolve configured deployments without guessing a provider endpoint."""
+    model_list = config.llm_model_list
+    from src.llm.generation_params import _resolve_litellm_model_list_entries
 
-    ``LLM_NATIVE_TRANSPORT=native`` 仅接管已验证形态（openai 兼容 + 显式
-    api_base）的部署；其余渠道保持既有 LiteLLM 路径并给出一次明确原因
-    标签。普通分析（#183）、Agent 工具回合与图像识股（#185）共用同一
-    解析入口，避免各入口重复路由判定。
-    """
-    if getattr(config, "llm_native_transport", "") != "native":
-        return None
-    plan = resolve_native_plan(model, config.llm_model_list)
+    # A dedicated vision/agent model may use its own legacy endpoint alongside YAML.
+    # Never replace a declared but invalid alias or borrow its credentials.
+    if (
+        model.startswith("openai/")
+        and getattr(config, "openai_api_keys", None)
+        and getattr(config, "openai_base_url", None)
+        and not _resolve_litellm_model_list_entries(model, model_list)
+    ):
+        from src.config import Config
+
+        model_list = Config._legacy_keys_to_model_list(
+            [], [], config.openai_api_keys, config.openai_base_url, []
+        )
+    plan = resolve_native_plan(model, model_list)
     if plan is not None:
         return plan
-    reason = native_kept_reason(model, config.llm_model_list)
+    reason = native_kept_reason(model, model_list)
     if labels_seen is None or model not in labels_seen:
         if labels_seen is not None:
             labels_seen.add(model)
         logger.warning(
-            "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s keeps "
-            "the LiteLLM path: %s",
+            "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s has no "
+            "supported deployment: %s",
             model,
             reason,
         )
@@ -435,6 +428,8 @@ def build_chat_completions_url(api_base: str) -> str:
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(api_base.strip())
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.port == 0:
+        raise ValueError("Native deployment requires an absolute HTTP(S) api_base")
     path = (parts.path or "").rstrip("/")
     if not path.endswith("/chat/completions"):
         path += "/chat/completions"
@@ -747,11 +742,10 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             pump.stop()
             client.close()
         parsed = _parse_json_object(error_body_text)
+        _raise_if_quota(response.status_code, parsed)
         error_cls: type[NativeHTTPError]
         if response.status_code == 401:
             error_cls = NativeAuthenticationError
-        elif response.status_code == 429:
-            error_cls = NativeRateLimitError
         else:
             error_cls = NativeHTTPStatusError
         raise error_cls(
@@ -785,6 +779,7 @@ def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
             "native transport returned a non-JSON body",
             failoverable=True,
         )
+    _raise_if_quota(200, payload)
     _adopt_non_stream_response(attempt, payload)
     return payload
 
@@ -910,6 +905,7 @@ class _PumpedByteStream:
         self._body_read_cap = body_read_cap
         self._wire_stream: Any = None
         self._headers_sent = False
+        self._attempt = _current_attempt()
         # 物理发里程碑（httpx 文档化的 trace 扩展）：header 字节完整
         # 写出→出站事实；TCP/TLS 完成→可 shutdown 的底层流（header
         # 等待期收尾用）。回调只记录事实，不落任何日志/请求内容
@@ -942,6 +938,8 @@ class _PumpedByteStream:
                 raise _SendFencedAfterStop()
         elif name.endswith(".send_request_headers.complete"):
             self._headers_sent = True
+            # A cancellation snapshot can be published before response headers arrive.
+            _mark_attempt_outbound(self._attempt)
         elif name.endswith(".connect_tcp.complete") or name.endswith(
             ".start_tls.complete"
         ):
@@ -1195,6 +1193,21 @@ def _read_body_bounded(
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _raise_if_quota(status: int, payload: dict[str, Any] | None) -> None:
+    """Only explicit provider errors can authorize quota failover, never generated text."""
+    error = (payload or {}).get("error")
+    if status != 429:
+        if not isinstance(error, Mapping) or status == 401:
+            return
+        codes = {"429", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota",
+                 "quota_exceeded", "insufficient_balance", "usage_limit_reached"}
+        if not any(str(error.get(key)).lower() in codes for key in ("type", "code")):
+            return
+    raise NativeRateLimitError(
+        f"model quota or rate limit reached (HTTP {status})", status_code=status, body=payload
+    )
+
+
 def _parse_json_object(text: str) -> dict[str, Any] | None:
     stripped = text.strip()
     if not stripped or stripped[:1] in {"<", "["}:
@@ -1235,6 +1248,55 @@ def _adopt_non_stream_response(attempt: Any, payload: Mapping[str, Any]) -> None
 # SSE 流迭代：dict 块 + 结构化部分交付 + 共享单调预算。
 # ---------------------------------------------------------------------------
 
+
+def extract_stream_text(chunk: Any) -> str:
+    """Extract provider-agnostic text delta from a streaming chunk."""
+    choices = (
+        chunk.get("choices")
+        if isinstance(chunk, dict)
+        else getattr(chunk, "choices", None)
+    )
+    if not choices:
+        return ""
+
+    choice = choices[0]
+    delta = (
+        choice.get("delta")
+        if isinstance(choice, dict)
+        else getattr(choice, "delta", None)
+    )
+    message = (
+        choice.get("message")
+        if isinstance(choice, dict)
+        else getattr(choice, "message", None)
+    )
+
+    content: Any = None
+    if isinstance(delta, dict):
+        content = delta.get("content")
+    elif isinstance(delta, str):
+        content = delta
+    elif delta is not None:
+        content = getattr(delta, "content", None)
+
+    if content is None:
+        if isinstance(message, dict):
+            content = message.get("content")
+        elif message is not None:
+            content = getattr(message, "content", None)
+
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+
+    return content if isinstance(content, str) else ""
 
 class NativeStreamIterator:
     """消费 openai 兼容 SSE 流；由 ``_LimitedStream`` 包裹并持有名额。
@@ -1346,6 +1408,9 @@ class NativeStreamIterator:
             window=self._window if self._phase_windows else None,
         ):
             self._line_buffer += raw
+            if self._line_buffer.lstrip().startswith(b"{"):
+                # A JSON error body can span lines and network chunks.
+                continue
             while True:
                 newline = self._line_buffer.find(b"\n")
                 if newline < 0:
@@ -1366,6 +1431,12 @@ class NativeStreamIterator:
                 elif self._exhausted:
                     # _handle_line 遇到 [DONE] 时置位：立即结束。
                     return
+        # 有些网关对流式请求直接返回一个无换行的 JSON 错误体。
+        if self._line_buffer:
+            tail = self._line_buffer.decode("utf-8", errors="replace").strip()
+            frame = _parse_json_object(tail.removeprefix("data:"))
+            if frame and "error" in frame:
+                self._chunk_from_frame(frame)
         # 干净 EOF 无终结帧的终结判定在 _finalize_stop 统一执行。
 
     def _finalize_stop(self, exc: BaseException | None) -> None:
@@ -1458,6 +1529,7 @@ class NativeStreamIterator:
             # 首写守卫锁死；chunk 仍携带原始 usage 供消费方可见。
             self._usage = dict(raw_usage)
             chunk["usage"] = dict(raw_usage)
+        _raise_if_quota(200, frame)
         if choices and isinstance(choices[0], Mapping):
             finish = choices[0].get("finish_reason")
             if finish:
@@ -1467,9 +1539,7 @@ class NativeStreamIterator:
                 if self._attempt is not None:
                     self._attempt.finish_reason = str(finish)
             delta = choices[0].get("delta")
-            content = delta.get("content") if isinstance(delta, Mapping) else None
-            if isinstance(content, str) and content:
-                self._delivered_chars += len(content)
+            self._delivered_chars += len(extract_stream_text(chunk))
             tool_deltas = delta.get("tool_calls") if isinstance(delta, Mapping) else None
             if tool_deltas:
                 self._delivered_tool_calls = True
@@ -1582,6 +1652,7 @@ def native_completion_text(
     *,
     config: "Config",
     logger: Any | None = None,
+    allow_quota_backup: bool = False,
 ) -> str:
     """非流式原生请求的共享文本 shim（issue #186）。
 
@@ -1632,14 +1703,32 @@ def native_completion_text(
         effective_kwargs.get("temperature"),
         model_list=config.llm_model_list,
     )
-    payload = call_litellm_with_param_recovery(
-        lambda kwargs: dispatch_native_plan(plan, kwargs),
-        model=plan.alias,
-        call_kwargs=effective_kwargs,
-        model_list=config.llm_model_list,
-        logger=logger,
-        log_label="[NativeTransport]",
-    )
+    started_at = monotonic()
+    try:
+        payload = call_litellm_with_param_recovery(
+            lambda kwargs: dispatch_native_plan(plan, kwargs),
+            model=plan.alias,
+            call_kwargs=effective_kwargs,
+            model_list=config.llm_model_list,
+            logger=logger,
+            log_label="[NativeTransport]",
+        )
+    except NativeRateLimitError:
+        backup = getattr(config, "quota_fallback_deployment", None)
+        if not allow_quota_backup or not isinstance(backup, dict) or backup["model_name"] == plan.alias:
+            raise
+        reserve = resolve_native_plan(backup["model_name"], [backup])
+        if reserve is None:
+            raise
+        remaining = float(effective_kwargs["timeout"]) - (monotonic() - started_at)
+        if remaining <= 0:
+            raise NativeTimeoutError("no budget for quota backup", timeout_phase="call_budget") from None
+        from src.config import model_attempt_config
+
+        return native_completion_text(
+            reserve, dict(call_kwargs, model=reserve.alias, timeout=remaining),
+            config=model_attempt_config(config, reserve.alias), logger=logger,
+        )
     choices = payload.get("choices") if isinstance(payload, dict) else None
     if choices and isinstance(choices[0], dict):
         content = (choices[0].get("message") or {}).get("content")

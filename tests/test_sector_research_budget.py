@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List
@@ -31,7 +30,6 @@ from src.services.sector_analysis_service import (
     _synthesis_pillar,
 )
 from src.services import sector_analysis_service as svc
-from src.services import sector_research
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +123,7 @@ class TestArticleProbePartialContract:
 
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 
@@ -155,9 +154,7 @@ class TestArticleProbePartialContract:
         wire = "".join("data: " + json.dumps(c, ensure_ascii=False) + "\n\n"
                        for c in chunks) + "data: [DONE]\n\n"
 
-        async def _synthetic_send(client_self, request, *args, **kwargs):
-            if isinstance(client_self._transport, httpx.ASGITransport):
-                return await type(client_self).send(client_self, request, *args, **kwargs)
+        def _synthetic_send(client_self, request, *args, **kwargs):
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
                                   content=wire.encode(), request=request)
 
@@ -174,7 +171,7 @@ class TestArticleProbePartialContract:
 
         monkeypatch.setattr(_ss, "_search_service", search_svc)
         ctx = _confirmed_context()
-        with patch.object(httpx.AsyncClient, "send", _synthetic_send):
+        with patch.object(httpx.Client, "send", _synthetic_send):
             catalysts = _catalysts_pillar(
                 "白酒Ⅱ", budget=budget, subject_confirmed=True, stock_name="贵州茅台",
             )
@@ -213,6 +210,7 @@ class TestAbsoluteDeadlineBinding:
 
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 
@@ -263,6 +261,7 @@ class TestAbsoluteDeadlineBinding:
         ctx = _confirmed_context()
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 
@@ -303,7 +302,6 @@ class TestAbsoluteDeadlineBinding:
     def test_worker_after_deadline_starts_no_wire(self, monkeypatch):
         """取数截止后晚获得执行权的模型任务：首检查即拒绝，无 wire。"""
         from src.core.research_run import current_research
-        from src.patches.eastmoney_patch import request_deadline
 
         ctx = _confirmed_context()
         wire_attempts: List[str] = []
@@ -316,11 +314,11 @@ class TestAbsoluteDeadlineBinding:
 
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 
         Config.reset_instance()
-        from src.agent.llm_adapter import LLMToolAdapter
 
         # 主截止 2.0s（收尾余量 0.5s）：取数预算在 1.5s 处耗尽，主截止未过
         budget = ReportBudget(2.0, finish_margin=0.5)
@@ -343,6 +341,7 @@ class TestFallbackBudgetDecrement:
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("LITELLM_FALLBACK_MODELS", "openai/synthetic-fallback")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 
@@ -376,6 +375,7 @@ class TestSynthesisBudgetExhaustionLocal:
         ctx = _confirmed_context()
         monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
         monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
         monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         from src.config import Config
 

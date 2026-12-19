@@ -8,14 +8,8 @@ Tests for check_content_integrity, apply_placeholder_fill, and retry/placeholder
 """
 
 import json
-import sys
 import unittest
-from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.analyzer import AnalysisResult, GeminiAnalyzer, check_content_integrity, apply_placeholder_fill
 
@@ -496,8 +490,7 @@ class TestIntegrityRetryPrompt(unittest.TestCase):
 
     def test_retry_prompt_includes_previous_response(self) -> None:
         """Retry prompt should carry previous response so补全是增量的。"""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
         prompt = analyzer._build_integrity_retry_prompt(
             "原始提示",
             '{"analysis_summary": "已有内容"}',

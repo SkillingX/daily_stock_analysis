@@ -27,31 +27,21 @@ def test_analyzer_dispatch_applies_reasoning_only_to_minimax_m31(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_completion(**kwargs: Any) -> dict[str, Any]:
+    def fake_dispatch(plan: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
         captured.update(kwargs)
         return kwargs
 
-    def immediate_completion(completion: Any, **kwargs: Any) -> Any:
-        return completion(**kwargs)
-
-    monkeypatch.setattr(analyzer_module.litellm, "completion", fake_completion)
-    monkeypatch.setattr(analyzer_module, "limited_completion", immediate_completion)
-
-    analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
-    analyzer._router = None
-    # __new__ 绕过构造器：补齐派发路径读取的构造器初始状态。
-    analyzer._native_transport_labels_emitted = set()
+    monkeypatch.setattr(analyzer_module, "dispatch_native_plan", fake_dispatch)
     config = Config(
         litellm_model=model,
         minimax_reasoning_effort="low",
-        openai_api_keys=[],
+        openai_api_keys=["fixture-key"], openai_base_url="https://fixture.example/v1",
     )
+    analyzer = GeminiAnalyzer(config=config)
     analyzer._dispatch_litellm_completion(
         model,
         {"model": model, "messages": []},
         config=config,
-        use_channel_router=False,
-        router_model_names=set(),
     )
 
     if expected_effort is None:

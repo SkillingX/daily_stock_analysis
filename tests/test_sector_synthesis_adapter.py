@@ -6,14 +6,14 @@
 - 默认 False：同一终端错误仍返回错误响应（全部既有消费者行为逐字节不变）
 - 纯合成配置的 configured/unconfigured 显式断言（真实 adapter 的 bool
   property；不静默跳过、不 patch 不存在的名字）
-- 合成 wire 经真实 ``httpx.AsyncClient.send`` 终端（LiteLLM 流协议全链路）
+- 合成 wire 经真实 ``httpx.Client.send`` 终端（LiteLLM 流协议全链路）
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 import httpx
@@ -30,15 +30,14 @@ def _configure_synthetic(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LITELLM_MODEL", "openai/synthetic-standard")
     monkeypatch.setenv("OPENAI_API_KEYS", "synthetic-placeholder")
-    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://llm.example.com/v1")
     from src.config import Config
 
     Config.reset_instance()
 
 
 def _install_synthetic_wire(content: str):
-    """patch httpx.AsyncClient.send 返回合成 SSE（LiteLLM 流协议真实）。"""
-    import litellm  # noqa: F401  本地价格表开关在 import 期生效
+    """patch httpx.Client.send 返回合成 SSE（LiteLLM 流协议真实）。"""
 
     chunks = [
         {"id": "s", "object": "chat.completion.chunk", "created": 0,
@@ -52,13 +51,13 @@ def _install_synthetic_wire(content: str):
     wire = "".join(
         "data: " + json.dumps(c, ensure_ascii=False) + "\n\n" for c in chunks
     ) + "data: [DONE]\n\n"
-    orig_send = httpx.AsyncClient.send
+    orig_send = httpx.Client.send
 
-    async def _synthetic_send(client_self, request, *args, **kwargs):
+    def _synthetic_send(client_self, request, *args, **kwargs):
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               content=wire.encode(), request=request)
 
-    return patch.object(httpx.AsyncClient, "send", _synthetic_send), orig_send
+    return patch.object(httpx.Client, "send", _synthetic_send), orig_send
 
 
 _CONTENT = json.dumps({"claims": [{"kind": "interpretation", "text": "政策构成催化",
@@ -163,23 +162,12 @@ class TestProgramErrorPropagation:
         standards-exception-chain 逐对象记录的拓扑）。返回 (包装异常,
         底层 TypeError)。
         """
-        import litellm
-        from litellm.llms.openai.common_utils import OpenAIError
-        from openai import APIConnectionError
-
-        terminal = TypeError("httpx.AsyncClient.send terminal programming error")
-        conn_err = APIConnectionError(
-            request=httpx.Request("POST", "https://llm.example.com/v1"))
+        from src.llm.native_transport import NativeTransportError
+        terminal = TypeError("httpx.Client.send terminal programming error")
+        conn_err = httpx.ConnectError("connect failed")
         conn_err.__cause__ = terminal
-        openai_err = OpenAIError(
-            status_code=500, message="OpenAIException - Connection error.")
-        openai_err.__context__ = conn_err
-        sdk_err = litellm.exceptions.InternalServerError(
-            message="litellm.InternalServerError: InternalServerError: "
-                    "OpenAIException - Connection error.",
-            llm_provider="openai", model="synthetic-standard",
-        )
-        sdk_err.__context__ = openai_err
+        sdk_err = NativeTransportError("upstream failure")
+        sdk_err.__context__ = conn_err
         return sdk_err, terminal
 
     def test_sdk_wrapped_program_error_rethrown_from_chain(self, adapter):
@@ -207,12 +195,8 @@ class TestProgramErrorPropagation:
         # 真·远端服务失败：HTTP500 消息**文本**提到 TypeError，但链上无真实
         # TypeError/AssertionError 对象 → opt-in 也不误判为本地程序错误
         # （只查对象，不匹配错误文本/类名子串）
-        import litellm
-
-        remote = litellm.exceptions.InternalServerError(
-            message='upstream 500: {"error": "TypeError in remote handler"}',
-            model="synthetic-standard", llm_provider="openai",
-        )
+        from src.llm.native_transport import NativeTransportError
+        remote = NativeTransportError("upstream 500: TypeError in remote handler")
         messages: List[Dict[str, Any]] = [{"role": "user", "content": "hi"}]
         with patch.object(adapter, "_call_litellm_model", side_effect=remote):
             resp = adapter.call_text(messages, timeout=10,
@@ -229,7 +213,7 @@ class TestProgramErrorPropagation:
         # 把环挂到链末端，验证 visited 集合终止
         leaf = RuntimeError("leaf")
         leaf.__cause__ = a
-        sdk_err.__context__.__context__.__context__ = leaf
+        sdk_err.__context__.__context__ = leaf
         messages: List[Dict[str, Any]] = [{"role": "user", "content": "hi"}]
         with patch.object(adapter, "_call_litellm_model", side_effect=sdk_err):
             with pytest.raises(TypeError):

@@ -72,8 +72,8 @@ log "Installing backend dependencies..."
 log "Checking python-multipart availability..."
 "${PYTHON_BIN}" -c "import multipart, multipart.multipart"
 
-log "Checking AlphaSift adapter availability..."
-"${PYTHON_BIN}" -c "import alphasift.dsa_adapter"
+log "Checking built-in screening availability..."
+(cd "${ROOT_DIR}" && "${PYTHON_BIN}" -c "import src.services.screening.service")
 
 if [[ -d "${ROOT_DIR}/dist/backend" ]]; then
   rm -rf "${ROOT_DIR}/dist/backend"
@@ -89,8 +89,8 @@ if [[ -d "${ROOT_DIR}/build/stock_analysis" ]]; then
 fi
 
 pushd "${ROOT_DIR}" >/dev/null
-cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --add-data "templates:templates" --collect-data litellm --collect-data tiktoken)
-cmd+=("--collect-all" "alphasift")
+cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm --noconsole --add-data "static:static" --add-data "strategies:strategies" --add-data "templates:templates" --collect-data tiktoken)
+cmd+=("--collect-all" "src.services.screening")
 cmd+=("${hidden_import_args[@]}" "main.py")
 
 echo "Running: ${cmd[*]}"
@@ -108,7 +108,7 @@ if [[ ! -x "${packaged_entry}" ]]; then
   exit 1
 fi
 
-# 先校验可执行文件可启动（不进入业务流程的参数），再检查冻结产物中是否携带 alphasift.
+# 先校验可执行文件可启动（不进入业务流程的参数），再检查冻结产物中是否携带内置选股模块.
 if ! "${packaged_entry}" --help >/tmp/alphasift-packaged-help.log 2>&1; then
   echo "ERROR: packaged backend help startup check failed."
   cat /tmp/alphasift-packaged-help.log
@@ -118,7 +118,7 @@ fi
 if DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE=1 "${packaged_entry}" >/tmp/alphasift-packaged-import.log 2>&1; then
   cat /tmp/alphasift-packaged-import.log
 else
-  echo "ERROR: packaged backend artifact cannot import alphasift.dsa_adapter."
+  echo "ERROR: packaged backend artifact cannot import src.services.screening.service."
   cat /tmp/alphasift-packaged-import.log
   exit 1
 fi

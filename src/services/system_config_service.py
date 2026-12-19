@@ -12,11 +12,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse
 
 import requests
 
 from src.config import (
+    ANSPIRE_LLM_BASE_URL_DEFAULT,
     ANSPIRE_LLM_MODEL_DEFAULT,
     SUPPORTED_LLM_CHANNEL_PROTOCOLS,
     Config,
@@ -28,6 +29,7 @@ from src.config import (
     normalize_agent_litellm_model,
     normalize_news_strategy_profile,
     normalize_llm_channel_model,
+    legacy_openai_credentials,
     llm_channel_effective_api_keys,
     parse_env_bool,
     parse_env_int,
@@ -106,21 +108,6 @@ class _LLMDiagnostic:
     message: str
     reason: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _ChannelTransportRoute:
-    """渠道测试的单一传输路由：实际路径一次解析并预绑定分发。
-
-    ``transport`` 是实际执行路径（"native" | "litellm"）；
-    ``compatibility_reason`` 仅在请求 native 而该草稿形态不被原生接管时
-    标注保持 LiteLLM 的原因（implicit 跟随配置的场景）。``dispatch`` 是
-    预绑定的传输分发可调用，能力探测与基础探测共用同一实例。
-    """
-
-    transport: str
-    compatibility_reason: Optional[str]
-    dispatch: Callable[[Dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
@@ -614,8 +601,7 @@ class SystemConfigService:
     def get_setup_status(self) -> Dict[str, Any]:
         """Return read-only first-run setup status without mutating runtime state."""
         effective_map = self._build_setup_effective_config_map()
-        llm_check = self._build_setup_primary_llm_check(effective_map)
-        agent_check = self._build_setup_agent_llm_check(effective_map, llm_check)
+        llm_check, agent_check = self._setup_model_checks(effective_map)
         checks = [
             llm_check,
             agent_check,
@@ -1006,18 +992,7 @@ class SystemConfigService:
         capability_checks: Sequence[str] = (),
         transport: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run a minimal completion call against one channel definition.
-
-        ``transport`` 省略时跟随运行时生效配置（与普通分析同一路径选择）；
-        显式传 ``litellm`` / ``native`` 可在保存前对比预检两种路径。
-        """
-        requested_transport = str(transport or "").strip().lower()
-        if requested_transport not in {"litellm", "native"}:
-            requested_transport = (
-                "native"
-                if Config.get_instance().llm_native_transport == "native"
-                else "litellm"
-            )
+        """Test a draft via native HTTP, including callers using the retired transport label."""
         requested_capabilities = self._normalize_llm_capability_checks(
             capability_checks
         )
@@ -1070,56 +1045,44 @@ class SystemConfigService:
         ]
         selected_api_key = api_keys[0] if api_keys else ""
 
-        # 一次解析请求/实际路由：显式 transport=native 且形态不被原生接管时
-        # 保持零出站明确拒绝；省略（隐式跟随生效配置）时该草稿不被接管则
-        # 实际保持 LiteLLM 并标注兼容性原因——运行时行为与本探测一致。
-        transport_explicit = str(transport or "").strip().lower() in {
-            "litellm",
-            "native",
-        }
-        native_deployment = None
-        native_reason: Optional[str] = None
-        if requested_transport == "native":
-            from src.llm.native_transport import (
-                build_draft_native_deployment,
-                native_draft_block_reason,
-            )
+        from src.llm.native_transport import (
+            build_draft_native_deployment,
+            native_draft_block_reason,
+        )
 
-            native_reason = native_draft_block_reason(
-                model=resolved_model, base_url=base_url
+        native_reason = native_draft_block_reason(
+            model=resolved_model, base_url=base_url
+        )
+        if native_reason is not None:
+            return self._build_llm_channel_result(
+                success=False,
+                message=(
+                    "Native transport does not cover this channel shape; "
+                    "configure an OpenAI-compatible endpoint"
+                ),
+                error=native_reason,
+                stage="chat_completion",
+                error_code="unsupported_transport",
+                retryable=False,
+                details={
+                    "transport": "native",
+                    "reason": native_reason,
+                    "model": resolved_model,
+                },
+                resolved_protocol=resolved_protocol or None,
+                resolved_model=resolved_model,
+                latency_ms=None,
+                capability_results=self._build_skipped_capability_results(
+                    requested_capabilities,
+                    "base_test_failed",
+                    "Skipped because the base channel test did not pass",
+                ),
             )
-            if native_reason is not None and transport_explicit:
-                # 原生传输明确拒绝接管：不留静默回退，标注保持 LiteLLM 的原因。
-                return self._build_llm_channel_result(
-                    success=False,
-                    message=(
-                        "Native transport does not cover this channel shape; "
-                        "the channel keeps the LiteLLM path"
-                    ),
-                    error=native_reason,
-                    stage="chat_completion",
-                    error_code="unsupported_transport",
-                    retryable=False,
-                    details={
-                        "transport": "native",
-                        "reason": native_reason,
-                        "model": resolved_model,
-                    },
-                    resolved_protocol=resolved_protocol or None,
-                    resolved_model=resolved_model,
-                    latency_ms=None,
-                    capability_results=self._build_skipped_capability_results(
-                        requested_capabilities,
-                        "base_test_failed",
-                        "Skipped because the base channel test did not pass",
-                    ),
-                )
-            if native_reason is None:
-                native_deployment = build_draft_native_deployment(
-                    model=resolved_model,
-                    base_url=base_url,
-                    api_key=selected_api_key,
-                )
+        native_deployment = build_draft_native_deployment(
+            model=resolved_model,
+            base_url=base_url,
+            api_key=selected_api_key,
+        )
 
         call_kwargs: Dict[str, Any] = {
             "model": resolved_model,
@@ -1143,63 +1106,17 @@ class SystemConfigService:
         )
 
         try:
-            import litellm
-            from src.agent.llm_adapter import (
-                resolve_fallback_litellm_wire_models,
-                register_fallback_model_pricing,
-            )
+            from functools import partial
 
-            # Register fallback pricing for OpenAI-compatible models to prevent cost calculation errors
-            # NOTE: SystemConfigService does not define a ``_config`` attribute; this
-            # branch is intentionally defensive and stays a no-op when absent.
-            config_model_list = None
-            _maybe_config = getattr(self, "_config", None)
-            if _maybe_config is not None:
-                config_model_list = getattr(_maybe_config, "llm_model_list", None)
-            register_fallback_model_pricing(
-                resolve_fallback_litellm_wire_models(
-                    resolved_model,
-                    config_model_list,
-                )
-            )
+            from src.llm.concurrency import limited_completion
+            from src.llm.native_transport import native_completion
 
-            # 实际路由一次解析并预绑定分发：基础探测与能力探测共用同一实例，
-            # 实际路径/兼容性原因随结果标注。
-            effective_transport = (
-                "litellm"
-                if (requested_transport == "native" and native_reason is not None)
-                else requested_transport
-            )
-            compatibility_reason = (
-                native_reason
-                if requested_transport == "native" and native_reason is not None
-                else None
-            )
-            if native_deployment is not None:
-                from functools import partial
+            def _dispatch(kwargs: Dict[str, Any]) -> Any:
+                return limited_completion(partial(native_completion, native_deployment), **kwargs)
 
-                from src.llm.concurrency import limited_completion
-                from src.llm.native_transport import native_completion
-
-                def _dispatch(kwargs: Dict[str, Any]) -> Any:
-                    return limited_completion(
-                        partial(native_completion, native_deployment), **kwargs
-                    )
-
-            else:
-                from src.llm.concurrency import limited_completion
-
-                def _dispatch(kwargs: Dict[str, Any]) -> Any:
-                    return limited_completion(litellm.completion, **kwargs)
-
-            transport_route = _ChannelTransportRoute(
-                transport=effective_transport,
-                compatibility_reason=compatibility_reason,
-                dispatch=_dispatch,
-            )
             started_at = time.perf_counter()
             response = call_litellm_with_param_recovery(
-                transport_route.dispatch,
+                _dispatch,
                 model=resolved_model,
                 call_kwargs=call_kwargs,
                 logger=logger,
@@ -1240,19 +1157,15 @@ class SystemConfigService:
                     base_url=base_url,
                     timeout_seconds=timeout_seconds,
                     capability_checks=requested_capabilities,
-                    route=transport_route,
+                    route=_dispatch,
                 )
                 if requested_capabilities
                 else {}
             )
             success_details: Dict[str, Any] = {
                 "response_preview": content[:80],
-                "transport": transport_route.transport,
+                "transport": "native",
             }
-            if transport_route.compatibility_reason:
-                success_details["compatibility_reason"] = (
-                    transport_route.compatibility_reason
-                )
             return self._build_llm_channel_result(
                 success=True,
                 message="LLM channel test succeeded",
@@ -1328,7 +1241,7 @@ class SystemConfigService:
         base_url: str,
         timeout_seconds: float,
         capability_checks: Sequence[str],
-        route: _ChannelTransportRoute,
+        route: Callable[[Dict[str, Any]], Any],
     ) -> Dict[str, Dict[str, Any]]:
         results: Dict[str, Dict[str, Any]] = {}
         for capability in capability_checks:
@@ -1374,11 +1287,11 @@ class SystemConfigService:
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        route: _ChannelTransportRoute,
+        route: Callable[[Dict[str, Any]], Any],
     ) -> Dict[str, Any]:
         try:
             started_at = time.perf_counter()
-            response = route.dispatch(
+            response = route(
                 cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -1451,7 +1364,7 @@ class SystemConfigService:
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        route: _ChannelTransportRoute,
+        route: Callable[[Dict[str, Any]], Any],
     ) -> Dict[str, Any]:
         tools = [
             {
@@ -1469,7 +1382,7 @@ class SystemConfigService:
         ]
         try:
             started_at = time.perf_counter()
-            response = route.dispatch(
+            response = route(
                 cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -1524,12 +1437,12 @@ class SystemConfigService:
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        route: _ChannelTransportRoute,
+        route: Callable[[Dict[str, Any]], Any],
     ) -> Dict[str, Any]:
         stream = None
         started_at = time.perf_counter()
         try:
-            stream = route.dispatch(
+            stream = route(
                 cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -1584,11 +1497,11 @@ class SystemConfigService:
         selected_api_key: str,
         base_url: str,
         timeout_seconds: float,
-        route: _ChannelTransportRoute,
+        route: Callable[[Dict[str, Any]], Any],
     ) -> Dict[str, Any]:
         try:
             started_at = time.perf_counter()
-            response = route.dispatch(
+            response = route(
                 cls._build_llm_capability_completion_kwargs(
                     resolved_model=resolved_model,
                     selected_api_key=selected_api_key,
@@ -3157,51 +3070,6 @@ class SystemConfigService:
         )
 
     @classmethod
-    def _provider_has_setup_credentials(
-        cls, provider: str, effective_map: Dict[str, str]
-    ) -> bool:
-        normalized = canonicalize_llm_channel_protocol(provider)
-        if normalized == "ollama":
-            return True
-        if normalized == "gemini" or normalized == "vertex_ai":
-            return cls._has_any_config_value(
-                effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")
-            )
-        if normalized == "anthropic":
-            return cls._has_any_config_value(
-                effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY")
-            )
-        if normalized == "deepseek":
-            return cls._has_any_config_value(
-                effective_map, ("DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY")
-            )
-        if normalized == "openai":
-            if cls._has_any_config_value(
-                effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")
-            ):
-                return True
-            if cls._anspire_legacy_shared_keys(effective_map):
-                return True
-            base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip()
-            return channel_allows_empty_api_key("openai", base_url)
-
-        env_prefix = normalized.upper().replace("-", "_")
-        return cls._has_any_config_value(
-            effective_map,
-            (f"{env_prefix}_API_KEYS", f"{env_prefix}_API_KEY"),
-        )
-
-    @classmethod
-    def _has_setup_runtime_source_for_model(
-        cls, model: str, effective_map: Dict[str, str]
-    ) -> bool:
-        normalized_model = (model or "").strip()
-        if not normalized_model:
-            return False
-        provider = _get_litellm_provider(normalized_model)
-        return cls._provider_has_setup_credentials(provider, effective_map)
-
-    @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(
             effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")
@@ -3244,146 +3112,44 @@ class SystemConfigService:
             )
         return ""
 
-    def _resolve_setup_primary_model(
-        self, effective_map: Dict[str, str]
-    ) -> Tuple[str, str]:
-        explicit_model = (effective_map.get("LITELLM_MODEL") or "").strip()
-        # Source priority mirrors runtime loading: a usable LiteLLM YAML wins
-        # and env channels (and legacy provider detection) are not consulted
-        # at all, so broken env values cannot break a YAML-backed setup.
-        source, settings_models, declared_unavailable = (
-            SystemConfigService._resolve_llm_settings_models(effective_map)
+    def _setup_model_checks(
+        self, values: Dict[str, str]
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Check the same deployments as runtime without installing a new singleton."""
+        from src.llm.native_transport import resolve_opted_in_native_plan
+
+        path = values.get("LITELLM_CONFIG", "").strip()
+        entries = Config._parse_litellm_yaml(path, env=values) if path else []
+        if not entries and not path:
+            channels = Config._parse_llm_channels(values.get("LLM_CHANNELS", ""), env=values)
+            entries = Config._channels_to_model_list(channels)
+        configured = get_configured_llm_models(entries)
+        model = values.get("LITELLM_MODEL", "").strip() or (
+            configured[0] if configured else self._infer_setup_legacy_primary_model(values)
         )
-        yaml_models = settings_models if source == "yaml" else []
-        channel_models = settings_models if source == "channel" else []
-
-        if explicit_model:
-            if SystemConfigService._direct_model_available(
-                explicit_model, declared_unavailable, effective_map
-            ):
-                return explicit_model, "explicit"
-            if yaml_models:
-                if explicit_model not in set(yaml_models):
-                    return "", "主模型未出现在当前 LiteLLM YAML model_list 中"
-                return explicit_model, "explicit"
-            if channel_models and explicit_model not in set(channel_models):
-                return "", "主模型未出现在当前启用渠道模型列表中"
-            if channel_models or (
-                not _uses_direct_env_provider(explicit_model)
-                and self._has_setup_runtime_source_for_model(
-                    explicit_model, effective_map
-                )
-            ):
-                return explicit_model, "explicit"
-            return "", "主模型缺少可用渠道或匹配的 API Key"
-
-        if yaml_models:
-            return yaml_models[0], "yaml"
-        if channel_models:
-            return channel_models[0], "channel"
-
-        legacy_model = self._infer_setup_legacy_primary_model(effective_map)
-        if legacy_model:
-            return legacy_model, "legacy"
-
-        return "", "尚未检测到主模型配置"
-
-    def _build_setup_primary_llm_check(
-        self, effective_map: Dict[str, str]
-    ) -> Dict[str, Any]:
-        model, source = self._resolve_setup_primary_model(effective_map)
-        if model:
-            source_label = {
-                "explicit": "显式主模型",
-                "yaml": "LiteLLM YAML",
-                "channel": "LLM 渠道",
-                "legacy": "legacy provider",
-            }.get(source, source)
-            return self._setup_check(
-                "llm_primary",
-                "LLM 主渠道",
-                "ai_model",
-                True,
-                "configured",
-                f"已检测到 {source_label}: {model}",
-            )
-        return self._setup_check(
-            "llm_primary",
-            "LLM 主渠道",
-            "ai_model",
-            True,
-            "needs_action",
-            source,
-            "请配置 LITELLM_MODEL、LLM_CHANNELS、LITELLM_CONFIG 或 legacy provider API Key。",
+        agent = normalize_agent_litellm_model(
+            values.get("AGENT_LITELLM_MODEL", ""), configured_models=set(configured)
         )
+        keys, base = legacy_openai_credentials(values.get)
+        if not keys and (keys := self._anspire_legacy_shared_keys(values)):
+            base = values.get("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT
+        snapshot = Config(llm_model_list=entries, openai_api_keys=keys, openai_base_url=base)
 
-    def _build_setup_agent_llm_check(
-        self,
-        effective_map: Dict[str, str],
-        primary_check: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        agent_model_raw = (effective_map.get("AGENT_LITELLM_MODEL") or "").strip()
-        if not agent_model_raw:
-            if primary_check["status"] == "configured":
-                return self._setup_check(
-                    "llm_agent",
-                    "Agent 渠道",
-                    "agent",
-                    True,
-                    "inherited",
-                    "未单独配置 Agent 主模型，将继承 LLM 主渠道。",
-                )
+        def check(alias: str, key: str, label: str, category: str) -> Dict[str, Any]:
+            if alias and (not path or entries) and resolve_opted_in_native_plan(alias, snapshot):
+                return self._setup_check(key, label, category, True, "configured", f"已配置模型 {alias}")
             return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "needs_action",
-                "Agent 未配置独立模型，且 LLM 主渠道尚不可用。",
-                "请先补齐 LLM 主渠道配置。",
+                key, label, category, True, "needs_action", f"模型 {alias or '未配置'} 缺少可用部署",
+                "请检查 openai/ 模型、API Key 和 OPENAI_BASE_URL 或渠道、YAML 的兼容地址。",
             )
 
-        _source, settings_models, declared_unavailable = (
-            SystemConfigService._resolve_llm_settings_models(effective_map)
-        )
-        configured_models = set(settings_models)
-        agent_model = normalize_agent_litellm_model(
-            agent_model_raw, configured_models=configured_models
-        )
-        if SystemConfigService._direct_model_available(
-            agent_model, declared_unavailable, effective_map
-        ):
-            return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "configured",
-                f"已配置 Agent 主模型: {agent_model}",
-            )
-        if (
-            not configured_models
-            and not _uses_direct_env_provider(agent_model)
-            and self._has_setup_runtime_source_for_model(agent_model, effective_map)
-        ) or agent_model in configured_models:
-            return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "configured",
-                f"已配置 Agent 主模型: {agent_model}",
-            )
-
-        return self._setup_check(
-            "llm_agent",
-            "Agent 渠道",
-            "agent",
-            True,
-            "needs_action",
-            f"Agent 主模型 {agent_model} 缺少可用渠道或匹配的 API Key。",
-            "请调整 AGENT_LITELLM_MODEL 或补齐对应渠道配置。",
-        )
+        primary = check(model, "llm_primary", "LLM 主渠道", "ai_model")
+        if not agent and primary["status"] == "configured":
+            agent_check = self._setup_check("llm_agent", "Agent 渠道", "agent", True, "inherited",
+                                           "未单独配置 Agent 主模型，将继承 LLM 主渠道。")
+        else:
+            agent_check = check(agent or model, "llm_agent", "Agent 渠道", "agent")
+        return primary, agent_check
 
     def _build_setup_stock_list_check(
         self, effective_map: Dict[str, str]

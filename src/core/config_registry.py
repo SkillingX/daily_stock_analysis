@@ -638,7 +638,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ALPHASIFT_ENABLED": {
         "title": "AlphaSift Screening",
-        "description": "Enable the built-in AlphaSift stock screening tab. Disabled by default. This switch only affects the AlphaSift screening path; it does not migrate, sanitize, or clear existing LLM/runtime fields in `.env`.",
+        "description": "Enable legacy screening and hotspot endpoints using the built-in strategies.",
         "category": "data_source",
         "data_type": "boolean",
         "ui_control": "switch",
@@ -675,7 +675,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ALPHASIFT_INSTALL_SPEC": {
         "title": "AlphaSift Install Spec",
-        "description": "Pinned AlphaSift pip source used for explicit repair installs and source verification. It is not used for normal runtime calls after startup dependency installation; runtime compatibility is built from DSA's resolved LLM/runtime context.",
+        "description": "Retained for existing configurations. The repair endpoint never installs external packages.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",

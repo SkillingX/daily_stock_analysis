@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from time import monotonic
 from typing import Any
@@ -125,34 +123,19 @@ class _LimitedStream(Iterator[Any]):
     chunk arriving in the stream tail is adopted.
     """
 
-    def __init__(self, stream: Any, release: Callable[[], None], attempt: ModelAttempt | None = None) -> None:
+    def __init__(self, stream: Any, release: Callable[[], None], attempt: ModelAttempt | None = None, *, budget_phase: str = "response_total") -> None:
         self._stream = iter(stream)
         self._release = release
         self._attempt = attempt
         self._close_lock = threading.Lock()
         self._closed = False
-        # Raw SSE chunks captured before the SDK parses them: LiteLLM
-        # synthesizes a full Usage object when stream_options include_usage is
-        # set, so provider field presence can only be decided from the raw
-        # chunk text the SDK iterates.
-        self._raw_usage: dict[str, Any] | None = None
-        self._raw_finish: str | None = None
-        # The litellm stream wrapper observed at the transport boundary: its
-        # ``completion_stream`` is the raw SDK stream regardless of whether a
-        # Router fallback wraps the outer object. Taken over from the attempt
-        # (which no longer needs it) so nothing else holds a transport ref.
-        self._raw_wrapper = getattr(attempt, "stream_transport", None) if attempt is not None else None
-        if attempt is not None:
-            attempt.stream_transport = None
-        if self._raw_wrapper is None and hasattr(getattr(stream, "completion_stream", None), "_iterator"):
-            self._raw_wrapper = stream
         # The run that owned this stream at creation. Consumption may happen
         # after the caller's bind() scope exited, so cancellation and usage
         # attribution must use this captured reference, not a fresh lookup.
         from src.core.research_run import current_research
 
         self._run = current_research.get()
-        self._wrap_raw_iterator()
+        self._budget_phase = budget_phase
 
     def __iter__(self) -> _LimitedStream:
         return self
@@ -188,99 +171,14 @@ class _LimitedStream(Iterator[Any]):
                 # the attempt even when the status came out truncated.
                 phase = getattr(exc, "timeout_phase", "")
                 if phase and not self._attempt.timeout_phase:
-                    self._attempt.timeout_phase = phase
+                    self._attempt.timeout_phase = self._budget_phase if phase == "response_total" else phase
             self.close()
             raise
-        self._adopt_chunk(chunk)
         return chunk
-
-    def _adopt_chunk(self, chunk: Any) -> None:
-        if self._attempt is None or self._attempt.usage_presence != "unset":
-            return
-        if not getattr(chunk, "usage", None):
-            return
-        # The chunk claims usage; adopt strictly from the raw SDK iterator
-        # observation (never the synthesized outer chunk) through the shared
-        # adoption boundary — same presence rule, same lock, same audit write.
-        # The opt-in ordinary entry does not claim an observed absence from a
-        # synthesized outer usage with no raw capture: a real tail may still
-        # be in flight, and the single close owner decides from the snapshot.
-        if self._attempt.entry == ENTRY_ANALYSIS and not self._raw_usage:
-            return
-        adopt_raw_stream_usage(self._attempt, self._raw_usage, observed=True)
-
-    def _wrap_raw_iterator(self) -> None:
-        """Observe provider usage at the raw SDK chunk iterator.
-
-        LiteLLM reads raw ``ChatCompletionChunk`` objects from the openai
-        ``Stream`` and then synthesizes a full Usage; wrapping that iterator
-        captures ``model_fields_set`` — the keys the provider actually sent —
-        and forwards every chunk unchanged. No SSE re-parsing, no raw text.
-        """
-        inner = getattr(self._raw_wrapper, "completion_stream", None)
-        if inner is None or not hasattr(inner, "_iterator"):
-            return
-        iterator = inner._iterator
-        owner = self
-
-        class _ObservingIter:
-            def __init__(self, source: Any) -> None:
-                self._source = iter(source)
-
-            def __iter__(self) -> _ObservingIter:
-                return self
-
-            @staticmethod
-            def _provider_keys(usage: Any) -> dict[str, Any] | None:
-                """The usage fields the provider actually sent, if any.
-
-                Providers deliver usage either as a pydantic payload (top
-                level) or a plain dict (current Kimi puts it on the choice);
-                only explicit keys count, never defaults. ``exclude_unset``
-                recurses into nested Pydantic details (cache and reasoning
-                breakdowns): hand-picking top-level fields would keep those
-                details as opaque objects the Mapping-only sanitizer drops.
-                """
-                if usage is None:
-                    return None
-                if isinstance(usage, dict):
-                    return dict(usage)
-                fields = getattr(usage, "model_fields_set", None)
-                if fields:
-                    dumped = usage.model_dump(exclude_unset=True)
-                    return {key: dumped[key] for key in fields if key in dumped}
-                return None
-
-            def __next__(self) -> Any:
-                chunk = next(self._source)
-                top_level = self._provider_keys(getattr(chunk, "usage", None))
-                if top_level is not None:
-                    owner._raw_usage = top_level
-                else:
-                    # Some providers deliver the usage tail on the choice
-                    # instead of the chunk; the top level keeps priority.
-                    choices = getattr(chunk, "choices", None) or []
-                    choice_usage = self._provider_keys(getattr(choices[0], "usage", None)) if choices else None
-                    if choice_usage is not None:
-                        owner._raw_usage = choice_usage
-                # Stream finish lives on the chunk, not the response object.
-                choices = getattr(chunk, "choices", None)
-                finish = getattr(choices[0], "finish_reason", None) if choices else None
-                if finish:
-                    owner._raw_finish = finish
-                return chunk
-
-        inner._iterator = _ObservingIter(iterator)
 
     def _close_normally(self) -> None:
         if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
-            # Finish precedence: the raw SDK observer (litellm path) wins over
-            # a transport-level observation (native SSE frames) of the same
-            # chunk fact — both report what the provider actually sent.
-            finish = self._raw_finish or self._attempt.finish_reason
-            # A native stream exposes whether a terminal frame (finish_reason
-            # or [DONE]) actually arrived; other streams are fully consumed
-            # SDK iterators where natural exhaustion implies termination.
+            finish = self._attempt.finish_reason
             saw_terminal = getattr(self._stream, "terminal_seen", True)
             # Priority: cancellation, then an explicit provider truncation
             # (finish_reason length/content_filter on a chunk), then a stream
@@ -297,12 +195,6 @@ class _LimitedStream(Iterator[Any]):
                 self._attempt.status = STATUS_OK
                 if finish:
                     self._attempt.finish_reason = finish
-            # The absent decision is NOT made here: the raw SDK observer may
-            # already hold a captured usage tail the outer chunk adoption
-            # never saw (litellm without include_usage drops the tail from
-            # its synthesized chunks). The single close owner decides from
-            # the raw snapshot after transport cleanup; STATUS_OK here means
-            # this method confirmed natural completion.
         self.close()
 
     def close(self) -> None:
@@ -317,10 +209,6 @@ class _LimitedStream(Iterator[Any]):
                 self._attempt.status = STATUS_CANCELLED_IN_FLIGHT if self._run is not None and self._run.stop_reason else STATUS_TRUNCATED
             try:
                 close = getattr(self._stream, "close", None)
-                if close is None:
-                    # LiteLLM sync streams expose the provider stream, but only
-                    # an async close of their own; close the actual sync transport.
-                    close = getattr(getattr(self._raw_wrapper, "completion_stream", None), "close", None)
                 if close is not None:
                     close()
             finally:
@@ -336,29 +224,7 @@ class _LimitedStream(Iterator[Any]):
                 # no-ops.
                 if self._attempt is not None:
                     if self._attempt.usage_presence == "unset":
-                        # Single close owner for the known/absent decision,
-                        # after the transport cleanup/adoption point: the raw
-                        # SDK observer may hold a captured tail the outer
-                        # chunk adoption never reached (litellm drops it from
-                        # synthesized chunks without include_usage, or the
-                        # reader lost the race to a concurrent close). The
-                        # captured-total priority is scoped to the opt-in
-                        # ordinary entry; other successful entries keep their
-                        # preexisting observed-absence semantics even when
-                        # their captured raw is ignored here. STATUS_OK was
-                        # set by _close_normally on confirmed completion — a
-                        # fully consumed stream without a tail is an observed
-                        # absence, while an explicit close with nothing
-                        # observed stays unset so error-body usage adoption
-                        # remains available.
-                        raw_usage = (
-                            self._raw_usage if self._attempt.entry == ENTRY_ANALYSIS else None
-                        )
-                        adopt_raw_stream_usage(
-                            self._attempt,
-                            raw_usage,
-                            observed=bool(raw_usage) or self._attempt.status == STATUS_OK,
-                        )
+                        adopt_raw_stream_usage(self._attempt, None, observed=self._attempt.status == STATUS_OK)
                     _persist_attempt_audit(self._attempt)
 
     def __getattr__(self, name: str) -> Any:
@@ -427,78 +293,6 @@ def _new_attempt(kwargs: dict[str, Any]) -> ModelAttempt:
         stock_code=attempt_stock_code.get(),
         usage_hmac_fields=hmac_fields,
     )
-
-
-def _attach_observer(kwargs: dict[str, Any], attempt: ModelAttempt) -> None:
-    """Inject the per-call observer without dropping a caller's logger_fn."""
-    observer = _make_usage_observer(attempt)
-    original_fn = kwargs.get("logger_fn")
-    if original_fn is None:
-        kwargs["logger_fn"] = observer
-        return
-
-    def chained(model_call_details: dict[str, Any]) -> None:
-        observer(model_call_details)
-        original_fn(model_call_details)
-
-    kwargs["logger_fn"] = chained
-
-
-def _make_usage_observer(attempt: ModelAttempt) -> Callable[[dict[str, Any]], None]:
-    """Per-call logger_fn binding the attempt itself.
-
-    LiteLLM invokes ``logger_fn(model_call_details)`` at the transport
-    boundary: the ``pre_api_call`` event carries the exact payload handed to
-    the transport (its ``model`` is the router-picked deployment actually
-    going on the wire), and the post-call event carries the pre-normalization
-    provider payload before the absent/explicit-zero distinction is destroyed.
-    Binding the mutable attempt (rather than a ContextVar setter) keeps the
-    result visible across the copy_context the router runs the chain under.
-    Any caller-provided logger_fn is chained.
-    """
-    from src.llm.usage import sanitized_provider_usage
-
-    def observer(model_call_details: dict[str, Any]) -> None:
-        # The post-call hook firing at all means LiteLLM handed the request to
-        # the transport layer (response, HTTP error, or connection failure all
-        # land here); local preflight failures never reach it.
-        attempt.outbound = True
-        attempt.transport_observed = True
-        if model_call_details.get("log_event_type") == "pre_api_call":
-            # The actual outbound model is known before any response exists,
-            # so timeouts, 429s and connection failures keep it too. Only
-            # this scalar is read from the payload — no body text, headers
-            # or other fields are stored.
-            args = model_call_details.get("additional_args")
-            body = args.get("complete_input_dict") if isinstance(args, dict) else None
-            model = body.get("model") if isinstance(body, dict) else None
-            if isinstance(model, str) and model:
-                attempt.wire_model = model
-            return
-        original = model_call_details.get("original_response")
-        if isinstance(original, str):
-            try:
-                original = json.loads(original)
-            except (TypeError, ValueError):
-                return
-        if not isinstance(original, dict):
-            # A streamed response arrives as the litellm stream wrapper; the
-            # consumer needs its raw SDK stream (usage observation, forced
-            # close), which is unreachable through the Router's own outer
-            # wrapper. The wrapper reference is handed over and cleared by
-            # the consumer; nothing is serialized.
-            raw_stream = getattr(original, "completion_stream", None)
-            if raw_stream is not None and hasattr(raw_stream, "_iterator"):
-                attempt.stream_transport = original
-            return
-        usage = original.get("usage")
-        if isinstance(usage, dict):
-            attempt.usage_presence = "provided"
-            attempt.usage_provided = sanitized_provider_usage(usage)
-        else:
-            attempt.usage_presence = "absent"
-
-    return observer
 
 
 def _extract_error_response_usage(attempt: ModelAttempt, error: BaseException) -> None:
@@ -746,7 +540,6 @@ def limited_completion(call: Callable[..., Any], **kwargs: Any) -> Any:
     if collector is not None:
         collector.append(attempt)
     token = current_attempt.set(attempt)
-    _attach_observer(kwargs, attempt)
     try:
         response = _limited_completion(call, kwargs, started, attempt)
         if not kwargs.get("stream"):
@@ -796,70 +589,30 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
             raise stop
         if remaining is not None:
             kwargs["timeout"] = remaining
-        if current_research.get() is not None:
+        budget_phase = "response_total"
+        # Only Agent supplies a separate outer call budget. Ordinary generation
+        # uses timeout as its total response window, even with SSE phase caps.
+        agent_budget = kwargs.pop("_agent_call_budget", False)
+        run = current_research.get()
+        if run is not None:
             from src.config import get_config
-            kwargs["timeout"] = min(float(kwargs["timeout"]), get_config().llm_stream_response_timeout)
+
+            response_cap = get_config().llm_stream_response_timeout
+            if agent_budget and remaining is not None and remaining < response_cap:
+                budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
+            kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
         release = _start_request(slots, kwargs, started, attempt)
-        response = call(**kwargs)
+        try:
+            response = call(**kwargs)
+        except TimeoutError as exc:
+            if (attempt.timeout_phase or getattr(exc, "timeout_phase", "")) == "response_total":
+                attempt.timeout_phase = budget_phase
+            raise
         if kwargs.get("stream"):
-            response = _LimitedStream(response, release, attempt)
+            response = _LimitedStream(response, release, attempt, budget_phase=budget_phase)
             stream_owned = True
         return response
     finally:
         _admitted.reset(token)
         if not stream_owned:
             release()
-
-
-async def limited_acompletion(call: Callable[..., Awaitable[Any]], **kwargs: Any) -> Any:
-    """Use the same slots without blocking the event loop or orphaning acquire work."""
-    if _admitted.get():
-        return await call(**kwargs)
-    started = monotonic()
-    attempt = _new_attempt(kwargs)
-    token = current_attempt.set(attempt)
-    _attach_observer(kwargs, attempt)
-    try:
-        deadline = _deadline(kwargs)
-        slots = _get_slots()
-        while not slots.acquire(blocking=False):
-            try:
-                remaining = _remaining(deadline)
-            except BaseException as exc:
-                _fail_attempt(attempt, exc, started)
-                raise
-            stop = _request_stop()
-            if stop is not None:
-                # 请求已关闭：与同步准入同一探针，及时退出排队、零出站。
-                raise stop
-            await asyncio.sleep(min(0.025, remaining) if remaining is not None else 0.025)
-        release = slots.release
-        try:
-            remaining = _remaining(deadline)
-            stop = _request_stop()
-            if stop is not None:
-                # 准入后、物理派发前的最后一次核对：排队期间关闭的请求零出站。
-                raise stop
-            if remaining is not None:
-                kwargs["timeout"] = remaining
-            if current_research.get() is not None:
-                from src.config import get_config
-                kwargs["timeout"] = min(float(kwargs["timeout"]), get_config().llm_stream_response_timeout)
-            release = _start_request(slots, kwargs, started, attempt)
-            response = await call(**kwargs)
-            if attempt.status == STATUS_IN_FLIGHT:
-                attempt.status = STATUS_OK
-            run = current_research.get()
-            if run is not None and run.stop_reason:
-                attempt.status = STATUS_CANCELLED_IN_FLIGHT
-            _adopt_response(attempt, response)
-            _persist_attempt_audit(attempt)
-            return response
-        finally:
-            release()
-    except BaseException as exc:
-        _fail_attempt(attempt, exc, started)
-        _persist_attempt_audit(attempt)
-        raise
-    finally:
-        current_attempt.reset(token)

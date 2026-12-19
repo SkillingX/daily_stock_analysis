@@ -258,8 +258,7 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
             patch(
                 "src.services.alphasift_service._ensure_alphasift_install_access"
             ) as access_mock,
-            patch("src.services.alphasift_service._install_alphasift") as install_mock,
-            patch("src.services.alphasift_service.subprocess.run") as run_mock,
+            patch("subprocess.run") as run_mock,
         ):
             payload = alphasift_endpoint.alphasift_install(
                 request=MagicMock(), config=config
@@ -268,7 +267,6 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
         self.assertEqual(payload["already_installed"], True)
         self.assertIn("install_spec_is_default", payload)
         access_mock.assert_called_once()
-        install_mock.assert_not_called()
         run_mock.assert_not_called()
 
     def test_install_unauthenticated_rejected_before_compat(self) -> None:
@@ -289,27 +287,16 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
                 )
         self.assertEqual(caught.exception.status_code, 403)
 
-    def test_install_external_available_keeps_installer(self) -> None:
-        """外部适配层可用（回退默认外部）：修复安装仍走既有安装器。"""
+    def test_install_never_installs_external_package(self) -> None:
         config = self._config()
+        config.alphasift_install_spec = "custom-package"
         with (
-            patch(
-                "src.services.alphasift_service._get_alphasift_status_snapshot",
-                side_effect=_available_snapshot,
-            ),
-            patch(
-                "src.services.alphasift_service._ensure_alphasift_install_access"
-            ),
-            patch(
-                "src.services.alphasift_service._install_alphasift",
-                return_value={"installed": True, "already_installed": False},
-            ) as install_mock,
+            patch("src.services.alphasift_service._ensure_alphasift_install_access"),
+            patch("subprocess.run") as installer,
         ):
-            payload = alphasift_endpoint.alphasift_install(
-                request=MagicMock(), config=config
-            )
-        self.assertEqual(payload["already_installed"], False)
-        install_mock.assert_called_once()
+            payload = alphasift_endpoint.alphasift_install(request=MagicMock(), config=config)
+        self.assertTrue(payload["already_installed"])
+        installer.assert_not_called()
 
     # --- 真实服务路径（隔离 SQLite + 冻结时钟 + 合成帧） ---
 
@@ -324,7 +311,6 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
         from pathlib import Path
         from zoneinfo import ZoneInfo
 
-        import pandas as pd
 
         from src.storage import DatabaseManager
         from src.services.screening import service as screening_service

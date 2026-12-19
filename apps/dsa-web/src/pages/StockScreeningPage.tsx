@@ -528,7 +528,7 @@ const StockScreeningPage: React.FC = () => {
   // 会把 available 合成为 true）与 flag-only（enabled=false，即使适配层
   // 已装）都以 engine=external 被服务端 424 拒绝，故一并排除。
   const externalRunnable =
-    enabled && available && engineSource !== 'alphasift_builtin_compat';
+    enabled && available && (!engineSource || engineSource === 'external_adapter');
   const externalUnavailableForSelection = !externalRunnable;
   const screenMessages = useMemo(() => getScreenMessages(screenMeta), [screenMeta]);
   const builtinDegradations = useMemo(
@@ -1124,7 +1124,7 @@ const StockScreeningPage: React.FC = () => {
         <InlineAlert
           variant="warning"
           title="AlphaSift 适配层不可用"
-          message="适配层当前不可用，请先确认后端已安装依赖并重启服务，必要时执行 pip install -r requirements.txt 或使用设置页/服务端 /install 接口进行修复安装。"
+          message="选股服务暂不可用，请检查内置策略和后端服务状态。"
         />
       ) : null}
 
@@ -1404,9 +1404,7 @@ const StockScreeningPage: React.FC = () => {
             onClick={() => handleEngineChange('external')}
             title={
               externalUnavailableForSelection
-                ? builtinEnabled
-                  ? '外部 AlphaSift 未开启或适配层不可用：内置引擎已承接'
-                  : '开启 AlphaSift 且适配层可用后可切换外部引擎'
+                ? '当前版本使用内置选股引擎'
                 : undefined
             }
             className={`rounded-lg px-3 py-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
