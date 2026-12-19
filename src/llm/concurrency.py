@@ -590,16 +590,24 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         if remaining is not None:
             kwargs["timeout"] = remaining
         budget_phase = "response_total"
+        # Only Agent supplies a separate outer call budget. Ordinary generation
+        # uses timeout as its total response window, even with SSE phase caps.
+        agent_budget = kwargs.pop("_agent_call_budget", False)
         run = current_research.get()
         if run is not None:
             from src.config import get_config
 
             response_cap = get_config().llm_stream_response_timeout
-            if kwargs.get("_native_stream_windows") and remaining is not None and remaining < response_cap:
+            if agent_budget and remaining is not None and remaining < response_cap:
                 budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
             kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
         release = _start_request(slots, kwargs, started, attempt)
-        response = call(**kwargs)
+        try:
+            response = call(**kwargs)
+        except TimeoutError as exc:
+            if (attempt.timeout_phase or getattr(exc, "timeout_phase", "")) == "response_total":
+                attempt.timeout_phase = budget_phase
+            raise
         if kwargs.get("stream"):
             response = _LimitedStream(response, release, attempt, budget_phase=budget_phase)
             stream_owned = True

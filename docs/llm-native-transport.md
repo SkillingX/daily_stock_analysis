@@ -4,7 +4,7 @@
 
 ## 配置与迁移
 
-- YAML 的 `LITELLM_CONFIG`、`model_list`、`litellm_params`、渠道和旧密钥配置继续有效。模型别名可自定，实际模型需为 `openai/<模型名>`，同时提供 OpenAI Chat Completions 兼容的绝对 HTTP(S) 地址 `api_base`。旧环境变量地址优先级为 `OPENAI_BASE_URL`、`OPENAI_API_BASE`。切换时保留套餐专用地址、密钥和附加头。
+- YAML 的 `LITELLM_CONFIG`、`model_list`、`litellm_params`、渠道和旧密钥配置继续有效。模型别名可自定，实际模型需为 `openai/<模型名>`，同时提供 OpenAI Chat Completions 兼容的绝对 HTTP(S) 地址 `api_base`。未指定主模型时，取生效列表的首个别名。旧 OpenAI 地址优先级为 `OPENAI_BASE_URL`、AIHubMix 专用默认地址、`OPENAI_API_BASE`。切换时保留套餐专用地址、密钥和附加头。
 - 一个别名下的部署须全部兼容。其他原生协议和缺失地址的部署不自动猜测端点。先向服务商确认兼容地址和协议，再使用设置页测试。未提供兼容接口时请保留上版环境。Gemini 暂不支持。
 - `LLM_NATIVE_TRANSPORT` 旧值不再切换实现。渠道测试兼容旧客户端的 `transport=litellm`，实际路由返回 `native`，无法接管的草稿返回 `unsupported_transport`，不会发送请求。
 - 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，保留单部署与禁用备用模型约束。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。

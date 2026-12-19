@@ -698,10 +698,7 @@ class LLMToolAdapter:
             call_kwargs["max_tokens"] = max_tokens
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-            # The caller owns the deadline; nested Router/SDK retries reset it.
-            call_kwargs["num_retries"] = 0
-            call_kwargs["max_retries"] = 0
-            call_kwargs["disable_fallbacks"] = True
+            call_kwargs["_agent_call_budget"] = True
 
         if extra:
             call_kwargs["extra_body"] = extra

@@ -257,7 +257,7 @@ def native_block_reason(entry_params: Mapping[str, Any]) -> str | None:
     """None 表示该部署可原生接管；否则返回明确的拒绝请求 原因。"""
     wire_model = str(entry_params.get("model") or "").strip()
     api_base = str(entry_params.get("api_base") or "").strip()
-    if not wire_model:
+    if not wire_model or wire_model == "openai/":
         return "deployment has no wire model"
     if not wire_model.startswith("openai/"):
         prefix = wire_model.split("/", 1)[0]
@@ -337,18 +337,7 @@ def resolve_native_plan(
 
 def native_draft_block_reason(*, model: str, base_url: str) -> str | None:
     """渠道测试草稿的原生接管判定（无 model_list，直接看协议形态）。"""
-    wire_model = (model or "").strip()
-    if not wire_model:
-        return "draft model is empty"
-    if not wire_model.startswith("openai/"):
-        prefix = wire_model.split("/", 1)[0]
-        return (
-            f"resolved model prefix '{prefix}/' is outside the verified native "
-            "scope (OpenAI-compatible chat); configure an OpenAI-compatible deployment with api_base"
-        )
-    if not (base_url or "").strip():
-        return "draft has no base_url; native transport requires an explicit endpoint"
-    return None
+    return native_block_reason({"model": model, "api_base": base_url})
 
 
 def native_kept_reason(model: str, model_list: Any | None) -> str:
@@ -439,7 +428,7 @@ def build_chat_completions_url(api_base: str) -> str:
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(api_base.strip())
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.port == 0:
         raise ValueError("Native deployment requires an absolute HTTP(S) api_base")
     path = (parts.path or "").rstrip("/")
     if not path.endswith("/chat/completions"):

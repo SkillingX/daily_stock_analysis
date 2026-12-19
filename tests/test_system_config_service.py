@@ -400,8 +400,8 @@ class SystemConfigServiceTestCase(unittest.TestCase):
 
     def test_get_setup_status_marks_minimal_config_complete(self) -> None:
         self._rewrite_env(
-            "LITELLM_MODEL=gemini/gemini-3-flash-preview",
-            "GEMINI_API_KEY=secret-key-value",
+            "OPENAI_BASE_URL=https://model.example/v1",
+            "OPENAI_API_KEY=secret-key-value",
             "STOCK_LIST=600519",
         )
 
@@ -463,7 +463,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(checks["llm_primary"]["status"], "needs_action")
         self.assertIn("llm_primary", status["required_missing_keys"])
 
-    def test_get_setup_status_accepts_direct_env_primary_without_provider_key(self) -> None:
+    def test_get_setup_status_rejects_unsupported_direct_protocol(self) -> None:
         self._rewrite_env(
             "LITELLM_MODEL=minimax/MiniMax-M1",
             "STOCK_LIST=600519",
@@ -473,9 +473,9 @@ class SystemConfigServiceTestCase(unittest.TestCase):
             status = self.service.get_setup_status()
 
         checks = {check["key"]: check for check in status["checks"]}
-        self.assertTrue(status["is_complete"])
-        self.assertEqual(checks["llm_primary"]["status"], "configured")
-        self.assertEqual(checks["llm_agent"]["status"], "inherited")
+        self.assertFalse(status["is_complete"])
+        self.assertEqual(checks["llm_primary"]["status"], "needs_action")
+        self.assertEqual(checks["llm_agent"]["status"], "needs_action")
 
     def test_get_setup_status_matches_notification_channel_requirements(self) -> None:
         base_lines = [
@@ -580,8 +580,8 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "LITELLM_MODEL": "gemini/gemini-3-flash-preview",
-                "GEMINI_API_KEY": "runtime-secret",
+                "OPENAI_BASE_URL": "https://example.test/v1",
+                "OPENAI_API_KEY": "runtime-secret",
                 "STOCK_LIST": "600519",
             },
             clear=True,
@@ -1922,15 +1922,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["resolved_model"], "openai/deepseek-chat")
 
     @patch("src.llm.native_transport.native_completion")
-    def test_test_llm_channel_allows_ollama_prefix_without_explicit_protocol(self, mock_completion) -> None:
-        mock_completion.return_value = type(
-            "MockResponse",
-            (),
-            {
-                "choices": [type("Choice", (), {"message": type("Message", (), {"content": "OK"})()})()],
-            },
-        )()
-
+    def test_test_llm_channel_rejects_ollama_protocol(self, mock_completion) -> None:
         payload = self.service.test_llm_channel(
             name="lab",
             protocol="",
@@ -1939,7 +1931,9 @@ class SystemConfigServiceTestCase(unittest.TestCase):
             models=["ollama/llama3"],
         )
 
-        self.assertTrue(payload["success"])
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["error_code"], "unsupported_transport")
+        mock_completion.assert_not_called()
         self.assertEqual(payload["resolved_protocol"], "ollama")
         self.assertEqual(payload["resolved_model"], "ollama/llama3")
 

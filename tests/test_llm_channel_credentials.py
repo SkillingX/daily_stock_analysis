@@ -137,6 +137,21 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
             "config": config,
         }
 
+    def test_setup_requires_a_real_endpoint_for_legacy_openai(self) -> None:
+        for base_key in ("", "OPENAI_API_BASE", "OPENAI_BASE_URL"):
+            with self.subTest(base_key=base_key):
+                values = {"OPENAI_API_KEY": SINGLE}
+                if base_key:
+                    values[base_key] = REMOTE
+                checks = self._probe(values)["checks"]
+                self.assertEqual(checks["llm_primary"]["status"], "configured" if base_key else "needs_action")
+                self.assertEqual(checks["llm_agent"]["status"], "inherited" if base_key else "needs_action")
+
+    def test_setup_yaml_inference_matches_runtime(self) -> None:
+        result = self._probe({"LITELLM_CONFIG": self._write_yaml([GOOD]), "FIXTURE_YAML_KEY": SINGLE})
+        self.assertEqual(result["primary"], GOOD)
+        self.assertEqual(result["checks"]["llm_primary"]["status"], "configured")
+
     def test_only_remote_channel_with_blank_list_is_unavailable_everywhere(self) -> None:
         result = self._probe(
             {"LLM_CHANNELS": "bad", **channel_env("bad", API_KEYS=BLANK)}
@@ -315,11 +330,11 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         self.assertEqual(result["runtime"], {})
         self.assertEqual(result["primary"], "")
 
-    def test_qualified_channel_with_single_key_is_recognized_everywhere(self) -> None:
+    def test_qualified_channel_is_preserved_but_requires_transport_migration(self) -> None:
         result = self._probe(self._qualified_channel({"LLM_CUSTOM_API_KEY": SINGLE}))
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         self.assertIn("groq/direct-fixture", result["checks"]["llm_primary"]["message"])
         self.assertEqual(result["issues"], [])
@@ -327,7 +342,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         self.assertEqual(result["runtime"], {"custom": [SINGLE]})
         self.assertEqual(result["primary"], "groq/direct-fixture")
 
-    def test_qualified_channel_supports_explicit_primary_and_agent(self) -> None:
+    def test_qualified_channel_cannot_run_unsupported_primary_and_agent(self) -> None:
         result = self._probe(
             self._qualified_channel(
                 {
@@ -339,7 +354,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "configured"),
+            ("needs_action", "needs_action"),
         )
         self.assertEqual(result["issues"], [])
 
@@ -562,7 +577,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         self.assertEqual(result["issues"], [])
         self.assertEqual(result["runtime"], {"good": [SINGLE], "ugly": [SECOND]})
@@ -574,7 +589,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         self.assertEqual(
             result["issues"],
@@ -602,7 +617,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
             ),
         )
 
-    def test_standalone_direct_model_without_declaration_stays_configured(self) -> None:
+    def test_standalone_direct_model_requires_transport_migration(self) -> None:
         result = self._probe(
             {
                 "LLM_CHANNELS": "good",
@@ -612,7 +627,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         self.assertEqual(result["issues"], [])
         self.assertEqual(result["primary"], "minimax/standalone-fixture")
@@ -625,7 +640,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         )
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         self.assertEqual(result["issues"], [])
         self.assertEqual(result["runtime"], {"good": [SINGLE]})
@@ -691,7 +706,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         # The wizard re-derives from file+process, where the process key wins.
         self.assertEqual(
             (result["checks"]["llm_primary"]["status"], result["checks"]["llm_agent"]["status"]),
-            ("configured", "inherited"),
+            ("needs_action", "needs_action"),
         )
         # The explicitly cleared proposal stays authoritative for validation.
         self.assertEqual(
@@ -762,7 +777,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
                         result["checks"]["llm_primary"]["status"],
                         result["checks"]["llm_agent"]["status"],
                     ),
-                    ("configured", "inherited"),
+                    ("needs_action", "needs_action"),
                 )
                 self.assertEqual(
                     result["issues"],
@@ -787,7 +802,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
                     self.assertEqual(result["issues"], sorted(diagnostics))
                     self.assertEqual(
                         result["checks"]["llm_primary"]["status"],
-                        "configured" if secret else "needs_action",
+                        "needs_action",
                     )
                     self.assertEqual(result["primary"], model)
 
@@ -829,7 +844,7 @@ class ChannelCredentialInterpretationTestCase(unittest.TestCase):
         for proposal in (None, [{"key": alias, "value": ""}]):
             with self.subTest(proposed=proposal is not None):
                 result = self._probe(values, process={alias: SECOND}, validate_items=proposal)
-                self.assertEqual(result["checks"]["llm_primary"]["status"], "configured")
+                self.assertEqual(result["checks"]["llm_primary"]["status"], "needs_action")
                 self.assertEqual(
                     result["issues"],
                     sorted(

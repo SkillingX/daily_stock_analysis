@@ -2608,3 +2608,16 @@ print("USAGE-ROWS:" + _json.dumps(rows))
     # 已知用量行而非未知行：normalized 列 18、cache_observation 非 no_usage。
     assert usage_rows[0][:3] == ["analysis", "openai/fixture", 18], usage_rows
     assert usage_rows[0][3] == 18 and usage_rows[0][4] != "no_usage", usage_rows
+
+
+@pytest.mark.parametrize("model,base", [
+    ("openai/", "https://fixture.example/v1"),
+    ("openai/fixture", "https://fixture.example:abc/v1"),
+    ("openai/fixture", "https://fixture.example:99999/v1"),
+])
+def test_invalid_wire_or_port_rejected_before_dispatch(model: str, base: str) -> None:
+    from src.llm.native_transport import native_draft_block_reason, resolve_native_plan
+
+    assert native_draft_block_reason(model=model, base_url=base)
+    entries = [{"model_name": "fixture", "litellm_params": {"model": model, "api_base": base}}]
+    assert resolve_native_plan("fixture", entries) is None

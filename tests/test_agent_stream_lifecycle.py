@@ -122,8 +122,8 @@ def stream_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tupl
             endless_deadline: float,
             endless_self_stop: float | None = None,
         ) -> None:
-            # Headers go out immediately; body timing follows the script so
-            # tests can separate "headers arrived" from "first SSE chunk".
+            if state.get("header_delay") and self._sleep_observing(state["header_delay"]):
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")

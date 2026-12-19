@@ -17,6 +17,7 @@ from urllib.parse import urlparse, urlunparse
 import requests
 
 from src.config import (
+    ANSPIRE_LLM_BASE_URL_DEFAULT,
     ANSPIRE_LLM_MODEL_DEFAULT,
     SUPPORTED_LLM_CHANNEL_PROTOCOLS,
     Config,
@@ -28,6 +29,7 @@ from src.config import (
     normalize_agent_litellm_model,
     normalize_news_strategy_profile,
     normalize_llm_channel_model,
+    legacy_openai_credentials,
     llm_channel_effective_api_keys,
     parse_env_bool,
     parse_env_int,
@@ -106,21 +108,6 @@ class _LLMDiagnostic:
     message: str
     reason: Optional[str] = None
     details: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class _ChannelTransportRoute:
-    """渠道测试的单一传输路由：实际路径一次解析并预绑定分发。
-
-    ``transport`` 是实际执行路径（"native" | "litellm"）；
-    ``compatibility_reason`` 仅在请求 native 而该草稿形态不被原生接管时
-    标注保持 LiteLLM 的原因（implicit 跟随配置的场景）。``dispatch`` 是
-    预绑定的传输分发可调用，能力探测与基础探测共用同一实例。
-    """
-
-    transport: str
-    compatibility_reason: Optional[str]
-    dispatch: Callable[[Dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
@@ -614,8 +601,7 @@ class SystemConfigService:
     def get_setup_status(self) -> Dict[str, Any]:
         """Return read-only first-run setup status without mutating runtime state."""
         effective_map = self._build_setup_effective_config_map()
-        llm_check = self._build_setup_primary_llm_check(effective_map)
-        agent_check = self._build_setup_agent_llm_check(effective_map, llm_check)
+        llm_check, agent_check = self._setup_model_checks(effective_map)
         checks = [
             llm_check,
             agent_check,
@@ -3084,51 +3070,6 @@ class SystemConfigService:
         )
 
     @classmethod
-    def _provider_has_setup_credentials(
-        cls, provider: str, effective_map: Dict[str, str]
-    ) -> bool:
-        normalized = canonicalize_llm_channel_protocol(provider)
-        if normalized == "ollama":
-            return True
-        if normalized == "gemini" or normalized == "vertex_ai":
-            return cls._has_any_config_value(
-                effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")
-            )
-        if normalized == "anthropic":
-            return cls._has_any_config_value(
-                effective_map, ("ANTHROPIC_API_KEYS", "ANTHROPIC_API_KEY")
-            )
-        if normalized == "deepseek":
-            return cls._has_any_config_value(
-                effective_map, ("DEEPSEEK_API_KEYS", "DEEPSEEK_API_KEY")
-            )
-        if normalized == "openai":
-            if cls._has_any_config_value(
-                effective_map, ("OPENAI_API_KEYS", "OPENAI_API_KEY", "AIHUBMIX_KEY")
-            ):
-                return True
-            if cls._anspire_legacy_shared_keys(effective_map):
-                return True
-            base_url = (effective_map.get("OPENAI_BASE_URL") or "").strip()
-            return channel_allows_empty_api_key("openai", base_url)
-
-        env_prefix = normalized.upper().replace("-", "_")
-        return cls._has_any_config_value(
-            effective_map,
-            (f"{env_prefix}_API_KEYS", f"{env_prefix}_API_KEY"),
-        )
-
-    @classmethod
-    def _has_setup_runtime_source_for_model(
-        cls, model: str, effective_map: Dict[str, str]
-    ) -> bool:
-        normalized_model = (model or "").strip()
-        if not normalized_model:
-            return False
-        provider = _get_litellm_provider(normalized_model)
-        return cls._provider_has_setup_credentials(provider, effective_map)
-
-    @classmethod
     def _infer_setup_legacy_primary_model(cls, effective_map: Dict[str, str]) -> str:
         if cls._has_any_config_value(
             effective_map, ("GEMINI_API_KEYS", "GEMINI_API_KEY")
@@ -3171,146 +3112,44 @@ class SystemConfigService:
             )
         return ""
 
-    def _resolve_setup_primary_model(
-        self, effective_map: Dict[str, str]
-    ) -> Tuple[str, str]:
-        explicit_model = (effective_map.get("LITELLM_MODEL") or "").strip()
-        # Source priority mirrors runtime loading: a usable LiteLLM YAML wins
-        # and env channels (and legacy provider detection) are not consulted
-        # at all, so broken env values cannot break a YAML-backed setup.
-        source, settings_models, declared_unavailable = (
-            SystemConfigService._resolve_llm_settings_models(effective_map)
+    def _setup_model_checks(
+        self, values: Dict[str, str]
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Check the same deployments as runtime without installing a new singleton."""
+        from src.llm.native_transport import resolve_opted_in_native_plan
+
+        path = values.get("LITELLM_CONFIG", "").strip()
+        entries = Config._parse_litellm_yaml(path, env=values) if path else []
+        if not entries and not path:
+            channels = Config._parse_llm_channels(values.get("LLM_CHANNELS", ""), env=values)
+            entries = Config._channels_to_model_list(channels)
+        configured = get_configured_llm_models(entries)
+        model = values.get("LITELLM_MODEL", "").strip() or (
+            configured[0] if configured else self._infer_setup_legacy_primary_model(values)
         )
-        yaml_models = settings_models if source == "yaml" else []
-        channel_models = settings_models if source == "channel" else []
-
-        if explicit_model:
-            if SystemConfigService._direct_model_available(
-                explicit_model, declared_unavailable, effective_map
-            ):
-                return explicit_model, "explicit"
-            if yaml_models:
-                if explicit_model not in set(yaml_models):
-                    return "", "主模型未出现在当前 LiteLLM YAML model_list 中"
-                return explicit_model, "explicit"
-            if channel_models and explicit_model not in set(channel_models):
-                return "", "主模型未出现在当前启用渠道模型列表中"
-            if channel_models or (
-                not _uses_direct_env_provider(explicit_model)
-                and self._has_setup_runtime_source_for_model(
-                    explicit_model, effective_map
-                )
-            ):
-                return explicit_model, "explicit"
-            return "", "主模型缺少可用渠道或匹配的 API Key"
-
-        if yaml_models:
-            return yaml_models[0], "yaml"
-        if channel_models:
-            return channel_models[0], "channel"
-
-        legacy_model = self._infer_setup_legacy_primary_model(effective_map)
-        if legacy_model:
-            return legacy_model, "legacy"
-
-        return "", "尚未检测到主模型配置"
-
-    def _build_setup_primary_llm_check(
-        self, effective_map: Dict[str, str]
-    ) -> Dict[str, Any]:
-        model, source = self._resolve_setup_primary_model(effective_map)
-        if model:
-            source_label = {
-                "explicit": "显式主模型",
-                "yaml": "LiteLLM YAML",
-                "channel": "LLM 渠道",
-                "legacy": "legacy provider",
-            }.get(source, source)
-            return self._setup_check(
-                "llm_primary",
-                "LLM 主渠道",
-                "ai_model",
-                True,
-                "configured",
-                f"已检测到 {source_label}: {model}",
-            )
-        return self._setup_check(
-            "llm_primary",
-            "LLM 主渠道",
-            "ai_model",
-            True,
-            "needs_action",
-            source,
-            "请配置 LITELLM_MODEL、LLM_CHANNELS、LITELLM_CONFIG 或 legacy provider API Key。",
+        agent = normalize_agent_litellm_model(
+            values.get("AGENT_LITELLM_MODEL", ""), configured_models=set(configured)
         )
+        keys, base = legacy_openai_credentials(values.get)
+        if not keys and (keys := self._anspire_legacy_shared_keys(values)):
+            base = values.get("ANSPIRE_LLM_BASE_URL") or ANSPIRE_LLM_BASE_URL_DEFAULT
+        snapshot = Config(llm_model_list=entries, openai_api_keys=keys, openai_base_url=base)
 
-    def _build_setup_agent_llm_check(
-        self,
-        effective_map: Dict[str, str],
-        primary_check: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        agent_model_raw = (effective_map.get("AGENT_LITELLM_MODEL") or "").strip()
-        if not agent_model_raw:
-            if primary_check["status"] == "configured":
-                return self._setup_check(
-                    "llm_agent",
-                    "Agent 渠道",
-                    "agent",
-                    True,
-                    "inherited",
-                    "未单独配置 Agent 主模型，将继承 LLM 主渠道。",
-                )
+        def check(alias: str, key: str, label: str, category: str) -> Dict[str, Any]:
+            if alias and (not path or entries) and resolve_opted_in_native_plan(alias, snapshot):
+                return self._setup_check(key, label, category, True, "configured", f"已配置模型 {alias}")
             return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "needs_action",
-                "Agent 未配置独立模型，且 LLM 主渠道尚不可用。",
-                "请先补齐 LLM 主渠道配置。",
+                key, label, category, True, "needs_action", f"模型 {alias or '未配置'} 缺少可用部署",
+                "请检查 openai/ 模型、API Key 和 OPENAI_BASE_URL 或渠道、YAML 的兼容地址。",
             )
 
-        _source, settings_models, declared_unavailable = (
-            SystemConfigService._resolve_llm_settings_models(effective_map)
-        )
-        configured_models = set(settings_models)
-        agent_model = normalize_agent_litellm_model(
-            agent_model_raw, configured_models=configured_models
-        )
-        if SystemConfigService._direct_model_available(
-            agent_model, declared_unavailable, effective_map
-        ):
-            return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "configured",
-                f"已配置 Agent 主模型: {agent_model}",
-            )
-        if (
-            not configured_models
-            and not _uses_direct_env_provider(agent_model)
-            and self._has_setup_runtime_source_for_model(agent_model, effective_map)
-        ) or agent_model in configured_models:
-            return self._setup_check(
-                "llm_agent",
-                "Agent 渠道",
-                "agent",
-                True,
-                "configured",
-                f"已配置 Agent 主模型: {agent_model}",
-            )
-
-        return self._setup_check(
-            "llm_agent",
-            "Agent 渠道",
-            "agent",
-            True,
-            "needs_action",
-            f"Agent 主模型 {agent_model} 缺少可用渠道或匹配的 API Key。",
-            "请调整 AGENT_LITELLM_MODEL 或补齐对应渠道配置。",
-        )
+        primary = check(model, "llm_primary", "LLM 主渠道", "ai_model")
+        if not agent and primary["status"] == "configured":
+            agent_check = self._setup_check("llm_agent", "Agent 渠道", "agent", True, "inherited",
+                                           "未单独配置 Agent 主模型，将继承 LLM 主渠道。")
+        else:
+            agent_check = check(agent or model, "llm_agent", "Agent 渠道", "agent")
+        return primary, agent_check
 
     def _build_setup_stock_list_check(
         self, effective_map: Dict[str, str]

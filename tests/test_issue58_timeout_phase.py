@@ -134,3 +134,19 @@ def test_response_cap_measured_after_real_admission_wait_beyond_fixture_guard(st
     assert attempt.status == "truncated"
     assert attempt.timeout_phase == "response_total"
     assert state["active"] == 0, "the expired response cap must release the connection"
+
+
+@pytest.mark.parametrize("phase", ["call_budget", "report_budget"])
+def test_budget_expires_before_response_headers(stream_env, phase: str) -> None:
+    adapter, state = stream_env
+    Config._instance.llm_stream_response_timeout = 10
+    Config._instance.llm_stream_first_chunk_timeout = 3
+    state["header_delay"] = 1.2
+    run = ResearchRun(0.8 if phase == "report_budget" else 15)
+    with run.bind():
+        response = adapter.call_completion(_messages(), timeout=0.8 if phase == "call_budget" else 12)
+    assert response.provider == "error"
+    [attempt] = run.attempts
+    assert attempt.timeout_phase == phase
+    assert attempt.outbound
+    _wait_server_idle(state)
