@@ -50,8 +50,10 @@ ENTRY_ANALYSIS = "analysis"
 # same string is the audit row's call_type, so native per-attempt rows and the
 # legacy winner row share one market_review billing classification.
 ENTRY_MARKET_REVIEW = "market_review"
-# Builtin screening model rerank (issue #187): one physical request per run,
-# attributed outside the ordinary-report and market-review ledgers.
+# Builtin screening model rerank (issue #187): one logical rerank per run —
+# transport failover / parameter recovery may still make several physical
+# requests, each keeping its own audit row — attributed outside the
+# ordinary-report and market-review ledgers.
 ENTRY_SCREEN_RERANK = "screen_rerank"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,

@@ -43,7 +43,10 @@ from src.llm.attempt import (
 from src.storage import DatabaseManager
 from src.services.screening import rerank as screening_rerank
 from src.services.screening import service as screening_service
-from src.services.screening.contract import BuiltinScreeningRunResultPayload
+from src.services.screening.contract import (
+    BuiltinScreeningRunPayload,
+    BuiltinScreeningRunResultPayload,
+)
 
 _FROZEN_SESSION = {
     "fetched_at": datetime(2026, 12, 18, 10, 31, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -134,6 +137,23 @@ class ParseModelRankingTest(unittest.TestCase):
     def test_malformed_json_rejected(self) -> None:
         with self.assertRaises(screening_rerank.RerankRejected):
             self._parse('{"order": ["600000", "000001"')
+
+    def test_duplicate_json_keys_rejected(self) -> None:
+        # 真实网关反例：两个 order 键——json.loads 默认后键覆盖前键，第
+        # 二个合法排列会被采纳。重复键是歧义响应：任一对象键位（order/
+        # summary/嵌套对象）重复即整体拒绝，不回显键名。
+        for content in (
+            '{"order": ["999999", "600000", "000001"], '
+            '"order": ["600036", "600000", "000001"], "summary": "依据"}',
+            '{"order": ["600036", "600000", "000001"], '
+            '"summary": "第一依据", "summary": "第二依据"}',
+            '{"order": ["600036", "600000", "000001"], "summary": "依据", '
+            '"meta": {"note": "一", "note": "二"}}',
+        ):
+            with self.subTest(content=content):
+                with self.assertRaises(screening_rerank.RerankRejected) as ctx:
+                    self._parse(content)
+                self.assertIn("重复键", ctx.exception.reason)
 
     def test_malformed_shape_rejected(self) -> None:
         for bad in (
@@ -359,6 +379,26 @@ class ApplyModelRerankTest(unittest.TestCase):
         # 机器编码的回退条目不进 generic degradation（typed rerank.reason
         # 是唯一权威用户解释）；baseline 披露保持原样。
         self.assertEqual([], result["degradation"])
+
+    def test_ambiguous_duplicate_keys_return_rule_order(self) -> None:
+        # 真实网关反例（重复键歧义）：order/summary 任一键位重复都整体拒
+        # 绝，回退同轮规则序——歧义键位之间取规则序的结局一致，不做「后
+        # 键覆盖」的猜测采纳。
+        for content in (
+            '{"order": ["999999", "600000", "000001"], '
+            '"order": ["600036", "600000", "000001"], "summary": "依据"}',
+            '{"order": ["600036", "600000", "000001"], '
+            '"summary": "一", "summary": "二"}',
+        ):
+            with self.subTest(content=content):
+                result = self._apply(content, [_ok_attempt()])
+                self.assertEqual(
+                    ["600000", "000001", "600036"],
+                    [item["code"] for item in result["candidates"]],
+                )
+                self.assertEqual("fallback_invalid_response", result["rerank"]["status"])
+                self.assertFalse(result["llm_ranked"])
+                self.assertEqual("factor", result["ranking_mode"])
 
     def test_truncated_finish_reason_rejected_with_valid_json(self) -> None:
         # 协调者反例：合法完整 JSON 但供应商标记 finish_reason=length。
@@ -781,6 +821,80 @@ class ScreeningServiceRerankTest(unittest.TestCase):
                 [item.code for item in reader.candidates],
             )
 
+    def test_corrupted_stored_summary_surfaces_rule_rows_across_reads(self) -> None:
+        # 独立复审真实反例：存储 applied 块的 summary 被替换成对象（order
+        # 仍精确）——修复前公共 get/list 在严格序列化处 HTTP 500。修复后
+        # 投影边界按现行严格状态块 schema 校验：详情/列表/复算一律规则行
+        # + 如实披露；DB/audit 证据不动，不做旧数据迁移。
+        result = self._screen(
+            enable_model_rerank=True,
+            content=json.dumps(
+                {"order": ["600036", "000001", "600000"], "summary": "将被损坏"}
+            ),
+            attempt=_ok_attempt(),
+        )
+        result.pop("_rerank_send_calls")
+        run_id = result["run_id"]
+
+        # scratch 库内直接改写存储行（绕过任何服务投影，模拟损坏）。
+        from sqlalchemy import select as _select
+
+        from src.storage import ScreeningRun as _ScreeningRun
+
+        with self.db.session_scope() as session:
+            row = session.get(_ScreeningRun, run_id)
+            assert row is not None
+            stored_json = json.loads(row.result_json)
+            stored_json["rerank"]["summary"] = {"text": "对象摘要"}
+            row.result_json = json.dumps(stored_json, ensure_ascii=False)
+
+        svc = screening_service.BuiltinScreeningService(self.config, db_manager=self.db)
+        with patch.object(
+            screening_rerank,
+            "_send_rerank_content",
+            side_effect=AssertionError("读回/复算不得触发模型"),
+        ):
+            stored = svc.get_run(run_id)
+            listed = svc.list_runs()
+            replay = svc.recompute_run(run_id)
+        assert stored is not None and replay is not None
+        projected = stored["result"]
+        # 详情：规则行 + false 旗标 + applied 块清除 + 分叉披露。
+        self.assertIsNone(projected["rerank"])
+        self.assertFalse(projected["llm_ranked"])
+        self.assertEqual("factor", projected["ranking_mode"])
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in projected["candidates"]],
+        )
+        self.assertTrue(
+            any("metadata_diverged" in note for note in projected["degradation"])
+        )
+        # 公共读回形状（get 与 list 同源）经现行严格载荷契约：API 序列化
+        # 不再打挂。
+        BuiltinScreeningRunPayload(**stored)
+        by_id = {run["run_id"]: run for run in listed}
+        self.assertIsNone(by_id[run_id]["result"]["rerank"])
+        self.assertFalse(by_id[run_id]["result"]["llm_ranked"])
+        # 复算：原始存储元数据经既有 overlay 投影——复算规则序 + 损坏原
+        # 因如实披露（不因投影清除而丢失）。
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in replay["candidates"]],
+        )
+        self.assertFalse(replay.get("llm_ranked"))
+        self.assertTrue(
+            any("replay_diverged" in note for note in replay["degradation"])
+        )
+        # DB/audit 证据不动：存储行仍是损坏 applied 原样（未回写迁移）。
+        with self.db.session_scope() as session:
+            again = session.scalars(
+                _select(_ScreeningRun).where(_ScreeningRun.run_id == run_id)
+            ).one()
+            raw_again = json.loads(again.result_json)
+        self.assertEqual("applied", raw_again["rerank"]["status"])
+        self.assertEqual({"text": "对象摘要"}, raw_again["rerank"]["summary"])
+
     def test_corrupted_stored_order_surfaces_plain_rules_with_disclosure(self) -> None:
         # 存储元数据损坏（重复码顶替缺失码、长度不变）：投影清除 applied
         # 状态块、保持规则序 + 旗标 false + 诚实披露，不留 applied 配
@@ -847,15 +961,23 @@ class ScreeningServiceRerankTest(unittest.TestCase):
 
     def test_recompute_restores_stored_adopted_order_without_model(self) -> None:
         # 重启复算：确定性规则重放后按存储采用序恢复（文档承诺「相同的候
-        # 选、排名」），全程零模型调用。
+        # 选、排名」），全程零模型调用。模型响应必须携带 summary（采纳条
+        # 件）：否则运行回退、live 结果与复算同为规则序，断言会退化成
+        # fallback 自比较——这里同时断言采用序 ≠ 规则序防回归。
         result = self._screen(
             enable_model_rerank=True,
-            content=json.dumps({"order": ["000001", "600000", "600036"]}),
+            content=json.dumps(
+                {"order": ["000001", "600036", "600000"], "summary": "重启复算排序"}
+            ),
             attempt=_ok_attempt(),
         )
         result.pop("_rerank_send_calls")
         run_id = result["run_id"]
         adopted = [item["code"] for item in result["candidates"]]
+        # 采纳确实发生且与规则序不同（600000/000001/600036）。
+        self.assertEqual("applied", result["rerank"]["status"])
+        self.assertEqual(["000001", "600036", "600000"], adopted)
+        self.assertNotEqual(["600000", "000001", "600036"], adopted)
 
         DatabaseManager.reset_instance()
         restarted_db = DatabaseManager(db_url=self.db_url)
@@ -867,7 +989,7 @@ class ScreeningServiceRerankTest(unittest.TestCase):
         ):
             replay = svc.recompute_run(run_id)
         assert replay is not None
-        self.assertEqual(adopted, [item["code"] for item in replay["candidates"]])
+        self.assertEqual(["000001", "600036", "600000"], [item["code"] for item in replay["candidates"]])
         self.assertEqual([1, 2, 3], [item["rank"] for item in replay["candidates"]])
 
 
@@ -1259,6 +1381,54 @@ class LoopbackNativeRerankTest(unittest.TestCase):
         self.assertEqual(
             ["prompt_tokens", "completion_tokens"], rows[0]["unknown_fields"]
         )
+
+    def test_native_loopback_out_of_range_usage_is_unknown_with_audit_row(self) -> None:
+        # 协调者独立真实网关反例：usage.total_tokens=2**63 超过 SQLite 有
+        # 符号 64 位上限。修复前：归一化把它当「已知用量」，审计行写入时
+        # OverflowError 静默丢行（usage_known=true、record id null、观测
+        # POST 无行）。修复后：超界计数与派生总量归一 invalid/unknown，但
+        # 该次实际 POST 仍保留一条原始载荷审计行，与显式已知零可区分。
+        self.response_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"order": ["600036", "600000", "000001"], "summary": "依据"}
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 9, "total_tokens": 2**63},
+            }
+        ).encode()
+        result = self._screen(enable_model_rerank=True)
+        # 排列合法性与用量口径独立：合法排列仍采纳。
+        self.assertEqual("applied", result["rerank"]["status"])
+        evidence = result["rerank"]["attempts"]
+        self.assertEqual(1, len(evidence))
+        self.assertFalse(evidence[0]["usage_known"])
+        self.assertIsInstance(evidence[0]["usage_record_id"], int)
+        self.assertEqual(1, len(self.requests))
+        rows = self._rerank_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual("unknown", rows[0]["completeness"])
+        self.assertEqual(
+            ["prompt_tokens", "completion_tokens", "total_tokens"],
+            rows[0]["unknown_fields"],
+        )
+        # 原始供应商载荷随唯一审计行保留（审计可查，非编造零）。
+        from sqlalchemy import select as _select
+
+        from src.storage import LLMUsage
+
+        with self.db.session_scope() as session:
+            audit_row = session.scalars(
+                _select(LLMUsage).where(LLMUsage.call_type == ENTRY_SCREEN_RERANK)
+            ).one()
+            self.assertIsNotNone(audit_row.provider_usage_json)
+            self.assertIn("9223372036854775808", audit_row.provider_usage_json)
 
 
 class _LoopbackHandler(BaseHTTPRequestHandler):

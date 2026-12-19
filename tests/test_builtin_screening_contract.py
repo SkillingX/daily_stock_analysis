@@ -86,6 +86,47 @@ class BuiltinScreeningEngineContractTest(unittest.TestCase):
         )
 
 
+class RerankAdoptedOrderProjectionContractTest(unittest.TestCase):
+    """order 投影的 icontract 后置条件真实生效（#187 复审补充）。
+
+    ``_apply_adopted_order`` 成功投影必须保持候选身份与数量、重编连续
+    1 起 rank 且模型旗标全真；无效排列（重复码顶替缺失码等）返回 None。
+    """
+
+    @staticmethod
+    def _candidates() -> list:
+        return [
+            {"rank": 1, "code": "600000", "llm_ranked": False},
+            {"rank": 2, "code": "000001", "llm_ranked": False},
+            {"rank": 3, "code": "600036", "llm_ranked": False},
+        ]
+
+    def test_successful_projection_keeps_identity_ranks_and_flags(self) -> None:
+        from src.services.screening import rerank
+
+        ordered = rerank._apply_adopted_order(
+            self._candidates(), ["600036", "600000", "000001"]
+        )
+        assert ordered is not None
+        # 后置条件逐项核对：身份与数量、连续 1 起 rank、模型旗标全真。
+        self.assertEqual(3, len(ordered))
+        self.assertEqual(
+            {"600000", "000001", "600036"}, {item["code"] for item in ordered}
+        )
+        self.assertEqual([1, 2, 3], [item["rank"] for item in ordered])
+        self.assertTrue(all(item["llm_ranked"] is True for item in ordered))
+
+    def test_invalid_permutation_returns_none(self) -> None:
+        from src.services.screening import rerank
+
+        # None 是无效排列的合同结局：重复码顶替缺失码（长度相等但集合不等）。
+        self.assertIsNone(
+            rerank._apply_adopted_order(self._candidates(), ["600000", "600000", "000001"])
+        )
+        # 长度不等（漏报）同样 None。
+        self.assertIsNone(rerank._apply_adopted_order(self._candidates(), ["600000"]))
+
+
 class StrictDailyFrameContractTest(unittest.TestCase):
     """日线严格资格帧的 icontract 不变式真实生效（#194）。
 

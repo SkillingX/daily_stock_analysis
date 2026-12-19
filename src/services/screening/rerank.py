@@ -13,8 +13,8 @@
   截断（``length``/``content_filter``）、缺失/null/``tool_calls``/未知
   终结状态一律回退同轮规则序并披露准确原因；响应必须是候选集的精确
   排列且携带有用的非空白排序依据（``summary`` 作为数据校验：缺失、
-  空白、非字符串或含不可序列化的孤立代理都拒绝）。畸形/超界/病态深
-  嵌套 JSON 同样拒绝；绝不为失败结果重跑规则引擎。
+  空白、非字符串或含不可序列化的孤立代理都拒绝）。重复键/畸形/超界/
+  病态深嵌套 JSON 同样拒绝；绝不为失败结果重跑规则引擎。
 - 采纳时采用序只进 ``rerank.order`` additive 元数据：持久化候选与
   flags 保持规则形状（旧 strict reader 可读，回退旧代码读到真实规则
   序），公共响应由 :func:`project_adopted_result` 单一投影恢复采用序
@@ -27,7 +27,11 @@ import json
 import logging
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+import icontract as icontract_mod
+from pydantic import ValidationError
+
 from src.config import Config
+from src.services.screening.contract import BuiltinScreeningRerankStatus
 from src.llm.attempt import (
     ENTRY_SCREEN_RERANK,
     ModelAttempt,
@@ -99,12 +103,31 @@ def _serializable_text(text: str) -> bool:
     return True
 
 
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """``json.loads`` 的 ``object_pairs_hook``：对象出现重复键即整体拒绝。
+
+    Python ``json.loads`` 默认后键覆盖前键：真实网关返回过两个 ``order``
+    键（首个含候选集之外的完整计数、第二个是合法排列），后键覆盖后精确
+    排列校验完全通过并被采纳。重复键本身就是歧义响应，任一键位（含
+    ``summary`` 与嵌套对象）出现重复一律拒绝回退，不做「取哪个键」的猜
+    测。直接抛 :class:`RerankRejected`（``json.loads`` 原样传播，外层只
+    捕 ValueError/RecursionError）；不回显键名——模型返回的外来标识与
+    既有 reason 契约一致不进公共原因。
+    """
+    obj: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise RerankRejected("模型响应 JSON 对象含重复键，拒绝采纳")
+        obj[key] = value
+    return obj
+
+
 def parse_model_ranking(content: str, *, valid_codes: Sequence[str]) -> ParsedRanking:
     """严格解析并校验模型排序：精确排列 + 有用非空依据才被接受。
 
-    任何畸形（非法/超界/病态深嵌套 JSON、形状不符、未知码、重复码、
-    漏报）抛 :class:`RerankRejected`——即使数量恰好等于候选数（表面满
-    覆盖）也不例外：未知或重复码可能顶替了应出现的候选。
+    任何畸形（非法/超界/病态深嵌套或重复键 JSON、形状不符、未知码、
+    重复码、漏报）抛 :class:`RerankRejected`——即使数量恰好等于候选数
+    （表面满覆盖）也不例外：未知或重复码可能顶替了应出现的候选。
     ``summary`` 是排序依据（prompt 承诺的数据）：缺失、空白、非字符串
     或含孤立代理（采纳会撞 API/存储序列化失败）都拒绝回退，不做清洗
     采纳；有效时截断到存储上界。
@@ -115,7 +138,7 @@ def parse_model_ranking(content: str, *, valid_codes: Sequence[str]) -> ParsedRa
     if len(text) > _MAX_RESPONSE_CHARS:
         raise RerankRejected("模型响应超出解析上界，拒绝采纳")
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
     except (ValueError, RecursionError):
         # 深嵌套会在解码器触发 RecursionError 而非 ValueError，同样按
         # 畸形响应回退，不让其冒泡成整轮运行失败。
@@ -210,7 +233,8 @@ def _send_rerank_content(
     max_tokens: int,
     config: Config,
 ) -> str:
-    """发送一次物理重排请求；本次逻辑运行的全部 attempt 由调用方以
+    """发起一次逻辑重排调度；传输层按既有语义可能产生多次物理请求
+    （参数恢复重试、备用部署 failover），全部 attempt 由调用方以
     ``attempt_collector`` 收集（异常路径同样可见）。
 
     经 ``attempt_scope`` 把物理请求归属到 ``screen_rerank`` 审计入口（统
@@ -402,6 +426,20 @@ def apply_model_rerank(result: Dict[str, Any], *, config: Config) -> Dict[str, A
     return result
 
 
+@icontract_mod.ensure(
+    lambda result, candidates: (
+        result is None
+        or (
+            len(result) == len(candidates)
+            and {str(item.get("code") or "") for item in result}
+            == {str(item.get("code") or "") for item in candidates}
+            and [item.get("rank") for item in result]
+            == list(range(1, len(result) + 1))
+            and all(item.get("llm_ranked") is True for item in result)
+        )
+    ),
+    "成功投影保持候选身份与数量、重编连续 1 起 rank 且模型旗标全真（无效排列返回 None）",
+)
 def _apply_adopted_order(
     candidates: List[Dict[str, Any]], order: Sequence[str]
 ) -> Optional[List[Dict[str, Any]]]:
@@ -431,26 +469,41 @@ def _project_stored_adoption(
     """统一的 order+flags 投影核心（live / get-list 历史 / 重启复算共用）。
 
     applied ``rerank.order`` 与候选集合精确一致 → 候选按采用序输出、
-    rank 重编、顶层与候选级 ``llm_ranked``/``ranking_mode`` 置真；无
-    applied 块（旧记录、回退运行）→ 原样返回；applied 元数据缺失或与
-    候选集合不一致（存储损坏/数据漂移）→ 投影为 plain rules：清除
-    applied 状态块（只动投影，存储侧 audit 证据不变）并如实追加披露，
-    不留下 ``rerank.status=applied`` 配 factor 旗标的沉默矛盾形状。
+    rank 重编、顶层与候选级 ``llm_ranked``/``ranking_mode`` 置真；null/
+    absent 块（旧记录）原样返回；**有效**非 applied 块（回退运行）原样
+    保留状态与原因；present 块经现行严格状态块 schema 校验，畸形（任意
+    字段形状损坏）或 applied 元数据与候选集合不一致（存储损坏/数据漂
+    移）→ 投影为 plain rules：清除状态块（只动投影，存储侧 audit 证据
+    不变）并如实追加披露，不留下会打挂严格读回或 ``applied`` 配 factor
+    旗标的沉默矛盾形状。
     """
     rerank_block = result.get("rerank")
-    if not isinstance(rerank_block, dict) or rerank_block.get("status") != "applied":
+    if rerank_block is None:
+        # 旧行的 null/absent 原样 bypass（零语义改写）。
         return result
-    # 存储投影类型门：order 必须本身就是字符串列表（契约形状）；缺失、
-    # 非列表或混入非字符串条目（如数字码——强转能让相等性检查通过、
-    # 却把非字符串留在 rerank.order 里撞 strict 序列化）都走 plain-rules
-    # 投影并披露，不做逐条强转。
-    stored_order = rerank_block.get("order")
-    ordered: Optional[List[Dict[str, Any]]] = None
-    if isinstance(stored_order, list) and all(
-        isinstance(code, str) for code in stored_order
-    ):
+    validated: Optional[BuiltinScreeningRerankStatus] = None
+    if isinstance(rerank_block, dict):
+        # 存储投影先按现行严格状态块 schema 校验元数据整体（order/summary/
+        # attempts 形状）：历史 result JSON 是任意数据，恰好精确排列但
+        # supplemental 字段畸形（如 summary 被替换成对象）的块若原样放
+        # 行，会在公共读回的严格序列化处打挂（HTTP 500）。
+        try:
+            validated = BuiltinScreeningRerankStatus(**rerank_block)
+        except ValidationError:
+            validated = None
+    if validated is not None and validated.status != "applied":
+        # 有效非 applied 块（回退/不可用等）：状态与原因原样保留。
+        return result
+    if validated is None:
+        # 畸形 present 块（任意形状损坏，含非 dict）与无效排列一样按损坏
+        # 处理：plain-rules 投影 + 如实披露（DB/audit 证据不动），不留
+        # 下会让严格读回打挂的形状。
+        ordered = None
+    else:
+        # ``validated.order`` 已是 schema 校验过的字符串列表（缺失时缺省
+        # 空 → 精确排列校验失败 → 损坏路径）；不再重复手工类型门。
         ordered = _apply_adopted_order(
-            list(result.get("candidates") or []), stored_order
+            list(result.get("candidates") or []), validated.order
         )
     if ordered is None:
         projected = dict(result)

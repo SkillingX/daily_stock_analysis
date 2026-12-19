@@ -318,9 +318,14 @@ class BuiltinScreeningService:
         特征回调零出站重放（live 与重放共用同一纯函数与同一时钟）。相位、
         会话日、排名与资格计数全部来自同一纯函数；复算只作一致性验证，
         不回写存储，也不通过 Web 暴露原始重放载荷。
+
+        读同一原始存储行（引擎门保留）：重排 overlay 必须看到未经公共投
+        影的 ``rerank`` 元数据——投影会在损坏时清除 applied 块，丢失文档
+        承诺的损坏/漂移披露原因；原始形状经既有 overlay 逻辑统一给出损
+        坏或一致结局，全程零模型调用。
         """
-        stored = self.get_run(run_id)
-        if stored is None:
+        stored = self._ensure_repo().get(run_id)
+        if stored is None or stored.get("engine") != builtin_engine.ENGINE_ID:
             return None
         snapshot_payload = self._ensure_repo().get_snapshot_payload(run_id)
         if snapshot_payload is None:
@@ -359,8 +364,9 @@ class BuiltinScreeningService:
                 stored["params"].get("daily_enrich_max_candidates", 100)
             ),
         )
-        # get_run 已投影公共形状；采用序恢复取存储 rerank 元数据（零模型调用）。
-        return restore_rerank_order_for_replay(replay, stored["result"])
+        # overlay 取原始存储 rerank 元数据（零模型调用）：损坏/漂移经投影
+        # 核心如实披露 replay_diverged，不静默丢失原始 applied 形状。
+        return restore_rerank_order_for_replay(replay, stored.get("result") or {})
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:
         # 历史读回 = 同一公共投影：存储保持规则形状，applied 行恢复采用序
