@@ -13,14 +13,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import random
 import re
-import sys
 import time
 from typing import Any, List, Optional, Tuple, cast
 
-from src.llm.concurrency import limited_completion
-from src.config import Config, get_config
+from src.config import get_config
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.generation_params import apply_minimax_reasoning_params
 from src.llm.native_transport import (
@@ -33,15 +30,6 @@ logger = logging.getLogger(__name__)
 # 图像识股入口的一次性「保持 LiteLLM」标签集合（原生传输 opt-in 共用判定）。
 _vision_native_labels_seen: set[str] = set()
 
-
-class _LiteLLMPlaceholder:
-    """Provide a patchable placeholder before litellm is imported."""
-
-    completion = None
-
-
-# Keep a patchable module attribute while still avoiding a hard import at module load.
-litellm = sys.modules.get("litellm") or _LiteLLMPlaceholder()
 
 EXTRACT_PROMPT = """请分析这张股票市场截图或图片，提取其中所有可见的股票代码及名称。
 
@@ -240,20 +228,10 @@ def _resolve_vision_model() -> str:
     return model
 
 
-def _get_api_keys_for_model(model: str, cfg: Config) -> List[str]:
-    """Return available API keys for the given litellm model."""
-    if model.startswith("gemini/") or model.startswith("vertex_ai/"):
-        return [k for k in cfg.gemini_api_keys if k and len(k) >= 8]
-    if model.startswith("anthropic/"):
-        return [k for k in cfg.anthropic_api_keys if k and len(k) >= 8]
-    return [k for k in cfg.openai_api_keys if k and len(k) >= 8]
-
-
 def _call_litellm_vision(
-    image_b64: str, mime_type: str, api_key: Optional[str] = None
+    image_b64: str, mime_type: str
 ) -> str:
-    """Extract stock codes from an image using litellm (all providers via OpenAI vision format)."""
-    global litellm
+    """Extract stock codes from an image using OpenAI-compatible vision."""
     cfg = get_config()
     model = _resolve_vision_model()
     if not model:
@@ -274,7 +252,6 @@ def _call_litellm_vision(
     # 已验证形态（openai 兼容 + 显式 api_base）的视觉模型经共享原生边界
     # 直连，api_base/api_key/extra_headers 由部署自带——YAML/Channels 的
     # Vision 专用部署不要求 legacy env key，也不套用 legacy aihubmix 头。
-    # 其余渠道保持既有 LiteLLM 路径（一次性标签）。
     native_plan = resolve_opted_in_native_plan(
         model, cfg, labels_seen=_vision_native_labels_seen
     )
@@ -304,44 +281,7 @@ def _call_litellm_vision(
                 return cast(str, native_content)
         raise ValueError("Native vision returned empty response")
 
-    keys = _get_api_keys_for_model(model, cfg)
-    if not keys:
-        raise ValueError(f"No API key found for vision model {model}")
-    key = api_key if api_key and api_key in keys else random.choice(keys)
-
-    call_kwargs = {
-        "model": model,
-        "messages": base_messages,
-        "max_tokens": 1024,
-        "api_key": key,
-        "timeout": VISION_API_TIMEOUT,
-    }
-    # Add api_base and custom headers for OpenAI-compatible providers
-    if (
-        not model.startswith("gemini/")
-        and not model.startswith("anthropic/")
-        and not model.startswith("vertex_ai/")
-    ):
-        if cfg.openai_base_url:
-            call_kwargs["api_base"] = cfg.openai_base_url
-        if cfg.openai_base_url and "aihubmix.com" in cfg.openai_base_url:
-            call_kwargs["extra_headers"] = {"APP-Code": "GPIJ3886"}
-
-    call_kwargs = apply_minimax_reasoning_params(
-        call_kwargs,
-        [model],
-        cfg.minimax_reasoning_effort,
-    )
-
-    if getattr(litellm, "completion", None) is None:
-        import litellm as litellm_module
-
-        litellm = litellm_module
-    response = limited_completion(cast(Any, litellm).completion, **call_kwargs)
-    choices = getattr(response, "choices", None) if response is not None else None
-    if choices and choices[0].message.content:
-        return cast(str, choices[0].message.content)
-    raise ValueError("LiteLLM vision returned empty response")
+    raise ValueError(f"No supported native vision deployment for {model}")
 
 
 def extract_stock_codes_from_image(
@@ -378,13 +318,11 @@ def extract_stock_codes_from_image(
 
     image_b64 = base64.b64encode(image_bytes).decode("ascii")
     model = _resolve_vision_model()
-    keys = _get_api_keys_for_model(model, get_config())
 
     last_error: Optional[Exception] = None
     for attempt in range(3):
         try:
-            key = random.choice(keys) if keys else None
-            raw = _call_litellm_vision(image_b64, mime_type, api_key=key)
+            raw = _call_litellm_vision(image_b64, mime_type)
             logger.debug("[ImageExtractor] raw LLM response:\n%s", raw)
             items = _parse_items_from_text(raw)
             logger.info(

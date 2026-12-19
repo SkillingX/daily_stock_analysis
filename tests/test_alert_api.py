@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -17,16 +16,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 from fastapi.testclient import TestClient
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.app import create_app
 from src.config import Config
 from src.repositories.alert_repo import AlertRepository
-from src.services.alert_service import AlertService
 from src.services.portfolio_service import PortfolioService
 from src.storage import AlertCooldownRecord, AlertNotificationRecord, AlertTriggerRecord, Base, DatabaseManager
 

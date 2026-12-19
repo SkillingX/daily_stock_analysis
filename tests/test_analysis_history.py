@@ -11,17 +11,12 @@ A股自选股智能分析系统 - 分析历史存储单元测试
 
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 try:
     from fastapi.testclient import TestClient

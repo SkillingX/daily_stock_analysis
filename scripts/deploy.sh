@@ -6,7 +6,7 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VENV_DIR="$APP_DIR/venv"
+ENV_ROOT="$APP_DIR/.deploy-envs"
 LOG_DIR="$APP_DIR/logs"
 DATA_DIR="$APP_DIR/data"
 REPORTS_DIR="$APP_DIR/reports"
@@ -17,7 +17,42 @@ cd "$APP_DIR"
 echo "[1/6] 检查必要目录..."
 mkdir -p "$LOG_DIR" "$DATA_DIR" "$REPORTS_DIR"
 
-echo "[2/6] 构建前端静态资源..."
+mkdir -p "$ENV_ROOT"
+VENV_DIR=$(mktemp -d "$ENV_ROOT/release.XXXXXXXX")
+echo "[2/6] 创建独立候选环境 $VENV_DIR"
+python3 -m venv "$VENV_DIR"
+PYTHON="$VENV_DIR/bin/python"
+"$PYTHON" -m pip install -r requirements.txt -q
+"$PYTHON" -m pip check
+echo "[3/6] 检查依赖与 API、Scheduler 模型路由..."
+"$PYTHON" scripts/check_tool_deps.py --routes
+# Resolve the same .env as main.py before stopping the current process.
+listen=$("$PYTHON" - <<'PYTHON'
+import os
+import socket
+from src.config import setup_env
+
+setup_env()
+host = os.getenv("WEBUI_HOST") or "0.0.0.0"
+port = int(os.getenv("API_PORT") or os.getenv("WEBUI_PORT") or 8000)
+if not 1 <= port <= 65535:
+    raise ValueError("Invalid API port")
+socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+print(host, port)
+PYTHON
+)
+read -r WEBUI_HOST WEBUI_PORT <<< "$listen"
+export WEBUI_HOST WEBUI_PORT
+HOST="$WEBUI_HOST"
+PORT="$WEBUI_PORT"
+case "$HOST" in
+    0.0.0.0) probe_host=127.0.0.1 ;;
+    ::) probe_host='[::1]' ;;
+    *:*) probe_host="[$HOST]" ;;
+    *) probe_host="$HOST" ;;
+esac
+
+echo "[4/6] 构建前端静态资源..."
 if [ -f "$FRONTEND_DIR/package.json" ]; then
     if command -v npm &>/dev/null; then
         echo "  安装前端依赖..."
@@ -31,63 +66,55 @@ else
     echo "  WARNING: 未找到前端项目，跳过构建"
 fi
 
-echo "[3/6] 检查虚拟环境..."
-if [ ! -f "$VENV_DIR/bin/activate" ]; then
-    echo "  未找到虚拟环境，正在创建..."
-    python3 -m venv "$VENV_DIR"
+echo "[5/6] 检查当前服务..."
+previous="$APP_DIR/venv"
+if [[ -L "$ENV_ROOT/current" ]]; then
+    previous=$(readlink "$ENV_ROOT/current")
 fi
-source "$VENV_DIR/bin/activate"
-
-echo "[4/7] 安装/更新 Python 依赖..."
-pip install --no-cache-dir -r requirements.txt -q
-
-# issue #58：普通工具声明会进入 LiteLLM 的懒加载 MCP 导入路径；pip check、
-# 健康检查与普通模块导入识别不了这一缺口。预检必须在停止旧服务之前完成，
-# 失败时保留旧服务继续运行并中止切换。
-echo "[5/7] 工具依赖预检（安装后、停止旧服务前）..."
-if ! "$VENV_DIR/bin/python" scripts/check_tool_deps.py; then
-    echo "  预检失败：工具处理依赖不兼容，旧服务未停止，本次部署已中止。"
-    exit 1
-fi
-
-echo "[6/7] 停止旧服务..."
-OLD_PID=$(pgrep -f "venv/bin/python.*main.py.*--serve-only" || true)
-if [ -n "$OLD_PID" ]; then
-    echo "  停止现有进程 PID=$OLD_PID ..."
-    kill "$OLD_PID" 2>/dev/null || true
-    sleep 2
-    if kill -0 "$OLD_PID" 2>/dev/null; then
-        kill -9 "$OLD_PID" 2>/dev/null || true
+# Only replace a service launched from this project's previous interpreter.
+old_pid=$(ps -eo pid=,command= | awk -v cmd="$previous/bin/python main.py --serve-only " '
+    { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") }
+    index($0,cmd)==1 { print pid }')
+if [[ -n "$old_pid" ]]; then
+    [[ "$old_pid" =~ ^[0-9]+$ ]] || { echo "发现多个旧服务，停止部署"; exit 1; }
+    kill -TERM "$old_pid"
+    for i in {1..60}; do
+        kill -0 "$old_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$old_pid" 2>/dev/null; then
+        echo "旧服务尚未退出，停止部署"
+        exit 1
     fi
-    echo "  旧服务已停止"
-else
-    echo "  未发现运行中的服务"
 fi
 
-echo "[7/7] 启动新服务..."
-nohup "$VENV_DIR/bin/python" main.py --serve-only --host 0.0.0.0 --port 8000 \
+# An unrelated listener must not satisfy our health check while Python imports.
+"$PYTHON" - <<'PYTHON'
+import os
+import socket
+
+host = os.environ["WEBUI_HOST"]
+with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    probe.bind((host, int(os.environ["WEBUI_PORT"])))
+PYTHON
+echo "[6/6] 启动并验证候选服务..."
+nohup "$PYTHON" main.py --serve-only --host "$HOST" --port "$PORT" \
     > "$LOG_DIR/deploy_stdout.log" 2>&1 &
 NEW_PID=$!
-echo "  服务已启动 (PID=$NEW_PID)"
-
-echo "  等待服务就绪..."
-for i in $(seq 1 60); do
-    if curl -sf http://localhost:8000/health > /dev/null 2>&1; then
-        echo "  服务就绪 (耗时 ${i}s)"
-        break
-    fi
-    if [ "$i" -eq 60 ]; then
-        echo "  WARNING: 服务未在 60s 内响应健康检查"
-        echo "  请检查日志: tail -50 $LOG_DIR/deploy_stdout.log"
-    fi
+for i in {1..60}; do
     sleep 1
+    kill -0 "$NEW_PID" 2>/dev/null || break
+    if curl --noproxy '*' --max-time 2 -fs "http://$probe_host:$PORT/health" >/dev/null &&
+       kill -0 "$NEW_PID" 2>/dev/null; then
+        if [[ -x "$previous/bin/python" ]]; then
+            ln -sfn "$previous" "$ENV_ROOT/previous"
+        fi
+        ln -sfn "$VENV_DIR" "$ENV_ROOT/current"
+        echo "部署完成 PID=${NEW_PID}，端口=${PORT}，环境=$VENV_DIR"
+        exit 0
+    fi
 done
-
-echo ""
-echo "====== 部署完成 ======"
-echo "  PID:      $NEW_PID"
-echo "  端口:     8000"
-echo "  日志:     $LOG_DIR/"
-echo "  数据:     $DATA_DIR/"
-echo "  报告:     $REPORTS_DIR/"
-echo "======================"
+kill -TERM "$NEW_PID" 2>/dev/null || true
+echo "候选服务启动失败。请恢复上一版代码并使用 $previous/bin/python 重启，保留现有数据。" >&2
+exit 1

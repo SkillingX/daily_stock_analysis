@@ -406,10 +406,10 @@ def test_native_direct_shaping_wire_models_and_cached_retry(
         clear_litellm_generation_param_recovery_cache()
 
 
-def test_supply_chain_fetch_disabled_keeps_litellm_legacy_path(
+def test_supply_chain_fetch_legacy_env_uses_native(
     tmp_path: Path, gateway: dict[str, Any], config_guard: None
 ) -> None:
-    # 原生关闭：legacy env 模式（OPENAI_API_BASE/KEY）经 LiteLLM 真实出站。
+    # 旧配置（OPENAI_API_BASE/KEY）经原生路径 真实出站。
     gateway["content"] = _SUPPLY_CHAIN_CONTENT
     env = {
         "LITELLM_MODEL": "openai/MiniMax-M3.1-Flash",

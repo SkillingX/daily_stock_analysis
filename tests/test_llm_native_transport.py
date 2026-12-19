@@ -582,8 +582,6 @@ with run.bind():
         {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
           "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
     first = next(iter(stream))
     assert first is not None
@@ -718,8 +716,6 @@ with run.bind():
         {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
           "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
     first = next(iter(stream))
     text = first["choices"][0]["delta"]["content"]
@@ -1140,7 +1136,7 @@ with run.bind():
 # ---------------------------------------------------------------------------
 
 
-def test_native_disabled_default_keeps_litellm(
+def test_native_is_default_without_setting(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
     base, observed = provider
@@ -1152,34 +1148,18 @@ def test_native_disabled_default_keeps_litellm(
     assert observed["count"] == 1
 
 
-def test_unsupported_channel_falls_back_to_litellm_with_label(
+def test_legacy_endpoint_uses_native_transport(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
-    """legacy 配置（无 model_list 条目）下原生拒绝接管的渠道走 LiteLLM 且日志标注。"""
     base, observed = provider
     observed["script"] = [{}]
     result = run_native(
-        tmp_path,
-        base,
-        '''
-import logging
-records: list[str] = []
-
-class _Capture(logging.Handler):
-    def emit(self, record: logging.LogRecord) -> None:
-        records.append(record.getMessage())
-
-capture = _Capture(level=logging.WARNING)
-logging.getLogger().addHandler(capture)
-text = GeminiAnalyzer().generate_text("hello")
-assert text, text
-labels = [m for m in records if "native" in m.lower() and "openai/fixture" in m]
-assert labels, records
-''',
+        tmp_path, base,
+        'assert GeminiAnalyzer().generate_text("hello")\nassert "litellm" not in sys.modules',
         legacy=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert observed["count"] == 1  # 请求经 LiteLLM 直连路径到达回环供应商
+    assert observed["count"] == 1
 
 
 def test_incomplete_line_drip_is_bounded_by_shared_deadline(
@@ -1363,7 +1343,7 @@ result = SystemConfigService().test_llm_channel(
 )
 assert not result["success"], result
 assert result["error_code"] == "unsupported_transport", result
-assert "LiteLLM" in result["message"], result
+assert "OpenAI-compatible" in result["message"], result
 ''',
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1584,8 +1564,6 @@ with run.bind():
         {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
           "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
     first = next(iter(stream))
     assert first["choices"][0]["delta"]["tool_calls"], first  # 调用方已收到工具 delta
@@ -1639,8 +1617,6 @@ with run.bind():
         {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
           "max_tokens": 64, "timeout": 3.0, "temperature": 0.7, "stream": True}},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
     first = next(iter(stream))
     assert first["choices"][0]["delta"]["content"] == "VISIBLE-TEXT", first
@@ -1857,8 +1833,6 @@ with run.bind():
         {{"model": "openai/fixture", "messages": [{{"role": "user", "content": "hi"}}],
           "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True}},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
     iterator = iter(stream)
     first = next(iterator)
@@ -2296,10 +2270,10 @@ with run.bind():
 # ---------------------------------------------------------------------------
 
 
-def test_implicit_native_settings_unsupported_draft_runs_litellm_with_label(
+def test_implicit_native_settings_unsupported_draft_rejected_before_send(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
-    """全局 native 但草稿形态不被原生接管：实际走 LiteLLM 并标注原因。"""
+    """全局 native 但草稿形态不被原生接管：请求前明确拒绝。"""
     base, observed = provider
     observed["script"] = [{}]
     result = run_native(
@@ -2311,15 +2285,12 @@ result = SystemConfigService().test_llm_channel(
     name="fixture", protocol="openai", base_url=base, api_key="k-implicit",
     models=["deepseek/deepseek-chat"], transport=None,
 )
-assert result["success"], result
-details = result["details"]
-assert details["transport"] == "litellm", details  # 实际路由，非请求值
-assert "deepseek/" in details.get("compatibility_reason", ""), details
+assert not result["success"], result
+assert "deepseek/" in str(result)
 ''',
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert_native_active(result)
-    assert observed["count"] == 1  # 实际出站恰一次（LiteLLM 直连路径）
+    assert observed["count"] == 0
 
 
 def test_explicit_native_transport_native_deployment_repr_safe() -> None:
@@ -2497,8 +2468,6 @@ with run.bind(), attempt_scope(ENTRY_ANALYSIS, "race_regression", stock_code="60
         {"model": "openai/fixture", "messages": [{"role": "user", "content": "hi"}],
          "max_tokens": 64, "timeout": 10.0, "temperature": 0.7, "stream": True},
         config=analyzer._get_runtime_config(),
-        use_channel_router=False,
-        router_model_names=set(),
     )
 
     def reader() -> None:
@@ -2571,170 +2540,10 @@ print("USAGE-ROWS:" + _json.dumps(rows))
     assert usage_rows[0][3] == 3 and usage_rows[0][4] != "no_usage", usage_rows
 
 
-def test_litellm_stream_close_adopts_captured_raw_tail(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
-) -> None:
-    """LiteLLM SDK 流：raw 观察已捕获已知尾帧后，并发早关不得写未知行。
-
-    native opt-in 的 legacy OpenAI 兼容端点（无 model_list）保持 LiteLLM
-    路径：raw SDK 观察器在 openai Stream 迭代层捕获 provider 实际发送的
-    usage 尾帧，而外层 chunk 采纳发生在一拍之后——读者卡在采纳入口（raw
-    已捕获、发布未执行）时并发 close 完成终结，close 的未知判定抢先占住
-    usage_record_id，迟到的已知发布无法纠正，一行 (NULL/no_usage) 取代
-    (3/known)。close 现在在未知判定前采纳已捕获的原始快照（经同一采纳
-    边界、同一把锁）；快照为空（本传输上无观察）不设 absent，错误体用量
-    采纳保持可用。stream_options 由测试显式注入（legacy analyzer 请求
-    契约不含 include_usage）：provider 在契约内真实发送了尾帧，丢失即
-    误账而非供应商未报。
-    """
-    base, observed = provider
-    observed["script"] = [
-        {
-            "mode": "sse",
-            "frames": [
-                _content_frame("legacy-race-probe"),
-                _finish_frame(),
-                _usage_frame(
-                    usage={"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
-                ),
-            ],
-        }
-    ]
-    result = run_native(
-        tmp_path,
-        base,
-        '''
-import json as _json, os, sqlite3, threading
-import litellm
-import src.llm.concurrency as concurrency_mod
-from src.core.research_run import ResearchRun
-from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope
-
-adopt_entered = threading.Event()
-adopt_release = threading.Event()
-audit_entered = threading.Event()
-audit_release = threading.Event()
-closer_handle = []
-
-real_adopt = concurrency_mod.adopt_raw_stream_usage
-def gated_adopt(attempt, raw_usage, *, observed=False):
-    # 读者卡在采纳入口 = raw 已捕获、发布未执行；closer 直过以便其终结
-    # 路径（含修复后的快照采纳）先行完成。
-    if closer_handle and threading.current_thread() is closer_handle[0]:
-        return real_adopt(attempt, raw_usage, observed=observed)
-    if not adopt_entered.is_set():
-        adopt_entered.set()
-        adopt_release.wait(30)
-    return real_adopt(attempt, raw_usage, observed=observed)
-concurrency_mod.adopt_raw_stream_usage = gated_adopt
-
-real_audit = concurrency_mod._persist_attempt_audit
-def gated_audit(attempt):
-    # 只扣住 closer 线程：读者的持久化经 gated_adopt 先行扣住，不作为
-    # closer 到达信号。
-    if closer_handle and threading.current_thread() is closer_handle[0]:
-        audit_entered.set()
-        audit_release.wait(30)
-    return real_audit(attempt)
-concurrency_mod._persist_attempt_audit = gated_audit
-
-run = ResearchRun(60)
-with run.bind(), attempt_scope(ENTRY_ANALYSIS, "legacy_tail_regression", stock_code="600002"):
-    stream = concurrency_mod.limited_completion(
-        litellm.completion,
-        model="openai/fixture",
-        messages=[{"role": "user", "content": "hi"}],
-        max_tokens=64,
-        temperature=0.7,
-        timeout=10.0,
-        stream=True,
-        stream_options={"include_usage": True},
-        api_base=base,
-        api_key="fixture-key",
-    )
-
-    def reader() -> None:
-        for _ in stream:
-            pass
-
-    pump = threading.Thread(target=reader, name="legacy-race-reader", daemon=True)
-    pump.start()
-    # 读者先卡进采纳入口（usage 尾帧已被 raw 观察器捕获）才启动 closer：
-    # 尾帧观察之前的 close 是合法的未知行，不是竞争反例。
-    assert adopt_entered.wait(20), "raw adoption never entered"
-    guard_done = threading.Event()
-
-    def closer() -> None:
-        closer_handle.append(threading.current_thread())
-        stream.close()
-        guard_done.set()
-
-    guard = threading.Thread(target=closer, name="legacy-race-closer", daemon=True)
-    guard.start()
-    # 未修复构建上 closer 到达审计入口是确定事件；修复后其快照采纳 +
-    # 审计先收敛，closer_reached 只反映到达事实。
-    closer_reached_audit = audit_entered.wait(2.0)
-    audit_release.set()
-    if closer_reached_audit:
-        # 采纳闸门仍扣住期间让 closer 的终结先行收敛（未修复构建在此
-        # 写下竞争结果）；修复构建上该收敛已完成，此等待立即返回。
-        guard_done.wait(2.0)
-    adopt_release.set()
-    pump.join(20)
-    guard.join(20)
-    assert not pump.is_alive() and not guard.is_alive() and guard_done.is_set(), (
-        "concurrent finalization did not settle in bounded time"
-    )
-    attempts = [
-        [a.status, a.usage_presence, a.usage_record_id, dict(a.usage_provided)]
-        for a in run.attempts
-    ]
-print("RACE:" + _json.dumps({"closer_reached_audit": closer_reached_audit, "attempts": attempts}))
-conn = sqlite3.connect(os.environ["DATABASE_PATH"])
-rows = conn.execute(
-    "SELECT call_type, model, total_tokens, normalized_total_tokens, cache_observation"
-    " FROM llm_usage ORDER BY id"
-).fetchall()
-print("USAGE-ROWS:" + _json.dumps(rows))
-''',
-        legacy=True,
-        timeout=90,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert_native_active(result)
-    assert observed["count"] == 1  # 恰一次物理出站（同一真实 HTTP 请求）
-    race_line = [line for line in result.stdout.splitlines() if line.startswith("RACE:")]
-    assert race_line, result.stdout[-2000:]
-    race = json.loads(race_line[-1][len("RACE:"):])
-    assert race["attempts"], race
-    status, presence, record_id, usage_provided = race["attempts"][0]
-    assert status == "truncated", race  # 并发早关终结语义保持
-    assert presence == "provided", race  # 已知 presence 保持
-    assert record_id is not None, race  # 行 id 已分配
-    assert usage_provided.get("total_tokens") == 3, race  # 已知 payload 未被冲掉
-    usage_lines = [line for line in result.stdout.splitlines() if line.startswith("USAGE-ROWS:")]
-    assert usage_lines, result.stdout[-2000:]
-    usage_rows = json.loads(usage_lines[-1][len("USAGE-ROWS:"):])
-    assert len(usage_rows) == 1, usage_rows  # 一次物理请求 = 一行持久化记录
-    assert usage_rows[0][:3] == ["analysis", "openai/fixture", 3], usage_rows
-    assert usage_rows[0][3] == 3 and usage_rows[0][4] != "no_usage", usage_rows
-
-
 def test_ordinary_analyzer_natural_close_keeps_captured_raw_tail(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
-    """真实 analyzer 自然耗尽：raw 捕获的尾帧不得被缺席标记覆盖成未知行。
-
-    native opt-in + legacy 直连端点（无 model_list）的真实
-    GeminiAnalyzer.analyze 消费 LiteLLM SDK 流到自然耗尽：网关按自身契约
-    发送 usage 尾帧（18 tokens），raw SDK 观察器在迭代层捕获，但 litellm
-    未被请求 include_usage，合成的外层 chunk 不携带 usage——修复前
-    ``_close_normally`` 在 close 之前把 presence 标成 absent，close 的
-    快照采纳被缺席守卫跳过，落一行 (0/NULL/no_usage) 覆盖已知值。现在
-    known/absent 决策归单一 close owner（经共享采纳边界）：自然完成时
-    先采纳已捕获快照（限定 opt-in 普通入口），无快照才是已观察缺席。
-    无时序 hook，同一真实 HTTP 请求恰一行已知用量记录。
-    """
+    """旧环境变量触发原生流，尾帧用量仅持久化一次。"""
     base, observed = provider
     report_text = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
     half = len(report_text) // 2

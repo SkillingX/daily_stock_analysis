@@ -75,41 +75,14 @@ class HotspotSummaryRoutingTestCase(unittest.TestCase):
         ), patch(
             "src.services.alphasift_service.native_completion_text",
             side_effect=NativeHTTPError("provider rejected", status_code=503),
-        ), patch(
-            "src.services.alphasift_service._alphasift_litellm_headers"
-        ) as headers_mock, patch("litellm.completion") as litellm_mock:
+        ) as completion:
             text, source = alphasift_service._summarize_hotspot_news_event(
                 topic="钼", title="", snippet=_SNIPPET, config=config
             )
         # 失败直落本地摘要（local），不叠加 LiteLLM 二次尝试。
         self.assertEqual(source, "local")
         self.assertTrue(text)
-        headers_mock.assert_not_called()
-        litellm_mock.assert_not_called()
-
-    def test_non_native_profile_keeps_litellm_route(self) -> None:
-        config = Config(litellm_model="openai/local-probe", llm_native_transport="")
-
-        class _FakeResponse(dict):
-            def __init__(self) -> None:
-                super().__init__(
-                    choices=[{"message": {"content": "本地外的模型摘要。"}}]
-                )
-
-        with patch(
-            "src.services.alphasift_service.resolve_opted_in_native_plan",
-            return_value=None,
-        ), patch(
-            "src.services.alphasift_service._alphasift_litellm_headers"
-        ), patch(
-            "litellm.completion", return_value=_FakeResponse()
-        ) as litellm_mock:
-            text, source = alphasift_service._summarize_hotspot_news_event(
-                topic="钼", title="", snippet=_SNIPPET, config=config
-            )
-        self.assertEqual(source, "model")
-        self.assertIn("模型摘要", text)
-        litellm_mock.assert_called_once()
+        completion.assert_called_once()
 
 
 class HotspotDetailLoopbackTestCase(unittest.TestCase):
@@ -285,15 +258,9 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
 
     def test_native_success_then_rejection_discloses_fallback(self) -> None:
         import contextlib
-        import litellm
 
         patches = self._patch_sources()
         service = alphasift_service.AlphaSiftService(self._config)
-        guard = patch.object(
-            litellm,
-            "completion",
-            side_effect=AssertionError("native 路由不得触达 LiteLLM"),
-        )
         # 外部 helper 保险丝：compat 内置路径不得导入 alphasift.hotspot。
         external_helper_guard = patch.object(
             alphasift_service,
@@ -301,7 +268,7 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
             side_effect=AssertionError("compat 内置路径不得导入外部 AlphaSift helper"),
         )
         with contextlib.ExitStack() as stack:
-            for entry in (*patches, guard, external_helper_guard):
+            for entry in (*patches, external_helper_guard):
                 stack.enter_context(entry)
             detail = service.hotspot_detail(topic="钼", provider="akshare", refresh=True)
         events = [
@@ -321,7 +288,7 @@ class HotspotDetailLoopbackTestCase(unittest.TestCase):
         # provider 拒绝（503）：直落本地摘要并如实披露，不经 LiteLLM 二次尝试。
         self._state["reject"] = True
         with contextlib.ExitStack() as stack:
-            for entry in (*patches, guard, external_helper_guard):
+            for entry in (*patches, external_helper_guard):
                 stack.enter_context(entry)
             rejected = service.hotspot_detail(topic="钼", provider="akshare", refresh=True)
         local_events = [

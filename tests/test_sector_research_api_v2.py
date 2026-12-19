@@ -212,12 +212,12 @@ class TestTerminalProgramErrorContract(SectorResearchApiV3TestCase):
         opt-in 遍历真实异常对象链 rethrow → API 500、零存档。"""
         import httpx as _httpx
 
-        orig_send = _httpx.AsyncClient.send
+        orig_send = _httpx.Client.send
 
-        async def _terminal_typeerror(client_self, request, *args, **kwargs):
-            if isinstance(client_self._transport, _httpx.ASGITransport):
-                return await orig_send(client_self, request, *args, **kwargs)
-            raise TypeError("httpx.AsyncClient.send terminal programming error")
+        def _terminal_typeerror(client_self, request, *args, **kwargs):
+            if request.url.host == "testserver":
+                return orig_send(client_self, request, *args, **kwargs)
+            raise TypeError("httpx.Client.send terminal programming error")
 
         board_hist, bench_hist = self._real_window_hist()
         boards = _board_table([("白酒Ⅱ", "BK1277"), ("电池", "BK1033")])
@@ -231,7 +231,7 @@ class TestTerminalProgramErrorContract(SectorResearchApiV3TestCase):
             "/api/v1/sector-analysis/reports").json()["total"]
         # 换回真实合成 provider 的 wire 之外：模型出站抛 TypeError
         self._model_send_patcher.stop()
-        with patch.object(_httpx.AsyncClient, "send", _terminal_typeerror):
+        with patch.object(_httpx.Client, "send", _terminal_typeerror):
             resp = self.client.post(
                 "/api/v1/sector-analysis/generate"
                 "?stock_code=600519&stock_name=贵州茅台"
@@ -255,17 +255,12 @@ class TestTerminalProgramErrorContract(SectorResearchApiV3TestCase):
         """真·远端服务失败（消息文本提 TypeError，链上无真实对象）→
         opt-in 不误判 → model_error partial 正常存档（fallback 语义不变）。"""
         import httpx as _httpx
-        import litellm
+        orig_send = _httpx.Client.send
+        remote = _httpx.ConnectError("upstream 500: TypeError in remote handler")
 
-        orig_send = _httpx.AsyncClient.send
-        remote = litellm.exceptions.InternalServerError(
-            message='upstream 500: {"error": "TypeError in remote handler"}',
-            llm_provider="openai", model="synthetic-standard",
-        )
-
-        async def _remote_failure(client_self, request, *args, **kwargs):
-            if isinstance(client_self._transport, _httpx.ASGITransport):
-                return await orig_send(client_self, request, *args, **kwargs)
+        def _remote_failure(client_self, request, *args, **kwargs):
+            if request.url.host == "testserver":
+                return orig_send(client_self, request, *args, **kwargs)
             raise remote
 
         board_hist, bench_hist = self._real_window_hist()
@@ -277,7 +272,7 @@ class TestTerminalProgramErrorContract(SectorResearchApiV3TestCase):
         )
         self._install_research_success()
         self._model_send_patcher.stop()
-        with patch.object(_httpx.AsyncClient, "send", _remote_failure):
+        with patch.object(_httpx.Client, "send", _remote_failure):
             resp = self.client.post(
                 "/api/v1/sector-analysis/generate"
                 "?stock_code=600519&stock_name=贵州茅台"
@@ -413,12 +408,12 @@ class TestNoNewsSemantics(SectorResearchApiV3TestCase):
 
         import httpx as _httpx
 
-        orig_send = _httpx.AsyncClient.send
+        orig_send = _httpx.Client.send
 
-        async def _counting_send(client_self, request, *args, **kwargs):
-            if not isinstance(client_self._transport, _httpx.ASGITransport):
+        def _counting_send(client_self, request, *args, **kwargs):
+            if not request.url.host == "testserver":
                 wire_calls.append(str(request.url))
-            return await orig_send(client_self, request, *args, **kwargs)
+            return orig_send(client_self, request, *args, **kwargs)
 
         from src.search_service import get_search_service
 
@@ -446,7 +441,7 @@ class TestNoNewsSemantics(SectorResearchApiV3TestCase):
             cons=["600519", "000568"], board_table=boards,
             board_hist=board_hist, bench_hist=bench_hist,
         )
-        with patch("httpx.AsyncClient.send", _counting_send):
+        with patch("httpx.Client.send", _counting_send):
             resp = self.client.post(
                 "/api/v1/sector-analysis/generate?stock_code=600519&stock_name=贵州茅台"
             )
@@ -521,7 +516,7 @@ class TestUnconfirmedIdentityNoOutbound(SectorResearchApiV3TestCase):
         None），链内零研究出站语义改为对东财兜底链直调断言。
         """
         board_hist, bench_hist = self._real_window_hist()
-        from src.search_service import SearchResult, get_search_service
+        from src.search_service import get_search_service
 
         search_calls: List[str] = []
 

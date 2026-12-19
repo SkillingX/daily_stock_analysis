@@ -65,8 +65,8 @@ COPY templates/ ./templates/
 COPY --from=web-builder /app/static ./static/
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Verify the bundled AlphaSift adapter from requirements.
-RUN python -c "import alphasift.dsa_adapter"
+COPY scripts/check_tool_deps.py ./scripts/
+RUN python -m pip check && python scripts/check_tool_deps.py
 
 # 确保数据目录存在并授权给 non-root 用户
 RUN mkdir -p /app/data /app/logs /app/reports && \

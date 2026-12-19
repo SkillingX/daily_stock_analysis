@@ -7,14 +7,9 @@ Report Engine - Report renderer tests
 Tests for Jinja2 report rendering and fallback behavior.
 """
 
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.analyzer import AnalysisResult
 from src.services.report_renderer import render

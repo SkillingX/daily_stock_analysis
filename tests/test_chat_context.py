@@ -621,5 +621,5 @@ def test_summary_failure_with_old_summary_returns_candidate() -> None:
 
 
 def test_token_estimator_falls_back_to_character_heuristic() -> None:
-    with patch("src.agent.chat_context.get_effective_agent_primary_model", side_effect=RuntimeError("no model")):
+    with patch("tiktoken.get_encoding", side_effect=RuntimeError("no model")):
         assert estimate_text_tokens("abcdefg", _config()) == math.ceil(7 / 3)

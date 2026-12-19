@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the LiteLLM tool-processing and MCP transport import chain.
-
-Issue #58 deployment preflight, run after dependency installation and before
-stopping the old service: ordinary tool declarations enter LiteLLM's lazy MCP
-import path even when no MCP tools are passed, so a plain install with an old
-MCP release passes ``pip check`` and health imports while the real tools path
-fails at request time. A failing check here must abort the service switch with
-the old service still running; there is no legacy-SDK compatibility path.
-"""
+"""Verify the native model, screening and iFinD MCP imports before switching releases."""
 from __future__ import annotations
 
 import argparse
@@ -15,24 +7,30 @@ import json
 from importlib import import_module, metadata
 import sys
 
-# (check name, module, required attribute). Mirrors the imports the production
-# tools path performs: litellm.completion(tools=...) pulls both MCP handlers,
-# and src/services/mcp_client.py pulls the current MCP transport.
+from pathlib import Path
+from importlib.util import find_spec
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 CHECKS: tuple[tuple[str, str, str], ...] = (
-    ("litellm_tools_mcp_handler", "litellm.responses.mcp.chat_completions_handler", "acompletion_with_mcp"),
-    ("litellm_proxy_mcp_gateway", "litellm.responses.mcp.litellm_proxy_mcp_handler", "LiteLLM_Proxy_MCP_Handler"),
+    ("native_tools", "src.agent.llm_adapter", "LLMToolAdapter"),
+    ("builtin_screening", "src.services.screening.service", "BuiltinScreeningService"),
     ("mcp_client_session", "mcp", "ClientSession"),
     ("mcp_streamable_http_transport", "mcp.client.streamable_http", "streamable_http_client"),
     ("mcp_http_client_factory", "mcp.shared._httpx_utils", "create_mcp_http_client"),
 )
 
-_VERSION_DISTS: tuple[str, ...] = ("litellm", "mcp", "openai")
+_VERSION_DISTS: tuple[str, ...] = ("httpx", "mcp", "openai")
 
 
 def preflight() -> dict[str, object]:
     """Run every import check; return a JSON-serialisable report."""
     checks: list[dict[str, object]] = []
     ok = True
+    for retired in ("litellm", "alphasift"):
+        if find_spec(retired) is not None:
+            ok = False
+            checks.append({"check": retired, "status": "failed", "error": "use a clean environment"})
     for name, module, attribute in CHECKS:
         try:
             imported = import_module(module)
@@ -61,8 +59,25 @@ def preflight() -> dict[str, object]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="print one JSON report line")
+    parser.add_argument("--routes", action="store_true", help="check configured API and scheduler routes")
     args = parser.parse_args()
     report = preflight()
+    if args.routes:
+        from src.config import Config
+        from src.llm.native_transport import resolve_opted_in_native_plan
+
+        for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
+            config = load()
+            if config.litellm_config_path and config.llm_models_source != "litellm_config":
+                print(f"{role}: configured model YAML did not load", file=sys.stderr)
+                return 1
+            models = [config.litellm_model, *config.litellm_fallback_models]
+            if role == "API":
+                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model])
+            for model in models:
+                if model and resolve_opted_in_native_plan(model, config) is None:
+                    print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
+                    return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
     else:

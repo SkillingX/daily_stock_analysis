@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
+from functools import partial
+from src.llm.native_transport import native_completion, build_draft_native_deployment
 
 from src.llm.attempt import (
     ENTRY_AGENT,
@@ -352,6 +354,11 @@ def test_reasoning_and_cache_details_are_not_double_counted(ledger_env: tuple[An
     assert provided["completion_tokens_details"]["reasoning_tokens"] == 3
 
 
+def _fixture_completion(base_url: str):
+    deployment = build_draft_native_deployment(model="openai/fixture", base_url=base_url, api_key="fixture-key")
+    return partial(native_completion, deployment)
+
+
 def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, dict[str, Any]]) -> None:
     """The shared sync stream keeps the nested usage details providers send.
 
@@ -366,7 +373,6 @@ def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, di
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -375,7 +381,7 @@ def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, di
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "sync-details"):
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
                 stream_options={"include_usage": True},
             )
@@ -551,7 +557,6 @@ def test_fallback_models_are_separate_attempts(ledger_env: tuple[Any, dict[str, 
         {"model_name": "openai/backup", "litellm_params": {"model": "openai/backup", "api_base": base, "api_key": "fixture-key"}},
     ]
     config.litellm_fallback_models = ["openai/backup"]
-    adapter._init_litellm()
     from src.core.research_run import ResearchRun
 
     run = ResearchRun(30)
@@ -611,43 +616,22 @@ def test_local_validation_failure_is_not_transport_observed(ledger_env: tuple[An
     transport layer, so the actual-outbound count must stay zero.
     """
     adapter, state = ledger_env
-    import litellm
-    import pytest as _pytest
-
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
 
-    # Deterministic local rejection: no credentials anywhere, unknown bare
-    # model name — LiteLLM must reject before handing anything to a transport.
-    monkeypatch = _pytest.MonkeyPatch()
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr(litellm, "api_key", None, raising=False)
-    monkeypatch.setattr(litellm, "openai_key", None, raising=False)
-    try:
-        run = ResearchRun(30)
-        with run.bind():
-            with attempt_scope(ENTRY_AGENT, "step1"):
-                try:
-                    concurrency.limited_completion(
-                        litellm.completion,
-                        model="xyz-no-slash-local-validation-fixture",
-                        messages=[{"role": "user", "content": "local validation only"}],
-                        timeout=2,
-                    )
-                except Exception:  # noqa: BLE001 - local rejection expected
-                    pass
-        [attempt] = run.attempts
-        assert attempt.outbound is False
-        assert attempt.transport_observed is False
-        assert attempt.status == STATUS_PROVIDER_ERROR
-        assert attempt.wire_model is None  # no transport handoff: unknown
-        assert attempt.usage_presence == "unset"
-        assert attempt.usage_record_id is None
-        assert state["count"] == 0  # provider observed zero real requests
-        summary = summarize_attempts(run.attempts)
-        assert summary["outbound"] == 0 and summary["transport_observed"] == 0
-    finally:
-        monkeypatch.undo()
+    deployment = build_draft_native_deployment(model="openai/fixture", base_url="", api_key="fixture")
+    run = ResearchRun(30)
+    with run.bind(), attempt_scope(ENTRY_AGENT, "step1"), pytest.raises(ValueError, match="api_base"):
+        concurrency.limited_completion(partial(native_completion, deployment),
+                                       model="openai/fixture", messages=_messages(), timeout=2)
+    [attempt] = run.attempts
+    assert not attempt.outbound and not attempt.transport_observed
+    assert attempt.status == STATUS_PROVIDER_ERROR
+    assert attempt.usage_presence == "unset"
+    assert attempt.usage_record_id is None
+    assert state["count"] == 0
+    summary = summarize_attempts(run.attempts)
+    assert summary["outbound"] == 0 and summary["transport_observed"] == 0
 
 
 def test_partial_usage_fields_are_partial_not_complete(ledger_env: tuple[Any, dict[str, Any]]) -> None:
@@ -677,7 +661,6 @@ def test_stream_success_releases_permit_and_records_usage_unknown(ledger_env: tu
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -686,7 +669,7 @@ def test_stream_success_releases_permit_and_records_usage_unknown(ledger_env: tu
         with attempt_scope(ENTRY_AGENT, "step1"):
             base_url = Config._instance.llm_model_list[0]["litellm_params"]["api_base"]
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
             )
             consumed = [chunk for chunk in stream]
@@ -721,14 +704,13 @@ def test_stream_abort_keeps_terminal_state(ledger_env: tuple[Any, dict[str, Any]
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     run = ResearchRun(30)
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             base_url = Config._instance.llm_model_list[0]["litellm_params"]["api_base"]
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=3, stream=True, api_key="fixture-key", api_base=base_url,
             )
             try:
@@ -739,9 +721,7 @@ def test_stream_abort_keeps_terminal_state(ledger_env: tuple[Any, dict[str, Any]
     state["mode"] = "default"
     [attempt] = run.attempts
     assert attempt.outbound is True
-    # LiteLLM wraps mid-stream read failures as MidStreamFallbackError
-    # (ServiceUnavailableError): a real failure terminal, never ok.
-    assert attempt.status == STATUS_PROVIDER_ERROR
+    assert attempt.status == STATUS_TRUNCATED
     assert attempt.wire_model == "fixture"  # known model survives the failure
 
 
@@ -852,7 +832,6 @@ def test_explicit_early_close_is_truncated_not_ok(ledger_env: tuple[Any, dict[st
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
     from src.llm.attempt import STATUS_TRUNCATED as TRUNCATED
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -861,7 +840,7 @@ def test_explicit_early_close_is_truncated_not_ok(ledger_env: tuple[Any, dict[st
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
             )
             first = next(iter(stream))
@@ -885,7 +864,6 @@ def test_stream_tail_usage_persists_after_scope_exit(ledger_env: tuple[Any, dict
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -895,7 +873,7 @@ def test_stream_tail_usage_persists_after_scope_exit(ledger_env: tuple[Any, dict
     with run.bind():
         with attempt_scope(ENTRY_NARRATE, "data"):
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
                 stream_options={"include_usage": True},
             )
@@ -924,7 +902,6 @@ def test_stream_tail_presence_from_raw_sse(ledger_env: tuple[Any, dict[str, Any]
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -937,7 +914,7 @@ def test_stream_tail_presence_from_raw_sse(ledger_env: tuple[Any, dict[str, Any]
         with run.bind():
             with attempt_scope(ENTRY_AGENT, "step1"):
                 stream = concurrency.limited_completion(
-                    litellm.completion, model="openai/fixture", messages=_messages(),
+                    _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                     timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
                     stream_options={"include_usage": True},
                 )
@@ -965,7 +942,6 @@ def test_stream_close_exception_still_releases_permit(ledger_env: tuple[Any, dic
     from src.config import Config
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -974,7 +950,7 @@ def test_stream_close_exception_still_releases_permit(ledger_env: tuple[Any, dic
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
             )
             first = next(iter(stream))
@@ -1010,7 +986,6 @@ def test_cancel_stream_after_owning_run_context_exits(ledger_env: tuple[Any, dic
     from src.core.research_run import ResearchRun
     from src.llm import concurrency
     from src.llm.attempt import STATUS_CANCELLED_IN_FLIGHT as CANCELLED
-    import litellm
 
     config = Config._instance
     assert config is not None
@@ -1020,7 +995,7 @@ def test_cancel_stream_after_owning_run_context_exits(ledger_env: tuple[Any, dic
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             stream = concurrency.limited_completion(
-                litellm.completion, model="openai/fixture", messages=_messages(),
+                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
                 timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
             )
             first = next(iter(stream))

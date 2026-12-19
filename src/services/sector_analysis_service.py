@@ -4527,7 +4527,8 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         )
         return out
 
-    from src.agent.llm_adapter import LLMToolAdapter, _resolve_litellm_exception
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.native_transport import NativeTransportError
 
     adapter = LLMToolAdapter()
     # 真实契约：bool property（显式断言可用性，不静默跳过）
@@ -4546,13 +4547,7 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         )},
     ]
 
-    # 已识别模型传输/服务错误类（stub 环境返回 fallback 类，行为一致）
-    llm_transport_excs = tuple(
-        _resolve_litellm_exception(name)
-        for name in ("RateLimitError", "APIError", "AuthenticationError",
-                     "BadRequestError", "ServiceUnavailableError",
-                     "ContextWindowExceededError")
-    )
+    llm_transport_excs = (NativeTransportError,)
 
     def _call_model() -> Any:
         """线程内绝对预算绑定 + opt-in 程序错误上抛（见 docstring）。"""

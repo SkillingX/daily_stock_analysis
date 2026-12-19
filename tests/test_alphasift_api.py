@@ -15,15 +15,10 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import ANY, MagicMock, patch
-import threading
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from api.v1.endpoints import alphasift as alphasift_endpoint
 from src.config import Config, DEFAULT_ALPHASIFT_INSTALL_SPEC
@@ -263,22 +258,12 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(payload["diagnostics"]["error_type"], "RuntimeError")
         self.assertIn("Unexpected AlphaSift get_status failure", "\n".join(captured.output))
 
-    def test_status_logs_and_reports_unexpected_import_exception_diagnostics(self) -> None:
-        config = self._config(enabled=False)
-        missing_sub_dependency = ModuleNotFoundError("No module named 'optional_dep'", name="optional_dep")
-
-        with (
-            patch("src.services.alphasift_service._prepare_alphasift_runtime_env"),
-            patch("src.services.alphasift_service.importlib.import_module", side_effect=missing_sub_dependency),
-            self.assertLogs("src.services.alphasift_service", level="WARNING") as captured,
-        ):
-            payload = alphasift_endpoint.alphasift_status(config=config)
-
-        self.assertFalse(payload["available"])
-        self.assertEqual(payload["diagnostics"]["reason"], "unexpected_exception")
-        self.assertEqual(payload["diagnostics"]["stage"], "import_adapter")
-        self.assertEqual(payload["diagnostics"]["error_type"], "ModuleNotFoundError")
-        self.assertIn("Unexpected AlphaSift import_adapter failure", "\n".join(captured.output))
+    def test_enabled_status_never_imports_retired_adapter(self) -> None:
+        with patch("src.services.alphasift_service.importlib.import_module") as loader:
+            payload = alphasift_endpoint.alphasift_status(config=self._config(enabled=True))
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["engine"], "builtin")
+        self.assertFalse(any(call.args[0].startswith("alphasift") for call in loader.call_args_list))
 
     def test_status_marks_missing_module_for_dependency_diagnostic(self) -> None:
         """旧配置 + 外部包缺失：兼容生效（available=True）且保留缺失诊断。"""
@@ -1525,7 +1510,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                 "src.services.alphasift_service._get_alphasift_status_snapshot",
                 return_value=({}, False, _missing_alphasift_module_diagnostics()),
             ),
-            patch("src.services.alphasift_service._install_alphasift") as install_mock,
+            patch("subprocess.run") as install_mock,
         ):
             payload = self._strategies(config=config)
 
@@ -1555,7 +1540,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                 "src.services.alphasift_service._get_alphasift_status_snapshot",
                 return_value=({}, False, _missing_alphasift_module_diagnostics()),
             ),
-            patch("src.services.alphasift_service._install_alphasift") as install_mock,
+            patch("subprocess.run") as install_mock,
         ):
             with self.assertRaises(HTTPException) as caught:
                 self._screen(config, engine="external", market="cn", strategy="dual_low", max_results=5)
@@ -1563,7 +1548,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 424)
         self.assertEqual(caught.exception.detail["error"], "alphasift_unavailable")
         self.assertEqual(caught.exception.detail.get("diagnostics", {}).get("reason"), "missing_module")
-        self.assertIn("pip install -r requirements.txt", caught.exception.detail["message"])
+        self.assertIn("内置选股", caught.exception.detail["message"])
         install_mock.assert_not_called()
 
     def test_start_screen_task_submits_background_work(self) -> None:
@@ -1657,7 +1642,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                     {"reason": "unexpected_exception", "stage": "get_status", "error_type": "RuntimeError"},
                 ),
             ),
-            patch("src.services.alphasift_service._install_alphasift") as install_mock,
+            patch("subprocess.run") as install_mock,
         ):
             with self.assertRaises(HTTPException) as caught:
                 self._screen(config)
@@ -1684,7 +1669,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             patch("src.services.alphasift_service.refresh_auth_state") as refresh_mock,
             patch("src.services.alphasift_service.is_auth_enabled", return_value=True),
             patch("src.services.alphasift_service.verify_session", return_value=False) as verify_session_mock,
-            patch("src.services.alphasift_service.subprocess.run") as run_mock,
+            patch("subprocess.run") as run_mock,
         ):
             with self.assertRaises(HTTPException) as caught:
                 alphasift_endpoint.alphasift_install(request=request, config=config)
@@ -1704,25 +1689,21 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             patch("src.services.alphasift_service.refresh_auth_state") as refresh_mock,
             patch("src.services.alphasift_service.is_auth_enabled", return_value=True),
             patch("src.services.alphasift_service.verify_session", return_value=True) as verify_session_mock,
-            patch(
-                "src.services.alphasift_service._get_alphasift_status_snapshot",
-                return_value=({}, True, None),
-            ),
-            patch("src.services.alphasift_service._install_alphasift", return_value={"installed": True}) as install_mock,
+            patch("subprocess.run") as install_mock,
         ):
             payload = alphasift_endpoint.alphasift_install(request=request, config=config)
 
         self.assertEqual(payload["installed"], True)
         refresh_mock.assert_called_once()
         verify_session_mock.assert_called_once_with("valid-session")
-        install_mock.assert_called_once_with(config)
+        install_mock.assert_not_called()
 
     def test_install_rejects_when_disabled_without_side_effects(self) -> None:
         config = self._config(enabled=False)
 
         with (
             patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
-            patch("src.services.alphasift_service.subprocess.run") as run_mock,
+            patch("subprocess.run") as run_mock,
             patch("src.services.alphasift_service._import_alphasift") as import_mock,
         ):
             with self.assertRaises(HTTPException) as caught:
@@ -1731,83 +1712,6 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 403)
         self.assertEqual(caught.exception.detail["error"], "alphasift_disabled")
         import_mock.assert_not_called()
-        run_mock.assert_not_called()
-
-    def test_install_invokes_pip_when_enabled_and_missing(self) -> None:
-        config = self._config(enabled=True)
-        completed = SimpleNamespace(returncode=0, stdout="installed", stderr="")
-
-        with (
-            patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
-            patch("src.services.alphasift_service._is_alphasift_available", side_effect=[False, True]),
-            patch(
-                "src.services.alphasift_service._call_alphasift_status",
-                return_value={"available": True, "supported_markets": ["cn"], "contract_version": "1", "version": "0.2.0", "strategy_count": 1},
-            ),
-            patch("src.services.alphasift_service.subprocess.run", return_value=completed) as run_mock,
-            patch("src.services.alphasift_service._get_dsa_adapter", return_value=_make_adapter_module()),
-        ):
-            payload = alphasift_endpoint.alphasift_install(request=self._request(), config=config)
-
-        self.assertEqual(payload["installed"], True)
-        self.assertEqual(payload["already_installed"], False)
-        self.assertEqual(payload["install_spec_is_default"], True)
-        self.assertNotIn("install_spec", payload)
-        run_mock.assert_called_once()
-        install_command = run_mock.call_args.args[0]
-        self.assertIn("--upgrade", install_command)
-        self.assertIn("--force-reinstall", install_command)
-        self.assertIn(DEFAULT_ALPHASIFT_TEST_SPEC, install_command)
-
-    def test_install_rejects_when_alphasift_adapter_reports_unavailable(self) -> None:
-        """外部路径（适配层可用性探测为可用默认）安装后仍不可用：424 语义保留。"""
-        config = self._config(enabled=True)
-        completed = SimpleNamespace(returncode=0, stdout="installed", stderr="")
-
-        with (
-            patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
-            patch(
-                "src.services.alphasift_service._get_alphasift_status_snapshot",
-                side_effect=[
-                    ({}, True, None),   # compat 判定：外部可用 → 走真实安装路径
-                    ({}, False, None),  # 安装器内首探：未安装
-                ],
-            ),
-            patch(
-                "src.services.alphasift_service._call_alphasift_status",
-                side_effect=[
-                    {"available": False},
-                    {"available": False},
-                ],
-            ),
-            patch("src.services.alphasift_service.subprocess.run", return_value=completed) as run_mock,
-            patch("src.services.alphasift_service._get_dsa_adapter") as get_adapter_mock,
-        ):
-            with self.assertRaises(HTTPException) as caught:
-                alphasift_endpoint.alphasift_install(request=self._request(), config=config)
-
-        self.assertEqual(caught.exception.status_code, 424)
-        self.assertEqual(caught.exception.detail["error"], "alphasift_unavailable")
-        run_mock.assert_called_once()
-        get_adapter_mock.assert_not_called()
-
-    def test_install_rejects_untrusted_spec(self) -> None:
-        config = self._config(enabled=True, install_spec="git+https://example.com/private/alphasift.git")
-
-        with (
-            patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
-            patch(
-                "src.services.alphasift_service._get_alphasift_status_snapshot",
-                return_value=({}, True, None),
-            ),
-            patch("src.services.alphasift_service._is_alphasift_available", return_value=False),
-            patch("src.services.alphasift_service.subprocess.run") as run_mock,
-        ):
-            with self.assertRaises(HTTPException) as caught:
-                alphasift_endpoint.alphasift_install(request=self._request(), config=config)
-
-        self.assertEqual(caught.exception.status_code, 403)
-        self.assertEqual(caught.exception.detail["error"], "alphasift_install_spec_not_allowed")
         run_mock.assert_not_called()
 
     def test_screen_calls_dsa_adapter_and_normalizes_llm_fields(self) -> None:
@@ -2281,53 +2185,6 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertNotIn("search_stock_news", context["dsa"])
         self.assertEqual(payload["candidate_count"], 0)
 
-    def test_screen_injects_dsa_channel_headers_into_alphasift_litellm_calls(self) -> None:
-        config = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="gemini/gemini-2.5-flash",
-            llm_channels=[
-                {
-                    "name": "gemini",
-                    "protocol": "gemini",
-                    "enabled": True,
-                    "api_keys": ["dsa-gemini-key"],
-                    "models": ["gemini/gemini-2.5-flash"],
-                    "extra_headers": {"x-tenant": "dsa"},
-                }
-            ],
-        )
-        completion_calls: list[dict[str, object]] = []
-
-        def completion_impl(**kwargs):
-            completion_calls.append(kwargs)
-            return SimpleNamespace(choices=[])
-
-        fake_litellm = SimpleNamespace(completion=completion_impl)
-
-        def screen_impl(_strategy: str, **_kwargs):
-            fake_litellm.completion(
-                model="gemini/gemini-2.5-flash",
-                api_key="dsa-gemini-key",
-                messages=[{"role": "user", "content": "rank"}],
-            )
-            return {"candidates": []}
-
-        fake_module = _make_adapter_module(screen=MagicMock(side_effect=screen_impl))
-
-        with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
-        ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
-
-        self.assertEqual(payload["candidate_count"], 0)
-        self.assertEqual(completion_calls[0]["extra_headers"], {"x-tenant": "dsa"})
-        self.assertIsNot(fake_litellm.completion, completion_impl)
-        self.assertTrue(
-            getattr(fake_litellm.completion, "_alphasift_litellm_completion_bridge", False),
-        )
-
     def test_screen_bridges_legacy_openai_fields_into_alphasift_runtime_env(self) -> None:
         config = Config(
             alphasift_enabled=True,
@@ -2377,297 +2234,6 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(context["llm"]["channels"], [])
         self.assertEqual(context["llm"]["model_list"], [])
         self.assertEqual(payload["candidate_count"], 0)
-
-    def test_screen_injects_openai_compatible_model_headers_into_alphasift_litellm_calls(self) -> None:
-        config = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="openai/gpt-4o-mini",
-            litellm_fallback_models=["openai/gpt-4o-mini"],
-            llm_model_list=[
-                {
-                    "model_name": "openai/gpt-4o-mini",
-                    "litellm_params": {
-                        "model": "openai/gpt-4o-mini",
-                        "api_key": "dsa-openai-key",
-                        "api_base": "https://openai-compatible.example/v1",
-                        "extra_headers": {"x-tenant": "dsa"},
-                    },
-                },
-            ],
-        )
-        completion_calls: list[dict[str, object]] = []
-
-        def completion_impl(**kwargs):
-            completion_calls.append(kwargs)
-            return SimpleNamespace(choices=[])
-
-        fake_litellm = SimpleNamespace(completion=completion_impl)
-
-        def screen_impl(_strategy: str, **_kwargs):
-            fake_litellm.completion(
-                model="openai/gpt-4o-mini",
-                api_key="dsa-openai-key",
-                api_base="https://openai-compatible.example/v1",
-                messages=[{"role": "user", "content": "rank"}],
-            )
-            return {"candidates": []}
-
-        fake_module = _make_adapter_module(screen=MagicMock(side_effect=screen_impl))
-
-        with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
-        ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
-
-        self.assertEqual(payload["candidate_count"], 0)
-        self.assertEqual(completion_calls[0]["extra_headers"], {"x-tenant": "dsa"})
-        self.assertEqual(
-            completion_calls[0]["api_base"],
-            "https://openai-compatible.example/v1",
-        )
-        self.assertIsNot(fake_litellm.completion, completion_impl)
-        self.assertTrue(
-            getattr(fake_litellm.completion, "_alphasift_litellm_completion_bridge", False),
-        )
-
-    def test_screen_bridges_openai_channel_base_url_and_headers(self) -> None:
-        config = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="openai/gpt-4o-mini",
-            litellm_fallback_models=["openai/gpt-4.1"],
-            llm_channels=[
-                {
-                    "name": "openai",
-                    "protocol": "openai",
-                    "enabled": True,
-                    "base_url": "https://primary-openai.example/v1",
-                    "api_keys": ["dsa-openai-primary"],
-                    "models": ["openai/gpt-4o-mini", "openai/gpt-4.1"],
-                    "extra_headers": {"x-route": "primary", "x-tenant": "dsa"},
-                }
-            ],
-        )
-        completion_calls: list[Dict[str, object]] = []
-
-        def completion_impl(**kwargs: Any) -> Any:
-            completion_calls.append(kwargs)
-            return SimpleNamespace(choices=[])
-
-        fake_litellm = SimpleNamespace(completion=completion_impl)
-
-        captured: dict[str, object] = {}
-
-        def screen_impl(_strategy: str, **kwargs: Dict[str, Any]) -> dict[str, object]:
-            captured["env"] = {
-                "OPENAI_BASE_URL": alphasift_service.os.environ.get("OPENAI_BASE_URL"),
-                "OPENAI_API_KEY": alphasift_service.os.environ.get("OPENAI_API_KEY"),
-                "OPENAI_API_KEYS": alphasift_service.os.environ.get("OPENAI_API_KEYS"),
-                "LLM_CHANNELS": alphasift_service.os.environ.get("LLM_CHANNELS"),
-                "LLM_OPENAI_BASE_URL": alphasift_service.os.environ.get("LLM_OPENAI_BASE_URL"),
-                "LLM_OPENAI_API_KEYS": alphasift_service.os.environ.get("LLM_OPENAI_API_KEYS"),
-            }
-            captured["context"] = kwargs.get("context")
-            fake_litellm.completion(
-                model="openai/gpt-4o-mini",
-                api_key="dsa-openai-primary",
-                api_base="https://primary-openai.example/v1",
-                messages=[{"role": "user", "content": "primary"}],
-            )
-            fake_litellm.completion(
-                model="openai/gpt-4.1",
-                api_key="dsa-openai-primary",
-                api_base="https://primary-openai.example/v1",
-                messages=[{"role": "user", "content": "fallback"}],
-            )
-            return {"candidates": []}
-
-        fake_module = _make_adapter_module(screen=MagicMock(side_effect=screen_impl))
-
-        with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
-        ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
-
-        self.assertEqual(payload["candidate_count"], 0)
-        self.assertEqual(len(completion_calls), 2)
-        self.assertEqual(captured["env"]["OPENAI_BASE_URL"], "https://primary-openai.example/v1")
-        self.assertEqual(captured["env"]["OPENAI_API_KEYS"], "dsa-openai-primary")
-        self.assertEqual(captured["env"]["OPENAI_API_KEY"], "dsa-openai-primary")
-        self.assertEqual(captured["env"]["LLM_CHANNELS"], "openai")
-        self.assertEqual(captured["env"]["LLM_OPENAI_BASE_URL"], "https://primary-openai.example/v1")
-        self.assertEqual(captured["env"]["LLM_OPENAI_API_KEYS"], "dsa-openai-primary")
-        self.assertEqual(completion_calls[0]["extra_headers"], {"x-route": "primary", "x-tenant": "dsa"})
-        self.assertEqual(completion_calls[1]["extra_headers"], {"x-route": "primary", "x-tenant": "dsa"})
-        context = captured["context"]
-        self.assertIsInstance(context, dict)
-        self.assertEqual(context["llm"]["channels"][0]["base_url"], "https://primary-openai.example/v1")
-        self.assertEqual(context["llm"]["channels"][0]["extra_headers"], {"x-route": "primary", "x-tenant": "dsa"})
-        self.assertEqual(context["llm"]["model_list"][0]["litellm_params"]["api_base"], "https://primary-openai.example/v1")
-        self.assertEqual(context["llm"]["fallback_models"], ["openai/gpt-4.1"])
-        self.assertEqual(payload["candidate_count"], 0)
-
-    def test_screen_injects_openai_compatible_fallback_headers_for_multiple_models(self) -> None:
-        config = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="openai/gpt-4o-mini",
-            litellm_fallback_models=["openai/gpt-4.1"],
-            llm_model_list=[
-                {
-                    "model_name": "openai/gpt-4o-mini",
-                    "litellm_params": {
-                        "model": "openai/gpt-4o-mini",
-                        "api_key": "dsa-openai-primary",
-                        "api_base": "https://primary.openai.example/v1",
-                        "extra_headers": {"x-route": "primary", "x-tenant": "dsa"},
-                    },
-                },
-                {
-                    "model_name": "openai/gpt-4.1",
-                    "litellm_params": {
-                        "model": "openai/gpt-4.1",
-                        "api_key": "dsa-openai-fallback",
-                        "api_base": "https://fallback.openai.example/v1",
-                        "extra_headers": {"x-route": "fallback", "x-tenant": "dsa"},
-                    },
-                },
-            ],
-        )
-        completion_calls: list[Dict[str, object]] = []
-
-        def completion_impl(**kwargs: Any) -> Any:
-            completion_calls.append(kwargs)
-            return SimpleNamespace(choices=[])
-
-        fake_litellm = SimpleNamespace(completion=completion_impl)
-
-        def screen_impl(_strategy: str, **_kwargs) -> dict[str, object]:
-            fake_litellm.completion(
-                model="openai/gpt-4o-mini",
-                api_key="dsa-openai-primary",
-                api_base="https://primary.openai.example/v1",
-                messages=[{"role": "user", "content": "rank-1"}],
-            )
-            fake_litellm.completion(
-                model="openai/gpt-4.1",
-                api_key="dsa-openai-fallback",
-                api_base="https://fallback.openai.example/v1",
-                messages=[{"role": "user", "content": "rank-2"}],
-            )
-            return {"candidates": []}
-
-        fake_module = _make_adapter_module(screen=MagicMock(side_effect=screen_impl))
-
-        with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
-        ):
-            payload = self._screen(config, market="cn", strategy="dual_low", max_results=5)
-
-        self.assertEqual(payload["candidate_count"], 0)
-        primary_call = next(
-            call for call in completion_calls if call["model"] == "openai/gpt-4o-mini"
-        )
-        fallback_call = next(
-            call for call in completion_calls if call["model"] == "openai/gpt-4.1"
-        )
-        self.assertEqual(primary_call["extra_headers"], {"x-route": "primary", "x-tenant": "dsa"})
-        self.assertEqual(
-            fallback_call["extra_headers"],
-            {"x-route": "fallback", "x-tenant": "dsa"},
-        )
-        self.assertEqual(primary_call["api_base"], "https://primary.openai.example/v1")
-        self.assertEqual(fallback_call["api_base"], "https://fallback.openai.example/v1")
-        self.assertTrue(getattr(fake_litellm.completion, "_alphasift_litellm_completion_bridge", False))
-
-    def test_screen_handles_concurrent_requests_without_litellm_header_cross_pollution(self) -> None:
-        config_a = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="gemini/gemini-2.5-flash",
-            llm_channels=[
-                {
-                    "name": "gemini",
-                    "protocol": "gemini",
-                    "enabled": True,
-                    "api_keys": ["dsa-gemini-key-a"],
-                    "models": ["gemini/gemini-2.5-flash"],
-                    "extra_headers": {"x-tenant": "tenant-a"},
-                }
-            ],
-        )
-        config_b = Config(
-            alphasift_enabled=True,
-            alphasift_install_spec=DEFAULT_ALPHASIFT_TEST_SPEC,
-            litellm_model="gemini/gemini-2.5-flash",
-            llm_channels=[
-                {
-                    "name": "gemini",
-                    "protocol": "gemini",
-                    "enabled": True,
-                    "api_keys": ["dsa-gemini-key-b"],
-                    "models": ["gemini/gemini-2.5-flash"],
-                    "extra_headers": {"x-tenant": "tenant-b"},
-                }
-            ],
-        )
-
-        completion_calls: list[Dict[str, Any]] = []
-        thread_b_ready = threading.Event()
-        completion_lock = threading.Lock()
-
-        def completion_impl(**kwargs: Any) -> Any:
-            with completion_lock:
-                completion_calls.append(kwargs)
-            return SimpleNamespace(choices=[])
-
-        fake_litellm = SimpleNamespace(completion=completion_impl)
-
-        def screen_impl(_strategy: str, **kwargs: Any) -> Dict[str, Any]:
-            context = kwargs.get("context") or {}
-            llm = context.get("llm", {})
-            channels = llm.get("channels") or []
-            headers = (channels[0] if channels else {}).get("extra_headers", {})
-            tenant = headers.get("x-tenant")
-            if tenant == "tenant-a":
-                thread_b_ready.wait(timeout=2)
-            else:
-                thread_b_ready.set()
-            fake_litellm.completion(
-                model="gemini/gemini-2.5-flash",
-                api_key=(channels[0].get("api_keys") or [""])[0],
-                messages=[{"role": "user", "content": "rank"}],
-            )
-            return {"candidates": []}
-
-        fake_module = _make_adapter_module(screen=MagicMock(side_effect=screen_impl))
-
-        def _run_screen(config: Config) -> None:
-            self._screen(config, market="cn", strategy="dual_low", max_results=5, mock_enrichment=False)
-
-        with (
-            patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False),
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
-        ):
-            thread_a = threading.Thread(target=_run_screen, args=(config_a,))
-            thread_b = threading.Thread(target=_run_screen, args=(config_b,))
-            thread_a.start()
-            thread_b.start()
-            thread_a.join()
-            thread_b.join()
-
-        self.assertEqual(len(completion_calls), 2)
-        self.assertCountEqual(
-            [call.get("extra_headers", {}).get("x-tenant") for call in completion_calls],
-            ["tenant-a", "tenant-b"],
-        )
-        self.assertTrue(
-            thread_a.is_alive() is False and thread_b.is_alive() is False,
-        )
 
     def test_screen_disabled_preserves_existing_llm_env_state(self) -> None:
         config = self._config(enabled=False)
@@ -2904,7 +2470,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                 "src.services.alphasift_service._get_alphasift_status_snapshot",
                 return_value=({}, False, _missing_alphasift_module_diagnostics()),
             ),
-            patch("src.services.alphasift_service._install_alphasift") as install_mock,
+            patch("subprocess.run") as install_mock,
             patch.object(
                 alphasift_endpoint, "BuiltinScreeningService"
             ) as builtin_service_mock,

@@ -131,7 +131,7 @@ PDF 生成使用 WeasyPrint。除 `requirements.txt` 中的 Python 依赖，本�
 
 ### 部署依赖组合
 
-已验证组合为 `litellm==1.106.4` + `mcp==2.3.0`（`requirements.txt` 明确固定）。普通工具声明即使不含 MCP 工具也会进入 LiteLLM 的懒加载 MCP 导入路径，旧 MCP 1.x 下该路径在请求时因 `CacheableResult` 导入失败，而 `pip check`、健康检查与普通模块导入均不报错；`scripts/check_tool_deps.py` 在部署脚本安装依赖之后、停止旧服务之前检查该真实导入链，失败时保留旧服务继续运行并中止切换。不建设旧 SDK 兼容路径。
+普通工具使用内置传输，iFinD MCP 单独预检。模型调用已切换为内置 OpenAI 兼容传输，需显式指定地址。下文涉及旧 SDK 及其专属协议的说明仅供旧版本参考。见 [迁移说明](llm-native-transport.md)。
 
 ## 缺失估值与刷新
 

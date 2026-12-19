@@ -12,7 +12,6 @@ import logging
 import math
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -26,7 +25,6 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
-from src.llm.concurrency import limited_completion
 from src.llm.generation_params import apply_minimax_reasoning_params
 from src.llm.native_transport import (
     native_completion_text,
@@ -44,7 +42,6 @@ ALPHASIFT_DSA_ADAPTER_MODULE = "alphasift.dsa_adapter"
 ALPHASIFT_EXPECTED_MISSING_MODULES = frozenset(
     {"alphasift", ALPHASIFT_DSA_ADAPTER_MODULE}
 )
-ALLOWED_ALPHASIFT_INSTALL_SPECS = frozenset({DEFAULT_ALPHASIFT_INSTALL_SPEC})
 _ALPHASIFT_INSTALL_LOCK = threading.RLock()
 ALPHASIFT_MANAGED_LITELLM_PROVIDERS = frozenset(
     {"gemini", "vertex_ai", "anthropic", "openai", "deepseek"}
@@ -639,14 +636,7 @@ def _truncate_text(text: str, max_chars: int) -> str:
 def _summarize_hotspot_news_event_with_llm(
     *, topic: str, text: str, config: Config
 ) -> str:
-    """热点事件摘要：runtime profile 决定 native 路由（issue #182）。
-
-    ``LLM_NATIVE_TRANSPORT=native`` 且部署形态可接管时经共享
-    :func:`native_completion_text` 发送一次物理请求（admission、审计与
-    预算语义与 #186 直调点一致，无归属时按普通分析入口逐请求记账）；
-    其余保持既有 LiteLLM 直调与 DSA 头路由不变。失败一律返回空串，由
-    调用方落本地摘要并披露回退（不再叠加 LiteLLM 二次尝试）。
-    """
+    """通过共享原生路由请求摘要。失败时由调用方披露本地回退。"""
     model, _fallback_models = _resolve_alphasift_llm_models(config)
     if not _env_text(model) or not text:
         return ""
@@ -690,38 +680,12 @@ def _summarize_hotspot_news_event_with_llm(
                     logger=logger,
                 )
             return _clean_hotspot_llm_summary(content)
-        import litellm
-
-        with _alphasift_litellm_headers(config):
-            response = litellm.completion(**call_kwargs)
-        return _clean_hotspot_llm_summary(_extract_litellm_message_content(response))
+        return ""
     except Exception as exc:
         logger.info(
             "AlphaSift hotspot LLM event summary skipped for %s: %s", topic, exc
         )
         return ""
-
-
-def _extract_litellm_message_content(response: Any) -> str:
-    try:
-        choices = (
-            response.get("choices")
-            if isinstance(response, dict)
-            else getattr(response, "choices", None)
-        )
-        if choices:
-            choice = choices[0]
-            message = (
-                choice.get("message")
-                if isinstance(choice, dict)
-                else getattr(choice, "message", None)
-            )
-            if isinstance(message, dict):
-                return _env_text(message.get("content"))
-            return _env_text(getattr(message, "content", ""))
-    except Exception:
-        return ""
-    return ""
 
 
 def _clean_hotspot_llm_summary(text: str) -> str:
@@ -1065,7 +1029,7 @@ class AlphaSiftService:
                 ),
             )
         _ensure_alphasift_enabled(self.config)
-        return _install_alphasift(self.config)
+        raise _alphasift_unavailable_exception("请使用随应用提供的内置选股引擎。")
 
     def hotspots(
         self,
@@ -1775,104 +1739,6 @@ def _build_alphasift_hotspot_summary_text(
     return "，".join(part for part in parts if part) + "。"
 
 
-def _install_alphasift(config: Config) -> Dict[str, Any]:
-    with _ALPHASIFT_INSTALL_LOCK:
-        install_spec_is_default = _is_default_alphasift_install_spec(
-            config.alphasift_install_spec
-        )
-        if _is_alphasift_available():
-            _get_dsa_adapter()
-            return _build_install_response(
-                already_installed=True,
-                install_spec_is_default=install_spec_is_default,
-            )
-
-        install_spec = _validate_install_spec(config.alphasift_install_spec)
-
-        try:
-            _purge_alphasift_modules()
-            importlib.invalidate_caches()
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--upgrade",
-                    "--force-reinstall",
-                    install_spec,
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-        except Exception as exc:
-            raise HTTPException(
-                status_code=424,
-                detail={
-                    "error": "alphasift_install_failed",
-                    "message": f"修复安装 AlphaSift 失败：{exc}",
-                },
-            ) from exc
-
-        if completed.returncode != 0:
-            stderr = (completed.stderr or "").strip()
-            stdout = (completed.stdout or "").strip()
-            detail = stderr or stdout or f"pip exited with code {completed.returncode}"
-            raise HTTPException(
-                status_code=424,
-                detail={
-                    "error": "alphasift_install_failed",
-                    "message": f"修复安装 AlphaSift 失败：{detail}",
-                },
-            )
-
-        importlib.invalidate_caches()
-        _purge_alphasift_modules()
-        adapter_status = _call_alphasift_status()
-        if not _is_adapter_available(adapter_status):
-            raise HTTPException(
-                status_code=424,
-                detail={
-                    "error": "alphasift_unavailable",
-                    "message": "AlphaSift 安装完成，但适配层当前不可用（available=false）。请检查当前 Python 环境和安装状态后重试。",
-                },
-            )
-        _get_dsa_adapter()
-
-        return _build_install_response(
-            already_installed=False,
-            install_spec_is_default=_is_default_alphasift_install_spec(install_spec),
-        )
-
-
-def _validate_install_spec(raw_install_spec: str) -> str:
-    install_spec = (raw_install_spec or "").strip()
-    if not install_spec or install_spec.lower() == "alphasift":
-        raise HTTPException(
-            status_code=424,
-            detail={
-                "error": "alphasift_install_spec_missing",
-                "message": f"请先将 ALPHASIFT_INSTALL_SPEC 配置为受信任来源：{DEFAULT_ALPHASIFT_INSTALL_SPEC}。",
-            },
-        )
-
-    if install_spec not in ALLOWED_ALPHASIFT_INSTALL_SPECS:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "alphasift_install_spec_not_allowed",
-                "message": (
-                    "出于安全考虑，修复安装 AlphaSift 仅允许使用受信任来源："
-                    f"{DEFAULT_ALPHASIFT_INSTALL_SPEC}。如需使用本地路径或 wheel，请先手动安装到当前 Python 环境。"
-                ),
-            },
-        )
-
-    return install_spec
-
-
 def _ensure_alphasift_enabled(config: Config) -> None:
     if not config.alphasift_enabled:
         raise HTTPException(
@@ -1907,7 +1773,7 @@ def _ensure_alphasift_available_for_use(
     normalized_diagnostics = _include_alphasift_diagnostic_suffix(diagnostics)
     if _is_missing_alphasift_module(diagnostics):
         raise _alphasift_unavailable_exception(
-            "AlphaSift 是 DSA 的项目依赖，但当前运行环境未安装适配层。请先执行 `pip install -r requirements.txt`，或重建 Docker/桌面后端产物。",
+            "外部 AlphaSift 已退役，请省略 engine 或启用内置选股。",
             diagnostics=normalized_diagnostics,
         )
     raise _alphasift_unavailable_exception(
@@ -2070,32 +1936,12 @@ def _is_adapter_available(adapter_status: Any) -> bool:
 
 
 def _import_alphasift() -> Any:
-    try:
-        _prepare_alphasift_runtime_env()
-        return importlib.import_module(ALPHASIFT_DSA_ADAPTER_MODULE)
-    except ModuleNotFoundError as exc:
-        if _is_expected_alphasift_missing(exc):
-            diagnostics = {
-                "reason": "missing_module",
-                "stage": "import_adapter",
-                "error_type": exc.__class__.__name__,
-                "module": str(getattr(exc, "name", ALPHASIFT_DSA_ADAPTER_MODULE)),
-            }
-            raise _alphasift_unavailable_exception(
-                f"AlphaSift 未安装或未挂载到当前 Python 环境，无法导入 {ALPHASIFT_DSA_ADAPTER_MODULE}：{exc}",
-                diagnostics=diagnostics,
-            ) from exc
-        diagnostics = _log_unexpected_alphasift_exception("import_adapter", exc)
-        raise _alphasift_unavailable_exception(
-            f"AlphaSift 适配层导入失败，请检查依赖完整性和当前 Python 环境：{exc}",
-            diagnostics=diagnostics,
-        ) from exc
-    except Exception as exc:
-        diagnostics = _log_unexpected_alphasift_exception("import_adapter", exc)
-        raise _alphasift_unavailable_exception(
-            f"AlphaSift 适配层导入失败，请检查依赖完整性和当前 Python 环境：{exc}",
-            diagnostics=diagnostics,
-        ) from exc
+    """Keep legacy status probes compatible without loading an external engine."""
+    raise _alphasift_unavailable_exception(
+        "选股已由内置引擎提供",
+        diagnostics={"reason": "missing_module", "stage": "import_adapter",
+                     "module": ALPHASIFT_DSA_ADAPTER_MODULE, "error_type": "ModuleNotFoundError"},
+    )
 
 
 def _import_alphasift_hotspot() -> Any:
@@ -2383,7 +2229,6 @@ def _call_alphasift_screen(
     with (
         _alphasift_runtime_env(config, max_results=max_results),
         _alphasift_dsa_daily_history_provider(),
-        _alphasift_litellm_headers(config),
     ):
         try:
             return screen(strategy, **kwargs)
@@ -3638,77 +3483,6 @@ def _build_alphasift_context(
             "get_fundamental_context": get_dsa_fundamental_context,
         },
     }
-
-
-@contextmanager
-def _alphasift_litellm_headers(config: Config) -> Iterator[None]:
-    header_routes = _build_alphasift_litellm_header_routes(config)
-    try:
-        litellm_module = importlib.import_module("litellm")
-    except Exception:
-        yield
-        return
-
-    completion = getattr(litellm_module, "completion", None)
-    if not callable(completion):
-        yield
-        return
-
-    bridge_completion = getattr(completion, _ALPHASIFT_LITELLM_COMPLETION_ATTR, None)
-    if bridge_completion:
-        token = _ALPHASIFT_LITELLM_COMPLETION_ROUTES.set(
-            tuple(route.copy() for route in header_routes),
-        )
-        try:
-            yield
-        finally:
-            _ALPHASIFT_LITELLM_COMPLETION_ROUTES.reset(token)
-        return
-
-    original_completion = completion
-
-    def completion_with_dsa_headers(*args: Any, **kwargs: Any) -> Any:
-        routes = _ALPHASIFT_LITELLM_COMPLETION_ROUTES.get()
-        if routes:
-            headers = _match_alphasift_litellm_headers(
-                args, kwargs, [r for r in routes]
-            )
-            if headers:
-                existing_headers = kwargs.get("extra_headers")
-                if isinstance(existing_headers, dict):
-                    merged_headers = dict(headers)
-                    merged_headers.update(existing_headers)
-                    kwargs = dict(kwargs)
-                    kwargs["extra_headers"] = merged_headers
-                elif existing_headers in (None, ""):
-                    kwargs = dict(kwargs)
-                    kwargs["extra_headers"] = dict(headers)
-        return limited_completion(lambda **values: original_completion(*args, **values), **kwargs)
-
-    setattr(completion_with_dsa_headers, _ALPHASIFT_LITELLM_COMPLETION_ATTR, True)
-    setattr(
-        completion_with_dsa_headers,
-        "_alphasift_litellm_completion_original",
-        original_completion,
-    )
-    completion_with_dsa_headers.__name__ = "completion_with_dsa_headers"
-
-    if completion is not completion_with_dsa_headers:
-        with _ALPHASIFT_LITELLM_COMPLETION_LOCK:
-            if not getattr(
-                getattr(litellm_module, "completion", None),
-                _ALPHASIFT_LITELLM_COMPLETION_ATTR,
-                False,
-            ):
-                setattr(litellm_module, "completion", completion_with_dsa_headers)
-
-    token = _ALPHASIFT_LITELLM_COMPLETION_ROUTES.set(
-        tuple(route.copy() for route in header_routes),
-    )
-    try:
-        yield
-    finally:
-        _ALPHASIFT_LITELLM_COMPLETION_ROUTES.reset(token)
 
 
 def _build_alphasift_litellm_model_list(

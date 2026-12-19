@@ -100,11 +100,6 @@ SUPPORTED_LLM_CHANNEL_PROTOCOLS = (
     "ollama",
 )
 
-# LLM_NATIVE_TRANSPORT：模型生成传输选择（issue #183）。
-# ""/"litellm"（默认）保持既有 LiteLLM 路径；"native" 时已验证渠道
-# （openai 兼容 + 显式 api_base 的部署）走原生 HTTPX/SSE 边界，其余渠道
-# 保持 LiteLLM 并在日志明确标注。见 docs/llm-native-transport.md。
-LLM_NATIVE_TRANSPORT_VALUES = ("", "litellm", "native")
 _FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 # Fallback defaults used when ANSPIRE_API_KEYS is reused as legacy OpenAI-compatible source.
 # These are compatibility examples; actual availability should be validated by Anspire console/model entitlement.
@@ -1092,8 +1087,8 @@ class Config:
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
     litellm_config_path: Optional[str] = None
-    # LLM_NATIVE_TRANSPORT: "" / "litellm" (default) / "native" — 过渡期原生传输开关
-    llm_native_transport: str = ""
+    # Kept for callers reading the effective transport.
+    llm_native_transport: str = "native"
     # Internal metadata: which config layer actually produced llm_model_list
     llm_models_source: str = "legacy_env"
     # LLM_CHANNELS: list of channel dicts, each with name/base_url/api_keys/models
@@ -1763,7 +1758,7 @@ class Config:
             if _fallback_key:
                 openai_api_keys = [_fallback_key]
         openai_base_url = os.getenv("OPENAI_BASE_URL") or (
-            "https://aihubmix.com/v1" if _aihubmix else None
+            "https://aihubmix.com/v1" if _aihubmix else os.getenv("OPENAI_API_BASE")
         )
 
         # DEEPSEEK_API_KEYS > DEEPSEEK_API_KEY (independent from OpenAI-compatible layer)
@@ -1864,14 +1859,7 @@ class Config:
                 litellm_fallback_models = []
 
         # === LLM Channels + YAML config ===
-        llm_native_transport = (os.getenv("LLM_NATIVE_TRANSPORT") or "").strip().lower()
-        if llm_native_transport not in LLM_NATIVE_TRANSPORT_VALUES:
-            logging.getLogger(__name__).warning(
-                "LLM_NATIVE_TRANSPORT=%r is not one of %s; keeping LiteLLM transport",
-                llm_native_transport,
-                list(LLM_NATIVE_TRANSPORT_VALUES),
-            )
-            llm_native_transport = ""
+        llm_native_transport = "native"
         scheduler_config_path = (
             os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip() if scheduler else ""
         )
@@ -2901,6 +2889,8 @@ class Config:
                 if isinstance(val, str) and val.startswith("os.environ/"):
                     env_name = val.split("/", 1)[1]
                     params[key] = os.getenv(env_name, "")
+                    if key == "api_key" and not params[key].strip():
+                        entry["missing_api_key_reference"] = True
 
         _logger.info(
             f"LITELLM_CONFIG: loaded {len(model_list)} model deployment(s) from {path}"

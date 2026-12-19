@@ -32,7 +32,7 @@ def test_response_wall_clock_and_report_budget_stay_distinguishable(stream_env):
     [attempt] = run.attempts
     _wait_server_idle(state)
     assert response.provider == "error"
-    assert attempt.status == "timeout"
+    assert attempt.status == "truncated"
     assert attempt.timeout_phase == "response_total"
 
     state["endless"] = True
@@ -85,7 +85,7 @@ def test_first_response_and_idle_windows_are_distinct_causes(stream_env, window)
     [attempt] = run.attempts
     _wait_server_idle(state)
     assert response.provider == "error"
-    assert attempt.status == "timeout"
+    assert attempt.status == ("timeout" if window == "first_response" else "truncated")
     assert attempt.timeout_phase == window
     assert state["active"] == 0, "the expired window must release the connection"
 
@@ -131,6 +131,6 @@ def test_response_cap_measured_after_real_admission_wait_beyond_fixture_guard(st
     assert attempt.queue_seconds is not None and attempt.queue_seconds > 5.0
     _wait_server_idle(state)
     assert response.provider == "error"
-    assert attempt.status == "timeout"
+    assert attempt.status == "truncated"
     assert attempt.timeout_phase == "response_total"
     assert state["active"] == 0, "the expired response cap must release the connection"

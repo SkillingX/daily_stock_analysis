@@ -18,7 +18,7 @@ from src.core.research_run import ResearchRun
 from src.deep_research_dims.context import SharedContext
 
 # 复用 Choice 原生资金流冻结夹具（真实交易日历与 NETINFLOW 传输）
-from tests.test_choice_capital_flow import native_flow  # noqa: E402
+from tests.test_choice_capital_flow import native_flow  # noqa: E402,F401
 # 复用 loopback provider 与 ledger 环境（真实准入/传输/解析/保存，issue #55 夹具；
 # usage_provider 作为 ledger_env 的依赖须在本模块命名空间可见）
 from tests.test_model_attempt_ledger import ledger_env, usage_provider  # noqa: E402,F401
@@ -312,13 +312,13 @@ class TestCapitalSinglePass:
 
         不 mock 模型执行/传输/usage/解析/保存：run_capital_agent → 原
         run_agent_loop → LLMToolAdapter → litellm 准入 → loopback provider
-        （issue #55 usage_provider 夹具）。观察只走产品 _attach_observer 的
+        （issue #55 usage_provider 夹具）。观察只走实际 HTTP 请求 的
         pre_api_call 被动旁路，产品 observer 保留为原 logger；旧版 monkeypatch
         run_agent_loop 只证明任务文本拼接，本测试证明整条资格记录真正出站。
         """
         import json
 
-        from src.llm import concurrency
+        import httpx
         from src.llm.attempt import STATUS_OK
 
         # 记录字段对齐装配层资格包（时点/财期/口径/来源族/质量拒绝码齐备），
@@ -347,23 +347,14 @@ class TestCapitalSinglePass:
         fetch_calls: list[str] = []
         self._guard_fetch(monkeypatch, fetch_calls)
         outbound: list[dict[str, Any]] = []
-        attach = concurrency._attach_observer
+        send = httpx.Client.send
 
-        def observe_attach(kwargs: dict[str, Any], attempt: Any) -> None:
-            attach(kwargs, attempt)  # 产品 observer 原样安装
-            original = kwargs["logger_fn"]
+        def observe(client, request, **kwargs):
+            if request.url.path.endswith("/chat/completions"):
+                outbound.append(json.loads(request.content))
+            return send(client, request, **kwargs)
 
-            def observer(details: dict[str, Any]) -> None:
-                original(details)  # 保留原 logger，只追加被动观察
-                if details.get("log_event_type") != "pre_api_call":
-                    return
-                body = (details.get("additional_args") or {}).get("complete_input_dict")
-                if isinstance(body, dict):
-                    outbound.append(body)
-
-            kwargs["logger_fn"] = observer
-
-        monkeypatch.setattr(concurrency, "_attach_observer", observe_attach)
+        monkeypatch.setattr(httpx.Client, "send", observe)
         with run.bind():
             result = explore_agents.run_capital_agent("600519", "贵州茅台", adapter)
         assert state["count"] == 1  # exactly 1 实际 HTTP 出站

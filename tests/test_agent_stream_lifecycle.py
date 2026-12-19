@@ -23,7 +23,6 @@ from src.llm.attempt import (
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_OK,
     STATUS_STOPPED_PRE_OUTBOUND,
-    STATUS_TIMEOUT,
     STATUS_TRUNCATED,
     attempt_scope,
 )
@@ -447,9 +446,10 @@ def test_stream_wall_clock_cap_interrupts_endless_chunks(
     assert response.provider == "error", response.content
     assert elapsed < 5, elapsed  # bounded, not the caller's 20s budget
     [attempt] = run.attempts
-    assert attempt.status == STATUS_TIMEOUT  # per-call wall clock, not truncation
+    assert attempt.status == STATUS_TRUNCATED  # visible content before timeout
+    assert attempt.timeout_phase == "response_total"
     assert attempt.outbound is True
-    assert attempt.usage_presence == "absent"  # consumed stream sent no usage
+    assert attempt.usage_presence == "unset"  # truncated before the usage tail
     # Issue 57 attribution: the wall-clock expiry surfaces as a bare
     # TimeoutError whose str() is empty; the boundary text must still be
     # recognisably timeout for explore_agents' text classifier.
@@ -579,7 +579,8 @@ def test_report_budget_exhaustion_keeps_run_cause_and_releases_permit(
             response = adapter.call_completion(_messages(), timeout=20)
     assert response.provider == "error", response.content
     [attempt] = run.attempts
-    assert attempt.status == STATUS_TIMEOUT
+    assert attempt.status == STATUS_TRUNCATED  # visible content before timeout
+    assert attempt.timeout_phase == "report_budget"
     assert attempt.outbound is True
     # The exhausted run reports its real cause at the next checkpoint.
     with pytest.raises(ResearchStopped, match="报告总时间预算已用完"):

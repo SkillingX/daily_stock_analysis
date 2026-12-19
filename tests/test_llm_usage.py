@@ -19,14 +19,7 @@ from sqlalchemy.exc import OperationalError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub, remove_litellm_stub
-
-remove_litellm_stub()
-try:
-    from litellm.types.utils import Usage
-except ModuleNotFoundError:
-    ensure_litellm_stub()
-    from litellm.types.utils import Usage
+from types import SimpleNamespace as Usage
 
 from src.llm.usage import (
     attach_message_hmacs,

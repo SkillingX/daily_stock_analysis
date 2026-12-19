@@ -1,60 +1,22 @@
-# 原生 HTTPX/SSE 模型传输（过渡期，issue #183–#186）
+# 原生模型传输与升级
 
-本文描述 `LLM_NATIVE_TRANSPORT=native` 的原生模型传输边界：范围、配置语义、
-应用级回执与已验证的边界条件。上游参考：ZhuLinsen PR 2682/2683/2778 的行为
-语义（本仓库按既有机制选择性移植，不引入上游整体框架）。
+普通分析、大盘复盘、投研与专项、问股工具、图片识股、热点摘要、候选重排和渠道测试使用同一套 HTTPX/SSE 请求。上下文预算由 tiktoken 估算，编码不可用时使用字符近似。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
 
-## 范围与边界
+## 配置与迁移
 
-- **接管的渠道形态**：`wire` 前缀为 `openai/` 且显式配置 `api_base` 的部署
-  （OpenAI 兼容 Chat Completions：YAML / Channels / 网关中转、自定义端点、
-  `extra_headers` 附加头）。这是当前仓库实际生效并验证过的配置形态
-  （含 GLM、Kimi Code、MiniMax 等 OpenAI 兼容接入与 `reasoning_effort`）。
-- **不接管（保持 LiteLLM 路径，日志明确标注原因）**：`gemini/`、
-  `anthropic/`、`vertex_ai/`、`deepseek/` 等原生 provider 前缀，以及缺少
-  显式 `api_base` 的 openai 兼容部署（不为它们发明默认端点）。同一别名下
-  任一部署不可接管时，整个别名保持 LiteLLM，避免半套路径。
-- **本批入口**：普通个股分析报告（`GeminiAnalyzer._call_litellm` 的流式与
-  非流式）、渠道测试诊断（`POST /api/v1/config/llm/test-channel`，
-  含 json/tools/stream/vision 能力探测），#185 迁移的 Agent 工具回合
-  （`LLMToolAdapter` 的 `call_with_tools`/`call_text` 共享 completion 路径）
-  与图像识股（`/api/v1/stocks/extract-from-image`），以及 #186 迁移的
-  报告直调点：产业链数据 C 链路（`SupplyChainDataService._fetch_from_llm`，
-  普通报告与异步 Serenity 共用）与研究评分两处提取
-  （`ResearchScoringService.extract_supply_chain_from_llm` 与
-  `.extract_supply_chain_from_annual_report`，内嵌五段式/深研框架共用）。
-  以上入口共用同一 opt-in 解析入口（`resolve_opted_in_native_plan`，
-  一次性保持标签）；深研执行器、六维评分与大盘复盘分别经 #185 的共享
-  completion 路径与 #183 的分析入口随批生效。
-  `LLMSubjectiveScoringService` 保持其取消安全的既有 LiteLLM 路径
-  （deferred，另票再议）：六维评分的生产 Agent 路径（`LLMToolAdapter`）
-  不受影响、保持原生。AlphaSift 热点摘要属 #182 另票交付；
-  `litellm.token_counter` 属 #188 拆除项。
-- **LiteLLM 依赖保留**：本批不移除依赖；默认（未配置或 `litellm`）行为与
-  回滚方式完全不变。
+- YAML 的 `LITELLM_CONFIG`、`model_list`、`litellm_params`、渠道和旧密钥配置继续有效。模型别名可自定，实际模型需为 `openai/<模型名>`，同时提供 OpenAI Chat Completions 兼容的绝对 HTTP(S) 地址 `api_base`。旧环境变量地址优先级为 `OPENAI_BASE_URL`、`OPENAI_API_BASE`。切换时保留套餐专用地址、密钥和附加头。
+- 一个别名下的部署须全部兼容。其他原生协议和缺失地址的部署不自动猜测端点。先向服务商确认兼容地址和协议，再使用设置页测试。未提供兼容接口时请保留上版环境。Gemini 暂不支持。
+- `LLM_NATIVE_TRANSPORT` 旧值不再切换实现。渠道测试兼容旧客户端的 `transport=litellm`，实际路由返回 `native`，无法接管的草稿返回 `unsupported_transport`，不会发送请求。
+- 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，保留单部署与禁用备用模型约束。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。
 
-## 配置
+## 部署与回滚
 
-| 配置 | 值 | 语义 |
-| --- | --- | --- |
-| `LLM_NATIVE_TRANSPORT` | 留空 / `litellm`（默认） | 全部走既有 LiteLLM 路径 |
-| | `native` | 已验证形态走原生边界，其余保持 LiteLLM 并标注 |
+1. 保留旧版本代码、构建产物、配置及独立 Python 环境。保持数据库和报告目录不变。新装或升级在仓库根目录运行 `bash scripts/deploy.sh`，通过 `ENV_FILE` 指定配置。需要 Python、npm 和 curl。使用 `WEBUI_HOST` 和 `API_PORT` 选择监听地址和端口。
+2. 每次安装到新的 `.deploy-envs/release.*`。依赖检查、`python scripts/check_tool_deps.py --routes` 和 Web 构建在停止旧进程之前完成。预检不请求供应商，不能替代真实报告和渠道测试。请在独立环境安装，勿在旧环境原地卸载包。
+3. 健康检查成功后，`.deploy-envs/current` 指向运行环境，`.deploy-envs/previous` 保留上一套解释器。单独管理的调度进程须另行切换并重启。Docker 重新构建镜像，启动时保留原数据卷。
+4. 预检失败时旧服务继续运行。切换后需要回滚时停止本次服务，恢复旧代码、Web 构建和配置，使用上版解释器运行 `main.py --serve-only` 并传入原地址和端口。首次切换前的解释器通常为 `venv/bin/python`。Docker 回退到旧镜像。保留升级后写入的 SQLite、报告与自选，不要覆盖为旧快照。确认后再清理闲置环境。
 
-其他未知值按无效处理（警告并保持 LiteLLM）。部署级字段沿用现有语义：
-`api_base`、`api_key`（支持 `os.environ/` 引用）、`extra_headers`、
-`extra_body`（顶层合并进请求体）、`reasoning_effort`（受
-`allowed_openai_params` 门控：未声明 `allowed_openai_params` 时发送，
-声明且包含才发送）、温度整形沿用 `generation_params` 既有规则。
-
-渠道测试 API 的 `transport` 字段省略时跟随生效配置（与普通分析同一路径
-选择）；显式传 `litellm` / `native` 可在保存前对比预检两种路径。显式
-`transport=native` 而草稿形态不被原生接管时返回 `unsupported_transport`
-明确错误（零出站），不静默回退；省略（隐式跟随全局 `native`）而草稿不被
-接管时实际保持 LiteLLM 执行，成功结果 `details.transport` 标注实际路由
-（`litellm`）并附 `compatibility_reason` 说明保持原因——探测路径与运行时
-行为一致。基础探测与能力探测共用一次解析出的同一路由（预绑定分发）。
-
-## 交付边界语义（供后续工单复用）
+## 传输与记账
 
 - **请求/用量回执**：每个物理 HTTP 请求恰好一条逐请求审计事实（复用
   `src.llm.concurrency` 的 admission 与 `src.llm.attempt` 账本）；供应商
@@ -67,7 +29,7 @@
   时执行绝对预算——持续滴合法元数据帧、未完成 SSE 行的字节滴流、近截止
   帧后的间隔都同样受限。
 - **Agent 阶段窗口（#185）**：Agent 调用（含工具回合与纯文本）经共享边
-  界注入与 legacy `_streamed_completion` 同源的两个阶段窗口：header 等待
+  界注入两个阶段窗口：header 等待
   与首个 SSE 帧共享 `LLM_STREAM_FIRST_CHUNK_TIMEOUT` 一个窗口（从该次物理
   出站的单调时钟起算，慢头部无法用只到 header 的响应重置窗口），其后每次
   读间隔受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算仍由调用
@@ -158,9 +120,9 @@
   （`api_base` 的 query/userinfo、`api_key`/`extra_headers`/
   `entry_params`）不进 repr；httpx 记录中的 URL 参数仅在原生 send
   作用域内无条件去 query/userinfo（request-local 作用域，不依赖原文
-  子串比对，filter 排在 litellm 全局脱敏 filter 之前，不改全局日志
+  子串比对，不改全局日志
   行为）。
-- **普通入口记账（opt-in）**：`LLM_NATIVE_TRANSPORT=native` 时普通个股
+- **普通入口记账**：普通个股
   分析入口（`GeminiAnalyzer.analyze`）的每个物理出站经既有 attempt/usage
   机制各写一行审计事实：供应商已报用量的尝试写已知行（含失败但已报
   用量的尝试），供应商未报用量的出站在终态补一行未知事实（numeric
@@ -168,115 +130,6 @@
   `cache_observation=no_usage`，与显式已知零可区分）；行带 stock_code
   与消息指纹，winner 不重复写第二行；预出站终结（排队超时/取消）与
   在途取消不插行。大盘复盘的 `generate_text`（非流式文本生成，走同一
-  非流式 JSON 响应体读边界，不是流式）在原生 opt-in 下以 `market_review`
+  非流式 JSON 响应体读边界，不是流式）以 `market_review`
   入口套用同一逐物理请求规则：已报用量各写已知行，未报用量的被拒出站
-  同样补未知行，winner 不重复写第二行。默认/legacy 模式保持既有单
-  winner 持久化，回滚行为不变。
-
-## Agent 工具回合与图像识股（issue #185 复用语义）
-
-- **聚合与解析契约**：Agent 流聚合复用进程内既有的
-  `litellm.stream_chunk_builder`（工具片段按 index 合并、reasoning_content
-  原样拼接不 strip、最终工具 JSON 校验与 legacy 路径同源），供应商块按
-  wire 原样收集；LLMResponse 的用量只取观测块（顶层 usage 尾帧，最后值
-  生效），绝不用 builder 估算。**该进程内 builder 是原生 Agent/Vision
-  路径保留的一个 LiteLLM 进程内依赖，列为 #188 最终移除工单的拆除项**
-  （传输本身为原生：`tests/test_agent_native_transport.py` 在原生模式对
-  legacy litellm 请求方法打桩断言零调用）。
-- **部分交付即终局**：已交付文本或工具 delta 后中断（abrupt EOF、预算
-  超时、传输错误），或流终结但终态不可重放（[DONE] 无供应商 finish、
-  终结后聚合载荷非法），边界/适配层以结构化
-  `NativePartialDeliveryError` 失败终局整个调用——不跨部署/跨模型回退
-  （已交付回合不可重放），分片参数不会被解析执行；元数据 only（零交付）
-  仍走既有有界回退。
-- **有界回退**：纯元数据帧后断流（零交付）按剩余共享预算走既有模型
-  回退（`call_completion` 的跨别名次序）；预算耗尽零出站快速失败。
-- **取消与断连**：流在途时 owning run 取消保持既有 `ResearchStopped`
-  回退语义；请求级停止探针（`bind_stream_stop_check`，问股 SSE 端点绑定，
-  默认未绑定的请求行为不变）经派发边界 scoped 绑定对原生与 LiteLLM
-  路径同等生效：原生流由共享泵的有界取块轮询核对——物理连接及时关闭、
-  名额归还、零回退出站；LiteLLM 路径的准入排队轮询读同一探针——排队
-  等待期间断开的请求同样零出站及时终局。探针同时覆盖流在途之前与之后：
-  获准后任何物理派发前最后核对；模型回退循环的每个别名派发前也核对——
-  请求已关闭时，即使下一配置是 LiteLLM 协议的备用别名（原生不可接管的
-  渠道）也不得再出站。已关闭的请求零新出站、零重试、零回退（请求级停止
-  在出站已建立但尚未交付有意义文本/工具 delta 时审计落
-  `cancelled_in_flight`，出站前保持 `stopped_pre_outbound`；已有有意义
-  交付后保持部分交付截断终态、零重放；run 级停止保持取消优先）。
-  二者共用 `_LimitedStream` 既有收尾（终态
-  落账、名额归还），无第二条监视线程。非流式响应体读取不在途中中断
-  （#183 语义：已出站的完整响应返回后按取消事实记账）。
-- **审计调用形状**：逐请求审计沿用共享写入口；无 stock attribution 的
-  调用（Agent/深研等）保持既有调用形状（`persist_llm_usage` 不带
-  `stock_code` 关键字），普通报告 attempt 仍显式带 stock_code。
-- **图像识股凭据**：Vision 专用 YAML/Channels 部署的 `api_base`/
-  `api_key`/`extra_headers` 由部署自带——原生接管先于 legacy 凭据解析，
-  不要求 legacy env key、不套用 legacy aihubmix 头；配置校验的 Vision
-  缺钥告警对原生接管的生效别名豁免（部署声明 key 或显式 authorization
-  头即视为有凭据）。EXTRACT_PROMPT 未改动。
-- **供应商表示保留**：MiniMax（如 M3.1-Flash）等在工具回合单独 delta 上
-  发送 `reasoning_content` 的形态，聚合后经 LLMResponse 原样进入回放
-  消息（assistant 消息携带 reasoning_content 与同 id 工具调用），回放
-  表示与 legacy 路径一致，不扩模型支持面、不改提示词。
-
-## 报告直调点与 Scheduler 热身执行器（issue #186 复用语义）
-
-- **共享非流式 shim**：既有 `limited_completion(litellm.completion)` 直调
-  点（产业链 C 链路、研究评分提取）在原生 opt-in 下经
-  `native_completion_text`（`src.llm.native_transport`）出站：admission、
-  逐请求审计、共享单调预算与 #183 完全一致；生成参数被网关拒绝时按共享
-  恢复机制重试一次。返回空字符串表示响应无文本（与既有
-  `content or ""` 语义一致），结构失败原样抛出、由调用方既有异常分支
-  兜底，不新增第二套生成路径。
-- **调用预算**：调用方未给显式正 `timeout` 时，shim 套用配置的
-  `LLM_STREAM_RESPONSE_TIMEOUT` 每调用硬上限并经共享预算传导到参数恢复
-  重试与备用部署——无界物理请求不得占住并发名额（legacy LiteLLM 路径
-  自带默认请求超时）；显式正预算原样保留。超时保持未知用量语义。
-- **共享生成准备**：shim 接收调用方解析别名/计划所用的同一份 Config
-  快照（贯穿预算、effort 与恢复缓存键）；按计划部署的 wire 模型（自带
-  provider 限定——别名直传会漏掉匹配）共享既有 MiniMax thinking/effort
-  整形，生成参数（温度指令 + 已学习的参数恢复缓存）由
-  `apply_litellm_generation_params` 统一套用，重复提取经缓存读取跳过
-  已知被拒参数（缓存键与成功写入同源，按 `config.llm_model_list` 记忆）。
-- **生效别名**：直调点的原生分支取生效配置角色别名
-  （`config.litellm_model`，渠道 profile 可不经 `LITELLM_MODEL` env 推断，
-  Scheduler 以 YAML 部署别名为准），未配置时落回各调用文档化默认模型。
-  legacy（非 opt-in）分支保持既有请求形状与 env 默认模型行为不变
-  （annual 提取保持 pre-#186 无整形原样）。
-- **用量归属（仅 opt-in）**：原生 opt-in 下，直调在无归属 scope 时经
-  `attempt_scope_if_unbound` 以普通报告入口（`analysis`）逐物理请求写
-  审计行——供应商已报用量写已知行，出站未报用量的终态补未知行，行带
-  stock 归属与消息指纹；已有业务 scope（深研评分、Agent 回合）保持原
-  归属不被改写。legacy 默认不绑 scope，保持既有无逐笔审计行为不变
-  （无文档化契约要求改变它）。
-- **Scheduler 热身执行器重载**：`supply_chain_report_service` 与
-  `deep_research_service`（executor 与双轨 adapter）的缓存与其构建时的
-  确切 Config 对象一起按对象同一性判定，检查与返回在同一把锁内完成
-  （`get_config` 锁内读一次），工厂显式传入捕获的 config 快照。独立
-  Scheduler 重载 `SCHEDULER_LITELLM_CONFIG`（或 Web 设置保存
-  `reset_instance`）替换单例后，热身执行器重建——同端点的参数/凭据/
-  开关变化同样生效，异步 Serenity 不再沿用旧端点出站；同一 Config
-  快照内保持温暖。policy minesweeper 无本票入口依赖，保持原缓存行为。
-- **范围外**：AlphaSift 热点摘要（#182）、`litellm.token_counter` 上下文
-  预算（#188 拆除项）、大盘复盘与普通报告主链路（#183 已覆盖）。深研
-  与专项的模型调用经 #185 共享 completion 路径随批原生，无独立直调点。
-
-## 已知边界（本批显式限制）
-
-
-
-- 协议仅 OpenAI 兼容 Chat Completions；Anthropic Messages / Gemini REST /
-  OpenAI Responses 等适配器留给后续工单按需扩展。
-- `allowed_openai_params` 只对 `reasoning_effort` 实施门控；Kimi Code
-  套餐的 Scheduler 专用路由在 #184 验收。
-- 参数恢复（温度等被拒后的单次重试）沿用 `generation_params` 既有机制，
-  每次恢复重试是独立的物理请求与审计行。
-- 工具回合重放保护（已交付工具不得再次执行）由 #185 的工具适配层按
-  结构化部分交付信号终局实现（`delivered_tool_calls` + `failoverable=False`
-  阻止跨部署自动回退把已交付工具当可重放）。
-
-## 回滚
-
-删除 `LLM_NATIVE_TRANSPORT`（或改回 `litellm`）并重启进程即回到既有
-LiteLLM 路径；无配置迁移、无数据格式变化。渠道测试的显式 `transport`
-覆盖不影响保存的配置。
+  同样补未知行，winner 不重复写第二行。

@@ -1864,7 +1864,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertTrue(payload["success"])
         self.assertIn("/channels/main-channel/messages", mock_post.call_args[0][0])
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_returns_success_payload(self, mock_completion) -> None:
         mock_completion.return_value = type(
             "MockResponse",
@@ -1888,7 +1888,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["capability_results"], {})
         self.assertEqual(mock_completion.call_count, 1)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_falls_back_to_message_content_when_content_blocks_empty(
         self,
         mock_completion,
@@ -1921,7 +1921,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertTrue(payload["success"])
         self.assertEqual(payload["resolved_model"], "openai/deepseek-chat")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_allows_ollama_prefix_without_explicit_protocol(self, mock_completion) -> None:
         mock_completion.return_value = type(
             "MockResponse",
@@ -1943,7 +1943,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["resolved_protocol"], "ollama")
         self.assertEqual(payload["resolved_model"], "ollama/llama3")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_normalizes_kimi_temperature(self, mock_completion) -> None:
         mock_completion.return_value = type(
             "MockResponse",
@@ -2020,7 +2020,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
             "deepseek/deepseek-v4-flash",
         )
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_does_not_persist_normalized_kimi_temperature(self, mock_completion) -> None:
         self._rewrite_env("LLM_TEMPERATURE=0.42")
         mock_completion.return_value = type(
@@ -2043,7 +2043,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(mock_completion.call_args.kwargs["temperature"], 1.0)
         self.assertEqual(self.manager.read_config_map()["LLM_TEMPERATURE"], "0.42")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_omits_temperature_for_gpt5_family(self, mock_completion) -> None:
         mock_completion.return_value = type(
             "MockResponse",
@@ -2065,7 +2065,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["resolved_model"], "openai/gpt5.5-ferr")
         self.assertNotIn("temperature", mock_completion.call_args.kwargs)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     @patch("src.services.system_config_service.Config._load_from_env")
     def test_test_llm_channel_recovers_from_unsupported_temperature(
         self,
@@ -2099,7 +2099,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(mock_completion.call_args_list[0].kwargs["temperature"], 0.42)
         self.assertNotIn("temperature", mock_completion.call_args_list[1].kwargs)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     @patch("src.services.system_config_service.Config._load_from_env")
     def test_test_llm_channel_uses_runtime_temperature_for_non_kimi_models(
         self,
@@ -2127,7 +2127,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["resolved_model"], "openai/gpt-4o-mini")
         self.assertEqual(mock_completion.call_args.kwargs["temperature"], 0.42)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_classifies_common_failure_scenarios(self, mock_completion) -> None:
         cases = [
             (PermissionError("401 Unauthorized Bearer sk-secret-value"), "auth", "chat_completion", False),
@@ -2171,7 +2171,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
                 if error_code == "format_error":
                     self.assertIn("choices", payload["error"])
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_marks_requested_capabilities_skipped_when_base_fails(self, mock_completion) -> None:
         mock_completion.side_effect = PermissionError("401 Unauthorized Bearer sk-secret-value")
 
@@ -2191,7 +2191,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["capability_results"]["tools"]["details"]["reason"], "base_test_failed")
         self.assertEqual(mock_completion.call_count, 1)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_runs_json_and_tools_capability_checks(self, mock_completion) -> None:
         tool_call = SimpleNamespace(function=SimpleNamespace(name="dsa_probe_echo"))
         mock_completion.side_effect = [
@@ -2217,7 +2217,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(mock_completion.call_args_list[1].kwargs["response_format"], {"type": "json_object"})
         self.assertEqual(mock_completion.call_args_list[2].kwargs["tool_choice"]["function"]["name"], "dsa_probe_echo")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_reports_json_capability_failures(self, mock_completion) -> None:
         mock_completion.side_effect = [
             self._mock_completion_response("OK"),
@@ -2239,7 +2239,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(result["error_code"], "format_error")
         self.assertEqual(result["details"]["reason"], "non_json")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_runs_stream_capability_check_and_closes_stream(self, mock_completion) -> None:
         class _Stream:
             def __init__(self):
@@ -2271,7 +2271,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertTrue(stream.closed)
         self.assertTrue(mock_completion.call_args_list[1].kwargs["stream"])
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_ignores_stream_close_failures(self, mock_completion) -> None:
         class _Stream:
             def __init__(self):
@@ -2303,7 +2303,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(payload["capability_results"]["stream"]["status"], "passed")
         self.assertTrue(stream.close_attempted)
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_runs_vision_capability_check(self, mock_completion) -> None:
         mock_completion.side_effect = [
             self._mock_completion_response("OK"),
@@ -2325,7 +2325,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(vision_content[1]["type"], "image_url")
         self.assertTrue(vision_content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_classifies_capability_unsupported(self, mock_completion) -> None:
         mock_completion.side_effect = [
             self._mock_completion_response("OK"),
@@ -2346,7 +2346,7 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(result["error_code"], "capability_unsupported")
         self.assertEqual(result["details"]["reason"], "capability_unsupported")
 
-    @patch("litellm.completion")
+    @patch("src.llm.native_transport.native_completion")
     def test_test_llm_channel_adds_focused_diagnostic_reasons(self, mock_completion) -> None:
         class RateLimitError(Exception):
             pass
