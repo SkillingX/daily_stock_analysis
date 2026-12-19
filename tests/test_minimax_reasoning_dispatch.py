@@ -39,6 +39,8 @@ def test_analyzer_dispatch_applies_reasoning_only_to_minimax_m31(
 
     analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
     analyzer._router = None
+    # __new__ 绕过构造器：补齐派发路径读取的构造器初始状态。
+    analyzer._native_transport_labels_emitted = set()
     config = Config(
         litellm_model=model,
         minimax_reasoning_effort="low",

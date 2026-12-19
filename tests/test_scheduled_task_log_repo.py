@@ -91,3 +91,30 @@ class TestScheduledTaskLogRepository:
 
         assert result is mock_entry
         session.close.assert_called_once()
+
+    def test_same_run_terminal_row_sorts_before_running(self, tmp_path):
+        """同一 scheduled_at 的多行：id 更大的终态行必须排在 running 前（最新优先）。"""
+        from src.repositories.scheduled_task_log_repo import ScheduledTaskLogRepository
+        from src.storage import DatabaseManager
+
+        db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'log.sqlite'}")
+        repo = ScheduledTaskLogRepository(db_manager=db)
+        now = datetime.now()
+        repo.save(
+            task_name="watchlist_analysis",
+            scheduled_at=now,
+            status="running",
+            started_at=now,
+        )
+        repo.save(
+            task_name="watchlist_analysis",
+            scheduled_at=now,
+            status="success",
+            started_at=now,
+            finished_at=now,
+        )
+
+        recent = repo.get_recent(task_name="watchlist_analysis", limit=10)
+        assert [entry.status for entry in recent] == ["success", "running"]
+        latest = repo.get_latest_by_task("watchlist_analysis")
+        assert latest is not None and latest.status == "success"

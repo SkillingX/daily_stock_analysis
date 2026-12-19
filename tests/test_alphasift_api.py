@@ -66,6 +66,77 @@ def _missing_alphasift_module_diagnostics() -> Dict[str, str]:
     }
 
 
+def _compat_screen_result(**overrides: Any) -> Dict[str, Any]:
+    """兼容 screen 的最小合法内置结果（严格契约形状 + score 别名投影）。"""
+    result: Dict[str, Any] = {
+        "engine": "builtin",
+        "run_id": "compat123456",
+        "strategy": "dual_low",
+        "strategy_version": "1.2",
+        "market": "cn",
+        "requested_max_results": 5,
+        "persisted": True,
+        "snapshot_count": 14,
+        "eligible_count": 11,
+        "after_filter_count": 6,
+        "returned_count": 1,
+        "funnel": [{"stage": "returned", "count_in": 6, "count_out": 1}],
+        "filter_waterfall": [],
+        "qualification_counts": {},
+        "candidates": [
+            {
+                "rank": 1,
+                "code": "600001",
+                "name": "同分样本甲",
+                "screen_score": 72.1,
+                "final_score": 70.1,
+                "price": 10.75,
+                "change_pct": 3.5,
+                "amount": 150_000_000.0,
+                "total_mv": 50_000_000_000.0,
+                "pe_ttm": 7.0,
+                "pb_ratio": 0.8,
+                "industry": "机械",
+                "factor_scores": {"value": 80.0},
+                "missing_factors": [],
+                "reason": "因子拆解（快照时点字段）：value 80.0",
+                "risk_level": "low",
+                "risk_score": 0.0,
+                "risk_penalty": 0.0,
+                "risk_flags": [],
+                "portfolio_penalty": 0.0,
+                "portfolio_flags": [],
+                "llm_ranked": False,
+            }
+        ],
+        "candidate_count": 1,
+        "factor_data_coverage": {"value": 6},
+        "snapshot_source": "eastmoney_clist",
+        "snapshot_observed_at": "2026-12-18T15:00:00+08:00",
+        "snapshot_fetched_at": "2026-12-18T10:31:00+08:00",
+        "snapshot_as_of": "2026-12-18T10:31:00+08:00",
+        "snapshot_phase": "intraday",
+        "session_date": "2026-12-18",
+        "data_scope": "因子数据全部来自快照时点字段",
+        "effective_factor_weights": {"value": 0.34},
+        "llm_ranked": False,
+        "ranking_mode": "factor",
+        "degradation": [],
+        "risk_enabled": True,
+        "portfolio_diversity_enabled": True,
+        "portfolio_concentration_notes": [],
+        "daily_enriched": False,
+        "daily_enrich_count": 0,
+        "daily_source": "",
+        "daily_as_of": "",
+    }
+    result.update(overrides)
+    return result
+
+
+_COMPAT_SCREEN_RESULT = _compat_screen_result()
+
+
 class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
     def setUp(self) -> None:
         Config.reset_instance()
@@ -210,6 +281,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertIn("Unexpected AlphaSift import_adapter failure", "\n".join(captured.output))
 
     def test_status_marks_missing_module_for_dependency_diagnostic(self) -> None:
+        """旧配置 + 外部包缺失：兼容生效（available=True）且保留缺失诊断。"""
         config = self._config(enabled=True)
         missing_module_exc = ModuleNotFoundError("No module named 'alphasift.dsa_adapter'", name="alphasift.dsa_adapter")
 
@@ -219,7 +291,9 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         ):
             payload = alphasift_endpoint.alphasift_status(config=config)
 
-        self.assertFalse(payload["available"])
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["engine"], "builtin")
+        self.assertEqual(payload["engine_source"], "alphasift_builtin_compat")
         self.assertEqual(payload["diagnostics"]["reason"], "missing_module")
         self.assertEqual(payload["diagnostics"]["stage"], "import_adapter")
         self.assertEqual(payload["diagnostics"]["error_type"], "ModuleNotFoundError")
@@ -754,7 +828,12 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             {"topic": "Copper", "heat_score": 88.0, "change_pct": 6.0},
         ])
 
-        def detail_side_effect(*, topic: str, provider: str = "", refresh: bool = False) -> Dict[str, Any]:
+        def detail_side_effect(
+            *, topic: str, provider: str, refresh: bool, builtin: bool
+        ) -> Dict[str, Any]:
+            # 预取沿用列表入口已判定的生效引擎（#194）：外部生效时 mock 私有
+            # 详情正文，断言引擎标志（external→False）与 provider 原样透传。
+            assert builtin is False
             return {
                 "enabled": True,
                 "provider": provider,
@@ -774,7 +853,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                     "src.services.alphasift_service._import_alphasift_hotspot",
                     return_value=SimpleNamespace(discover_hotspots=MagicMock(return_value=rows)),
                 ),
-                patch.object(alphasift_service.AlphaSiftService, "hotspot_detail", side_effect=detail_side_effect) as detail_mock,
+                patch.object(alphasift_service.AlphaSiftService, "_resolved_hotspot_detail", side_effect=detail_side_effect) as detail_mock,
             ):
                 payload = self._hotspots(config=config, provider="akshare", top=2, refresh=True, include_details=True)
 
@@ -1437,7 +1516,8 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(text, "")
 
-    def test_strategies_rejects_when_enabled_but_adapter_missing(self) -> None:
+    def test_strategies_serves_builtin_list_when_enabled_but_adapter_missing(self) -> None:
+        """旧配置 + 外部包缺失：策略入口返回内置 pinned 清单（兼容路径）。"""
         config = self._config(enabled=True)
 
         with (
@@ -1447,12 +1527,14 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             ),
             patch("src.services.alphasift_service._install_alphasift") as install_mock,
         ):
-            with self.assertRaises(HTTPException) as caught:
-                self._strategies(config=config)
+            payload = self._strategies(config=config)
 
-        self.assertEqual(caught.exception.status_code, 424)
-        self.assertEqual(caught.exception.detail["error"], "alphasift_unavailable")
-        self.assertEqual(caught.exception.detail.get("diagnostics", {}).get("reason"), "missing_module")
+        self.assertTrue(payload["enabled"])
+        self.assertEqual(payload["engine"], "builtin")
+        strategy_ids = {item["id"] for item in payload["strategies"]}
+        self.assertGreaterEqual(len(payload["strategies"]), 8)
+        self.assertIn("dual_low", strategy_ids)
+        self.assertIn("volume_breakout", strategy_ids)
         install_mock.assert_not_called()
 
     def test_screen_rejects_when_disabled(self) -> None:
@@ -1465,6 +1547,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(caught.exception.detail["error"], "alphasift_disabled")
 
     def test_screen_rejects_when_alphasift_unavailable(self) -> None:
+        """显式 engine=external 且适配层缺失：保持外部 424 语义（回退失败诚实）。"""
         config = self._config(enabled=True)
 
         with (
@@ -1475,7 +1558,7 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             patch("src.services.alphasift_service._install_alphasift") as install_mock,
         ):
             with self.assertRaises(HTTPException) as caught:
-                self._screen(config)
+                self._screen(config, engine="external", market="cn", strategy="dual_low", max_results=5)
 
         self.assertEqual(caught.exception.status_code, 424)
         self.assertEqual(caught.exception.detail["error"], "alphasift_unavailable")
@@ -1503,7 +1586,9 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             ) as screen_mock,
         ):
             payload = alphasift_endpoint.alphasift_start_screen_task(
-                alphasift_endpoint.AlphaSiftScreenRequest(market="cn", strategy="dual_low", max_results=3),
+                alphasift_endpoint.AlphaSiftScreenRequest(
+                    market="cn", strategy="dual_low", max_results=3, engine="external"
+                ),
                 http_request=self._request(),
                 config=config,
             )
@@ -1619,6 +1704,10 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
             patch("src.services.alphasift_service.refresh_auth_state") as refresh_mock,
             patch("src.services.alphasift_service.is_auth_enabled", return_value=True),
             patch("src.services.alphasift_service.verify_session", return_value=True) as verify_session_mock,
+            patch(
+                "src.services.alphasift_service._get_alphasift_status_snapshot",
+                return_value=({}, True, None),
+            ),
             patch("src.services.alphasift_service._install_alphasift", return_value={"installed": True}) as install_mock,
         ):
             payload = alphasift_endpoint.alphasift_install(request=request, config=config)
@@ -1671,11 +1760,19 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertIn(DEFAULT_ALPHASIFT_TEST_SPEC, install_command)
 
     def test_install_rejects_when_alphasift_adapter_reports_unavailable(self) -> None:
+        """外部路径（适配层可用性探测为可用默认）安装后仍不可用：424 语义保留。"""
         config = self._config(enabled=True)
         completed = SimpleNamespace(returncode=0, stdout="installed", stderr="")
 
         with (
             patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
+            patch(
+                "src.services.alphasift_service._get_alphasift_status_snapshot",
+                side_effect=[
+                    ({}, True, None),   # compat 判定：外部可用 → 走真实安装路径
+                    ({}, False, None),  # 安装器内首探：未安装
+                ],
+            ),
             patch(
                 "src.services.alphasift_service._call_alphasift_status",
                 side_effect=[
@@ -1699,6 +1796,10 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"DSA_DESKTOP_MODE": "true"}, clear=False),
+            patch(
+                "src.services.alphasift_service._get_alphasift_status_snapshot",
+                return_value=({}, True, None),
+            ),
             patch("src.services.alphasift_service._is_alphasift_available", return_value=False),
             patch("src.services.alphasift_service.subprocess.run") as run_mock,
         ):
@@ -2795,8 +2896,8 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(payload["candidate_count"], 0)
 
     def test_screen_does_not_install_when_enabled_but_adapter_missing(self) -> None:
+        """旧配置 + 外部包缺失：screen 走内置兼容路径且不触发安装器。"""
         config = self._config(enabled=True)
-        fake_module = _make_adapter_module(screen=MagicMock(return_value={"candidates": []}))
 
         with (
             patch(
@@ -2804,15 +2905,16 @@ class AlphaSiftOpportunitiesApiTestCase(unittest.TestCase):
                 return_value=({}, False, _missing_alphasift_module_diagnostics()),
             ),
             patch("src.services.alphasift_service._install_alphasift") as install_mock,
-            patch("src.services.alphasift_service._import_alphasift", return_value=fake_module),
+            patch.object(
+                alphasift_endpoint, "BuiltinScreeningService"
+            ) as builtin_service_mock,
         ):
-            with self.assertRaises(HTTPException) as caught:
-                self._screen(config, market="cn", strategy="dual_low", max_results=5)
+            builtin_service_mock.return_value.screen.return_value = dict(_COMPAT_SCREEN_RESULT)
+            result = self._screen(config, market="cn", strategy="dual_low", max_results=5)
 
-        self.assertEqual(caught.exception.status_code, 424)
-        self.assertEqual(caught.exception.detail.get("diagnostics", {}).get("reason"), "missing_module")
+        self.assertEqual(result["engine"], "builtin")
+        self.assertTrue(result["enabled"])
         install_mock.assert_not_called()
-        fake_module.screen.assert_not_called()
 
     def test_screen_normalizes_non_finite_values(self) -> None:
         config = self._config(enabled=True)

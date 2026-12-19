@@ -63,8 +63,11 @@ class ScheduledTaskLogRepository:
         """Return most recent log entries, newest first."""
         session = self.db.get_session()
         try:
+            # id.desc() 兜底同一次运行的多行（同一 scheduled_at）：
+            # 终态行（success/failed/partial）后写、id 更大，必须排在 running 前。
             query = session.query(ScheduledTaskLog).order_by(
-                ScheduledTaskLog.scheduled_at.desc()
+                ScheduledTaskLog.scheduled_at.desc(),
+                ScheduledTaskLog.id.desc(),
             )
             if task_name:
                 query = query.filter(ScheduledTaskLog.task_name == task_name)
@@ -81,7 +84,7 @@ class ScheduledTaskLogRepository:
             return (
                 session.query(ScheduledTaskLog)
                 .filter(ScheduledTaskLog.task_name == task_name)
-                .order_by(ScheduledTaskLog.scheduled_at.desc())
+                .order_by(ScheduledTaskLog.scheduled_at.desc(), ScheduledTaskLog.id.desc())
                 .first()
             )
         finally:

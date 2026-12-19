@@ -99,6 +99,12 @@ SUPPORTED_LLM_CHANNEL_PROTOCOLS = (
     "deepseek",
     "ollama",
 )
+
+# LLM_NATIVE_TRANSPORT：模型生成传输选择（issue #183）。
+# ""/"litellm"（默认）保持既有 LiteLLM 路径；"native" 时已验证渠道
+# （openai 兼容 + 显式 api_base 的部署）走原生 HTTPX/SSE 边界，其余渠道
+# 保持 LiteLLM 并在日志明确标注。见 docs/llm-native-transport.md。
+LLM_NATIVE_TRANSPORT_VALUES = ("", "litellm", "native")
 _FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 # Fallback defaults used when ANSPIRE_API_KEYS is reused as legacy OpenAI-compatible source.
 # These are compatibility examples; actual availability should be validated by Anspire console/model entitlement.
@@ -1060,8 +1066,10 @@ class Config:
     # === AlphaSift optional stock screening integration ===
     alphasift_enabled: bool = False
     alphasift_install_spec: str = DEFAULT_ALPHASIFT_INSTALL_SPEC
-    # === 内置规则选股引擎（A 股双低，默认关闭，见 src/services/screening/） ===
+    # === 内置规则选股引擎（A 股 pinned 策略，默认关闭，见 src/services/screening/） ===
     screening_builtin_enabled: bool = False
+    # 带日线硬过滤策略的临时入围富化上限（沿用旧 AlphaSift 环境变量名）。
+    screening_daily_enrich_max_candidates: int = 100
 
     # === AI 分析配置 ===
     # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
@@ -1084,6 +1092,8 @@ class Config:
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
     litellm_config_path: Optional[str] = None
+    # LLM_NATIVE_TRANSPORT: "" / "litellm" (default) / "native" — 过渡期原生传输开关
+    llm_native_transport: str = ""
     # Internal metadata: which config layer actually produced llm_model_list
     llm_models_source: str = "legacy_env"
     # LLM_CHANNELS: list of channel dicts, each with name/base_url/api_keys/models
@@ -1854,6 +1864,14 @@ class Config:
                 litellm_fallback_models = []
 
         # === LLM Channels + YAML config ===
+        llm_native_transport = (os.getenv("LLM_NATIVE_TRANSPORT") or "").strip().lower()
+        if llm_native_transport not in LLM_NATIVE_TRANSPORT_VALUES:
+            logging.getLogger(__name__).warning(
+                "LLM_NATIVE_TRANSPORT=%r is not one of %s; keeping LiteLLM transport",
+                llm_native_transport,
+                list(LLM_NATIVE_TRANSPORT_VALUES),
+            )
+            llm_native_transport = ""
         scheduler_config_path = (
             os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip() if scheduler else ""
         )
@@ -2157,6 +2175,7 @@ class Config:
             litellm_fallback_models=litellm_fallback_models,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
+            llm_native_transport=llm_native_transport,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,
             llm_channel_names=llm_channel_names,
@@ -2823,6 +2842,12 @@ class Config:
             ),
             screening_builtin_enabled=parse_env_bool(
                 os.getenv("SCREENING_BUILTIN_ENABLED"), default=False
+            ),
+            screening_daily_enrich_max_candidates=parse_env_int(
+                os.getenv("DAILY_ENRICH_MAX_CANDIDATES"),
+                100,
+                field_name="DAILY_ENRICH_MAX_CANDIDATES",
+                minimum=1,
             ),
             alphasift_install_spec=(
                 DEFAULT_ALPHASIFT_INSTALL_SPEC
@@ -3978,7 +4003,7 @@ class Config:
                 for p in _all_providers
                 if p in _VISION_KEY_MAP
             )
-            if not _has_any_key:
+            if not _has_any_key and not self._native_vision_credentials_present():
                 _checked = sorted(_all_providers & _VISION_KEY_MAP.keys())
                 issues.append(
                     ConfigIssue(
@@ -3993,6 +4018,34 @@ class Config:
                 )
 
         return issues
+
+    def _native_vision_credentials_present(self) -> bool:
+        """原生接管已覆盖生效 Vision 别名时不发 legacy 缺钥告警。
+
+        仅在 ``LLM_NATIVE_TRANSPORT=native`` 且生效 Vision 别名可被原生
+        完全接管时成立：凭据以部署声明为准（部署 ``api_key`` 或显式
+        ``authorization`` 附加头）。判定走共享 ``resolve_native_plan``，
+        不在此重复路由规则；不可接管（含缺 key 的部署）时保持既有缺钥
+        告警输出。
+        """
+        if (self.llm_native_transport or "") != "native":
+            return False
+        vision_alias = (self.vision_model or "").strip()
+        if not vision_alias:
+            return False
+        from src.llm.native_transport import resolve_native_plan
+
+        plan = resolve_native_plan(vision_alias, self.llm_model_list)
+        if plan is None:
+            return False
+        return any(
+            deployment.api_key
+            or any(
+                str(name).lower() == "authorization" and str(value).strip()
+                for name, value in deployment.extra_headers.items()
+            )
+            for deployment in plan.deployments
+        )
 
     def validate(self) -> List[str]:
         """Return validation messages as plain strings (backward-compatible).

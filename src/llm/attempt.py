@@ -43,6 +43,13 @@ ENTRY_NARRATE = "narrate"
 ENTRY_SCORING = "scoring"
 ENTRY_FINAL_CONCLUSION = "final_conclusion"
 ENTRY_MANAGER_WRITEUP = "manager_writeup"
+# Ordinary per-stock report entry (no research run): attempts still carry the
+# business entry so per-call audit rows attribute to the report generation.
+ENTRY_ANALYSIS = "analysis"
+# Market review entry (MarketAnalyzer via GeminiAnalyzer.generate_text): the
+# same string is the audit row's call_type, so native per-attempt rows and the
+# legacy winner row share one market_review billing classification.
+ENTRY_MARKET_REVIEW = "market_review"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.
@@ -54,15 +61,39 @@ current_attempt: ContextVar[ModelAttempt | None] = ContextVar("current_model_att
 last_attempt: ContextVar[ModelAttempt | None] = ContextVar("last_model_attempt", default=None)
 # (entry, purpose) set by the business call site; the transport reads it.
 attempt_entry: ContextVar[tuple[str, str]] = ContextVar("model_attempt_entry", default=("", ""))
+# Business stock attribution for ordinary report attempts; empty outside the
+# ordinary entry (research-run attempts attribute via the run ledger instead).
+attempt_stock_code: ContextVar[str] = ContextVar("model_attempt_stock_code", default="")
 
 
 @contextmanager
-def attempt_scope(entry: str, purpose: str = "") -> Iterator[None]:
+def attempt_scope(
+    entry: str, purpose: str = "", *, stock_code: str = ""
+) -> Iterator[None]:
     token = attempt_entry.set((entry, purpose))
+    stock_token = attempt_stock_code.set(stock_code)
     try:
         yield
     finally:
+        attempt_stock_code.reset(stock_token)
         attempt_entry.reset(token)
+
+
+@contextmanager
+def attempt_scope_if_unbound(
+    entry: str, purpose: str = "", *, stock_code: str = ""
+) -> Iterator[None]:
+    """Bind a business attempt scope only when no owning scope is bound.
+
+    普通报告的下游直调（产业链提取、评分富集等，issue #186）在无归属时以
+    普通报告入口逐物理请求记账；已有业务 scope（深研评分、Agent 回合等）
+    保持原 scope——嵌套调用不得改写归属。
+    """
+    if attempt_entry.get()[0]:
+        yield
+        return
+    with attempt_scope(entry, purpose, stock_code=stock_code):
+        yield
 
 
 @dataclass
@@ -75,6 +106,8 @@ class ModelAttempt:
     purpose: str = ""
     dim: str = ""
     target_model: str = ""
+    # Business stock attribution (ordinary report entry); empty elsewhere.
+    stock_code: str = ""
     # The model that actually went on the wire; None (unknown) until the
     # router picked a deployment and the request left the process.
     wire_model: str | None = None
@@ -109,6 +142,16 @@ class ModelAttempt:
     # by the stream consumer to reach the raw SDK stream. Never serialized
     # and cleared as soon as the consumer takes it over; not a ledger fact.
     stream_transport: Any = field(default=None, repr=False, compare=False)
+    # Precomputed message fingerprint fields for the audit row, captured from
+    # the call's messages at admission. Runtime-only (never serialized); the
+    # per-attempt audit row keeps the same metadata the legacy winner row had.
+    usage_hmac_fields: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Serializes the audit-row guard check through the durable write and
+    # usage_record_id assignment: the stream reader (raw usage adoption) and
+    # the consumer/timeout close finalize the same attempt on different
+    # threads, and both must not pass the "no row yet" check while the other
+    # side's write is still in flight. Per attempt, never a process-wide lock.
+    persist_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     finish_reason: str | None = None
     started_at: float = field(default_factory=monotonic)
     _recorded: bool = field(default=False, repr=False)
@@ -149,6 +192,11 @@ def classify_call_error(error: BaseException, *, stopped: bool) -> str:
     """Map a transport error onto a terminal state using its real type."""
     if stopped:
         return STATUS_CANCELLED_IN_FLIGHT
+    # A structured partial-delivery signal means the caller already received
+    # meaningful output (text or tool delta): the physical attempt ends
+    # truncated regardless of the underlying break cause (timeout/error/EOF).
+    if getattr(error, "partial_delivery", False):
+        return STATUS_TRUNCATED
     name = type(error).__name__
     if "Timeout" in name:
         return STATUS_TIMEOUT
@@ -278,6 +326,7 @@ def attempts_detail(attempts: list[ModelAttempt]) -> list[dict[str, Any]]:
             "attempt_id": a.attempt_id, "run_id": a.run_id, "entry": a.entry,
             "purpose": a.purpose, "dim": a.dim,
             "target_model": a.target_model, "wire_model": a.wire_model,
+            "stock_code": a.stock_code or None,
             "outbound": a.outbound, "transport_observed": a.transport_observed,
             "queue_seconds": None if a.queue_seconds is None else round(a.queue_seconds, 3),
             "exec_seconds": None if a.exec_seconds is None else round(a.exec_seconds, 3),

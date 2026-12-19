@@ -108,12 +108,20 @@ def test_choice_inputs_reach_financial_sector_and_target_report(choice_transport
     {'targets': {'RATINGTARGETPRICE': None}},
     {'targets': {'RATINGTARGETPRICE': 10, 'RATINGTARGETPRICEMIN': 20}},
     {'targets': {'RATINGTARGETPRICE': 'NaN'}},
-    {'as_of': (date.today() - timedelta(days=10)).isoformat()},
-    {'as_of': (date.today() + timedelta(days=1)).isoformat()},
+    {'as_of_offset_days': -10},
+    {'as_of_offset_days': 1},
 ])
 def test_invalid_missing_or_stale_target_cannot_become_model_valuation(changes):
-    ctx = SharedContext('300260', 'fixture', date.today().isoformat())
-    ctx.fundamental = {'research': {'source': 'choice', 'as_of': date.today().isoformat(), 'target_window_days': 180, 'targets': {'RATINGTARGETPRICE': 60}, **changes}}
+    # 单一执行时参考日：parametrize 偏移与 SharedContext 共用同一
+    # report_date，import 时不算日期，测试体内也不做第二次 date.today()
+    # ——collection 落在 23:59 UTC、执行跨过午夜时，import 时刻算出的
+    # 明天/10 天前会相对执行时的今天衰减成同日，future/stale 语义随之
+    # 失效。
+    report_date = date.today()
+    as_of = (report_date + timedelta(days=changes.get('as_of_offset_days', 0))).isoformat()
+    research_changes = {key: value for key, value in changes.items() if key != 'as_of_offset_days'}
+    ctx = SharedContext('300260', 'fixture', report_date.isoformat())
+    ctx.fundamental = {'research': {'source': 'choice', 'as_of': as_of, 'target_window_days': 180, 'targets': {'RATINGTARGETPRICE': 60}, **research_changes}}
     scenario = build_scenarios_dim(ctx, 50, {'scenarios': [{'probability': 1, 'value_anchor': 99}]})
     assert scenario.status == 'degraded'
     assert scenario.target_price is scenario.expected_value is None

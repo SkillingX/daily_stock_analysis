@@ -23,6 +23,12 @@ from json_repair import repair_json
 from litellm.router import Router
 
 from src.llm.concurrency import limited_completion
+from src.llm.native_transport import (
+    NativePartialDeliveryError,
+    NativeStreamIncompleteError,
+    NativeTransportError,
+    dispatch_native_plan,
+)
 from src.agent.llm_adapter import (
     get_thinking_extra_body,
     resolve_fallback_litellm_wire_models,
@@ -2464,6 +2470,7 @@ class GeminiAnalyzer:
         self._resolved_prompt_state: Optional[Dict[str, Any]] = None
         self._router: Optional[Router] = None
         self._legacy_router_model_list: List[Dict[str, Any]] = []
+        self._native_transport_labels_emitted: set[str] = set()
         self._litellm_available = False
         self._init_litellm()
         if not self._litellm_available:
@@ -2716,6 +2723,21 @@ class GeminiAnalyzer:
         """Check if LiteLLM is properly configured with at least one API key."""
         return self._router is not None or self._litellm_available
 
+    def _resolve_native_transport_plan(self, model: str, config: Config) -> Any:
+        """Return a native plan when the model is opted in and fully native-capable.
+
+        共享 opt-in 解析入口（``src.llm.native_transport``）：普通分析、
+        Agent 工具回合与图像识股用同一判定与一次性保持标签，保证过渡期
+        默认行为与回滚不变。
+        """
+        from src.llm.native_transport import resolve_opted_in_native_plan
+
+        return resolve_opted_in_native_plan(
+            model,
+            config,
+            labels_seen=self._native_transport_labels_emitted,
+        )
+
     def _dispatch_litellm_completion(
         self,
         model: str,
@@ -2724,8 +2746,16 @@ class GeminiAnalyzer:
         config: Config,
         use_channel_router: bool,
         router_model_names: set[str],
+        stream_consumer: Optional[Callable[[Any], Any]] = None,
+        stream_windows: Optional[Tuple[float, float]] = None,
     ) -> Any:
-        """Dispatch a LiteLLM completion through router or direct fallback."""
+        """Dispatch a LiteLLM completion through router or direct fallback.
+
+        ``stream_consumer``/``stream_windows``：流式调用的逐部署消费回调与
+        阶段窗口，仅在原生接管时透传 :func:`dispatch_native_plan`——同一
+        派发方法保证 wire 模型解析、定价注册与 MiniMax thinking/effort 整
+        形对 JSON/SSE 两种形态同源。
+        """
         wire_models = resolve_fallback_litellm_wire_models(model, config.llm_model_list)
         register_fallback_model_pricing(wire_models)
         effective_kwargs = apply_minimax_reasoning_params(
@@ -2733,6 +2763,16 @@ class GeminiAnalyzer:
             wire_models,
             config.minimax_reasoning_effort,
         )
+        native_plan = self._resolve_native_transport_plan(model, config)
+        if native_plan is not None:
+            if stream_consumer is not None:
+                return dispatch_native_plan(
+                    native_plan,
+                    effective_kwargs,
+                    stream_windows=stream_windows,
+                    stream_consumer=stream_consumer,
+                )
+            return dispatch_native_plan(native_plan, effective_kwargs)
         if use_channel_router and self._router and model in router_model_names:
             return limited_completion(self._router.completion, **effective_kwargs)
         if self._router and model == config.litellm_model and not use_channel_router:
@@ -2759,6 +2799,23 @@ class GeminiAnalyzer:
         if messages is not None:
             usage = attach_message_hmacs(usage, messages)
         return usage
+
+    def _shrink_call_budget_after_stream_failure(
+        self,
+        stream_response: Any,
+        call_kwargs: Dict[str, Any],
+    ) -> None:
+        """流失败后把非流式回退的预算收缩到共享调用预算的剩余值。
+
+        原生流边界经 ``remaining_timeout`` 暴露单调预算余量（元数据帧滴流
+        或断流后剩余可能为 0）；LiteLLM 流没有该属性，行为保持不变。
+        """
+        remaining = getattr(stream_response, "remaining_timeout", None)
+        if not isinstance(remaining, (int, float)) or remaining < 0:
+            return
+        current = call_kwargs.get("timeout")
+        if isinstance(current, (int, float)):
+            call_kwargs["timeout"] = min(float(current), float(remaining))
 
     @staticmethod
     def _get_response_field(obj: Any, key: str) -> Any:
@@ -2869,6 +2926,91 @@ class GeminiAnalyzer:
             return "".join(parts)
 
         return content if isinstance(content, str) else ""
+
+    def _consume_native_analyzer_stream(
+        self,
+        stream: Any,
+        *,
+        model: str,
+        usage_model: Optional[str] = None,
+        provider: Optional[str] = None,
+        progress_callback: Optional[Callable[[int], None]] = None,
+        min_response_chars: int = 200,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """原生流的内联聚合（调用线程直接迭代，不另起队列泵线程）。
+
+        逐块文本/用量归一与 :meth:`_consume_litellm_stream` 同一方法与语义
+        （``_extract_stream_text`` / ``_normalize_usage`` / 进度回调步进）；
+        阶段窗口（header+首帧同窗、其后逐读闲时窗）与共享总预算由原生边界
+        持有（``stream_windows`` 注入派发），不在此二次计时——已有文本后的
+        闲时中断经原生边界抛 :class:`NativePartialDeliveryError`（结构化
+        cause/phase/交付事实），零交付的中断与纯元数据流干净结束按可回退
+        传输失败交还部署推进。取消（``ResearchStopped``/请求级停止）原样
+        上抛。文本长度守卫与 legacy 消费者一致（终结完整的过短响应按既有
+        fake-SSE 语义失败，交由调用方非流式回退裁定）。
+        """
+        chunks: List[str] = []
+        usage: Dict[str, Any] = {}
+        chars_received = 0
+        next_emit_at = 1
+        try:
+            for item in stream:
+                chunk_usage = extract_usage_payload(item)
+                normalized_usage = self._normalize_usage(
+                    chunk_usage,
+                    model=usage_model or model,
+                    provider=provider,
+                )
+                if normalized_usage:
+                    usage = normalized_usage
+
+                delta_text = self._extract_stream_text(item)
+                if not delta_text:
+                    continue
+
+                chunks.append(delta_text)
+                chars_received += len(delta_text)
+                if progress_callback and chars_received >= next_emit_at:
+                    progress_callback(chars_received)
+                    next_emit_at = chars_received + 160
+        except NativeTransportError as exc:
+            # 流内零交付失败标记为已消费阶段：dispatch 部署机会用尽后由
+            # 调用方按既有预算内非流式安全回退裁定（区别于预流出站失败的
+            # 跨模型回退）。部分交付终局（failoverable=False）不进本分支。
+            if not getattr(exc, "partial_delivery", False):
+                exc.stream_phase = "consumed"
+            raise
+
+        if progress_callback and chars_received > 0:
+            progress_callback(chars_received)
+
+        response_text = "".join(chunks).strip()
+        if not response_text:
+            if not getattr(stream, "terminal_seen", True) and not (
+                int(getattr(stream, "delivered_chars", 0) or 0) > 0
+                or bool(getattr(stream, "delivered_tool_calls", False))
+            ):
+                # 纯元数据流干净结束（零交付、无终结帧）：交还部署推进；
+                # 失败部署的元数据帧不进入下一部署的消费结果。
+                raise NativeStreamIncompleteError(
+                    f"{model} native stream ended without terminal frame",
+                    failoverable=True,
+                )
+            # 终结已见（含 [DONE]）而无文本：保持既有空响应语义。
+            raise _LiteLLMStreamError(
+                f"{model} stream returned empty response",
+                partial_received=False,
+            )
+
+        # "Fake success" guard: 与 legacy 消费者同一阈值与语义。
+        if len(response_text) < min_response_chars:
+            raise _LiteLLMStreamError(
+                f"{model} stream returned suspiciously short response "
+                f"({len(response_text)} chars < {min_response_chars})",
+                partial_received=True,
+            )
+
+        return response_text, usage
 
     def _consume_litellm_stream(
         self,
@@ -3087,6 +3229,22 @@ class GeminiAnalyzer:
         )
         requested_temperature = generation_config.get("temperature", 0.7)
 
+        # 原生模式下由本次调用持有单一单调预算：跨别名、跨部署与参数恢复
+        # 尝试共享（legacy 路径保持逐模型完整超时的既有行为不变）。
+        native_call_deadline: Optional[float] = None
+        if getattr(config, "llm_native_transport", "") == "native":
+            call_budget_seconds = generation_config.get("timeout_seconds")
+            if call_budget_seconds is None:
+                call_budget_seconds = getattr(
+                    config, "llm_stream_response_timeout", 90.0
+                )
+            try:
+                call_budget = float(call_budget_seconds)
+            except (TypeError, ValueError):
+                call_budget = 90.0
+            if call_budget > 0:
+                native_call_deadline = time.monotonic() + call_budget
+
         models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
         models_to_try = [m for m in models_to_try if m]
 
@@ -3156,34 +3314,104 @@ class GeminiAnalyzer:
                     requested_temperature,
                     model_list=recovery_model_list,
                 )
+                if native_call_deadline is not None:
+                    # 单一预算所有者：本别名（含其部署与恢复尝试）只拿剩余值。
+                    remaining_budget = native_call_deadline - time.monotonic()
+                    if remaining_budget <= 0:
+                        raise NativeTransportError(
+                            f"shared native call budget exhausted before model "
+                            f"{model}; no request sent",
+                            failoverable=False,
+                        )
+                    call_kwargs["timeout"] = remaining_budget
 
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
+                # 流引用统一经 box 供失败分支的预算收缩读取（原生派发与
+                # legacy 直调两个分支都登记，失败时可能尚未绑定）。
+                stream_box: Dict[str, Any] = {}
 
                 if stream:
+                    # 原生接管解析与 legacy 分流共用同一判定入口（labels_seen
+                    # 去重一次性保持标签）。
+                    native_plan_stream = self._resolve_native_transport_plan(
+                        model, config
+                    )
                     try:
-                        stream_response = call_litellm_with_param_recovery(
-                            lambda kwargs: self._dispatch_litellm_completion(
-                                model,
-                                kwargs,
-                                config=config,
-                                use_channel_router=use_channel_router,
-                                router_model_names=router_model_names,
-                            ),
-                            model=model,
-                            call_kwargs={**call_kwargs, "stream": True},
-                            model_list=recovery_model_list,
-                            cache_recovery=False,
-                            logger=logger,
-                        )
-                        _stream_text, _stream_usage = self._consume_litellm_stream(
-                            stream_response,
-                            model=model,
-                            usage_model=usage_model,
-                            provider=usage_provider,
-                            progress_callback=stream_progress_callback,
-                        )
+                        if native_plan_stream is not None:
+                            # 原生接管：派发与消费同一边界（dispatch 循环内
+                            # 逐部署独立消费）。阶段窗口由原生边界持有，取
+                            # 本次调用已捕获的同一 config 快照（与 Agent 及
+                            # legacy 消费者同一配置源，不读全局助手），消费
+                            # 回调在调用线程内联聚合——业务归属与停止探针随
+                            # 线程环境上下文成立，已有文本后的中断经原生边界
+                            # 抛结构化部分交付终局，不再经 legacy 队列泵二次
+                            # 计时。
+                            def _consume_native_stream(
+                                stream: Any,
+                            ) -> Tuple[str, Dict[str, Any]]:
+                                stream_box["stream"] = stream
+                                return self._consume_native_analyzer_stream(
+                                    stream,
+                                    model=model,
+                                    usage_model=usage_model,
+                                    provider=usage_provider,
+                                    progress_callback=stream_progress_callback,
+                                )
+
+                            _stream_text, _stream_usage = (
+                                call_litellm_with_param_recovery(
+                                    lambda kwargs: self._dispatch_litellm_completion(
+                                        model,
+                                        kwargs,
+                                        config=config,
+                                        use_channel_router=use_channel_router,
+                                        router_model_names=router_model_names,
+                                        stream_consumer=_consume_native_stream,
+                                        stream_windows=(
+                                            float(config.llm_stream_first_chunk_timeout),
+                                            float(config.llm_stream_idle_chunk_timeout),
+                                        ),
+                                    ),
+                                    model=model,
+                                    call_kwargs={**call_kwargs, "stream": True},
+                                    model_list=recovery_model_list,
+                                    cache_recovery=False,
+                                    logger=logger,
+                                )
+                            )
+                        else:
+                            stream_response = call_litellm_with_param_recovery(
+                                lambda kwargs: self._dispatch_litellm_completion(
+                                    model,
+                                    kwargs,
+                                    config=config,
+                                    use_channel_router=use_channel_router,
+                                    router_model_names=router_model_names,
+                                ),
+                                model=model,
+                                call_kwargs={**call_kwargs, "stream": True},
+                                model_list=recovery_model_list,
+                                cache_recovery=False,
+                                logger=logger,
+                            )
+                            stream_box["stream"] = stream_response
+                            _stream_text, _stream_usage = self._consume_litellm_stream(
+                                stream_response,
+                                model=model,
+                                usage_model=usage_model,
+                                provider=usage_provider,
+                                progress_callback=stream_progress_callback,
+                            )
+                    except NativePartialDeliveryError:
+                        # 已交付有意义内容后的结构化部分交付终局：零回退零
+                        # 重放（部署/别名/非流式都不再重发同一请求），交付
+                        # 事实随异常携带。
+                        raise
                     except _LiteLLMStreamError as exc:
+                        self._shrink_call_budget_after_stream_failure(
+                            stream_box.get("stream"), call_kwargs
+                        )
                         if exc.partial_received:
                             logger.warning(
                                 "[LiteLLM] %s stream failed after partial output, retrying non-stream for same model: %s",
@@ -3197,7 +3425,39 @@ class GeminiAnalyzer:
                                 exc,
                             )
                         last_error = exc
+                    except NativeTransportError as exc:
+                        if getattr(exc, "stream_phase", "") == "consumed":
+                            # 流内零交付失败（部署机会已用尽）：保持既有预算
+                            # 内同模型非流式安全回退——零交付不构成重放，也
+                            # 非网关不可用故不跨别名继续；预算收缩到共享余量。
+                            self._shrink_call_budget_after_stream_failure(
+                                stream_box.get("stream"), call_kwargs
+                            )
+                            logger.warning(
+                                "[NativeTransport] %s stream failed after "
+                                "deployment fallback, falling back to "
+                                "non-stream: %s",
+                                model,
+                                exc,
+                            )
+                            last_error = exc
+                        else:
+                            # 原生边界的预流显式传输失败（含 dispatch 内跨
+                            # 部署推进后全部失败）：部署/模型回退按剩余预算
+                            # 处理，不对同一模型再发一次仅切换流模式的物理
+                            # 请求。
+                            logger.warning(
+                                "[NativeTransport] %s stream request failed before "
+                                "first chunk, continuing deployment/model fallback: %s",
+                                model,
+                                exc,
+                            )
+                            last_error = exc
+                            continue
                     except Exception as exc:
+                        self._shrink_call_budget_after_stream_failure(
+                            stream_box.get("stream"), call_kwargs
+                        )
                         logger.warning(
                             "[LiteLLM] %s stream request failed before first chunk, falling back to non-stream: %s",
                             model,
@@ -3223,7 +3483,27 @@ class GeminiAnalyzer:
                             or _stream_usage.get("total_tokens")
                         )
                     )
+                    # LiteLLM synthesizes an all-zero Usage object for
+                    # streams, so a zero estimate trigger alone cannot
+                    # distinguish "provider explicitly reported zero" from
+                    # "usage absent". The per-attempt raw observation
+                    # decides: a provided payload (even all-zero) is a
+                    # provider fact and must never be replaced by an
+                    # estimate; only a genuine absence stays on the legacy
+                    # estimator.
+                    stream_usage_observed = False
                     if not stream_had_usage:
+                        try:
+                            from src.llm.attempt import last_attempt as _last_attempt
+
+                            _stream_attempt = _last_attempt.get()
+                            stream_usage_observed = (
+                                _stream_attempt is not None
+                                and _stream_attempt.usage_presence == "provided"
+                            )
+                        except Exception:  # noqa: BLE001 - 观测失败按缺席处理
+                            stream_usage_observed = False
+                    if not stream_had_usage and not stream_usage_observed:
                         # P2 fix (2026-07-17): use tiktoken cl100k_base for
                         # accurate token estimation instead of the brittle
                         # chars/4 heuristic (which over-estimated Chinese +
@@ -3326,6 +3606,10 @@ class GeminiAnalyzer:
                     return (content, model, usage)
                 raise ValueError("LLM returned empty response")
 
+            except NativePartialDeliveryError:
+                # 部分交付终局穿越别名循环：已交付有意义内容的回合不可被
+                # 下一别名（或非流式重试）当作可重放。
+                raise
             except Exception as e:
                 logger.warning(f"[LiteLLM] {model} failed: {e}")
                 last_error = e
@@ -3358,22 +3642,58 @@ class GeminiAnalyzer:
         Returns:
             Response text, or None if the LLM call fails (error is logged).
         """
-        try:
-            result = self._call_litellm(
-                prompt,
-                generation_config={
-                    "max_tokens": max_tokens,
-                    "temperature": temperature,
-                },
-            )
-            if isinstance(result, tuple):
-                text, model_used, usage = result
-                persist_llm_usage(usage, model_used, call_type="market_review")
-                return text
-            return result
-        except Exception as exc:
-            logger.error("[generate_text] LLM call failed: %s", exc)
-            return None
+        # 原生 opt-in 下以市场复盘业务入口逐物理请求记账（与普通报告的
+        # attempt_scope 同一机制）：每个出站请求的已知用量各写一行审计
+        # 事实（call_type=market_review，含失败但供应商已报用量的尝试）。
+        # 已有归属 scope 的嵌套调用保持原 scope，不改写归属；legacy 模式
+        # 不绑定 scope，保持既有单 winner 持久化不变。
+        from contextlib import nullcontext
+
+        from src.llm.attempt import (
+            ENTRY_MARKET_REVIEW,
+            attempt_scope_if_unbound,
+            last_attempt,
+        )
+
+        native_opt_in = (
+            getattr(self._get_runtime_config(), "llm_native_transport", "")
+            == "native"
+        )
+        ledger_scope = (
+            attempt_scope_if_unbound(ENTRY_MARKET_REVIEW, "market_review_report")
+            if native_opt_in
+            else nullcontext()
+        )
+        with ledger_scope:
+            try:
+                result = self._call_litellm(
+                    prompt,
+                    generation_config={
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                    },
+                )
+                if isinstance(result, tuple):
+                    text, model_used, usage = result
+                    # Winner 用量防重复：winner 物理 attempt 的已知用量已由
+                    # attempt/usage 机制写成审计行，此时只有估计值等未链接
+                    # 事实才走 legacy 持久化（与普通报告入口同一判定）。
+                    _winner_attempt = last_attempt.get()
+                    _winner_linked = (
+                        _winner_attempt is not None
+                        and _winner_attempt.usage_record_id is not None
+                    )
+                    if not _winner_linked:
+                        persist_llm_usage(
+                            usage,
+                            model_used,
+                            call_type=ENTRY_MARKET_REVIEW,
+                        )
+                    return text
+                return result
+            except Exception as exc:
+                logger.error("[generate_text] LLM call failed: %s", exc)
+                return None
 
     def analyze(
         self,
@@ -3494,107 +3814,134 @@ class GeminiAnalyzer:
             logger.info(f"[LLM调用] 开始调用 {model_name}...")
             _emit_progress(68, f"{name}：LLM 已接收请求，等待响应")
 
-            # 使用 litellm 调用（支持完整性校验重试）
+            # 使用 litellm 调用（支持完整性校验重试）。普通报告入口仅在
+            # 显式 opt-in（LLM_NATIVE_TRANSPORT=native）时经既有 attempt/
+            # usage 机制逐物理请求记账（issue #183）：每个出站请求的已知
+            # 用量各写一行审计事实（含失败但供应商已报用量的尝试），winner
+            # 不再重复写第二行；默认/legacy 模式保持既有单 winner 持久化，
+            # 回滚行为不变。opt-in 模式下 scope 覆盖原生与 legacy 回退的
+            # 全部尝试，账目完整。
+            from contextlib import nullcontext
+
+            from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope, last_attempt
+
             current_prompt = prompt
             retry_count = 0
             max_retries = (
                 config.report_integrity_retry if config.report_integrity_enabled else 0
             )
 
-            while True:
-                start_time = time.time()
-                try:
-                    response_text, model_used, llm_usage = self._call_litellm(
-                        current_prompt,
-                        generation_config,
-                        system_prompt=system_prompt,
-                        stream=True,
-                        stream_progress_callback=stream_progress_callback,
-                        response_validator=self._validate_json_response,
-                    )
-                except _AllModelsFailedError as exc:
-                    if exc.last_response_text is not None:
-                        logger.warning(
-                            "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
-                            name,
-                            code,
+            if getattr(config, "llm_native_transport", "") == "native":
+                ledger_scope = attempt_scope(
+                    ENTRY_ANALYSIS, "ordinary_report", stock_code=code
+                )
+            else:
+                ledger_scope = nullcontext()
+
+            with ledger_scope:
+                while True:
+                    start_time = time.time()
+                    try:
+                        response_text, model_used, llm_usage = self._call_litellm(
+                            current_prompt,
+                            generation_config,
+                            system_prompt=system_prompt,
+                            stream=True,
+                            stream_progress_callback=stream_progress_callback,
+                            response_validator=self._validate_json_response,
                         )
-                        response_text = exc.last_response_text
-                        model_used = cast(str, exc.last_model)
-                        llm_usage = exc.last_usage
-                    else:
-                        raise
-                elapsed = time.time() - start_time
+                    except _AllModelsFailedError as exc:
+                        if exc.last_response_text is not None:
+                            logger.warning(
+                                "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
+                                name,
+                                code,
+                            )
+                            response_text = exc.last_response_text
+                            model_used = cast(str, exc.last_model)
+                            llm_usage = exc.last_usage
+                        else:
+                            raise
+                    elapsed = time.time() - start_time
 
-                # 记录响应信息
-                logger.info(
-                    f"[LLM返回] {model_name} 响应成功, 耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
-                )
-                response_preview = (
-                    response_text[:300] + "..."
-                    if len(response_text) > 300
-                    else response_text
-                )
-                logger.info(f"[LLM返回 预览]\n{response_preview}")
-                logger.debug(
-                    f"=== {model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
-                )
-                # Keep parser/retry progress monotonic so task progress/message never "goes backward".
-                parse_progress = min(99, 93 + retry_count * 2)
-                _emit_progress(parse_progress, f"{name}：LLM 返回完成，正在解析 JSON")
-
-                # 解析响应
-                result = self._parse_response(response_text, code, name)
-                result.raw_response = response_text
-                result.search_performed = bool(news_context)
-                result.market_snapshot = self._build_market_snapshot(context)
-                result.model_used = model_used
-                result.report_language = report_language
-
-                # 内容完整性校验（可选）
-                if not config.report_integrity_enabled:
-                    break
-                require_phase_decision = isinstance(
-                    context.get("market_phase_context"), dict
-                )
-                pass_integrity, missing_fields = self._check_content_integrity(
-                    result,
-                    require_phase_decision=require_phase_decision,
-                )
-                if pass_integrity:
-                    break
-                if retry_count < max_retries:
-                    current_prompt = self._build_integrity_retry_prompt(
-                        prompt,
-                        response_text,
-                        missing_fields,
-                        report_language=report_language,
-                    )
-                    retry_count += 1
+                    # 记录响应信息
                     logger.info(
-                        "[LLM完整性] 必填字段缺失 %s，第 %d 次补全重试",
-                        missing_fields,
-                        retry_count,
+                        f"[LLM返回] {model_name} 响应成功, 耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
                     )
-                    retry_progress = min(99, 92 + retry_count * 2)
-                    _emit_progress(
-                        retry_progress,
-                        f"{name}：报告字段不完整，正在补全重试（{retry_count}/{max_retries}）",
+                    response_preview = (
+                        response_text[:300] + "..."
+                        if len(response_text) > 300
+                        else response_text
                     )
-                else:
-                    self._apply_placeholder_fill(result, missing_fields)
-                    logger.warning(
-                        "[LLM完整性] 必填字段缺失 %s，已占位补全，不阻塞流程",
-                        missing_fields,
+                    logger.info(f"[LLM返回 预览]\n{response_preview}")
+                    logger.debug(
+                        f"=== {model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
                     )
-                    break
+                    # Keep parser/retry progress monotonic so task progress/message never "goes backward".
+                    parse_progress = min(99, 93 + retry_count * 2)
+                    _emit_progress(parse_progress, f"{name}：LLM 返回完成，正在解析 JSON")
 
-            persist_llm_usage(
-                llm_usage,
-                model_used or "unknown",
-                call_type="analysis",
-                stock_code=code,
+                    # 解析响应
+                    result = self._parse_response(response_text, code, name)
+                    result.raw_response = response_text
+                    result.search_performed = bool(news_context)
+                    result.market_snapshot = self._build_market_snapshot(context)
+                    result.model_used = model_used
+                    result.report_language = report_language
+
+                    # 内容完整性校验（可选）
+                    if not config.report_integrity_enabled:
+                        break
+                    require_phase_decision = isinstance(
+                        context.get("market_phase_context"), dict
+                    )
+                    pass_integrity, missing_fields = self._check_content_integrity(
+                        result,
+                        require_phase_decision=require_phase_decision,
+                    )
+                    if pass_integrity:
+                        break
+                    if retry_count < max_retries:
+                        current_prompt = self._build_integrity_retry_prompt(
+                            prompt,
+                            response_text,
+                            missing_fields,
+                            report_language=report_language,
+                        )
+                        retry_count += 1
+                        logger.info(
+                            "[LLM完整性] 必填字段缺失 %s，第 %d 次补全重试",
+                            missing_fields,
+                            retry_count,
+                        )
+                        retry_progress = min(99, 92 + retry_count * 2)
+                        _emit_progress(
+                            retry_progress,
+                            f"{name}：报告字段不完整，正在补全重试（{retry_count}/{max_retries}）",
+                        )
+                    else:
+                        self._apply_placeholder_fill(result, missing_fields)
+                        logger.warning(
+                            "[LLM完整性] 必填字段缺失 %s，已占位补全，不阻塞流程",
+                            missing_fields,
+                        )
+                        break
+
+            # Winner 用量防重复：winner 物理 attempt 的已知用量已由
+            # attempt/usage 机制写成审计行（含 stock_code 与消息指纹），
+            # 此时只有估计值等未链接事实才走本处 legacy 持久化。
+            _winner_attempt = last_attempt.get()
+            _winner_linked = (
+                _winner_attempt is not None
+                and _winner_attempt.usage_record_id is not None
             )
+            if not _winner_linked:
+                persist_llm_usage(
+                    llm_usage,
+                    model_used or "unknown",
+                    call_type="analysis",
+                    stock_code=code,
+                )
 
             logger.info(
                 f"[LLM解析] {name}({code}) 分析完成: {result.trend_prediction}, 评分 {result.sentiment_score}"
@@ -4121,7 +4468,7 @@ class GeminiAnalyzer:
 - **检查清单**：每项用 ✅/⚠️/❌ 标记
 - **消息面时间合规**：`latest_news`、`risk_alerts`、`positive_catalysts` 不得包含超出近{news_window_days}日或时间未知的信息
 - **技术面一致性**：严禁把“空头排列”和“多头排列”等互斥结论同时当作有效依据；若基本面/事件面与技术面冲突，必须明确写“事件先行、技术待确认”或“基本面偏多，但技术面尚未确认”
- 
+
 请输出完整的 JSON 格式决策仪表盘。"""
 
         if report_language == "en":

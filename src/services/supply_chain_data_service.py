@@ -10,14 +10,23 @@
 import logging
 import os
 import re
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import cast, Any, Dict, List, Optional, Tuple
 
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.llm.concurrency import limited_completion
 from src.config import get_config
 from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    native_completion_text,
+    resolve_opted_in_native_plan,
+)
 
 logger = logging.getLogger(__name__)
+
+# 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
+_NATIVE_LABELS: set[str] = set()
 
 # 产业链占位符关键词（company_position 精确匹配 + 文本意义判定 stripped 匹配共用）
 SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
@@ -599,23 +608,61 @@ class SupplyChainDataService:
 只输出JSON，不要其他内容。如果文本中没有相关信息，字段值填null或空数组。"""
 
         try:
-            from litellm import completion
-
-            call_kwargs = apply_minimax_reasoning_params(
-                {
-                    "model": self._llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 800,
-                },
-                [self._llm_model],
-                get_config().minimax_reasoning_effort,
+            config = get_config()
+            # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据
+            # 解析：已验证形态（openai 兼容 + 显式 api_base）的部署经共享
+            # 原生边界直连；其余渠道保持既有 LiteLLM 路径（一次性标签）。
+            # 原生分支取生效配置角色别名——渠道 profile 可不经 LITELLM_MODEL
+            # env 推断别名，Scheduler 以 YAML 部署别名为准——未配置时落回
+            # 本服务文档化默认模型；legacy 分支保持构造期 env 默认不变。
+            native_model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or self._llm_model
             )
-            response = limited_completion(completion, **call_kwargs)
+            native_plan = resolve_opted_in_native_plan(
+                native_model, config, labels_seen=_NATIVE_LABELS
+            )
+            model = native_model if native_plan is not None else self._llm_model
+            base_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 800,
+            }
+            # 原生 opt-in 下，普通报告下游直调在无归属 scope 时以普通报告
+            # 入口逐物理请求记账（issue #186 用量归属，已有业务 scope 时
+            # 保持原归属）；legacy 默认保持既有无逐笔审计行为不变。
+            ledger_scope = (
+                attempt_scope_if_unbound(
+                    ENTRY_ANALYSIS,
+                    "supply_chain_base_extraction",
+                    stock_code=stock_code,
+                )
+                if getattr(config, "llm_native_transport", "") == "native"
+                else nullcontext()
+            )
+            with ledger_scope:
+                if native_plan is not None:
+                    # 共享 shim 完成原生请求准备（wire 模型解析、thinking/
+                    # MiniMax 整形、生成参数与已学习的恢复缓存）。
+                    content: str = native_completion_text(
+                        native_plan,
+                        base_kwargs,
+                        config=config,
+                        logger=logger,
+                    )
+                else:
+                    # legacy 保持既有请求形状：按本调用模型做 MiniMax 整形。
+                    call_kwargs = apply_minimax_reasoning_params(
+                        dict(base_kwargs),
+                        [model],
+                        config.minimax_reasoning_effort,
+                    )
+                    from litellm import completion
 
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
+                    response = limited_completion(completion, **call_kwargs)
+                    content_raw: Any = response.choices[0].message.content
+                    content = content_raw if content_raw is not None else ""
 
             try:
                 import json_repair

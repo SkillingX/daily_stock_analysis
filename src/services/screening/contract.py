@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.services.screening.legacy_strategies import STRATEGY_IDS
 
 # 抓取/评估时点必须为带时区偏移的 ISO 8601 文本（读回保持时区）。
 ISO_OFFSET_DATETIME_PATTERN = (
@@ -60,7 +62,9 @@ class BuiltinScreeningRunResultPayload(BaseModel):
 
     engine: Literal["builtin"]
     run_id: Annotated[str, Field(min_length=6, max_length=32)]
-    strategy: Literal["dual_low"]
+    # 策略域 = pinned 注册表（#180 dual_low 语义经同域保持）；用字段校验
+    # 而非动态 Literal，保证类型检查器可静态分析。
+    strategy: Annotated[str, Field(min_length=1, max_length=64)]
     strategy_version: Annotated[str, Field(min_length=1, max_length=16)]
     market: Literal["cn"]
     requested_max_results: Annotated[int, Field(strict=True, ge=1, le=100)]
@@ -89,6 +93,20 @@ class BuiltinScreeningRunResultPayload(BaseModel):
     risk_enabled: bool
     portfolio_diversity_enabled: bool
     portfolio_concentration_notes: List[str]
+    # 日线硬过滤策略的富化披露（快照策略恒为 False/0/""，向后兼容缺省）。
+    # daily_as_of 是已完成日线的截止交易日（冻结时钟推导），与快照会话日
+    # session_date 分开；盘中运行时前者为上一交易日。
+    daily_enriched: bool = False
+    daily_enrich_count: Annotated[int, Field(ge=0)] = 0
+    daily_source: Annotated[str, Field(max_length=200)] = ""
+    daily_as_of: Annotated[str, Field(max_length=10, pattern=r"^(\d{4}-\d{2}-\d{2})?$")] = ""
+
+    @field_validator("strategy")
+    @classmethod
+    def _strategy_in_registry(cls, value: str) -> str:
+        if value not in STRATEGY_IDS:
+            raise ValueError(f"未知内置选股策略: {value}")
+        return value
 
 
 class BuiltinScreeningRunPayload(BaseModel):

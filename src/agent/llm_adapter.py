@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
@@ -22,7 +23,6 @@ from litellm.router import Router
 from src.llm.attempt import (
     STATUS_OK,
     STATUS_PARSE_ERROR,
-    attempt_entry,
     current_attempt,
     last_attempt,
 )
@@ -43,13 +43,24 @@ from src.agent.provider_trace import (
     trace_model_matches,
 )
 from src.core.research_run import ResearchStopped, current_research
-from src.llm.errors import classify_litellm_generation_param_error
+from src.llm.errors import (
+    call_litellm_with_param_recovery,
+    classify_litellm_generation_param_error,
+)
 from src.llm.generation_params import (
     apply_litellm_generation_params,
     apply_litellm_param_recovery,
     apply_minimax_reasoning_params,
     remember_litellm_generation_param_recovery,
     resolve_litellm_wire_model,
+)
+from src.llm.native_transport import (
+    NativePartialDeliveryError,
+    NativeStreamIncompleteError,
+    NativeStreamStopRequested,
+    dispatch_native_plan,
+    resolve_opted_in_native_plan,
+    stream_stop_probe_scope,
 )
 from src.llm.usage import (
     attach_message_hmacs,
@@ -625,6 +636,68 @@ async def _observe_raw_stream(wrapper: Any, attempt: Any, sink: Dict[str, Any]) 
         inner.chunk_parser = _observing_parser
 
 
+# ============================================================
+# Native transport aggregation (LLM_NATIVE_TRANSPORT=native)
+# ============================================================
+
+
+def _collect_native_stream(
+    stream: Any, run: Any
+) -> Tuple[List[Any], Optional[str], Optional[Dict[str, Any]]]:
+    """Consume one native agent stream inline on the caller thread.
+
+    供应商块按原样收集（dict 形态，不复制进第二套响应模型）；聚合交给
+    :func:`litellm.stream_chunk_builder` —— 与 legacy 路径同一份工具片段
+    合并（按 index 处理交错分片）、reasoning_content 原样拼接与最终工具
+    JSON 校验。本层只额外观察终结证据（finish_reason）与供应商实际用量
+    （顶层 usage 尾帧，最后值生效）。
+
+    流内停止由共享泵轮询抛出：owning run 停止保持既有
+    :class:`ResearchStopped` 回退语义（边界把停止转成部分交付/传输错误时
+    在此收敛回来）；请求级停止（``stream_stop``）与结构化部分交付原样
+    上抛——重试决策属于 :meth:`LLMToolAdapter.call_completion`。
+    """
+    chunks: List[Any] = []
+    finish: Optional[str] = None
+    raw_usage: Optional[Dict[str, Any]] = None
+    try:
+        for chunk in stream:
+            chunks.append(chunk)
+            if not isinstance(chunk, Mapping):
+                continue
+            usage = chunk.get("usage")
+            if isinstance(usage, Mapping):
+                raw_usage = dict(usage)
+            choices = chunk.get("choices") or []
+            if choices and isinstance(choices[0], Mapping):
+                chunk_finish = choices[0].get("finish_reason")
+                if chunk_finish:
+                    finish = str(chunk_finish)
+    except Exception as exc:
+        if isinstance(exc, ResearchStopped):
+            raise
+        if run is not None and run.stop_reason:
+            # 名额已由 _LimitedStream.__next__ 的分类收尾归还；停止事实
+            # 保持既有 ResearchStopped 契约，不被传输错误文案遮蔽。
+            raise ResearchStopped(
+                run.reason_text, stop_reason=run.stop_reason or "report_budget"
+            ) from None
+        raise
+    return chunks, finish, raw_usage
+
+
+def _meaningful_stream_delivery(stream: Any) -> bool:
+    """已交付文本字符或工具 delta（与传输边界 ``_finalize_stop`` 同一规则）。
+
+    ``stream`` 是共享边界返回的流包装；交付事实经 ``__getattr__`` 委托到
+    原生迭代器，非原生包装一律按零交付处理（保持可回退）。
+    """
+    return (
+        int(getattr(stream, "delivered_chars", 0) or 0) > 0
+        or bool(getattr(stream, "delivered_tool_calls", False))
+    )
+
+
 class LLMToolAdapter:
     """Unified adapter for tool-calling via LiteLLM.
 
@@ -639,8 +712,31 @@ class LLMToolAdapter:
         self._router = None  # litellm Router (multi-key primary model)
         self._legacy_router_model_list: List[Dict[str, Any]] = []
         self._litellm_available = False
+        # 一次性「保持 LiteLLM」标签（原生传输 opt-in 判定共用入口）。
+        self._native_plan_labels_seen: set[str] = set()
+        # 请求级在途流停止探针（问股 SSE 断连收尾用）；默认 None。
+        self._stream_stop_check: Any = None
         self._register_custom_model_pricing()
         self._init_litellm()
+
+    def bind_stream_stop_check(self, check: Any) -> None:
+        """Bind a request-scoped stop probe for in-flight streams.
+
+        问股 SSE 端点在生成器关闭（客户端断开）时置位共享标志并绑定到此
+        适配器实例；探针经 :func:`stream_stop_probe_scope` 绑定到派发边界
+        （原生与 LiteLLM 路径共用）：原生流在共享泵的有界取块轮询上及时
+        收尾——物理连接关闭、名额归还、不产生任何回退出站；两条路径的
+        准入排队轮询读同一停止事实——排队等待期间断开的请求同样零出站
+        及时终局。探针同时在模型回退循环的每个别名派发前核对：请求已关闭
+        时，即使下一个配置的是 LiteLLM 协议别名也不得再出站。只作用于本次
+        请求新建的适配器实例，不进入全局状态。
+        """
+        self._stream_stop_check = check
+
+    def _request_stop_requested(self) -> bool:
+        """请求级停止探针当前是否触发（owning 客户端已关闭）。"""
+        check = self._stream_stop_check
+        return bool(check()) if callable(check) else False
 
     @staticmethod
     def _register_custom_model_pricing() -> None:
@@ -826,6 +922,19 @@ class LLMToolAdapter:
         last_error: Optional[Exception] = None
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
+            if self._request_stop_requested():
+                # 请求级停止跨别名生效：绑定探针的请求（问股 SSE 客户端断
+                # 开）在任何后续配置模型——包括 LiteLLM 协议的备用别名——
+                # 上不得再产生任何物理出站；重试与退避同样被拦下。
+                logger.info(
+                    "Agent LLM stream stop requested before %s; ending call "
+                    "without further dispatch",
+                    model,
+                )
+                last_error = NativeStreamStopRequested(
+                    "native stream stop requested by the owning request"
+                )
+                break
             remaining_timeout = timeout
             if timeout is not None:
                 remaining_timeout = max(
@@ -857,6 +966,29 @@ class LLMToolAdapter:
                     underlying = _find_program_error(e)
                     if underlying is not None:
                         raise underlying from e
+                if getattr(e, "partial_delivery", False):
+                    # 原生边界的结构化部分交付：本轮已产生有意义内容（文本
+                    # 或工具 delta）后中断。跨部署/跨模型回退会把已交付回合
+                    # 当可重放——绝不继续回退，整个调用以失败终局；账本由
+                    # 边界保持截断事实，已交付 delta 不会被解析执行。
+                    logger.error(
+                        "Agent LLM partial delivery on %s; ending call without "
+                        "fallback to avoid replaying delivered output: %s",
+                        model,
+                        e,
+                    )
+                    last_error = e
+                    break
+                if getattr(e, "stream_stop", False):
+                    # 请求级停止（问股 SSE 客户端断开）：物理流已收尾关闭，
+                    # 请求方已不存在——任何后续出站都毫无意义，立即终局。
+                    logger.info(
+                        "Agent LLM stream stop requested on %s; ending call "
+                        "without fallback",
+                        model,
+                    )
+                    last_error = e
+                    break
                 if isinstance(e, _resolve_litellm_exception("RateLimitError")):
                     logger.warning("Agent LLM rate-limited on %s: %s", model, e)
                     last_error = e
@@ -987,28 +1119,55 @@ class LLMToolAdapter:
         register_fallback_model_pricing(
             resolve_fallback_litellm_wire_models(model, self._config.llm_model_list)
         )
-        if use_channel_router and self._router and model in _router_model_names:
-            # Channel / YAML path: Router manages all models in its model_list
-            acompletion_fn = cast(Router, self._router).acompletion
-        elif self._router and model == agent_primary_model and not use_channel_router:
-            # Legacy path: Router for primary model multi-key
-            acompletion_fn = cast(Router, self._router).acompletion
-        else:
-            # Legacy/direct-env path: direct call (also handles direct-env
-            # providers like groq/ or bedrock/ that are not in the Router
-            # model_list even when channel mode is active)
-            acompletion_fn = litellm.acompletion
-
-        # One async admission opens, fully consumes and aggregates the stream
-        # so the original parser below sees one complete response.
-        response, stream_raw_usage = self._streamed_completion(
-            acompletion_fn,
-            call_kwargs,
-            openai_messages,
-            model=model,
-            model_list=recovery_model_list,
-            timeout=timeout,
+        # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）：已验证形态（openai
+        # 兼容 + 显式 api_base）的部署经共享原生边界直连；其余渠道保持既有
+        # LiteLLM 路径（一次性明确标签）。call_kwargs 此时已完成 minimax/
+        # 生成参数整形，与 litellm 路径共用同一份请求准备。
+        native_plan = resolve_opted_in_native_plan(
+            model, self._config, labels_seen=self._native_plan_labels_seen
         )
+        # 请求级停止探针绑定到派发边界（原生与 LiteLLM 共用同一绑定，typed
+        # 且 scoped）：准入排队的轮询切片与传输收尾读同一停止事实——排队等
+        # 待期间断开的请求零出站及时终局；未绑定探针（普通报告/渠道测试）
+        # 行为不变。
+        with stream_stop_probe_scope(
+            self._stream_stop_check if callable(self._stream_stop_check) else None
+        ):
+            if native_plan is not None:
+                try:
+                    return self._native_call_round(
+                        native_plan,
+                        call_kwargs,
+                        openai_messages,
+                        model=model,
+                        model_list=recovery_model_list,
+                    )
+                except Exception as e:
+                    # 传输已终结（attempt 由边界收尾）；解析失败是其终态。
+                    _refine_parse_error(e)
+                    raise
+            if use_channel_router and self._router and model in _router_model_names:
+                # Channel / YAML path: Router manages all models in its model_list
+                acompletion_fn = cast(Router, self._router).acompletion
+            elif self._router and model == agent_primary_model and not use_channel_router:
+                # Legacy path: Router for primary model multi-key
+                acompletion_fn = cast(Router, self._router).acompletion
+            else:
+                # Legacy/direct-env path: direct call (also handles direct-env
+                # providers like groq/ or bedrock/ that are not in the Router
+                # model_list even when channel mode is active)
+                acompletion_fn = litellm.acompletion
+
+            # One async admission opens, fully consumes and aggregates the stream
+            # so the original parser below sees one complete response.
+            response, stream_raw_usage = self._streamed_completion(
+                acompletion_fn,
+                call_kwargs,
+                openai_messages,
+                model=model,
+                model_list=recovery_model_list,
+                timeout=timeout,
+            )
 
         try:
             return self._parse_litellm_response(
@@ -1023,6 +1182,138 @@ class LLMToolAdapter:
             # usage already adopted); a parse failure is its terminal state.
             _refine_parse_error(e)
             raise
+
+    def _native_call_round(
+        self,
+        native_plan: Any,
+        call_kwargs: Dict[str, Any],
+        messages: List[Dict[str, Any]],
+        *,
+        model: str,
+        model_list: Optional[List[Dict[str, Any]]],
+    ) -> LLMResponse:
+        """Run one agent round over the shared native transport boundary.
+
+        准入与逐请求审计在边界内部完成（每个物理请求恰好一条事实；排队
+        等待受剩余预算约束，请求级停止与运行取消零出站）。流在调用方线程
+        内联消费：``_PumpedByteStream.chunks`` 的取块轮询自带停止核对、
+        阶段窗口与共享单调预算，不另起监视线程。运行取消保持既有
+        ResearchStopped 语义；已交付内容后中断抛结构化
+        :class:`NativePartialDeliveryError`（调用方不得回退重放，由
+        :meth:`call_completion` 终局）；纯元数据帧后的失败按剩余预算走
+        既有部署/模型回退。参数恢复沿用共享的单次恢复机制。
+
+        与 legacy ``_streamed_completion`` 同一阶段窗口语义：header+首帧
+        共享 ``llm_stream_first_chunk_timeout`` 一个窗口，其后逐读受
+        ``llm_stream_idle_chunk_timeout`` 约束，均随调用注入共享原生边界。
+
+        返回值与 litellm 聚合路径同一解析契约（:meth:`_parse_litellm_response`）。
+        """
+        run = current_research.get()
+        # 阶段窗口与派发共用同一 adapter Config 快照（不读全局 get_config）。
+        windows = (
+            float(self._config.llm_stream_first_chunk_timeout),
+            float(self._config.llm_stream_idle_chunk_timeout),
+        )
+        # 逐部署独立消费在派发方调用线程内完成（dispatch 循环边界）：失败
+        # 部署的纯元数据帧不进入下一部署的消费结果。流引用经 box 供胜者
+        # 交付事实与部分交付终局构造读取（与 _streamed_completion 的
+        # attempt_box 同一模式）。
+        stream_box: Dict[str, Any] = {}
+
+        def _dispatch(kwargs: Dict[str, Any]) -> Any:
+            def _consume(stream: Any) -> Any:
+                stream_box["stream"] = stream
+                chunks, finish, raw_usage = _collect_native_stream(stream, run)
+                if (
+                    finish is None
+                    and not bool(getattr(stream, "terminal_seen", True))
+                    and not _meaningful_stream_delivery(stream)
+                ):
+                    # 纯元数据流干净结束（无终结帧、零交付）：交还 dispatch
+                    # 部署推进——失败部署的元数据帧不进入下一部署的消费结果；
+                    # [DONE] 已到但无 finish 的零交付流不在此推进，保持既有
+                    # 终结证据回退语义。
+                    raise NativeStreamIncompleteError(
+                        "native stream ended without terminal frame",
+                        failoverable=True,
+                    )
+                return chunks, finish, raw_usage
+
+            return dispatch_native_plan(
+                native_plan,
+                kwargs,
+                stream_windows=windows,
+                stream_consumer=_consume,
+            )
+
+        collected = call_litellm_with_param_recovery(
+            _dispatch,
+            model=model,
+            call_kwargs=call_kwargs,
+            model_list=model_list,
+            logger=logger,
+            log_label="[NativeTransport]",
+        )
+        chunks, finish, raw_usage = collected
+        winner_stream = stream_box.get("stream")
+        try:
+            if finish is None:
+                # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
+                # 成功响应（attempt 终态由边界裁定为截断/取消）。
+                error = ValueError("model stream ended without finish evidence")
+                _refine_parse_error(error)
+                raise error
+            # 与 legacy 路径同一聚合器：块原样进入既有 builder（工具片段按
+            # index 合并、reasoning_content 原样拼接、usage 由供应商尾帧决定）。
+            aggregated = litellm.stream_chunk_builder(chunks, messages=messages)
+            if aggregated is None or not getattr(aggregated, "choices", None):
+                error = ValueError("model stream produced no aggregated response")
+                _refine_parse_error(error)
+                raise error
+            return self._parse_litellm_response(
+                aggregated,
+                model,
+                messages,
+                model_list=model_list,
+                stream_raw_usage=raw_usage,
+            )
+        except Exception as exc:
+            if getattr(exc, "partial_delivery", False):
+                raise
+            if not _meaningful_stream_delivery(winner_stream):
+                # 纯元数据流（零内容、零工具 delta）：照旧允许按剩余预算
+                # 回退，已交付事实不构成重放风险。
+                raise
+            # 已交付有意义内容（文本或工具 delta）而终态不可重放（[DONE] 无
+            # 供应商 finish、或终结后聚合/解析失败）：跨部署/跨模型回退会把
+            # 已交付回合当可重放——转成结构化部分交付终局，调用方零回退、
+            # 零执行已交付 delta。
+            _refine_parse_error(exc)
+            delivered_chars = int(getattr(winner_stream, "delivered_chars", 0) or 0)
+            delivered_tool_calls = bool(
+                getattr(winner_stream, "delivered_tool_calls", False)
+            )
+            if finish is None:
+                cause = (
+                    "done_without_finish"
+                    if getattr(winner_stream, "terminal_seen", False)
+                    else "eof_without_terminal"
+                )
+                detail = "provider finish evidence missing"
+            else:
+                cause = "invalid_payload"
+                detail = "aggregated payload failed validation"
+            raise NativePartialDeliveryError(
+                "native stream delivered "
+                f"{delivered_chars} chars"
+                + (" with tool deltas" if delivered_tool_calls else "")
+                + f" but reached no replayable terminal state ({detail}); "
+                "ending without fallback",
+                delivered_chars=delivered_chars,
+                delivered_tool_calls=delivered_tool_calls,
+                cause=cause,
+            ) from exc
 
     def _get_temperature(self) -> float:
         """Return the raw configured temperature before per-model normalization."""

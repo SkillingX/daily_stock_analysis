@@ -18,15 +18,19 @@ from src.core.research_run import (
     research_dimension,
 )
 from src.llm.attempt import (
+    ENTRY_ANALYSIS,
+    ENTRY_MARKET_REVIEW,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
     STATUS_PROVIDER_ERROR,
     STATUS_QUEUE_TIMEOUT,
     STATUS_STOPPED_PRE_OUTBOUND,
+    STATUS_TIMEOUT,
     STATUS_TRUNCATED,
     ModelAttempt,
     attempt_entry,
+    attempt_stock_code,
     classify_call_error,
     current_attempt,
 )
@@ -94,6 +98,22 @@ def _parent_cancel() -> None:
         check()
 
 
+def _request_stop() -> BaseException | None:
+    """Request-level stop fact at the admission boundary (owning client gone).
+
+    Reuses the native transport's stop probe: run-scoped cancellation is
+    already enforced by ``_remaining`` (``run.check``); this adds the
+    request-scoped probe so a closed request neither waits out the queue nor
+    produces a fresh outbound once admitted. Checked on the bounded queue
+    poll slice and again after the permit is granted, before any physical
+    dispatch — no watcher thread is involved, and callers that never bind a
+    probe (ordinary reports, channel tests) are unaffected.
+    """
+    from src.llm.native_transport import _current_run_stop
+
+    return _current_run_stop()
+
+
 class _LimitedStream(Iterator[Any]):
     """Own a permit until the underlying stream ends or is explicitly closed.
 
@@ -148,7 +168,25 @@ class _LimitedStream(Iterator[Any]):
             # Classify before close(): close() itself finalizes an untouched
             # in_flight attempt as truncated, which would mask the read error.
             if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
-                self._attempt.status = STATUS_CANCELLED_IN_FLIGHT if self._run is not None and self._run.stop_reason else classify_call_error(exc, stopped=False)
+                # A request-scoped stop (stream_stop) is the same cancellation
+                # fact as a run stop: both classify cancelled_in_flight so the
+                # send-failure path (_fail_attempt) and stream consumption
+                # agree. Partial-delivery errors carry no stream_stop flag and
+                # keep their truncation semantics.
+                stopped = bool(getattr(exc, "stream_stop", False)) or (
+                    self._run is not None and bool(self._run.stop_reason)
+                )
+                self._attempt.status = (
+                    STATUS_CANCELLED_IN_FLIGHT
+                    if stopped
+                    else classify_call_error(exc, stopped=False)
+                )
+                # The timeout window (e.g. response_total on a shared native
+                # budget) rides on the structured transport error; keep it on
+                # the attempt even when the status came out truncated.
+                phase = getattr(exc, "timeout_phase", "")
+                if phase and not self._attempt.timeout_phase:
+                    self._attempt.timeout_phase = phase
             self.close()
             raise
         self._adopt_chunk(chunk)
@@ -159,16 +197,15 @@ class _LimitedStream(Iterator[Any]):
             return
         if not getattr(chunk, "usage", None):
             return
-        # Presence from the raw SDK iterator observation, never the
-        # synthesized outer chunk: only keys the provider actually sent.
-        if not self._raw_usage:
-            self._attempt.usage_presence = "absent"
+        # The chunk claims usage; adopt strictly from the raw SDK iterator
+        # observation (never the synthesized outer chunk) through the shared
+        # adoption boundary — same presence rule, same lock, same audit write.
+        # The opt-in ordinary entry does not claim an observed absence from a
+        # synthesized outer usage with no raw capture: a real tail may still
+        # be in flight, and the single close owner decides from the snapshot.
+        if self._attempt.entry == ENTRY_ANALYSIS and not self._raw_usage:
             return
-        from src.llm.usage import sanitized_provider_usage
-
-        self._attempt.usage_presence = "provided"
-        self._attempt.usage_provided = sanitized_provider_usage(self._raw_usage)
-        _persist_attempt_audit(self._attempt)
+        adopt_raw_stream_usage(self._attempt, self._raw_usage, observed=True)
 
     def _wrap_raw_iterator(self) -> None:
         """Observe provider usage at the raw SDK chunk iterator.
@@ -235,22 +272,35 @@ class _LimitedStream(Iterator[Any]):
 
     def _close_normally(self) -> None:
         if self._attempt is not None and self._attempt.status == STATUS_IN_FLIGHT:
+            # Finish precedence: the raw SDK observer (litellm path) wins over
+            # a transport-level observation (native SSE frames) of the same
+            # chunk fact — both report what the provider actually sent.
+            finish = self._raw_finish or self._attempt.finish_reason
+            # A native stream exposes whether a terminal frame (finish_reason
+            # or [DONE]) actually arrived; other streams are fully consumed
+            # SDK iterators where natural exhaustion implies termination.
+            saw_terminal = getattr(self._stream, "terminal_seen", True)
             # Priority: cancellation, then an explicit provider truncation
-            # (finish_reason length/content_filter on a chunk), else ok.
+            # (finish_reason length/content_filter on a chunk), then a stream
+            # that ended without any terminal frame (unterminated response —
+            # not ok even with zero delivery), else ok.
             if self._run is not None and self._run.stop_reason:
                 self._attempt.status = STATUS_CANCELLED_IN_FLIGHT
-            elif self._raw_finish in {"length", "content_filter"}:
+            elif finish in {"length", "content_filter"}:
                 self._attempt.status = STATUS_TRUNCATED
-                self._attempt.finish_reason = self._raw_finish
+                self._attempt.finish_reason = finish
+            elif not saw_terminal:
+                self._attempt.status = STATUS_TRUNCATED
             else:
                 self._attempt.status = STATUS_OK
-                if self._raw_finish:
-                    self._attempt.finish_reason = self._raw_finish
-            if self._attempt.usage_presence == "unset" and self._attempt.status == STATUS_OK:
-                # The stream was fully consumed with include_usage requested:
-                # a missing provider usage is an observed absence, not an
-                # unobserved transport.
-                self._attempt.usage_presence = "absent"
+                if finish:
+                    self._attempt.finish_reason = finish
+            # The absent decision is NOT made here: the raw SDK observer may
+            # already hold a captured usage tail the outer chunk adoption
+            # never saw (litellm without include_usage drops the tail from
+            # its synthesized chunks). The single close owner decides from
+            # the raw snapshot after transport cleanup; STATUS_OK here means
+            # this method confirmed natural completion.
         self.close()
 
     def close(self) -> None:
@@ -276,6 +326,38 @@ class _LimitedStream(Iterator[Any]):
                 # raises; otherwise one broken stream blocks the process slot.
                 self._closed = True
                 self._release()
+                # Per-physical-outbound audit at stream finality (natural
+                # end, early close, read error): an ENTRY_ANALYSIS attempt
+                # still without a row — the provider never reported usage —
+                # gets its unknown row here, after every raw usage adoption
+                # has run. Already-persisted attempts and other entries are
+                # no-ops.
+                if self._attempt is not None:
+                    if self._attempt.usage_presence == "unset":
+                        # Single close owner for the known/absent decision,
+                        # after the transport cleanup/adoption point: the raw
+                        # SDK observer may hold a captured tail the outer
+                        # chunk adoption never reached (litellm drops it from
+                        # synthesized chunks without include_usage, or the
+                        # reader lost the race to a concurrent close). The
+                        # captured-total priority is scoped to the opt-in
+                        # ordinary entry; other successful entries keep their
+                        # preexisting observed-absence semantics even when
+                        # their captured raw is ignored here. STATUS_OK was
+                        # set by _close_normally on confirmed completion — a
+                        # fully consumed stream without a tail is an observed
+                        # absence, while an explicit close with nothing
+                        # observed stays unset so error-body usage adoption
+                        # remains available.
+                        raw_usage = (
+                            self._raw_usage if self._attempt.entry == ENTRY_ANALYSIS else None
+                        )
+                        adopt_raw_stream_usage(
+                            self._attempt,
+                            raw_usage,
+                            observed=bool(raw_usage) or self._attempt.status == STATUS_OK,
+                        )
+                    _persist_attempt_audit(self._attempt)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -322,12 +404,26 @@ def _start_request(slots: threading.BoundedSemaphore, kwargs: dict[str, Any], qu
 def _new_attempt(kwargs: dict[str, Any]) -> ModelAttempt:
     run = current_research.get()
     entry, purpose = attempt_entry.get()
+    # Message fingerprints are captured for the entries whose per-attempt
+    # audit rows replace (ordinary report, #183) or join (market review,
+    # #194) legacy winner rows: the rows must keep the same metadata the
+    # legacy winner row carried. Other entries' rows never carried
+    # fingerprints, so admission there stays free of extra hashing/key IO.
+    hmac_fields: dict[str, Any] = {}
+    if entry in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW):
+        messages = kwargs.get("messages")
+        if isinstance(messages, list):
+            from src.llm.usage import build_message_hmacs
+
+            hmac_fields = build_message_hmacs(messages)
     return ModelAttempt(
         run_id=run.run_id if run is not None else "",
         entry=entry,
         purpose=purpose,
         dim=research_dimension.get(),
         target_model=str(kwargs.get("model") or ""),
+        stock_code=attempt_stock_code.get(),
+        usage_hmac_fields=hmac_fields,
     )
 
 
@@ -445,9 +541,19 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
         _extract_error_response_usage(attempt, error)
     if isinstance(error, ModelQueueTimeout):
         status = STATUS_QUEUE_TIMEOUT
-    elif isinstance(error, ResearchStopped):
-        status = STATUS_STOPPED_PRE_OUTBOUND
+    elif isinstance(error, ResearchStopped) or getattr(error, "stream_stop", False):
+        # One stop classification for run-scoped and request-scoped stops:
+        # pre-outbound leaves nothing on the wire; after the outbound fact
+        # the owning party ended this attempt — cancelled_in_flight
+        # regardless of whether a research run backs the stop.
+        status = (
+            STATUS_STOPPED_PRE_OUTBOUND
+            if not attempt.outbound
+            else classify_call_error(error, stopped=True)
+        )
     elif attempt.outbound:
+        # Physical bytes already left the process: a run stop arriving after
+        # the outbound fact is an in-flight cancellation, never pre-outbound.
         status = STATUS_CANCELLED_IN_FLIGHT if run is not None and run.stop_reason else classify_call_error(error, stopped=False)
     elif attempt.status == STATUS_IN_FLIGHT:
         # Admitted but no transport evidence ever arrived (local preflight
@@ -455,6 +561,11 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
         status = STATUS_PROVIDER_ERROR
     else:
         status = STATUS_STOPPED_PRE_OUTBOUND
+    if status == STATUS_TIMEOUT and not attempt.timeout_phase:
+        # Preserve the structured phase carried by the error (header wait,
+        # idle window, ...): the attempt ledger keeps the same attribution
+        # the consumer-side paths already write directly.
+        attempt.timeout_phase = str(getattr(error, "timeout_phase", "") or "")
     attempt.fail(status=status, queue_started=queued_at, run=run)
     # Expose the failed attempt too: post-transport layers (failure usage
     # persistence) need the attempt that just ended. Parse refinement is
@@ -508,18 +619,35 @@ def _adopt_response(attempt: ModelAttempt, response: Any) -> None:
 def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     """Persist this attempt's per-call audit row from inside its lifetime.
 
-    Exactly one row per attempt with real usage (including failures that
-    carried provider usage and each parameter-recovery/fallback retry); the
-    normalized view comes from the existing normalizer so provider-absent
-    fields stay NULL. Rows are attributed to the business entry; attempts
-    without usage or entry write nothing and never fabricate a row id.
+    The row decision and write run under the attempt's persist lock — the
+    same lock :func:`adopt_raw_stream_usage` holds while it publishes known
+    usage — so concurrent finalizers (stream reader, consumer/timeout close)
+    cannot interleave an unknown write into a known publication.
+    """
+    with attempt.persist_lock:
+        _write_attempt_audit_locked(attempt)
+
+
+def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
+    """Audit-row decision and write for one attempt; caller holds ``persist_lock``.
+
+    Exactly one row per attempt: rows with real provider usage (including
+    failures that carried provider usage and each parameter-recovery/
+    fallback retry) keep their normalized fields; for the ordinary report
+    and market review entries an actual outbound whose provider never
+    reported usage still owns one unknown row — the numeric compatibility
+    columns keep the legacy 0 representation while the normalized columns
+    stay NULL and cache_observation stays ``no_usage``, so dashboards can
+    distinguish an explicit known zero from an unreported outbound. Pre-
+    outbound terminations (queue timeout, stopped before outbound) and
+    in-flight cancellations write nothing and never fabricate a row id.
+    A db failure leaves the id None (the row was not written), so a later
+    finalize may retry — unchanged failure semantics.
     """
     # The attempt's entry snapshot, not the ContextVar: streams may be
     # consumed after the business scope that created them has exited.
     entry = attempt.entry
-    if not entry or attempt.usage_record_id is not None:
-        return
-    if attempt.usage_presence != "provided" or not attempt.usage_provided:
+    if not entry:
         return
     from src.llm.usage import normalize_litellm_usage
     from src.storage import persist_llm_usage
@@ -529,10 +657,40 @@ def _persist_attempt_audit(attempt: ModelAttempt) -> None:
     model_for_usage = attempt.target_model or attempt.wire_model
     if not model_for_usage or model_for_usage == "error":
         return
-    usage = normalize_litellm_usage(attempt.usage_provided, model=model_for_usage)
-    row_id = persist_llm_usage(usage, model_for_usage, call_type=entry)
-    if row_id is not None:
-        attempt.usage_record_id = row_id
+
+    def _write(payload: dict[str, Any]) -> None:
+        usage = normalize_litellm_usage(payload, model=model_for_usage)
+        # Keep the message fingerprints and business stock attribution the
+        # legacy winner-only row carried; every observed attempt row stays
+        # equivalent.
+        usage.update(attempt.usage_hmac_fields)
+        # Callers without stock attribution keep the historical call shape
+        # (the stock_code kwarg is omitted entirely, matching the Agent
+        # executor's pre-#183 persist contract); ordinary report attempts
+        # keep passing their stock attribution explicitly.
+        audit_kwargs: dict[str, Any] = {"call_type": entry}
+        if attempt.stock_code:
+            audit_kwargs["stock_code"] = attempt.stock_code
+        row_id = persist_llm_usage(usage, model_for_usage, **audit_kwargs)
+        if row_id is not None:
+            attempt.usage_record_id = row_id
+
+    if attempt.usage_record_id is not None:
+        return
+    if attempt.usage_presence == "provided" and attempt.usage_provided:
+        _write(attempt.usage_provided)
+        return
+    # Per-physical-outbound audit: an outbound attempt whose provider never
+    # reported usage still gets its row at final state — never earlier, so
+    # late raw usage adoption (stream tail, error body) cannot be masked by
+    # the usage_record_id guard. Ordinary report and market review share the
+    # same rule (one row per physical attempt); other entries keep
+    # usage-only rows.
+    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW) or not attempt.outbound:
+        return
+    if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
+        return
+    _write({})
 
 
 def adopt_raw_stream_usage(
@@ -543,24 +701,37 @@ def adopt_raw_stream_usage(
 ) -> None:
     """Adopt provider-actual usage observed at a raw stream iterator.
 
-    Async stream consumption cannot reuse the sync wrapper's chunk hook, so
-    the consumer calls this once its raw observation is complete — always
-    before the response-level adoption, so the per-attempt ledger sees only
-    the keys the provider actually sent. ``observed`` marks that a raw
-    iterator was really attached and consumed: without it the call never
-    reached the stream (e.g. an HTTP error before the first chunk) and the
-    absence must stay unset so error-body usage can still be adopted.
+    Sole adoption boundary for raw stream observations: the sync wrapper's
+    chunk hook (:meth:`_LimitedStream._adopt_chunk`) and the async/native
+    finalization path both land here, so presence publication, payload
+    shaping and the durable audit row share one lock and one code path.
+
+    ``observed`` marks that a raw iterator was really attached and consumed:
+    without it the call never reached the stream (e.g. an HTTP error before
+    the first chunk) and the absence must stay unset so error-body usage can
+    still be adopted.
+
+    Publication (presence + sanitized payload) and the durable audit row are
+    one critical section under the attempt's persist lock — the same lock the
+    close-side finalize holds for its own row decision — so a concurrent
+    close observes either the fully published known payload (its row already
+    persisted) or nothing published yet; it can never win the row id with an
+    unknown write while a known observation is mid-publication. The sanitizer
+    is pure in-memory shaping: no blocking I/O is added inside the lock.
     """
-    if not observed or attempt is None or attempt.usage_presence != "unset":
-        return
-    if not raw_usage:
-        attempt.usage_presence = "absent"
+    if not observed or attempt is None:
         return
     from src.llm.usage import sanitized_provider_usage
 
-    attempt.usage_presence = "provided"
-    attempt.usage_provided = sanitized_provider_usage(raw_usage)
-    _persist_attempt_audit(attempt)
+    with attempt.persist_lock:
+        if attempt.usage_presence != "unset":
+            return
+        if not raw_usage:
+            attempt.usage_presence = "absent"
+            return
+        attempt.usage_presence = "provided"
+        attempt.usage_provided = sanitized_provider_usage(raw_usage)
+        _write_attempt_audit_locked(attempt)
 
 
 def limited_completion(call: Callable[..., Any], **kwargs: Any) -> Any:
@@ -603,6 +774,10 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         run.emit({"type": "model_queued"})
     while True:
         remaining = _remaining(deadline)
+        stop = _request_stop()
+        if stop is not None:
+            # 请求已关闭：立即退出排队，绝不为已关闭的请求产生出站。
+            raise stop
         if slots.acquire(timeout=min(0.05, remaining) if remaining is not None else 0.05):
             break
     stream_owned = False
@@ -610,6 +785,10 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
     token = _admitted.set(True)
     try:
         remaining = _remaining(deadline)
+        stop = _request_stop()
+        if stop is not None:
+            # 准入后、物理派发前的最后一次核对：排队期间关闭的请求零出站。
+            raise stop
         if remaining is not None:
             kwargs["timeout"] = remaining
         if current_research.get() is not None:
@@ -644,10 +823,18 @@ async def limited_acompletion(call: Callable[..., Awaitable[Any]], **kwargs: Any
             except BaseException as exc:
                 _fail_attempt(attempt, exc, started)
                 raise
+            stop = _request_stop()
+            if stop is not None:
+                # 请求已关闭：与同步准入同一探针，及时退出排队、零出站。
+                raise stop
             await asyncio.sleep(min(0.025, remaining) if remaining is not None else 0.025)
         release = slots.release
         try:
             remaining = _remaining(deadline)
+            stop = _request_stop()
+            if stop is not None:
+                # 准入后、物理派发前的最后一次核对：排队期间关闭的请求零出站。
+                raise stop
             if remaining is not None:
                 kwargs["timeout"] = remaining
             if current_research.get() is not None:

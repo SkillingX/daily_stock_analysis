@@ -205,11 +205,11 @@ const settingsHelpZhCN: SettingsHelpMap = {
   },
   'settings.data_source.ALPHASIFT_ENABLED': {
     title: 'AlphaSift 选股',
-    summary: '控制是否启用内置 AlphaSift 选股页。',
-    usage: '默认关闭。设为 true 后，Web 会检查随后端依赖安装的 alphasift.dsa_adapter；若缺失，请先执行 pip install -r requirements.txt 或重建后端产物。',
-    valueNotes: ['AlphaSift 作为 DSA 后端依赖安装，/install 仅作为显式修复入口保留。', '选股结果仅用于研究辅助，不构成投资建议。'],
-    impact: ['影响 AlphaSift 策略读取和选股 API。'],
-    notes: ['AlphaSift 初筛候选，DSA 补充行情、基本面和新闻上下文；关闭时不影响原有分析、报告和通知流程。'],
+    summary: '控制是否启用外部 AlphaSift 选股入口（旧配置兼容回退见内置选股）。',
+    usage: '默认关闭。设为 true 后，Web 使用随后端依赖安装的 alphasift.dsa_adapter 外部路径；外部包可确认缺失且未显式开启内置开关时，旧入口由内置兼容引擎承接（见 docs/alphasift-compat.md），无需重装外部包。',
+    valueNotes: ['AlphaSift 作为 DSA 后端依赖安装，/install 仅作为显式修复入口保留；生效内置引擎（显式开关或兼容回退）的修复安装不执行任何安装器。', '选股结果仅用于研究辅助，不构成投资建议。'],
+    impact: ['影响 AlphaSift 策略读取和选股 API；省略 engine 的请求按服务端生效引擎执行。'],
+    notes: ['AlphaSift 初筛候选，DSA 补充行情、基本面和新闻上下文；关闭且无兼容回退时不影响原有分析、报告和通知流程。'],
   },
   'settings.data_source.ALPHASIFT_INSTALL_SPEC': {
     title: 'AlphaSift 安装来源',
@@ -1220,11 +1220,11 @@ const settingsHelpEnUS: SettingsHelpMap = {
   },
   'settings.data_source.ALPHASIFT_ENABLED': {
     title: 'AlphaSift Screening',
-    summary: 'Controls the built-in AlphaSift stock screening page.',
-    usage: 'Disabled by default. When true, the Web app checks alphasift.dsa_adapter installed with backend dependencies; if it is missing, run pip install -r requirements.txt or rebuild the backend artifact.',
-    valueNotes: ['AlphaSift is installed as a DSA backend dependency; /install is retained only as an explicit repair action.', 'Screening output is for research support only and is not investment advice.'],
-    impact: ['Affects AlphaSift strategy loading and the screening API.'],
-    notes: ['AlphaSift generates candidates, while DSA enriches them with quote, fundamental, and news context; disabling it does not affect existing analysis, reports, or notifications.'],
+    summary: 'Controls the external AlphaSift screening entrypoint (legacy compat fallback handled by the built-in engine).',
+    usage: 'Disabled by default. When true, the Web app uses the external alphasift.dsa_adapter path installed with backend dependencies; when the external package is verifiably missing and the built-in switch is not explicitly on, legacy entrypoints are served by the built-in compat engine (see docs/alphasift-compat.md) without reinstalling the external package.',
+    valueNotes: ['AlphaSift is installed as a DSA backend dependency; /install is retained only as an explicit repair action, and a repair install under an effective built-in engine performs no installer call.', 'Screening output is for research support only and is not investment advice.'],
+    impact: ['Affects AlphaSift strategy loading and the screening API; requests that omit engine follow the effective server engine.'],
+    notes: ['AlphaSift generates candidates, while DSA enriches them with quote, fundamental, and news context; disabling it without a compat fallback does not affect existing analysis, reports, or notifications.'],
   },
   'settings.data_source.ALPHASIFT_INSTALL_SPEC': {
     title: 'AlphaSift Install Source',

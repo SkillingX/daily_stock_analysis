@@ -27,6 +27,12 @@ from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult, TrendSta
 from src.core.pipeline import StockAnalysisPipeline
 
 
+# 意图交易时段夹具的共享固定日期：真实 A 股交易日（周五），邻近用例
+# 已采用同一日期。跟随 date.today() 会在周末/节假日运行时让报价
+# session 过不了 #169 当日准入，正向覆盖断言误判失败。
+TRADING_SESSION_DATE = date(2026, 12, 4)
+
+
 def _make_realtime_quote(
     price: float = 15.72,
     open_price: float = 15.62,
@@ -128,8 +134,11 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
     def test_appends_row_when_last_date_before_today(
         self, _mock_market, _mock_open, mock_now
     ) -> None:
-        today = date.today()
-        # 固定市场时钟为 UTC 当日，使 pipeline 的 market_today 等于 date.today()，
+        # 固定真实 A 股交易日（2026-12-04，周五；邻近用例已采用同一日期）：
+        # 意图交易时段的夹具不能跟随 date.today()——周末/节假日运行时报价
+        # session 过不了 #169 当日准入，正向覆盖断言会误判失败。
+        today = TRADING_SESSION_DATE
+        # 固定市场时钟为 UTC 当日，使 pipeline 的 market_today 等于夹具当日，
         # 不受 get_market_now 通常使用的市场时区影响（例如 CST=UTC+8）。
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
@@ -151,7 +160,9 @@ class TestAugmentHistoricalWithRealtime(unittest.TestCase):
     def test_updates_last_row_when_last_date_is_today(
         self, _mock_market, _mock_open, mock_now
     ) -> None:
-        today = date.today()
+        # 与上一用例同一真实交易日：意图交易时段夹具不跟随 date.today()，
+        # 避免周末/节假日运行时报价 session 过不了 #169 当日准入。
+        today = TRADING_SESSION_DATE
         # 固定市场时钟为当日，使 last_date >= market_today，从而更新最后一行而不是追加。
         # 这可以避免 CI 在 CST 收盘后运行时出现日期边界偏移。
         mock_now.return_value = datetime(
@@ -385,8 +396,10 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_today_overridden_when_realtime_and_trend_exist(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
-        # 固定市场时钟，使 _enhance_context 设置 enhanced['date'] == date.today().isoformat()，
+        # 固定真实 A 股交易日（2026-12-04，邻近用例已采用）：意图交易时段
+        # 夹具不跟随 date.today()，避免周末/节假日运行时正向覆盖断言失败。
+        today = TRADING_SESSION_DATE
+        # 固定市场时钟，使 _enhance_context 设置 enhanced['date'] == 夹具当日，
         # 不受 get_market_now 通常使用的市场时区影响（例如 CST=UTC+8）。
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
@@ -430,7 +443,9 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_tencent_688691_volume_change_ratio_uses_normalized_share_volume(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        # 固定真实 A 股交易日（2026-12-04，邻近用例已采用）：意图交易时段
+        # 夹具不跟随 date.today()，避免周末运行时报价 session 过不了当日准入。
+        today = TRADING_SESSION_DATE
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
@@ -488,7 +503,9 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_realtime_metadata_and_partial_estimated_fields_are_propagated(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        # 固定真实 A 股交易日（2026-12-04，邻近用例已采用）：意图交易时段
+        # 夹具不跟随 date.today()，避免周末运行时报价 session 过不了当日准入。
+        today = TRADING_SESSION_DATE
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )
@@ -554,7 +571,9 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
     def test_realtime_today_does_not_backfill_historical_amount_or_source(
         self, _mock_market, mock_now
     ) -> None:
-        today = date.today()
+        # 固定真实 A 股交易日（2026-12-04，邻近用例已采用）：意图交易时段
+        # 夹具不跟随 date.today()，避免周末运行时报价 session 过不了当日准入。
+        today = TRADING_SESSION_DATE
         mock_now.return_value = datetime(
             today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
         )

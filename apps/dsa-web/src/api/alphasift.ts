@@ -23,6 +23,11 @@ export type AlphaSiftStatus = {
   version?: string | null;
   strategyCount?: number | null;
   diagnostics?: Record<string, string>;
+  // 生效引擎与来源（additive，#182）：engine 为省略 engine 字段请求的
+  // 服务端默认；engineSource 区分显式开关/外部适配层/旧配置兼容回退。
+  engine?: ScreeningEngine;
+  engineSource?: string;
+  compatibilityNote?: string;
   builtin?: BuiltinScreeningStatusBlock | null;
 };
 
@@ -345,8 +350,12 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftPromotionResponse>(response.data);
   },
 
-  async getStrategies(): Promise<AlphaSiftStrategiesResponse> {
-    const response = await apiClient.get<Record<string, unknown>>('/api/v1/alphasift/strategies', { timeout: ALPHASIFT_INSTALL_TIMEOUT_MS });
+  async getStrategies(options: { engine?: ScreeningEngine } = {}): Promise<AlphaSiftStrategiesResponse> {
+    // 省略 engine 返回服务端生效默认目录；显式 engine 加载所选引擎目录。
+    const response = await apiClient.get<Record<string, unknown>>('/api/v1/alphasift/strategies', {
+      params: options.engine ? { engine: options.engine } : undefined,
+      timeout: ALPHASIFT_INSTALL_TIMEOUT_MS,
+    });
     return toCamelCase<AlphaSiftStrategiesResponse>(response.data);
   },
 
@@ -389,14 +398,18 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftInstallResponse>(response.data);
   },
 
-  async enable(): Promise<void> {
+  async enable(): Promise<AlphaSiftStatus> {
     await setAlphaSiftEnabled('true');
     try {
       const status = await alphasiftApi.getStatus();
-      if (!status.available) {
+      // 内置可用（显式开关或兼容回退）即视为开启成功：外部适配层缺失不
+      // 阻断内置-only 部署的启用，页面按 status 生效引擎承接。
+      if (!status.available && !status.builtin?.enabled) {
         const reason = status.diagnostics?.reason ? `（${status.diagnostics.reason}）` : '';
         throw new Error(`AlphaSift 适配层不可用${reason}。请确认后端已安装项目依赖，必要时执行 pip install -r requirements.txt 或重建 Docker/桌面后端。`);
       }
+      // 返回启用后取得的同一份 status：页面直接应用，不重复 GET。
+      return status;
     } catch (error) {
       try {
         await setAlphaSiftEnabled('false');

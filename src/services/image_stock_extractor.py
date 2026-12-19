@@ -21,9 +21,17 @@ from typing import Any, List, Optional, Tuple, cast
 
 from src.llm.concurrency import limited_completion
 from src.config import Config, get_config
+from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    dispatch_native_plan,
+    resolve_opted_in_native_plan,
+)
 
 logger = logging.getLogger(__name__)
+
+# 图像识股入口的一次性「保持 LiteLLM」标签集合（原生传输 opt-in 共用判定）。
+_vision_native_labels_seen: set[str] = set()
 
 
 class _LiteLLMPlaceholder:
@@ -251,23 +259,59 @@ def _call_litellm_vision(
     if not model:
         raise ValueError("未配置 Vision API。请设置 LITELLM_MODEL 或相关 API Key。")
 
+    data_url = f"data:{mime_type};base64,{image_b64}"
+    base_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": EXTRACT_PROMPT},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }
+    ]
+
+    # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据解析：
+    # 已验证形态（openai 兼容 + 显式 api_base）的视觉模型经共享原生边界
+    # 直连，api_base/api_key/extra_headers 由部署自带——YAML/Channels 的
+    # Vision 专用部署不要求 legacy env key，也不套用 legacy aihubmix 头。
+    # 其余渠道保持既有 LiteLLM 路径（一次性标签）。
+    native_plan = resolve_opted_in_native_plan(
+        model, cfg, labels_seen=_vision_native_labels_seen
+    )
+    if native_plan is not None:
+        call_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": base_messages,
+            "max_tokens": 1024,
+            "timeout": VISION_API_TIMEOUT,
+        }
+        call_kwargs = apply_minimax_reasoning_params(
+            call_kwargs,
+            [model],
+            cfg.minimax_reasoning_effort,
+        )
+        payload = call_litellm_with_param_recovery(
+            lambda kwargs: dispatch_native_plan(native_plan, kwargs),
+            model=model,
+            call_kwargs=call_kwargs,
+            logger=logger,
+            log_label="[NativeTransport]",
+        )
+        native_choices = payload.get("choices") if isinstance(payload, dict) else None
+        if native_choices and isinstance(native_choices[0], dict):
+            native_content = (native_choices[0].get("message") or {}).get("content")
+            if native_content:
+                return cast(str, native_content)
+        raise ValueError("Native vision returned empty response")
+
     keys = _get_api_keys_for_model(model, cfg)
     if not keys:
         raise ValueError(f"No API key found for vision model {model}")
     key = api_key if api_key and api_key in keys else random.choice(keys)
 
-    data_url = f"data:{mime_type};base64,{image_b64}"
-    call_kwargs: dict[str, Any] = {
+    call_kwargs = {
         "model": model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": EXTRACT_PROMPT},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            }
-        ],
+        "messages": base_messages,
         "max_tokens": 1024,
         "api_key": key,
         "timeout": VISION_API_TIMEOUT,

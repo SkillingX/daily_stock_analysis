@@ -2,7 +2,7 @@
 
 AlphaSift 作为独立仓库维护的选股引擎接入 DSA。DSA 默认不启用它，也不把 AlphaSift 的策略逻辑复制进主仓库；后端依赖会随 `requirements.txt` 安装，启用后只通过 `alphasift.dsa_adapter` 稳定适配层调用 AlphaSift。
 
-> 另有随应用发布的内置规则选股引擎（A 股双低，确定性规则、零模型生成调用），默认关闭、与本页的外部 AlphaSift 开关相互独立，显式启用方式与契约见 [内置选股说明](builtin-screening.md)。本页其余内容仅描述外部 AlphaSift 路径。
+> 另有随应用发布的内置规则选股引擎（pinned 八策略，确定性规则、零模型生成调用），`SCREENING_BUILTIN_ENABLED` 默认关闭、与本页的外部 AlphaSift 开关相互独立，显式启用方式与契约见 [内置选股说明](builtin-screening.md)；#182 起旧配置入口的内置兼容回退（含引擎解析、缓存命名空间与回退边界）见 [兼容路径说明](alphasift-compat.md)。本页其余内容仅描述外部 AlphaSift 路径。
 
 ## 当前方案
 
@@ -17,7 +17,7 @@ AlphaSift 作为独立仓库维护的选股引擎接入 DSA。DSA 默认不启�
 - 回退方式：
   - 路径 A（业务快速回退，约 5 分钟）：设置 `ALPHASIFT_ENABLED=false` 并重启，恢复原始分析链路；
   - 路径 B（适配层版本回退）：同步回退 `requirements.txt`、`src/config.py`（`DEFAULT_ALPHASIFT_INSTALL_SPEC`）与 `.env.example` 示例值，重新安装依赖后重建后端镜像/桌面产物。
-- 缺失依赖边界：如果运行环境缺少 `alphasift.dsa_adapter`，`status` 返回 `available=false + diagnostics.reason=missing_module`；`strategies` 和 `screen` 返回 `424` 并提示执行 `pip install -r requirements.txt` 或重建 Docker/桌面后端产物，不会在业务请求中自动 `pip install`。
+- 缺失依赖边界：如果运行环境缺少 `alphasift.dsa_adapter`，`status` 返回 `available=false + diagnostics.reason=missing_module`；显式外部语义的 `strategies`（`engine=external`）与 `screen` 返回 `424` 并提示执行 `pip install -r requirements.txt` 或重建 Docker/桌面后端产物，不会在业务请求中自动 `pip install`。**例外（#182 兼容回退）**：旧配置（仅 `ALPHASIFT_ENABLED=true`）下外部包可确认缺失时，`status` 如实报告生效引擎为内置（`engine=builtin` + `engine_source=alphasift_builtin_compat`）且保留 missing_module 诊断，`available` 描述「启用入口可服务」为 `true`，省略 engine 的入口按内置兼容回退承接，见 [兼容路径说明](alphasift-compat.md)。
 - 运行异常边界：若适配层可导入但 `get_status()` 报错或返回 `available=false`，DSA 返回 `424 + diagnostics`，保留故障诊断，防止用重装掩盖真实运行时错误。
 - 策略归属：策略列表、策略参数、全市场快照、初筛、因子评分和 LLM 重排由 AlphaSift 负责；DSA 负责开关、API 壳、数据 provider、展示和错误提示。
 
@@ -128,11 +128,11 @@ AlphaSift 侧已在 `ZhuLinsen/alphasift@14e74fc0819267f7c04c3117a0dd0fe3f9b1940
 ## DSA 后端行为
 
 - `/api/v1/alphasift/status`：返回开关、可用性、默认安装来源标识和适配层元信息；不会暴露完整安装来源。
-- `/api/v1/alphasift/install`：显式修复安装入口。桌面模式（`DSA_DESKTOP_MODE=true`）不要求管理员会话，非桌面部署必须启用 `ADMIN_AUTH_ENABLED=true` 并携带有效管理员会话，否则返回 `401/403`。接口只允许默认受信任安装来源，并会强制重装锁定 commit，避免旧版 `alphasift` 包残留。
-- `/api/v1/alphasift/strategies`：读取 AlphaSift 策略列表；如果 `ALPHASIFT_ENABLED=true` 但适配层缺失或状态异常，返回 `424 + diagnostics`，不触发运行时安装。
-- `/api/v1/alphasift/screen`：调用适配层 `screen(..., use_llm=True)`，并在调用期间临时注入 DSA 已解析的 LLM 运行环境，同时向适配层传入结构化 LLM/DSA provider 配置；AlphaSift 在 LLM 前只消费轻量 DSA provider context，并优先通过 DSA 日线链路补齐 AlphaSift 因子特征，DSA 返回阶段对最终 Top 候选补新闻并复用已增强字段。适配层缺失或运行时异常返回 `424 + diagnostics` 并保留原始错误边界。
-- `/api/v1/alphasift/screen/tasks`：Web/桌面选股页使用的后台任务入口，提交后立即返回 `task_id`，实际选股在共享任务队列中继续执行，避免浏览器长请求被外部快照、行情、新闻或 LLM 延迟拖到超时。
-- `/api/v1/alphasift/screen/tasks/{task_id}`：查询后台选股任务状态。进行中返回 `pending/processing + progress/message`，完成后在 `result` 中返回与 `/screen` 相同的候选结构，失败时返回 `failed + error`；仅接受 `report_type=alphasift_screen` 的任务 ID，普通分析任务不会被误读为选股结果。
+- `/api/v1/alphasift/install`：显式修复安装入口。桌面模式（`DSA_DESKTOP_MODE=true`）不要求管理员会话，非桌面部署必须启用 `ADMIN_AUTH_ENABLED=true` 并携带有效管理员会话，否则返回 `401/403`。接口只允许默认受信任安装来源，并会强制重装锁定 commit，避免旧版 `alphasift` 包残留。**例外（#182）**：生效引擎为内置（显式内置开关或旧配置兼容回退）时，同一鉴权门后直接返回兼容状态 `{installed: true, already_installed: true, install_spec_is_default}`，零安装器调用（不执行 pip、不把外部包及其 LiteLLM 依赖装回）；生效引擎为外部时保持既有修复安装行为。
+- `/api/v1/alphasift/strategies`：读取 AlphaSift 策略列表；省略 `engine` 参数返回服务端生效默认引擎目录（#182 起 `ALPHASIFT_ENABLED=true` 且外部包可确认缺失时返回内置兼容清单），additive 可选 `engine=builtin|external` 显式选择目录——`engine=builtin` 要求内置执行门（否则 403），`engine=external` 保持严格外部语义（适配层缺失或状态异常返回 `424 + diagnostics`，不触发运行时安装）。兼容语义详见 `docs/alphasift-compat.md`。
+- `/api/v1/alphasift/screen`：调用适配层 `screen(..., use_llm=True)`，并在调用期间临时注入 DSA 已解析的 LLM 运行环境，同时向适配层传入结构化 LLM/DSA provider 配置；AlphaSift 在 LLM 前只消费轻量 DSA provider context，并优先通过 DSA 日线链路补齐 AlphaSift 因子特征，DSA 返回阶段对最终 Top 候选补新闻并复用已增强字段。适配层缺失或运行时异常返回 `424 + diagnostics` 并保留原始错误边界（同步路径显式 `engine=external` 即此语义；排队路径 `/screen/tasks` 先 202 受理，同一失败在任务轮询 `error`/`failed` 中异步披露）。
+- `/api/v1/alphasift/screen/tasks`：Web/桌面选股页使用的后台任务入口，提交后立即返回 `task_id`，实际选股在共享任务队列中继续执行，避免浏览器长请求被外部快照、行情、新闻或 LLM 延迟拖到超时。**内置引擎任务**（显式 `engine=builtin` 或兼容回退生效）走同一条后台队列，`report_type=builtin_screening`、任务状态带实际 `engine`，与内置同步路径共用同一执行门（见 [内置选股说明](builtin-screening.md)）。
+- `/api/v1/alphasift/screen/tasks/{task_id}`：查询后台选股任务状态。进行中返回 `pending/processing + progress/message`，完成后在 `result` 中返回与 `/screen` 相同的候选结构，失败时返回 `failed + error`；仅接受 `report_type=alphasift_screen` 与 `report_type=builtin_screening` 的任务 ID，普通分析任务不会被误读为选股结果。
 
 ## 配置兼容边界（LLM / LiteLLM / Base URL）
 

@@ -152,7 +152,9 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertIn("factor_data_coverage", payload)
         self.assertIn("snapshot_observed_at", payload)
         self.assertIn("snapshot_fetched_at", payload)
-        self.mock_service.screen.assert_called_once_with(max_results=5)
+        self.mock_service.screen.assert_called_once_with(
+            max_results=5, strategy="dual_low", compat_allowed=True
+        )
 
     def test_builtin_screen_refuses_when_disabled(self) -> None:
         response = self._client(self._config(builtin_enabled=False)).post(
@@ -203,8 +205,23 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
 
-    def test_engine_default_stays_external(self) -> None:
-        """默认（未传 engine）仍走外部 AlphaSift，不触碰内置服务。"""
+    def test_omitted_engine_resolves_effective_builtin(self) -> None:
+        """省略 engine = 服务端生效引擎：显式开关开启时走内置（#182）。"""
+        config = self._config(builtin_enabled=True)
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        client = self._client(config)
+        response = client.post(
+            "/api/v1/alphasift/screen",
+            json={"market": "cn", "strategy": "dual_low", "max_results": 3},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual("builtin", response.json()["engine"])
+        self.mock_service.screen.assert_called_once_with(
+            max_results=3, strategy="dual_low", compat_allowed=True
+        )
+
+    def test_explicit_external_stays_external(self) -> None:
+        """显式 engine=external 覆盖生效默认（已装外部包用户回退保持外部）。"""
         config = self._config(builtin_enabled=True)
         client = self._client(config)
         with patch.object(
@@ -214,7 +231,12 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         ):
             response = client.post(
                 "/api/v1/alphasift/screen",
-                json={"market": "cn", "strategy": "dual_low", "max_results": 3},
+                json={
+                    "market": "cn",
+                    "strategy": "dual_low",
+                    "max_results": 3,
+                    "engine": "external",
+                },
             )
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -423,7 +445,12 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         ):
             response = self._client(config).post(
                 "/api/v1/alphasift/screen",
-                json={"market": "cn", "strategy": "dual_low", "max_results": 3},
+                json={
+                    "market": "cn",
+                    "strategy": "dual_low",
+                    "max_results": 3,
+                    "engine": "external",
+                },
             )
         payload = response.json()
         self.assertEqual("external", payload["engine"])

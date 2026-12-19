@@ -236,21 +236,31 @@ _DEEP_RESEARCH_DIR = _REPORTS_ROOT / "deep_research"
 # report_id 格式：{6位A股代码}_{YYYYMMDDHHmm}（与下载白名单 ^\d{6}_\d{12}$ 对齐）
 _REPORT_ID_PATTERN = "{code}_{ts:%Y%m%d%H%M}"
 
-# executor 单例缓存（config 不常变；LLMToolAdapter/ToolRegistry 较重，避免每次重建）
+# executor 单例缓存（LLMToolAdapter/ToolRegistry 较重，同一 Config 快照内
+# 避免重建）；按构建时的确切 Config 对象同一性判定，配置重载（Scheduler
+# YAML 重载 / Web 设置保存替换单例）后重建，热身执行器不得沿用旧路由
+# （issue #186；与 supply_chain_report_service 同一语义）。
 _executor_instance: Optional[Any] = None
+_executor_config: Optional[Any] = None
+_executor_build_lock = threading.Lock()
 
-# 双轨引擎 LLM adapter 单例（同样较重）
+# 双轨引擎 LLM adapter 单例（同样较重，同一 Config 快照内复用）
 _dual_track_adapter: Optional[Any] = None
+_dual_track_adapter_config: Optional[Any] = None
+_dual_track_adapter_lock = threading.Lock()
 
 
 def _get_dual_track_adapter() -> Any:
-    """获取（缓存的）双轨引擎 LLM adapter。"""
-    global _dual_track_adapter
-    if _dual_track_adapter is None:
-        from src.agent.llm_adapter import LLMToolAdapter
+    """获取（缓存的）双轨引擎 LLM adapter；配置重载后按 Config 同一性重建。"""
+    global _dual_track_adapter, _dual_track_adapter_config
+    with _dual_track_adapter_lock:
+        config = get_config()
+        if _dual_track_adapter is None or config is not _dual_track_adapter_config:
+            from src.agent.llm_adapter import LLMToolAdapter
 
-        _dual_track_adapter = LLMToolAdapter(get_config())
-    return _dual_track_adapter
+            _dual_track_adapter = LLMToolAdapter(config)
+            _dual_track_adapter_config = config
+        return _dual_track_adapter
 
 
 def get_deep_research_engine() -> str:
@@ -309,13 +319,18 @@ def _resolve_unique_report_id(base_id: str) -> str:
 
 
 def _get_executor() -> Any:
-    """获取（缓存的）DeepResearchExecutor 单例。"""
-    global _executor_instance
-    if _executor_instance is None:
-        from src.agent.factory import build_deep_research_executor
+    """获取（缓存的）DeepResearchExecutor 单例；配置重载后按 Config 同一性重建。"""
+    global _executor_instance, _executor_config
+    with _executor_build_lock:
+        config = get_config()
+        if _executor_instance is None or config is not _executor_config:
+            from src.agent.factory import build_deep_research_executor
 
-        _executor_instance = build_deep_research_executor()
-    return _executor_instance
+            # 显式传入捕获的 config 快照：工厂内部不再二次 get_config()，
+            # 缓存键与执行器实际持有的配置不会因并发重载错配。
+            _executor_instance = build_deep_research_executor(config)
+            _executor_config = config
+        return _executor_instance
 
 
 def normalize_a_share(raw_code: str) -> str:
