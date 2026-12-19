@@ -687,6 +687,7 @@ class _HistoryNewsFixture:
 
         auth._auth_enabled = False
         self._temp_dir = tempfile.TemporaryDirectory()
+        self.report_day = datetime.now().astimezone().date().isoformat()
         self._db_path = os.path.join(self._temp_dir.name, "test_news_evidence.db")
         os.environ["DATABASE_PATH"] = self._db_path
         Config._instance = None
@@ -1016,7 +1017,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                         url="https://fixture.invalid/b-only-legacy",
                         snippet="B 固定测试正文",
                         source="模拟新闻响应",
-                        published_date="2026-12-17",
+                        published_date=record_b.created_at.date().isoformat(),
                     )
                 ],
                 provider="Fixture",
@@ -1054,7 +1055,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                 "snippet": f"采用版本{i}",
                 "url": f"https://fixture.invalid/adopted-{i}",
                 "source": "模拟新闻响应",
-                "published_date": "2026-12-17",
+                "published_date": self.report_day,
                 "dimension": "latest_news",
                 "provider": "Fixture",
             }
@@ -1077,7 +1078,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                 "stock_code": "600519",
                 "news": {"status": "success_with_results", "service_available": True},
                 "adopted_news": adopted_news,
-                "generated_at": "2026-12-17T00:00:00+00:00",
+                "generated_at": f"{self.report_day}T00:00:00+00:00",
             },
         )
         with self.db.get_session() as session:
@@ -1104,7 +1105,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                         url="https://fixture.invalid/adopted-0",
                         snippet="采用版本0",
                         source="模拟新闻响应",
-                        published_date="2026-12-17",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
@@ -1125,7 +1126,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                         url="https://fixture.invalid/adopted-2",
                         snippet="采用版本2",
                         source="模拟新闻响应",
-                        published_date="2026-12-17",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
@@ -1146,7 +1147,7 @@ class HistoryNewsEvidenceReadTestCase(_HistoryNewsFixture, unittest.TestCase):
                         url="https://fixture.invalid/genuinely-late",
                         snippet="运行后补充的资讯",
                         source="模拟新闻响应",
-                        published_date="2026-12-17",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
@@ -1399,7 +1400,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                             url=f"https://fixture.invalid/noise-{i}",
                             snippet="噪声正文",
                             source="源",
-                            published_date="2026-12-18",
+                            published_date=report_time.date().isoformat(),
                         )
                     ],
                     provider="Fixture",
@@ -1415,7 +1416,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                     url="https://fixture.invalid/in-window",
                     snippet="窗内正文",
                     source="源",
-                    published_date="2026-12-17",
+                    published_date=report_time.date().isoformat(),
                 )
             ],
             provider="Fixture",
@@ -1671,7 +1672,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                             url=SAME_URL,
                             snippet=long_original,
                             source="源",
-                            published_date="2026-12-17",
+                            published_date=self.report_day,
                         )
                     ],
                     provider="Fixture",
@@ -1682,7 +1683,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
         context = {
             "code": "600519",
             "stock_name": "贵州茅台",
-            "date": "2026-12-17",
+            "date": self.report_day,
             "today": {"close": 10.0},
             "yesterday": {"close": 10.0},
         }
@@ -1714,7 +1715,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                         url=SAME_URL,
                         snippet=long_original,
                         source="源",
-                        published_date="2026-12-17",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
@@ -1735,7 +1736,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                         url=SAME_URL,
                         snippet="x" * 150 + "-TAIL-CORRECTED",
                         source="源",
-                        published_date="2026-12-17",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
@@ -1759,7 +1760,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                 "snippet": f"采用版本{i}",
                 "url": f"https://fixture.invalid/lim-{i}",
                 "source": "源",
-                "published_date": "2026-12-17",
+                "published_date": self.report_day,
                 "dimension": "latest_news",
                 "provider": "Fixture",
             }
@@ -1782,7 +1783,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                 "stock_code": "600519",
                 "news": {"status": "success_with_results", "service_available": True},
                 "adopted_news": adopted_news,
-                "generated_at": "2026-12-17T00:00:00+00:00",
+                "generated_at": f"{self.report_day}T00:00:00+00:00",
             },
         )
         with self.db.get_session() as session:
@@ -1808,7 +1809,7 @@ class NumericIdentityAndSparseUpdateTestCase(_HistoryNewsFixture, unittest.TestC
                         url="https://fixture.invalid/lim-late",
                         snippet="后补正文",
                         source="源",
-                        published_date="2026-12-18",
+                        published_date=self.report_day,
                     )
                 ],
                 provider="Fixture",
