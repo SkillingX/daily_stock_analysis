@@ -44,6 +44,9 @@ _MAX_REASON_CHARS = 300
 # 响应解析上界：正常排列响应只有数 KB；超界内容不再进入 json 解析
 # （防护超长载荷与病态深嵌套在解码器上放大的成本）。
 _MAX_RESPONSE_CHARS = 100_000
+# 可在公共回退原因里原样显示的供应商终结枚举（ASCII 有限集；stop 不会
+# 进入回退分支）；枚举之外的任何值（含畸形 Unicode）一律显示「未知」。
+_KNOWN_FINISH_LABELS = frozenset({"length", "content_filter", "tool_calls", "function_call"})
 
 _RERANK_SYSTEM_PROMPT = (
     "你是 A 股候选排序助手。输入 JSON 的 candidates 是已通过全部硬过滤与"
@@ -344,11 +347,18 @@ def apply_model_rerank(result: Dict[str, Any], *, config: Config) -> Dict[str, A
     wire_model = str(attempt.wire_model or "") if attempt is not None else ""
     # 只有供应商显式成功终结（观察到的 finish_reason=stop）才可能采纳：
     # 截断、缺失/null/tool_calls/未知终结状态一律 fail-closed 回退（完整
-    # JSON 不构成豁免）；原因稳定脱敏，不回显供应商载荷。
+    # JSON 不构成豁免）。公共原因完全不携带供应商原始终结文本：未知/畸
+    # 形值（如 wire 转义的孤立代理）一旦插值进 reason，会在持久化/API
+    # 序列化处打挂严格契约并丢掉已出站已记账的回退结果——只有已知终结
+    # 枚举（ASCII 有限集）原样显示，其余一律归「未知」。
     if attempt is None or attempt.status != "ok" or attempt.finish_reason != "stop":
-        finish_display = (
-            "缺失" if attempt is None or not attempt.finish_reason else str(attempt.finish_reason)
-        )
+        finish = attempt.finish_reason if attempt is not None else None
+        if not finish:
+            finish_display = "缺失"
+        elif finish in _KNOWN_FINISH_LABELS:
+            finish_display = finish
+        else:
+            finish_display = "未知"
         return _fallback(
             result,
             status="fallback_truncated",

@@ -1467,7 +1467,7 @@ const StockScreeningPage: React.FC = () => {
             >
               <span className="text-base font-semibold text-foreground">{BUILTIN_STRATEGY.name}</span>
               <span className="mt-2 block text-sm leading-6 text-secondary-text">{BUILTIN_STRATEGY.description}</span>
-              <span className="mt-3 inline-flex text-xs font-semibold text-cyan">双低 · 零生成调用</span>
+              <span className="mt-3 inline-flex text-xs font-semibold text-cyan">双低 · 内置策略</span>
             </button>
           ) : loadingStrategies ? (
             <div className="rounded-xl border border-dashed border-border bg-surface/70 p-4 text-sm text-secondary-text">

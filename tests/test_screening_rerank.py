@@ -314,10 +314,11 @@ class ApplyModelRerankTest(unittest.TestCase):
 
     def test_non_stop_finish_reasons_reject_complete_json(self) -> None:
         # 协调者真实 Uvicorn 反例矩阵：finish_reason 缺失/null/tool_calls/
-        # 未知值都不是显式成功——完整精确排列也不采纳，回退同轮规则序
-        # （原因稳定脱敏，不回显供应商载荷）；只有观察到的 stop 才可能
-        # 采纳（配合精确排列与有用非空 summary）。
-        for finish in (None, "tool_calls", "function_call", ""):
+        # 未知值（含 wire 转义的孤立代理）都不是显式成功——完整精确排列
+        # 也不采纳，回退同轮规则序；公共原因只含已知终结枚举（allowlist）
+        # 或「缺失/未知」归一标签，供应商原始文本绝不进入 reason（否则
+        # 畸形 Unicode 会在持久化/序列化处打挂严格契约）。
+        for finish in (None, "tool_calls", "function_call", "", "\ud800bad"):
             with self.subTest(finish=finish):
                 attempt = _ok_attempt()
                 attempt.finish_reason = finish or None
@@ -336,6 +337,12 @@ class ApplyModelRerankTest(unittest.TestCase):
                 )
                 self.assertIn("成功完成", result["rerank"]["reason"])
                 self.assertNotIn("600036", result["rerank"]["reason"])
+                # 公共原因可无损 UTF-8 序列化且不回显供应商原始值。
+                result["rerank"]["reason"].encode("utf-8")
+                self.assertNotIn("\ud800", result["rerank"]["reason"])
+                if finish not in (None, "", "tool_calls", "function_call"):
+                    self.assertNotIn(finish, result["rerank"]["reason"])
+                    self.assertIn("未知", result["rerank"]["reason"])
 
     def test_duplicate_falls_back_with_reason(self) -> None:
         result = self._apply(
@@ -1097,6 +1104,52 @@ class LoopbackNativeRerankTest(unittest.TestCase):
         result = self._screen(enable_model_rerank=True)
         self.assertFalse(result["llm_ranked"])
         self.assertEqual("fallback_truncated", result["rerank"]["status"])
+
+    def test_native_loopback_malformed_terminal_text_never_reaches_reason(self) -> None:
+        # 复审残留反例（真实回环 HTTP）：wire 转义的孤立代理终结文本是合
+        # 法 JSON escape，但插值进公共原因会在持久化/序列化处打挂严格契
+        # 约、丢掉已出站已记账的回退结果——HTTP/服务返回并持久化规则序，
+        # 原因不含供应商原始字段值，实际用量行保留。
+        self.response_body = (
+            '{"choices": [{"message": {"content": '
+            '"{\\"order\\": [\\"600036\\", \\"600000\\", \\"000001\\"], '
+            '\\"summary\\": \\"依据\\"}"}, '
+            '"finish_reason": "\\ud800bad"}], '
+            '"usage": {"prompt_tokens": 12, "completion_tokens": 9, "total_tokens": 21}}'
+        ).encode()
+        result = self._screen(enable_model_rerank=True)
+        # HTTP/服务边界返回回退结果：规则序 + false 旗标 + 回退状态块。
+        self.assertEqual("fallback_truncated", result["rerank"]["status"])
+        self.assertFalse(result["llm_ranked"])
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in result["candidates"]],
+        )
+        self.assertTrue(result["persisted"])
+        # 公共原因可无损 UTF-8 序列化，且不携带供应商原始终结文本。
+        reason = result["rerank"]["reason"]
+        reason.encode("utf-8")
+        self.assertNotIn("\ud800", reason)
+        self.assertNotIn("bad", reason)
+        self.assertIn("未知", reason)
+        # 结果可经严格结果契约与 JSON 边界（API/存储同形）无损往返。
+        payload = BuiltinScreeningRunResultPayload(**{
+            key: value for key, value in result.items() if key != "_rerank_send_calls"
+        }).model_dump()
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # 已出站物理请求的实际用量保留（回环 1 次 + 审计行 21 tokens）。
+        self.assertEqual(1, len(self.requests))
+        rows = self._rerank_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual(21, rows[0]["total_tokens"])
+        # 持久化行经既有读回（零模型调用）可读，存储事实与响应一致。
+        stored = screening_service.BuiltinScreeningService(
+            self.config, db_manager=self.db
+        ).get_run(result["run_id"])
+        assert stored is not None
+        self.assertFalse(stored["result"]["llm_ranked"])
+        self.assertEqual("fallback_truncated", stored["result"]["rerank"]["status"])
+        stored["result"]["rerank"]["reason"].encode("utf-8")
 
     def test_native_loopback_truncated_valid_json_falls_back(self) -> None:
         # 语法合法、看似完整，但供应商标记 length：拒绝并回退同轮规则序。
