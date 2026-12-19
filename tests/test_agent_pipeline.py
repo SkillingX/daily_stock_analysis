@@ -180,7 +180,6 @@ class TestAgentConfig(unittest.TestCase):
         skill_manager.get_skill_instructions.return_value = "测试指令"
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):
@@ -243,7 +242,6 @@ class TestAgentConfig(unittest.TestCase):
         skill_manager.get_skill_instructions.return_value = "测试指令"
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.orchestrator": fake_orchestrator_module,
             "src.agent.executor": MagicMock(),
@@ -307,7 +305,6 @@ class TestAgentConfig(unittest.TestCase):
 
         with self.assertLogs("src.agent.factory", level="WARNING") as logs:
             with patch.dict(sys.modules, {
-                "litellm": MagicMock(),
                 "src.agent.llm_adapter": fake_llm_module,
                 "src.agent.executor": fake_executor_module,
             }):
@@ -367,7 +364,6 @@ class TestAgentFactorySkillBaseline(unittest.TestCase):
         fake_executor_module.AgentExecutor = fake_executor_cls
 
         with patch.dict(sys.modules, {
-            "litellm": MagicMock(),
             "src.agent.llm_adapter": fake_llm_module,
             "src.agent.executor": fake_executor_module,
         }):

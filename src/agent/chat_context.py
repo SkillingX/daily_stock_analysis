@@ -81,16 +81,8 @@ def build_summary_message(summary_text: str) -> Dict[str, str]:
 
 
 def estimate_text_tokens(text: str, config: Any) -> int:
-    """Estimate tokens deterministically enough for compression decisions."""
-    normalized_text = text or ""
-    try:
-        import tiktoken
-
-        encoding = tiktoken.get_encoding("cl100k_base")
-        return len(encoding.encode_ordinary(normalized_text))
-    except Exception as exc:
-        logger.debug("Token counter failed; using character heuristic: %s", exc)
-        return int(math.ceil(len(normalized_text) / 3))
+    """Estimate chat budget offline, counting roughly one token per Chinese character."""
+    return math.ceil(len((text or "").encode("utf-8", errors="replace")) / 3)
 
 
 def estimate_messages_tokens(messages: Sequence[Dict[str, Any]], config: Any) -> int:

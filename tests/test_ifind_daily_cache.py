@@ -2262,7 +2262,7 @@ def test_offline_scope_restores_pipeline_alias_after_teardown():
 def test_offline_lifecycle_failed_then_retried_import():
     """子进程跑真实 offline fixture 生命周期：导入失败→解除→重试成功。
 
-    阶段 1：litellm stub（非 package）使 pipeline 无法导入时，offline 的
+    阶段 1：直接阻止 pipeline 导入时，offline 的
     非 pipeline 用例照常通过（strict_calendar 不导入 pipeline）；阶段 2：
     解除 stub 后同进程重跑，pipeline 首次导入发生在 offline 作用域内，
     业务断言通过且 teardown 恢复别名——pytest.main 全部结束后别名与 tc
@@ -2275,16 +2275,14 @@ def test_offline_lifecycle_failed_then_retried_import():
     repo_root = Path(__file__).resolve().parents[1]
     code = "\n".join(
         [
-            "import sys, types",
+            "import sys",
             "import pytest",
-            "stub = types.ModuleType('litellm')",
-            "stub.__dsa_test_stub__ = True",
-            "sys.modules['litellm'] = stub  # 非 package：pipeline 导入链失败",
+            "sys.modules['src.core.pipeline'] = None",
             "target = 'tests/test_ifind_daily_cache.py'",
             "rc1 = pytest.main(['-q', '-p', 'no:cacheprovider',",
             "    target + '::test_disabled_mode_pure_legacy_mixed_cache_still_hits'])",
             "assert rc1 == 0, 'offline non-pipeline case must pass under stub'",
-            "sys.modules.pop('litellm', None)  # 条件解除（重试）",
+            "sys.modules.pop('src.core.pipeline', None)  # 条件解除（重试）",
             "rc2 = pytest.main(['-q', '-p', 'no:cacheprovider',",
             "    target + '::test_disabled_resume_rejects_ifind_target_row',",
             "    target + '::test_offline_scope_restores_pipeline_alias_after_teardown'])",

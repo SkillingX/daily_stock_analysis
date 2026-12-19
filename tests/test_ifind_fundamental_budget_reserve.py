@@ -179,6 +179,11 @@ class _TimedEnv:
                             lambda market, current_time=None: _REF_NOW)
         _resolve_token_mock(monkeypatch)
         _install_choice_native(monkeypatch, IDENTITY)
+        # 虚拟时钟只模拟 iFinD 预算，避免后台业绩预告和快报补查跨用例联网。
+        monkeypatch.setattr(
+            "data_provider.base.AkshareFundamentalAdapter.get_fundamental_bundle",
+            lambda self, code, *, financials: financials,
+        )
 
         from src.patches.eastmoney_patch import request_deadline
 
