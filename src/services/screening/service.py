@@ -22,7 +22,9 @@ from src.core.trading_calendar import get_market_now
 from src.core.market_policy import require_market
 from src.repositories.screening_repo import ScreeningRunRepository
 from src.services.screening import builtin_engine
+from src.services.screening import rerank
 from src.services.screening.contract import BuiltinScreeningRunResultPayload
+from src.services.screening.rerank import restore_rerank_order_for_replay
 from src.storage import ScreeningRun
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,7 @@ class BuiltinScreeningService:
         max_results: int,
         strategy: str = builtin_engine.STRATEGY_ID,
         compat_allowed: bool = False,
+        enable_model_rerank: bool = False,
     ) -> Dict[str, Any]:
         """运行一次 pinned 规则选股并持久化。
 
@@ -109,6 +112,10 @@ class BuiltinScreeningService:
         resolved engine=builtin 时传 True）：显式开关关闭但旧配置回退生效
         时放行执行，市场准入照常在取数前独立校验。直接调用方不传该参数
         时保持 #180 的严格开关语义。
+
+        ``enable_model_rerank`` 是逐请求显式 opt-in（#187）：True 时规则
+        轮完成后对同轮最终候选尝试一次模型重排——规则默认行为（零模型
+        调用、载荷形状）不变，失败一律保留同轮规则序并披露原因。
         """
         flag_enabled = bool(getattr(self.config, "screening_builtin_enabled", False))
         if not flag_enabled and not compat_allowed:
@@ -139,6 +146,11 @@ class BuiltinScreeningService:
         result["requested_max_results"] = max_results
         # 落库前的诚实状态：是否持久化由 _persist_run 落账后回填。
         result["persisted"] = False
+        if enable_model_rerank:
+            # 同一轮结果上的可选重排：任何失败保留本规则序并披露（不重跑
+            # 规则引擎），随后经同一严格结果契约验证与持久化。采用序只进
+            # rerank 元数据，持久化候选保持规则形状。
+            result = rerank.apply_model_rerank(result, config=self.config)
         # 结果契约先于存储与成功：结构不合格的运行不落库、不返回成功，
         # 不得制造能经历史读回把 GET /runs 打挂的 completed 行。
         payload = BuiltinScreeningRunResultPayload(**result).model_dump()
@@ -148,7 +160,9 @@ class BuiltinScreeningService:
             captured.captured,
             daily_enrich_max_candidates=daily_enrich_max_candidates,
         )
-        return payload
+        # 公共响应 = 单一投影：applied 时恢复采用序与真实旗标；存储形状
+        # 保持规则序（get/list 历史与重启复算共用同一投影）。
+        return rerank.project_adopted_result(payload)
 
     def _daily_fetch_factory(
         self,
@@ -304,9 +318,14 @@ class BuiltinScreeningService:
         特征回调零出站重放（live 与重放共用同一纯函数与同一时钟）。相位、
         会话日、排名与资格计数全部来自同一纯函数；复算只作一致性验证，
         不回写存储，也不通过 Web 暴露原始重放载荷。
+
+        读同一原始存储行（引擎门保留）：重排 overlay 必须看到未经公共投
+        影的 ``rerank`` 元数据——投影会在损坏时清除 applied 块，丢失文档
+        承诺的损坏/漂移披露原因；原始形状经既有 overlay 逻辑统一给出损
+        坏或一致结局，全程零模型调用。
         """
-        stored = self.get_run(run_id)
-        if stored is None:
+        stored = self._ensure_repo().get(run_id)
+        if stored is None or stored.get("engine") != builtin_engine.ENGINE_ID:
             return None
         snapshot_payload = self._ensure_repo().get_snapshot_payload(run_id)
         if snapshot_payload is None:
@@ -329,7 +348,7 @@ class BuiltinScreeningService:
 
             return fetch_codes
 
-        return builtin_engine.run_screen(
+        replay = builtin_engine.run_screen(
             frame,
             max_results=stored["params"].get(
                 "requested_max_results", stored["result"].get("requested_max_results", 20)
@@ -345,12 +364,23 @@ class BuiltinScreeningService:
                 stored["params"].get("daily_enrich_max_candidates", 100)
             ),
         )
+        # overlay 取原始存储 rerank 元数据（零模型调用）：损坏/漂移经投影
+        # 核心如实披露 replay_diverged，不静默丢失原始 applied 形状。
+        return restore_rerank_order_for_replay(replay, stored.get("result") or {})
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:
-        return self._ensure_repo().list(limit=limit, engine=builtin_engine.ENGINE_ID)
+        # 历史读回 = 同一公共投影：存储保持规则形状，applied 行恢复采用序
+        # （零模型调用；规则序旧行原样）。
+        return [
+            {**row, "result": rerank.project_adopted_result(row.get("result") or {})}
+            for row in self._ensure_repo().list(
+                limit=limit, engine=builtin_engine.ENGINE_ID
+            )
+        ]
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         stored = self._ensure_repo().get(run_id)
         if stored is None or stored.get("engine") != builtin_engine.ENGINE_ID:
             return None
+        stored["result"] = rerank.project_adopted_result(stored.get("result") or {})
         return stored

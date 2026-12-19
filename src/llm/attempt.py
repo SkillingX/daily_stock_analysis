@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, List
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -50,6 +50,11 @@ ENTRY_ANALYSIS = "analysis"
 # same string is the audit row's call_type, so native per-attempt rows and the
 # legacy winner row share one market_review billing classification.
 ENTRY_MARKET_REVIEW = "market_review"
+# Builtin screening model rerank (issue #187): one logical rerank per run —
+# transport failover / parameter recovery may still make several physical
+# requests, each keeping its own audit row — attributed outside the
+# ordinary-report and market-review ledgers.
+ENTRY_SCREEN_RERANK = "screen_rerank"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.
@@ -64,6 +69,14 @@ attempt_entry: ContextVar[tuple[str, str]] = ContextVar("model_attempt_entry", d
 # Business stock attribution for ordinary report attempts; empty outside the
 # ordinary entry (research-run attempts attribute via the run ledger instead).
 attempt_stock_code: ContextVar[str] = ContextVar("model_attempt_stock_code", default="")
+# Optional same-logical-run collector: when set (screening rerank, #187),
+# every attempt created by admission in this context is appended so callers
+# outside a research run can reflect all physical tries (parameter recovery,
+# backup deployments) with their audit-row ids. Collection only observes; it
+# never writes rows or changes billing.
+attempt_collector: ContextVar[List[ModelAttempt] | None] = ContextVar(
+    "model_attempt_collector", default=None
+)
 
 
 @contextmanager

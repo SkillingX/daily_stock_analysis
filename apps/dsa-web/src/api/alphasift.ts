@@ -225,6 +225,15 @@ export type AlphaSiftScreenResponse = {
   rankingMode?: string;
   degradation?: string[];
   llmRanked?: boolean;
+  // #187 模型重排状态块：默认规则运行缺省（null）；显式 opt-in 的运行
+  // 携带采用/回退结局与原因。
+  rerank?: {
+    status: string;
+    reason: string;
+    requestedCount: number;
+    model?: string;
+    summary?: string;
+  } | null;
   llmMarketView?: string;
   llmSelectionLogic?: string;
   llmPortfolioRisk?: string;
@@ -316,22 +325,26 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftStatus>(response.data);
   },
 
-  async screen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine }): Promise<AlphaSiftScreenResponse> {
+  async screen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine; enableModelRerank?: boolean }): Promise<AlphaSiftScreenResponse> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
       ...(payload.engine ? { engine: payload.engine } : {}),
+      // #187 true-only：默认请求形状与既有客户端完全一致，仅显式勾选时
+      // 才携带 enable_model_rerank。
+      ...(payload.enableModelRerank === true ? { enable_model_rerank: true } : {}),
     }, { timeout: ALPHASIFT_SCREEN_TIMEOUT_MS });
     return toCamelCase<AlphaSiftScreenResponse>(response.data);
   },
 
-  async startScreen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine }): Promise<AlphaSiftScreenAccepted> {
+  async startScreen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine; enableModelRerank?: boolean }): Promise<AlphaSiftScreenAccepted> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen/tasks', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
       ...(payload.engine ? { engine: payload.engine } : {}),
+      ...(payload.enableModelRerank === true ? { enable_model_rerank: true } : {}),
     });
     return toCamelCase<AlphaSiftScreenAccepted>(response.data);
   },

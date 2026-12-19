@@ -37,7 +37,7 @@
 
 ## 与后续工单的边界
 
-- 模型重排（#187）、外部依赖整体迁移/拆除（#188）不在本路径范围；兼容路径全程零模型生成调用（仅热点摘要一次请求，见上）。
+- 模型重排（#187）已交付，但不属于本兼容路径的实现范围：显式 opt-in（`enable_model_rerank=true`，StrictBool）在解析为内置的入口（显式 `SCREENING_BUILTIN_ENABLED` 或旧配置兼容回退生效）按内置引擎的统一重排语义执行（见 `docs/builtin-screening.md` 模型重排小节）；`engine=external` 下 opt-in 显式 422（`screening_model_rerank_unsupported`），不静默改道。省略 opt-in 或显式 false 的请求保持零模型生成调用不变（本兼容路径自身仅热点摘要一次请求，见上）。外部依赖整体迁移/拆除（#188）不在本路径范围。
 - 外部可选读取任意外部策略的能力经外部路径保持不变（外部包在位时行为不变）。
 
 ## 验证记录

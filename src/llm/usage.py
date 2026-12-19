@@ -125,6 +125,18 @@ _PROVIDER_USAGE_JSON_DETAIL_SIGNAL_KEYS = (
 _USAGE_COUNT_SCALAR_KEYS = frozenset(_ALLOWED_RAW_USAGE_SCALAR_KEYS)
 _USAGE_COUNT_DETAIL_KEYS = frozenset(_ALLOWED_RAW_USAGE_DETAIL_SCALAR_KEYS)
 
+# SQLite INTEGER 是有符号 64 位：超过该上限、参与落库的归一计数（入站
+# 接受字段或派生总量）无法写入——此前 2**63 的 total_tokens 会在审计行
+# 写入时 OverflowError 丢行，却仍被上游当成「已知用量」。Python int 无界，
+# 只有存储边界需要防：这类载荷整体归一为 invalid/unknown，原始载荷仍随
+# 唯一审计行保留；无关供应商明细字段保持原样，不参与该判定。
+_MAX_STORABLE_TOKEN_COUNT = 2**63 - 1
+
+
+def _exceeds_storable_range(value: Optional[int]) -> bool:
+    """参与落库的归一计数超过 SQLite 有符号 64 位上限（无法写入即无效）。"""
+    return value is not None and value > _MAX_STORABLE_TOKEN_COUNT
+
 
 def sanitized_provider_usage(usage: Mapping[str, Any]) -> Dict[str, Any]:
     """Public allow-listed view of a provider-reported usage payload."""
@@ -270,7 +282,17 @@ def normalize_litellm_usage(
     model: str = "",
     provider: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Normalize provider usage without changing request or response behavior."""
+    """Normalize provider usage without changing request or response behavior.
+
+    Invalid provider payloads (negative/non-numeric counts, impossible
+    totals, or any normalized/storable projected count above the SQLite
+    signed 64-bit storage bound — incoming accepted fields or derived
+    totals) normalize to ``cache_observation="invalid_provider_usage"``
+    with all normalized fields NULL; irrelevant provider detail fields
+    stay raw without invalidating valid core usage. The raw payload stays
+    on ``provider_usage_json`` so the observed request keeps its single
+    audit row instead of losing it to an overflow on write.
+    """
     usage = _to_plain(usage_obj)
     provider_name = _infer_provider(model, provider)
     raw_json = _safe_provider_usage_json(usage)
@@ -422,6 +444,15 @@ def normalize_litellm_usage(
     eligible_tokens = _eligible_input_tokens(prompt_tokens, provider_min_cache_tokens, capability)
     invalid_provider_usage = (
         invalid_token_usage
+        # 参与归一/落库的任一计数（入站接受字段或派生总量）超过 SQLite
+        # 64 位上限都按无效用量归一：normalized 归 NULL、审计行仍写原始
+        # 载荷，不让行写入在溢出处静默丢失；无关明细字段保持原样不参与。
+        or _exceeds_storable_range(prompt_tokens)
+        or _exceeds_storable_range(completion_tokens)
+        or _exceeds_storable_range(total_tokens)
+        or _exceeds_storable_range(cache_read)
+        or _exceeds_storable_range(cache_write)
+        or _exceeds_storable_range(cache_miss)
         or _has_impossible_total_tokens(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -440,6 +471,13 @@ def normalize_litellm_usage(
         result["cache_observation"] = "invalid_provider_usage"
         result["eligibility_confidence"] = "invalid"
         result["normalized_uncached_input_tokens"] = None
+        # 诊断回显列同是 SQLite INTEGER：超过存储上限的原值会让唯一审计行
+        # 在写入时 OverflowError 丢失——只把超界回显值归 None（其余无效
+        # 载荷的既有诊断回显不变），原始载荷仍完整保留在 provider_usage_json。
+        if _exceeds_storable_range(result["provider_reported_prompt_tokens"]):
+            result["provider_reported_prompt_tokens"] = None
+        if _exceeds_storable_range(result["provider_reported_cached_tokens"]):
+            result["provider_reported_cached_tokens"] = None
         return result
 
     result["prompt_tokens"] = prompt_tokens or 0

@@ -1163,6 +1163,142 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText('内置引擎提示')).toBeInTheDocument();
   });
 
+  const builtinRerankStatus = () => ({
+    enabled: true,
+    available: true,
+    installSpecIsDefault: true,
+    engine: 'builtin',
+    engineSource: 'screening_builtin_enabled',
+    builtin: { enabled: true, engine: 'builtin', strategy: 'dual_low', strategyVersion: '1.2', market: 'cn' },
+  });
+
+  const builtinRerankResult = (rerank: unknown, llmRanked = false) => ({
+    engine: 'builtin',
+    runId: 'rerankrun01',
+    strategy: 'dual_low',
+    strategyVersion: '1.2',
+    candidateCount: 1,
+    candidates: [
+      {
+        rank: 1,
+        code: '600036',
+        name: '样本股份',
+        score: 70.1,
+        reason: '因子拆解（快照时点字段）：value 80.0',
+        riskFlags: [],
+        factorScores: { value: 80, stability: 70 },
+        raw: {},
+      },
+    ],
+    eligibleCount: 3,
+    afterFilterCount: 3,
+    snapshotSource: 'akshare_em',
+    snapshotObservedAt: '2026-12-18T10:30:00+08:00',
+    snapshotFetchedAt: '2026-12-18T10:31:00+08:00',
+    snapshotPhase: 'intraday',
+    sessionDate: '2026-12-18',
+    dataScope: '因子数据全部来自快照时点字段',
+    funnel: [],
+    degradation: [],
+    llmRanked,
+    rankingMode: llmRanked ? 'model' : 'factor',
+    rerank,
+  });
+
+  it('keeps model rerank off by default and passes the opt-in through only when checked', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(builtinRerankStatus());
+    screenStocks.mockResolvedValueOnce(builtinRerankResult(null));
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenCalledWith(
+        expect.objectContaining({ engine: 'builtin' })
+      )
+    );
+    // true-only 请求形状：默认提交不携带 enable_model_rerank。
+    const defaultPayload = startScreenTask.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(defaultPayload).not.toHaveProperty('enableModelRerank');
+    expect(await screen.findByText(/规则排序（零生成调用）/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /模型重排/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    await waitFor(() =>
+      expect(startScreenTask).toHaveBeenLastCalledWith(
+        expect.objectContaining({ engine: 'builtin', enableModelRerank: true })
+      )
+    );
+  });
+
+  it('renders the rerank disposition from the builtin result', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(builtinRerankStatus());
+    screenStocks.mockResolvedValueOnce(
+      builtinRerankResult(
+        {
+          status: 'applied',
+          reason: '模型排序已采纳（规则分数与资格不变）',
+          requestedCount: 1,
+          model: 'test-model',
+          summary: '回环排序',
+        },
+        true,
+      ),
+    );
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    expect(
+      await screen.findByText(/模型重排已采用（test-model）：回环排序/)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/引擎：内置规则 v1\.2 · 模型重排（已采用）/)).toBeInTheDocument();
+    // 采用结果的结果介绍如实说明顺序来源与规则分事实。
+    expect(
+      screen.getByText(/候选顺序为已采用的模型重排结果，评分与因子披露仍来自内置固定规则/)
+    ).toBeInTheDocument();
+  });
+
+  it('shows the fallback reason without machine status or the zero-request claim', async () => {
+    getAlphaSiftStatus.mockResolvedValueOnce(builtinRerankStatus());
+    // 后端不再把模型回退写入 generic degradation（typed rerank.reason 是
+    // 唯一权威解释）；无关 baseline 降级保持原样可见。
+    screenStocks.mockResolvedValueOnce({
+      ...builtinRerankResult({
+        status: 'fallback_truncated',
+        reason: '模型响应终结状态不可确认为成功完成（finish_reason=length），拒绝采纳',
+        requestedCount: 1,
+        model: 'test-model',
+        summary: '',
+      }),
+      degradation: [
+        'snapshot_vendor_clock_age_hours=23.5: 供应商观测时点早于抓取墙钟',
+      ],
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('选股已开启')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
+    fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
+    // 回退可能已经计费：不得声称「零生成调用」，机器状态码不面向用户。
+    expect(await screen.findByText(/模型重排未采用：模型响应终结状态不可确认/)).toBeInTheDocument();
+    expect(await screen.findByText(/规则排序＋未采纳/)).toBeInTheDocument();
+    expect(screen.queryByText(/零生成调用/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/fallback_truncated/)).not.toBeInTheDocument();
+    // 机器编码的回退条目不再在 generic 降级区重复出现；baseline 降级保留。
+    expect(screen.queryByText(/model_rerank_fallback_truncated/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/模型响应终结状态不可确认为成功完成/)).toHaveLength(1);
+    expect(
+      screen.getByText(/供应商观测时点早于抓取墙钟/)
+    ).toBeInTheDocument();
+  });
+
   const _builtinUiStatus = (builtinEnabled: boolean) => ({
     enabled: false,
     available: false,
