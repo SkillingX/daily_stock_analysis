@@ -129,3 +129,4 @@ node_modules/
 
 # 临时备份文件
 *.bak
+/.deploy-envs/

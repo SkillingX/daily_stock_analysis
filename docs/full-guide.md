@@ -1,5 +1,7 @@
 # 📖 完整配置与部署指南
 
+> 模型调用已切换为内置 OpenAI 兼容传输，需显式指定地址。下文涉及旧 SDK 及其专属协议的说明仅供旧版本参考。见 [迁移说明](llm-native-transport.md)。
+
 本文档包含 A股智能分析系统的完整配置说明，适合需要高级功能或特殊部署方式的用户。
 
 > 💡 快速上手请参考 [README.md](../README.md)，本文档为进阶配置。
@@ -1478,7 +1480,6 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 
 > 兼容性审计证据：
 > - 官方来源：LiteLLM OpenAI-compatible provider 文档 <https://docs.litellm.ai/docs/providers/openai_compatible>；OpenAI Chat API 文档 <https://platform.openai.com/docs/api-reference/chat/create>；DeepSeek API 文档 <https://api-docs.deepseek.com/>。
-> - 依赖版本：项目为精确锁定 `litellm==1.106.4`（见 `requirements.txt`），以上兼容语义回归测试在该版本下执行。
 > - 可复核测试：
 >   - `tests/test_llm_channel_config.py`（配置源优先级与 provider/base url 映射）
 >   - `tests/test_market_review_runtime.py`（`build_market_review_runtime` 复用装配路径）

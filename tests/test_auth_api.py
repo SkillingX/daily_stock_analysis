@@ -3,7 +3,6 @@
 
 import asyncio
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,10 +14,6 @@ from fastapi.responses import Response
 from starlette.requests import Request
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.middlewares.auth import AuthMiddleware

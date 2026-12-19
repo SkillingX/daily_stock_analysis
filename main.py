@@ -52,14 +52,14 @@ if os.getenv("DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE") == "1":
     import sys
 
     try:
-        importlib.import_module("alphasift.dsa_adapter")
+        importlib.import_module("src.services.screening.service")
     except Exception as exc:
         print(
-            f"ERROR: packaged AlphaSift adapter import failed: {exc}", file=sys.stderr
+            f"ERROR: packaged built-in screening import failed: {exc}", file=sys.stderr
         )
         sys.exit(1)
 
-    print("OK: packaged AlphaSift adapter import succeeded")
+    print("OK: packaged built-in screening import succeeded")
     sys.exit(0)
 
 import argparse

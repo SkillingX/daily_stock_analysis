@@ -1,5 +1,7 @@
 # Complete Configuration & Deployment Guide
 
+> Model calls now use the built-in OpenAI-compatible transport. Use an explicit API base. Legacy SDK and provider notes below apply to older releases. See [migration](llm-native-transport.md).
+
 This document contains the complete configuration guide for the AI Stock Analysis System, intended for users who need advanced features or special deployment methods.
 
 > Quick start guide available in [README_EN.md](README_EN.md). This document covers advanced configuration.
@@ -1304,7 +1306,7 @@ For this feature, the product behavior is:
 
 > Compatibility audit evidence:
 > - Official references: LiteLLM OpenAI-compatible provider documentation <https://docs.litellm.ai/docs/providers/openai_compatible>, OpenAI Chat API <https://platform.openai.com/docs/api-reference/chat/create>, and DeepSeek API docs <https://api-docs.deepseek.com/>.
-> - Dependency boundary: this repo pins the exact version `litellm==1.106.4` (see `requirements.txt`); the compatibility regressions for this path were verified under that version.
+> - Dependency boundary: this repo pins the exact version the previous LiteLLM release (see `requirements.txt`); the compatibility regressions for this path were verified under that version.
 > - Verifiable tests:
 >   - `tests/test_llm_channel_config.py` (configuration priority and provider/base URL mapping)
 >   - `tests/test_market_review_runtime.py` (`build_market_review_runtime` shared assembly path)

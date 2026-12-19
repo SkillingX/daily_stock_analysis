@@ -64,9 +64,9 @@ if (-not (Test-PythonCode -Python $pythonBin -Code "import multipart, multipart.
   throw 'python-multipart is not importable in the selected Python environment.'
 }
 
-Write-Host 'Checking AlphaSift adapter availability...'
-if (-not (Test-PythonCode -Python $pythonBin -Code "import alphasift.dsa_adapter")) {
-  throw 'alphasift.dsa_adapter is not importable after installing requirements.'
+Write-Host 'Checking built-in screening availability...'
+if (-not (Test-PythonCode -Python $pythonBin -Code "import src.services.screening.service")) {
+  throw 'src.services.screening.service is not importable after installing requirements.'
 }
 
 if (Test-Path 'dist\backend') {
@@ -91,9 +91,8 @@ $pyInstallerArgs = @(
   '--add-data', 'static;static',
   '--add-data', 'strategies;strategies',
   '--add-data', 'templates;templates',
-  '--collect-data', 'litellm',
   '--collect-data', 'tiktoken',
-  '--collect-all', 'alphasift'
+  '--collect-all', 'src.services.screening'
 )
 $pyInstallerArgs += $hiddenImportArgs
 $pyInstallerArgs += 'main.py'
@@ -110,7 +109,7 @@ if (!(Test-Path 'dist\stock_analysis')) {
 
 Copy-Item -Path 'dist\stock_analysis' -Destination 'dist\backend\stock_analysis' -Recurse -Force
 
-Write-Host 'Verifying packaged AlphaSift importability...'
+Write-Host 'Verifying packaged built-in screening importability...'
 $packagedEntry = Join-Path 'dist\backend\stock_analysis' 'stock_analysis.exe'
 if (-not (Test-Path $packagedEntry)) {
   throw "Packaged backend entrypoint not found: $packagedEntry"
@@ -120,7 +119,7 @@ try {
   $env:DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE = '1'
   $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru
   if ($probeProcess.ExitCode -ne 0) {
-    throw "Packaged backend cannot import alphasift.dsa_adapter; probe exited with code $($probeProcess.ExitCode)."
+    throw "Packaged backend cannot import src.services.screening.service; probe exited with code $($probeProcess.ExitCode)."
   }
 } finally {
   if ($null -eq $previousProbe) {

@@ -201,10 +201,7 @@ class TestLLMChannelRequest(BaseModel):
     enabled: bool = True
     timeout_seconds: float = 20.0
     capability_checks: List[LLMCapabilityCheck] = Field(default_factory=list)
-    # issue #183：过渡期传输选择。省略时跟随运行时生效配置
-    # （LLM_NATIVE_TRANSPORT=native 即原生，否则 LiteLLM）；显式传值可
-    # 对比预检两种路径。native 仅覆盖已验证的 openai 兼容形态，其余渠道
-    # 在测试结果中以 unsupported_transport 明确标注。
+    # 接受旧客户端传入的 litellm 标签。实际测试统一使用原生传输。
     transport: Optional[LLMChannelTransport] = None
 
 

@@ -419,7 +419,7 @@ export const alphasiftApi = {
       // 阻断内置-only 部署的启用，页面按 status 生效引擎承接。
       if (!status.available && !status.builtin?.enabled) {
         const reason = status.diagnostics?.reason ? `（${status.diagnostics.reason}）` : '';
-        throw new Error(`AlphaSift 适配层不可用${reason}。请确认后端已安装项目依赖，必要时执行 pip install -r requirements.txt 或重建 Docker/桌面后端。`);
+        throw new Error(`AlphaSift 适配层不可用${reason}。请检查内置策略和后端服务状态。`);
       }
       // 返回启用后取得的同一份 status：页面直接应用，不重复 GET。
       return status;

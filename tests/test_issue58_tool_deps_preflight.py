@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
 """Issue #58 部署工具依赖预检回归：真实导入链判定，失败必须显式报告。
 
-当前解释器环境是已验证组合（litellm 1.106.4 + mcp 2.3.0）时预检必须通过；
-导入失败路径只注入导入机制本身（不 mock 被测 SDK 符号）。旧依赖组合
-（mcp 1.x + litellm 1.106.4 的 ``CacheableResult`` 缺口）的端到端拦截由
-隔离 venv 升级验证与 deploy 顺序脚本覆盖，不在单测内重建 site-packages。
-"""
+原生工具与 iFinD MCP 必须在干净环境中可用。"""
 
 from __future__ import annotations
 
 import importlib
+import os
+from unittest.mock import patch
 
 import pytest
 
@@ -22,14 +20,14 @@ def test_current_verified_combination_passes_preflight():
     assert report["status"] == "ok", report
     assert all(check["status"] == "ok" for check in report["checks"])  # type: ignore[union-attr]
     versions = report["versions"]
-    assert versions["litellm"] and versions["mcp"]  # type: ignore[index]
+    assert versions["httpx"] and versions["mcp"]  # type: ignore[index]
 
 
 def test_checks_cover_the_real_tools_import_chain():
-    """预检覆盖 litellm 工具路径的懒加载 MCP 导入与当前 MCP transport。"""
+    """预检覆盖 原生工具路径与当前 MCP transport。"""
     names = {name for name, _, _ in CHECKS}
-    assert "litellm_tools_mcp_handler" in names
-    assert "litellm_proxy_mcp_gateway" in names
+    assert "native_tools" in names
+    assert "builtin_screening" in names
     assert "mcp_streamable_http_transport" in names
     # 每条 (module, attribute) 都真实可导入 —— 防止预检列表与生产导入漂移。
     for _, module, attribute in CHECKS:
@@ -39,7 +37,7 @@ def test_checks_cover_the_real_tools_import_chain():
 def test_failed_import_is_reported_not_swallowed(monkeypatch: pytest.MonkeyPatch):
     """导入失败（如旧 mcp 缺 CacheableResult）→ 预检明确 failed，不静默放行。"""
     def broken_import(module: str):
-        if module.startswith("litellm"):
+        if module.startswith("mcp"):
             raise ImportError("cannot import name 'CacheableResult' from 'mcp.types'")
         return importlib.import_module(module)
 
@@ -61,3 +59,48 @@ def test_fatal_group_member_is_never_absorbed_by_preflight(monkeypatch: pytest.M
     with pytest.raises(BaseExceptionGroup) as excinfo:
         preflight()
     assert excinfo.value.subgroup(SystemExit) is not None
+
+
+@pytest.mark.parametrize("package", ["litellm", "alphasift"])
+def test_old_environment_cannot_be_activated(monkeypatch: pytest.MonkeyPatch, package: str) -> None:
+    monkeypatch.setattr("scripts.check_tool_deps.find_spec", lambda name: object() if name == package else None)
+    report = preflight()
+    assert report["status"] == "failed"
+    assert any(row["check"] == package and row["status"] == "failed" for row in report["checks"])
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+def test_preflight_checks_effective_vision_and_never_overrides_broken_yaml(tmp_path, monkeypatch):
+    from scripts.check_tool_deps import main
+    from src.config import Config
+    from src.llm.native_transport import resolve_opted_in_native_plan
+
+    yaml = tmp_path / "routes.yaml"
+    yaml.write_text("model_list:\n  - model_name: primary\n    litellm_params:\n"
+                    "      model: openai/chat\n      api_base: https://primary.example/v1\n")
+    monkeypatch.setattr(Config, "_instance", None)
+    monkeypatch.setattr("sys.argv", ["check_tool_deps", "--routes"])
+    monkeypatch.setenv("LITELLM_CONFIG", str(yaml))
+    monkeypatch.setenv("LITELLM_MODEL", "primary")
+    monkeypatch.setenv("VISION_MODEL", "openai/vision")
+    monkeypatch.setenv("OPENAI_VISION_MODEL", "retired/model")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://vision.example/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-only")
+    assert main() == 0
+    plan = resolve_opted_in_native_plan("openai/vision", Config.get_instance())
+    assert plan.deployments[0].api_base == "https://vision.example/v1"
+    yaml.write_text(yaml.read_text() + "  - model_name: openai/vision\n    litellm_params:\n"
+                    "      model: openai/vision\n      api_base: https://another.example/v1\n"
+                    "      api_key: os.environ/UNSET_VISION_CREDENTIAL\n")
+    monkeypatch.setattr(Config, "_instance", None)
+    assert main() == 1
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+def test_aihubmix_key_never_inherits_legacy_api_base(monkeypatch):
+    from src.config import Config
+
+    monkeypatch.setenv("AIHUBMIX_KEY", "fixture-only")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://other.example/v1")
+    config = Config._load_from_env()
+    assert config.openai_base_url == "https://aihubmix.com/v1"

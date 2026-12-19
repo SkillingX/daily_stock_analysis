@@ -3,35 +3,27 @@
 Multi-provider LLM Tool-Calling Adapter.
 
 Normalizes function-calling / tool-use across all providers into a unified
-interface consumed by the AgentExecutor, via LiteLLM.
+interface consumed by the AgentExecutor via native Chat Completions.
 """
 
-import asyncio
 import json
 import logging
 import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from time import monotonic
-from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple
 
-import litellm
-from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.router import Router
+from types import SimpleNamespace
+from src.llm.native_transport import NativeRateLimitError
 
 from src.llm.attempt import (
     STATUS_OK,
     STATUS_PARSE_ERROR,
-    current_attempt,
     last_attempt,
 )
-from src.llm.concurrency import limited_acompletion
 from src.config import (
-    extra_litellm_params,
-    get_api_keys_for_model,
     get_config,
-    get_configured_llm_models,
     get_effective_agent_models_to_try,
     get_effective_agent_primary_model,
 )
@@ -45,13 +37,10 @@ from src.agent.provider_trace import (
 from src.core.research_run import ResearchStopped, current_research
 from src.llm.errors import (
     call_litellm_with_param_recovery,
-    classify_litellm_generation_param_error,
 )
 from src.llm.generation_params import (
     apply_litellm_generation_params,
-    apply_litellm_param_recovery,
     apply_minimax_reasoning_params,
-    remember_litellm_generation_param_recovery,
     resolve_litellm_wire_model,
 )
 from src.llm.native_transport import (
@@ -70,45 +59,6 @@ from src.llm.usage import (
 
 logger = logging.getLogger(__name__)
 
-
-class _StreamAttemptRouter(Router):
-    """Router that exposes the inner stream wrapper to the current attempt.
-
-    ``Router._acompletion_streaming_iterator`` receives the real litellm
-    ``CustomStreamWrapper`` and unconditionally wraps it in a fallback
-    iterator whose ``completion_stream`` is an opaque async generator. This
-    override records the wrapper on the current attempt (a mutable object
-    visible across the Router's context) before deferring to the original
-    implementation, so the stream consumer can attach its provider-usage
-    observer at the raw SDK boundary. No routing, fallback or SDK parsing is
-    replaced; on an SDK without this method the observation degrades to
-    unknown usage.
-    """
-
-    async def _acompletion_streaming_iterator(self, model_response: Any, **kwargs: Any) -> Any:
-        attempt = current_attempt.get()
-        if attempt is not None and attempt.stream_transport is None:
-            attempt.stream_transport = model_response
-        return await super()._acompletion_streaming_iterator(model_response=model_response, **kwargs)
-
-# Sentinel for ``_parse_litellm_response(stream_raw_usage=...)``: the default
-# keeps the non-stream path reading usage off the full response object, while
-# a streamed call always passes an explicit value (provider-actual dict or
-# None) so LiteLLM's synthesized stream estimates can never be promoted.
-_NON_STREAM_USAGE = object()
-
-
-def _resolve_litellm_exception(name: str) -> type[BaseException]:
-    """Return a catchable LiteLLM exception class even in stubbed test environments."""
-    exc = getattr(litellm, name, None)
-    if isinstance(exc, type) and issubclass(exc, BaseException):
-        return exc
-
-    class _FallbackLiteLLMError(Exception):
-        pass
-
-    _FallbackLiteLLMError.__name__ = f"Fallback{name}"
-    return _FallbackLiteLLMError
 
 
 _PROGRAM_ERROR_TYPES = (TypeError, AssertionError)
@@ -194,85 +144,6 @@ _AUTO_THINKING_MODELS: List[str] = ["deepseek-reasoner", "deepseek-r1", "qwq"]
 _OPT_IN_THINKING_MODELS: Dict[str, dict[str, Any]] = {
     "deepseek-chat": {"thinking": {"type": "enabled"}},
 }
-
-# Custom model pricing for models not in LiteLLM's built-in price list.
-# Official MiniMax pricing: https://platform.minimax.io/docs/guides/pricing-paygo
-# - MiniMax-M3: $0.6/M input tokens, $2.4/M output tokens for prompts <=512K input
-#   tokens. Officially supports up to 1M input tokens with a separate higher
-#   price tier for the >512K bucket; we conservatively register only the
-#   <=512K bucket here because the cost tracker carries a single per-token
-#   price and the higher-tier price is not modeled. Long prompts will be
-#   cost-estimated using the <=512K rate; treat the estimate as a floor in
-#   that case.
-# - MiniMax-M2.7: $0.3/M input tokens, $1.2/M output tokens.
-# - MiniMax-M2.5: kept as legacy so existing user configs continue to report
-#   accurate cost. Still listed as a Legacy Model on the official pricing
-#   page; remove only after we have user-facing migration guidance.
-# - MiniMax-M3.1-Flash: $0.15/M input, $0.60/M output, $0.015/M cache reads;
-#   1M context. These pay-as-you-go list prices are usage estimates, not
-#   subscription charges. The published docs do not state a max output limit.
-_CUSTOM_MODEL_PRICING: Dict[str, dict[str, Any]] = {
-    "MiniMax-M3.1-Flash": {
-        "supports_function_calling": True,
-        "supports_vision": True,
-        "supports_audio_input": False,
-        "supports_audio_output": False,
-        "context_window": 1000000,
-        "max_input_tokens": 1000000,
-        "input_cost_per_token": 0.00000015,
-        "output_cost_per_token": 0.0000006,
-        "cache_read_input_token_cost": 0.000000015,
-    },
-    "MiniMax-M3": {
-        "supports_function_calling": True,
-        "supports_vision": True,
-        "supports_audio_input": False,
-        "supports_audio_output": False,
-        # Project-conservative bound for the <=512K input-token price tier.
-        # MiniMax-M3 supports up to 1M input tokens officially, but pricing
-        # changes above 512K; see comment block above.
-        "context_window": 512000,
-        "max_tokens": 128000,
-        "input_cost_per_token": 0.0000006,  # $0.6 / 1M tokens (<=512K input bucket)
-        "output_cost_per_token": 0.0000024,  # $2.4 / 1M tokens (<=512K input bucket)
-    },
-    "MiniMax-M2.7": {
-        "supports_function_calling": True,
-        "supports_vision": False,
-        "supports_audio_input": False,
-        "supports_audio_output": False,
-        "context_window": 100000,
-        "max_tokens": 10000,
-        "input_cost_per_token": 0.0000003,  # $0.3 / 1M tokens
-        "output_cost_per_token": 0.0000012,  # $1.2 / 1M tokens
-    },
-    # Legacy model retained for backward compatibility with existing user
-    # configs; values match the previous M2.5 entry to avoid silently
-    # zero-costing prior cost estimates.
-    "MiniMax-M2.5": {
-        "supports_function_calling": True,
-        "supports_vision": False,
-        "supports_audio_input": False,
-        "supports_audio_output": False,
-        "context_window": 245760,
-        "max_tokens": 8192,
-        "input_cost_per_token": 0.0000003,  # $0.3 / 1M tokens (legacy)
-        "output_cost_per_token": 0.0000012,  # $1.2 / 1M tokens (legacy)
-    },
-}
-
-_FALLBACK_MODEL_PRICING: Dict[str, Any] = {
-    "supports_function_calling": True,
-    "supports_vision": False,
-    "supports_audio_input": False,
-    "supports_audio_output": False,
-    "context_window": 100000,
-    "max_tokens": 10000,
-    "input_cost_per_token": 0.0,
-    "output_cost_per_token": 0.0,
-}
-_FALLBACK_MODEL_PRICING_REGISTERED: set[str] = set()
-
 
 def _split_provider_model(model: str) -> Tuple[str, str]:
     normalized = (model or "").strip()
@@ -450,195 +321,53 @@ def _refine_parse_error(error: BaseException) -> None:
         attempt.refine_status(STATUS_PARSE_ERROR)
 
 
-def _note_timeout_phase(attempt: Any, phase: str) -> None:
-    """Attribute a timed-out outbound to its wall-clock window (issue #58).
-
-    ``first_response`` covers response headers plus the first chunk on one
-    shared budget, later chunk gaps are ``idle_chunk`` reads, and the admitted
-    call's outer wait_for names whichever clock was actually limiting:
-    ``call_budget`` when the caller's own budget was smaller than the
-    configured response cap, ``response_total`` when the cap limited the call,
-    and ``report_budget`` when an exhausted report budget cancelled the same
-    coroutine. First writer wins, so an inner window exhausted on the same
-    failure is not overwritten when the outer scope expires on the cancelled
-    child.
-    """
-    if attempt is None or getattr(attempt, "timeout_phase", ""):
-        return
-    attempt.timeout_phase = phase
+_NON_STREAM_USAGE = object()
 
 
-# How often the cancellation watcher polls the run while a streamed model
-# response is being consumed in the local event loop.
-_STREAM_CANCEL_POLL_SECONDS = 0.05
+def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
+    """Join fragmented Chat Completions tool arguments by their wire index."""
+    content: List[str] = []
+    reasoning: List[str] = []
+    calls: Dict[int, SimpleNamespace] = {}
+    for chunk in chunks:
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        content.append(delta.get("content") or "")
+        reasoning.append(delta.get("reasoning_content") or "")
+        for part in delta.get("tool_calls") or []:
+            index = part["index"]
+            if type(index) is not int or index < 0:
+                raise ValueError("invalid tool index")
+            if index not in calls:
+                calls[index] = SimpleNamespace(
+                    id="", function=SimpleNamespace(name="", arguments=""), provider_specific_fields={}
+                )
+            call = calls[index]
+            if part.get("id"):
+                if call.id and call.id != part["id"]:
+                    raise ValueError("conflicting tool id")
+                call.id = part["id"]
+            function = part.get("function") or {}
+            for fragment in (part, function):
+                call.provider_specific_fields.update(
+                    _provider_specific_fields_from(fragment.get("provider_specific_fields"))
+                )
+            call.function.name += function.get("name") or ""
+            call.function.arguments += function.get("arguments") or ""
+    if any(not isinstance(call.id, str) or not call.id.strip() or not call.function.name.strip()
+           for call in calls.values()):
+        raise ValueError("incomplete tool call")
+    if len({call.id for call in calls.values()}) != len(calls):
+        raise ValueError("duplicate tool call id")
+    message = SimpleNamespace(
+        content="".join(content) or None,
+        reasoning_content="".join(reasoning) or None,
+        tool_calls=[calls[index] for index in sorted(calls)],
+    )
+    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish)])
 
-
-def _provider_stream_usage_keys(usage: Any) -> Optional[Dict[str, Any]]:
-    """The usage fields the provider actually sent, if any.
-
-    Providers deliver usage either as a pydantic payload (top level) or a
-    plain dict (current Kimi puts it on the choice); only explicitly sent
-    keys count, never library defaults.
-    """
-    if usage is None:
-        return None
-    if isinstance(usage, dict):
-        return dict(usage)
-    fields = getattr(usage, "model_fields_set", None)
-    if fields:
-        # exclude_unset recurses into nested Pydantic details (cache and
-        # reasoning breakdowns): hand-picking top-level fields would keep
-        # those details as opaque objects the Mapping-only sanitizer drops.
-        dumped = usage.model_dump(exclude_unset=True)
-        return {key: dumped[key] for key in fields if key in dumped}
-    return None
-
-
-_GEMINI_USAGE_KEY_MAP = {
-    "promptTokenCount": "prompt_token_count",
-    "candidatesTokenCount": "candidates_token_count",
-    "totalTokenCount": "total_token_count",
-    "cachedContentTokenCount": "cached_content_token_count",
-}
-
-
-def _observe_native_chunk(chunk: Any, sink: Dict[str, Any]) -> None:
-    """Read raw native (non-openai) SSE payloads for usage and finish.
-
-    Anthropic and Gemini deliver usage and stop reasons inside their SSE
-    events long before LiteLLM normalizes them (and LiteLLM synthesizes a
-    stop when the stream ends without one, so the normalized chunk is never
-    evidence). Payloads are dicts at the ``chunk_parser`` boundary; usage
-    keys overwrite per event (never summed, never frozen at start).
-    """
-    if not isinstance(chunk, dict):
-        return
-    event_type = chunk.get("type") or ""
-    if event_type == "message_start":
-        usage = _provider_stream_usage_keys((chunk.get("message") or {}).get("usage"))
-        if usage:
-            sink["usage"] = {**(sink.get("usage") or {}), **usage}
-        return
-    if event_type == "message_delta":
-        usage = _provider_stream_usage_keys(chunk.get("usage"))
-        if usage:
-            sink["usage"] = {**(sink.get("usage") or {}), **usage}
-        stop_reason = (chunk.get("delta") or {}).get("stop_reason")
-        if stop_reason:
-            sink["finish"] = stop_reason
-        return
-    if event_type == "message_stop":
-        # The terminal event is itself finish evidence.
-        sink["finish"] = sink.get("finish") or "stop"
-        return
-    # Gemini: usageMetadata plus candidates[].finishReason, camelCase keys.
-    # Thinking tokens are reported separately from visible candidates; they
-    # are preserved as a completion-side reasoning detail so the provider's
-    # own breakdown survives sanitization and normalization reads the
-    # complete output (candidates + thoughts) without inventing zeros.
-    usage_metadata = chunk.get("usageMetadata")
-    if isinstance(usage_metadata, dict):
-        gemini_usage: Dict[str, Any] = {}
-        for key, value in usage_metadata.items():
-            mapped = _GEMINI_USAGE_KEY_MAP.get(key)
-            if mapped is not None:
-                gemini_usage[mapped] = value
-        if "thoughtsTokenCount" in usage_metadata:
-            # Raw actual count straight into the nested detail: the existing
-            # usage sanitizer owns the range/type boundary at adoption time.
-            gemini_usage["completion_tokens_details"] = {
-                "reasoning_tokens": usage_metadata["thoughtsTokenCount"]
-            }
-        sink["usage"] = {**(sink.get("usage") or {}), **gemini_usage}
-    for candidate in chunk.get("candidates") or []:
-        finish_reason = candidate.get("finishReason")
-        if finish_reason:
-            sink["finish"] = finish_reason
-
-
-async def _observe_raw_stream(wrapper: Any, attempt: Any, sink: Dict[str, Any]) -> None:
-    """Observe provider usage at the raw SDK stream boundary.
-
-    Attaches to whatever the attempt captured at the transport boundary:
-    the openai ``AsyncStream`` iterator (``_iterator``) for openai-compatible
-    providers, or a single-shot read-only hook around the native
-    ``chunk_parser`` for Anthropic/Gemini. Lazy litellm wrappers have their
-    stream fetched inside this same constrained coroutine first. Without a
-    captured wrapper (e.g. an unknown Router layout) the observation is
-    skipped and provider usage stays honestly unknown.
-    """
-    if wrapper is None or not isinstance(wrapper, CustomStreamWrapper):
-        return
-    inner = getattr(wrapper, "completion_stream", None)
-    if inner is None and getattr(wrapper, "make_call", None) is not None:
-        inner = await wrapper.fetch_stream()
-    if inner is None:
-        return
-    sink["observed"] = True
-
-    if hasattr(inner, "_iterator"):
-        source = inner._iterator
-        owner = sink
-
-        class _ObservingAsyncIter:
-            def __init__(self) -> None:
-                self._source = source
-
-            def __aiter__(self) -> "_ObservingAsyncIter":
-                return self
-
-            async def __anext__(self) -> Any:
-                chunk = await self._source.__anext__()
-                top_level = _provider_stream_usage_keys(getattr(chunk, "usage", None))
-                if top_level is not None:
-                    owner["usage"] = top_level
-                else:
-                    # Some providers deliver the usage tail on the choice; the
-                    # top level keeps priority when both exist.
-                    choices = getattr(chunk, "choices", None) or []
-                    if choices:
-                        choice_usage = _provider_stream_usage_keys(getattr(choices[0], "usage", None))
-                        if choice_usage is not None:
-                            owner["usage"] = choice_usage
-                # Stream finish lives on the chunk, not the response object.
-                choices = getattr(chunk, "choices", None)
-                finish = getattr(choices[0], "finish_reason", None) if choices else None
-                if finish:
-                    owner["finish"] = finish
-                return chunk
-
-        inner._iterator = _ObservingAsyncIter()
-        return
-
-    original_parser = getattr(inner, "chunk_parser", None)
-    if callable(original_parser):
-        owner = sink
-
-        def _observing_parser(chunk: Any) -> Any:
-            try:
-                _observe_native_chunk(chunk, owner)
-            except Exception:  # noqa: BLE001 - observation must not alter the stream
-                pass
-            result = original_parser(chunk)
-            # LiteLLM synthesizes finish_reason "stop" for an Anthropic
-            # message_delta whose stop_reason is null, and the streaming
-            # wrapper stops iterating once it sees a finish reason. The
-            # official protocol allows several message_delta events with
-            # cumulative usage, so a null stop_reason is not a finish: clear
-            # the synthesized reason so the SDK keeps reading to the real
-            # terminal event. Nothing else in the parsed chunk is touched.
-            if isinstance(chunk, dict) and chunk.get("type") == "message_delta":
-                if not (chunk.get("delta") or {}).get("stop_reason"):
-                    for choice in getattr(result, "choices", None) or []:
-                        choice.finish_reason = None
-            return result
-
-        inner.chunk_parser = _observing_parser
-
-
-# ============================================================
-# Native transport aggregation (LLM_NATIVE_TRANSPORT=native)
-# ============================================================
 
 
 def _collect_native_stream(
@@ -647,7 +376,7 @@ def _collect_native_stream(
     """Consume one native agent stream inline on the caller thread.
 
     供应商块按原样收集（dict 形态，不复制进第二套响应模型）；聚合交给
-    :func:`litellm.stream_chunk_builder` —— 与 legacy 路径同一份工具片段
+    按 index 聚合交错工具分片和推理文本，保留供应商用量。
     合并（按 index 处理交错分片）、reasoning_content 原样拼接与最终工具
     JSON 校验。本层只额外观察终结证据（finish_reason）与供应商实际用量
     （顶层 usage 尾帧，最后值生效）。
@@ -699,25 +428,14 @@ def _meaningful_stream_delivery(stream: Any) -> bool:
 
 
 class LLMToolAdapter:
-    """Unified adapter for tool-calling via LiteLLM.
-
-    Supports all providers (Gemini, Anthropic, OpenAI, DeepSeek, etc.) through
-    a single litellm.completion() interface with optional Router for multi-key
-    load balancing.
-    """
+    """Native Chat Completions adapter for tool and text rounds."""
 
     def __init__(self, config=None):
         config = config or get_config()
         self._config = config
-        self._router = None  # litellm Router (multi-key primary model)
-        self._legacy_router_model_list: List[Dict[str, Any]] = []
-        self._litellm_available = False
-        # 一次性「保持 LiteLLM」标签（原生传输 opt-in 判定共用入口）。
         self._native_plan_labels_seen: set[str] = set()
         # 请求级在途流停止探针（问股 SSE 断连收尾用）；默认 None。
         self._stream_stop_check: Any = None
-        self._register_custom_model_pricing()
-        self._init_litellm()
 
     def bind_stream_stop_check(self, check: Any) -> None:
         """Bind a request-scoped stop probe for in-flight streams.
@@ -738,95 +456,9 @@ class LLMToolAdapter:
         check = self._stream_stop_check
         return bool(check()) if callable(check) else False
 
-    @staticmethod
-    def _register_custom_model_pricing() -> None:
-        """Register custom model pricing for models not in LiteLLM's built-in price list.
-
-        This prevents cost calculation errors for MiniMax-M2.7 and similar models.
-        """
-        for model_name, pricing in _CUSTOM_MODEL_PRICING.items():
-            try:
-                litellm.register_model({model_name: pricing})
-                logger.debug(f"Registered custom pricing for {model_name}")
-            except Exception as e:
-                logger.debug(
-                    f"Model {model_name} may already be registered or pricing error: {e}"
-                )
-
-    def _has_channel_config(self) -> bool:
-        """Check if multi-channel config (channels / YAML) is active."""
-        return bool(self._config.llm_model_list) and not all(
-            e.get("model_name", "").startswith("__legacy_")
-            for e in self._config.llm_model_list
-        )
-
-    def _init_litellm(self) -> None:
-        """Initialize litellm Router from channels / YAML / legacy keys."""
-        config = self._config
-        self._legacy_router_model_list = []
-        litellm_model = get_effective_agent_primary_model(config)
-        if not litellm_model:
-            logger.warning("Agent LLM: no effective primary model configured")
-            return
-
-        self._litellm_available = True
-
-        # --- Channel / YAML path ---
-        if self._has_channel_config():
-            model_list = config.llm_model_list
-            self._router = _StreamAttemptRouter(
-                model_list=model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
-            unique_models = list(
-                dict.fromkeys(e["litellm_params"]["model"] for e in model_list)
-            )
-            logger.info(
-                f"Agent LLM: Router initialized from channels/YAML — "
-                f"{len(model_list)} deployment(s), models: {unique_models}"
-            )
-            return
-
-        # --- Legacy path ---
-        keys = get_api_keys_for_model(litellm_model, config)
-        if not keys:
-            logger.info(
-                f"Agent LLM: litellm initialized (model={litellm_model}, "
-                f"API key from environment)"
-            )
-            return
-
-        if len(keys) > 1:
-            ep = extra_litellm_params(litellm_model, config)
-            legacy_model_list = [
-                {
-                    "model_name": litellm_model,
-                    "litellm_params": {
-                        "model": litellm_model,
-                        "api_key": k,
-                        **ep,
-                    },
-                }
-                for k in keys
-            ]
-            self._legacy_router_model_list = legacy_model_list
-            self._router = _StreamAttemptRouter(
-                model_list=legacy_model_list,
-                routing_strategy="simple-shuffle",
-                num_retries=2,
-            )
-            logger.info(
-                f"Agent LLM: Legacy Router initialized with {len(keys)} keys "
-                f"for {litellm_model}"
-            )
-        else:
-            logger.info(f"Agent LLM: litellm initialized (model={litellm_model})")
-
     @property
     def is_available(self) -> bool:
-        """True if litellm is configured and at least one API key is present."""
-        return self._router is not None or self._litellm_available
+        return bool(get_effective_agent_primary_model(self._config))
 
     @property
     def primary_provider(self) -> str:
@@ -852,7 +484,7 @@ class LLMToolAdapter:
         Args:
             messages: Conversation history in provider-neutral format:
                       [{"role": "system"/"user"/"assistant"/"tool", "content": ...}, ...]
-            tools: OpenAI-format tool declarations; litellm converts to each provider's format.
+            tools: OpenAI-format tool declarations.
             provider: Ignored (kept for backward compatibility).
 
         Returns:
@@ -989,7 +621,7 @@ class LLMToolAdapter:
                     )
                     last_error = e
                     break
-                if isinstance(e, _resolve_litellm_exception("RateLimitError")):
+                if isinstance(e, NativeRateLimitError):
                     logger.warning("Agent LLM rate-limited on %s: %s", model, e)
                     last_error = e
                     hit_rate_limit = True
@@ -1011,14 +643,6 @@ class LLMToolAdapter:
                         else:
                             time.sleep(backoff_sleep)
                     continue
-                if isinstance(
-                    e, _resolve_litellm_exception("ContextWindowExceededError")
-                ):
-                    logger.warning(
-                        "Agent LLM context window exceeded on %s: %s", model, e
-                    )
-                    last_error = e
-                    continue
                 logger.warning(
                     "Agent LLM call failed with %s: %s",
                     model, str(e) or type(e).__name__,
@@ -1031,6 +655,8 @@ class LLMToolAdapter:
         # empty; keep the type name visible so timeout stays recognisable at
         # every downstream text boundary. Non-empty messages pass unchanged.
         last_error_text = str(last_error) or type(last_error).__name__
+        if getattr(last_error, "timeout_phase", "") and "timeout" not in last_error_text.lower():
+            last_error_text = f"timeout: {last_error_text}"
         error_msg = f"All LLM models failed{suffix}. Last error: {last_error_text}"
         logger.error(error_msg)
         return LLMResponse(content=error_msg, provider="error")
@@ -1052,7 +678,7 @@ class LLMToolAdapter:
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
     ) -> LLMResponse:
-        """Call a specific litellm model with OpenAI-format messages and tools."""
+        """Call a configured model with OpenAI-format messages and tools."""
         openai_messages = self._convert_messages(messages, target_model=model)
 
         # Use short model name (without provider prefix) for thinking model lookup
@@ -1072,10 +698,7 @@ class LLMToolAdapter:
             call_kwargs["max_tokens"] = max_tokens
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-            # The caller owns the deadline; nested Router/SDK retries reset it.
-            call_kwargs["num_retries"] = 0
-            call_kwargs["max_retries"] = 0
-            call_kwargs["disable_fallbacks"] = True
+            call_kwargs["_agent_call_budget"] = True
 
         if extra:
             call_kwargs["extra_body"] = extra
@@ -1083,27 +706,7 @@ class LLMToolAdapter:
         if tools:
             call_kwargs["tools"] = tools
 
-        # Use Router for primary model (multi-key), direct litellm for others
-        use_channel_router = self._has_channel_config()
-        _router_model_names = set(
-            get_configured_llm_models(self._config.llm_model_list)
-        )
-        agent_primary_model = get_effective_agent_primary_model(self._config)
-        uses_router = bool(
-            use_channel_router and self._router and model in _router_model_names
-        ) or bool(
-            self._router and model == agent_primary_model and not use_channel_router
-        )
         recovery_model_list = self._config.llm_model_list
-        if self._router and model == agent_primary_model and not use_channel_router:
-            recovery_model_list = (
-                self._legacy_router_model_list or self._config.llm_model_list
-            )
-        if not uses_router:
-            keys = get_api_keys_for_model(model, self._config)
-            if keys:
-                call_kwargs["api_key"] = keys[0]
-            call_kwargs.update(extra_litellm_params(model, self._config))
         wire_models = resolve_fallback_litellm_wire_models(model, recovery_model_list)
         call_kwargs = apply_minimax_reasoning_params(
             call_kwargs,
@@ -1116,13 +719,6 @@ class LLMToolAdapter:
             self._get_temperature() if temperature is None else temperature,
             model_list=recovery_model_list,
         )
-        register_fallback_model_pricing(
-            resolve_fallback_litellm_wire_models(model, self._config.llm_model_list)
-        )
-        # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）：已验证形态（openai
-        # 兼容 + 显式 api_base）的部署经共享原生边界直连；其余渠道保持既有
-        # LiteLLM 路径（一次性明确标签）。call_kwargs 此时已完成 minimax/
-        # 生成参数整形，与 litellm 路径共用同一份请求准备。
         native_plan = resolve_opted_in_native_plan(
             model, self._config, labels_seen=self._native_plan_labels_seen
         )
@@ -1146,42 +742,7 @@ class LLMToolAdapter:
                     # 传输已终结（attempt 由边界收尾）；解析失败是其终态。
                     _refine_parse_error(e)
                     raise
-            if use_channel_router and self._router and model in _router_model_names:
-                # Channel / YAML path: Router manages all models in its model_list
-                acompletion_fn = cast(Router, self._router).acompletion
-            elif self._router and model == agent_primary_model and not use_channel_router:
-                # Legacy path: Router for primary model multi-key
-                acompletion_fn = cast(Router, self._router).acompletion
-            else:
-                # Legacy/direct-env path: direct call (also handles direct-env
-                # providers like groq/ or bedrock/ that are not in the Router
-                # model_list even when channel mode is active)
-                acompletion_fn = litellm.acompletion
-
-            # One async admission opens, fully consumes and aggregates the stream
-            # so the original parser below sees one complete response.
-            response, stream_raw_usage = self._streamed_completion(
-                acompletion_fn,
-                call_kwargs,
-                openai_messages,
-                model=model,
-                model_list=recovery_model_list,
-                timeout=timeout,
-            )
-
-        try:
-            return self._parse_litellm_response(
-                response,
-                model,
-                openai_messages,
-                model_list=recovery_model_list,
-                stream_raw_usage=stream_raw_usage,
-            )
-        except Exception as e:
-            # Transport succeeded (last_attempt is this attempt with its
-            # usage already adopted); a parse failure is its terminal state.
-            _refine_parse_error(e)
-            raise
+            raise ValueError(f"No supported native deployment for {model}")
 
     def _native_call_round(
         self,
@@ -1264,9 +825,7 @@ class LLMToolAdapter:
                 error = ValueError("model stream ended without finish evidence")
                 _refine_parse_error(error)
                 raise error
-            # 与 legacy 路径同一聚合器：块原样进入既有 builder（工具片段按
-            # index 合并、reasoning_content 原样拼接、usage 由供应商尾帧决定）。
-            aggregated = litellm.stream_chunk_builder(chunks, messages=messages)
+            aggregated = _aggregate_stream(chunks, finish)
             if aggregated is None or not getattr(aggregated, "choices", None):
                 error = ValueError("model stream produced no aggregated response")
                 _refine_parse_error(error)
@@ -1319,276 +878,13 @@ class LLMToolAdapter:
         """Return the raw configured temperature before per-model normalization."""
         return float(self._config.llm_temperature)
 
-    def _streamed_completion(
-        self,
-        acompletion_fn: Any,
-        call_kwargs: Dict[str, Any],
-        messages: List[Dict[str, Any]],
-        *,
-        model: str,
-        model_list: Optional[List[Dict[str, Any]]],
-        timeout: Optional[float],
-    ) -> Tuple[Any, Optional[Dict[str, Any]]]:
-        """Open, fully consume and aggregate one streamed model response.
-
-        One existing async admission (:func:`limited_acompletion`) owns the
-        whole coroutine — awaiting the response, streaming every chunk and
-        aggregating it — so the permit is held until an aggregated response
-        exists, and the response-level adoption sees the real result. A
-        local ``asyncio.wait_for`` scope (Python 3.10 compatible) covers
-        header latency, first chunk, reasoning, body and end together with
-        the caller's and the report's remaining budget; new chunks never
-        extend it. A run cancellation propagates through the same scope: the
-        read task actually exits, the transport is closed, and only then is
-        the permit released. The sync-facing ContextVars are restored
-        explicitly because asyncio Tasks copy but do not write back context.
-
-        Returns the aggregated full response plus the usage keys the provider
-        actually sent (``None`` when it sent none — LiteLLM's synthesized
-        stream estimates must never pass as provider actuals).
-        """
-        run = current_research.get()
-        # The single-response cap starts only once admitted (queue waiting
-        # consumes the caller/report budget, never this cap).
-        response_cap: Optional[float] = None
-        if run is not None:
-            from src.config import get_config
-
-            response_cap = float(get_config().llm_stream_response_timeout)
-
-        raw: Dict[str, Any] = {"usage": None, "finish": None, "observed": False}
-        attempt_box: Dict[str, Any] = {}
-
-        async def _admitted_call(**kwargs: Any) -> Any:
-            """Open, consume and aggregate one streamed response.
-
-            ``kwargs`` are the full SDK call parameters as handed back by the
-            admission (``logger_fn`` observer attached, ``timeout`` reduced
-            to the remaining caller/report budget) and go to the SDK as-is:
-            the reduced timeout keeps serving as the first-chunk/idle read
-            cap. The response wall clock starts here — admitted, past the
-            queue — as the smaller of the configured response cap and that
-            remaining budget, covering header latency, first chunk,
-            reasoning, body and finish; new chunks never extend it. The
-            permit is held until aggregation and transport close are done.
-            """
-            scope: Optional[float] = None
-            caller_budget: Optional[float] = None
-            remaining = kwargs.get("timeout")
-            if isinstance(remaining, (int, float)):
-                caller_budget = max(float(remaining), 0.0)
-                scope = caller_budget
-            if response_cap is not None:
-                scope = min(scope, response_cap) if scope is not None else response_cap
-            # A mutable holder is not enough across the wait_for child task:
-            # read the attempt through the ContextVar inside that task.
-            attempt_box["attempt"] = current_attempt.get()
-
-            async def _inner() -> Any:
-                attempt = current_attempt.get()
-                stream: Any = None
-                from src.config import get_config
-
-                # The first-chunk budget starts at the real outbound and is
-                # shared by awaiting the response headers and receiving the
-                # first chunk — a slow server cannot reset it by delivering
-                # headers alone. Later chunks switch to the idle cap. Each
-                # exhausted window is attributed on the attempt ledger
-                # (issue #58) so first_response, idle_chunk and the outer
-                # response wall clock stay distinguishable.
-                first_deadline = monotonic() + float(get_config().llm_stream_first_chunk_timeout)
-                idle_chunk_timeout = float(get_config().llm_stream_idle_chunk_timeout)
-                chunks: List[Any] = []
-                try:
-                    try:
-                        stream = await asyncio.wait_for(
-                            acompletion_fn(**kwargs),
-                            timeout=max(first_deadline - monotonic(), 0.0),
-                        )
-                    except asyncio.TimeoutError:
-                        _note_timeout_phase(attempt, "first_response")
-                        logger.warning(
-                            "[LiteLLM] first-response window exhausted (LLM_STREAM_FIRST_CHUNK_TIMEOUT), closing stream",
-                        )
-                        raise
-                    # The raw wrapper is the Router-recorded stream_transport
-                    # or the direct call's own litellm wrapper; without
-                    # either, the observation degrades to honest unknown.
-                    wrapper = getattr(attempt, "stream_transport", None)
-                    if wrapper is None and isinstance(stream, CustomStreamWrapper):
-                        wrapper = stream
-                    await _observe_raw_stream(wrapper, attempt, raw)
-                    # Manual iteration keeps the first-chunk and per-chunk
-                    # idle caps in force for the whole read — including the
-                    # usage tail after finish and native streams without any
-                    # [DONE]. An expired cap cancels the blocked read, so the
-                    # transport closes and the failure propagates as timeout.
-                    aiter = stream.__aiter__()
-                    chunk_deadline: Optional[float] = max(first_deadline - monotonic(), 0.0)
-                    window = "first_response"
-                    while True:
-                        try:
-                            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=chunk_deadline)
-                        except StopAsyncIteration:
-                            break
-                        except asyncio.TimeoutError:
-                            _note_timeout_phase(attempt, window)
-                            logger.warning(
-                                "[LiteLLM] %s window exhausted (%s), closing stream",
-                                window,
-                                "LLM_STREAM_FIRST_CHUNK_TIMEOUT" if window == "first_response" else "LLM_STREAM_IDLE_CHUNK_TIMEOUT",
-                            )
-                            raise
-                        chunk_deadline = idle_chunk_timeout
-                        window = "idle_chunk"
-                        chunks.append(chunk)
-                    return litellm.stream_chunk_builder(chunks, messages=messages)
-                finally:
-                    # Provider-actual usage reaches the attempt ledger before
-                    # the response-level adoption and any parsing — on success
-                    # and on failure alike, including a cancellation that
-                    # lands before the response even opened.
-                    from src.llm.concurrency import adopt_raw_stream_usage
-
-                    adopt_raw_stream_usage(attempt, raw.get("usage"), observed=bool(raw.get("observed")))
-                    if stream is not None:
-                        aclose = getattr(stream, "aclose", None)
-                        try:
-                            if aclose is not None:
-                                await aclose()
-                            else:
-                                # Some native wrappers expose no async close
-                                # of their own; say so instead of claiming
-                                # cleanup.
-                                logger.debug(
-                                    "stream type %s exposes no aclose; cleanup relies on the transport layer",
-                                    type(stream).__name__,
-                                )
-                        except AttributeError:
-                            logger.debug(
-                                "stream type %s close unavailable on this SDK; cleanup relies on the transport layer",
-                                type(stream).__name__,
-                            )
-
-            # Python 3.10 compatible wall-clock scope: wait_for cancels the
-            # admitted coroutine on expiry, so a blocked read exits and the
-            # transport closes before the failure propagates. The scope is the
-            # minimum of the caller/call budget and the configured response
-            # cap, so an expiry here names whichever clock was actually
-            # limiting (issue #58): an exhausted report budget keeps its own
-            # attribution, a smaller caller budget is "call_budget" (raising
-            # the configured cap cannot fix it), and only a limiting response
-            # cap is "response_total". A user cancel is not a clock window. An
-            # inner window that already attributed the failure keeps its phase.
-            try:
-                return await asyncio.wait_for(_inner(), timeout=scope)
-            except asyncio.TimeoutError:
-                attempt = attempt_box.get("attempt")
-                if run is not None and run.stop_reason == "cancelled":
-                    pass  # not a clock window; the ledger keeps cancelled_in_flight
-                elif run is not None and (run.stop_reason or run.remaining() <= 0):
-                    _note_timeout_phase(attempt, "report_budget")
-                elif response_cap is not None and (caller_budget is None or response_cap <= caller_budget):
-                    _note_timeout_phase(attempt, "response_total")
-                else:
-                    _note_timeout_phase(attempt, "call_budget")
-                raise
-
-        async def _with_run_watch() -> Any:
-            main_task = asyncio.current_task()
-            watcher: Optional["asyncio.Task[None]"] = None
-            if run is not None:
-                async def _watch() -> None:
-                    while True:
-                        if run.stop_reason:
-                            if main_task is not None:
-                                main_task.cancel()
-                            return
-                        await asyncio.sleep(_STREAM_CANCEL_POLL_SECONDS)
-
-                watcher = asyncio.create_task(_watch())
-            try:
-                return await _with_recovery()
-            finally:
-                if watcher is not None:
-                    watcher.cancel()
-
-        async def _with_recovery() -> Any:
-            started = monotonic()
-            try:
-                # Full call kwargs flow through the admission: it owns the
-                # queue deadline, attaches the per-attempt observer and
-                # reduces the timeout before handing everything back to the
-                # SDK call. Parameter recovery repeats the same admission
-                # with the already-consumed original budget — never a reset.
-                return await limited_acompletion(_admitted_call, **call_kwargs)
-            except Exception as exc:
-                recovery = classify_litellm_generation_param_error(exc)
-                if recovery is None:
-                    raise
-                retry_kwargs = apply_litellm_param_recovery(dict(call_kwargs), recovery)
-                if retry_kwargs == call_kwargs:
-                    raise
-                logger.warning(
-                    "[LiteLLM] %s generation parameter rejected (%s), retrying once with request-scoped recovery",
-                    model,
-                    recovery.reason,
-                )
-                retry_budget: Optional[float] = None
-                if isinstance(timeout, (int, float)):
-                    retry_budget = float(timeout) - (monotonic() - started)
-                    if retry_budget <= 0:
-                        raise TimeoutError("LLM deadline exhausted before parameter recovery") from exc
-                retry_call_kwargs = dict(retry_kwargs)
-                if retry_budget is not None:
-                    retry_call_kwargs["timeout"] = retry_budget
-                # Only a recovered success is cached process-wide: a retry
-                # that times out, is cancelled or is rejected again must not
-                # poison every later call with this recovery.
-                recovered = await limited_acompletion(_admitted_call, **retry_call_kwargs)
-                remember_litellm_generation_param_recovery(
-                    model,
-                    recovery,
-                    model_list=model_list,
-                    request_overrides=retry_kwargs,
-                )
-                return recovered
-
-        try:
-            aggregated = asyncio.run(_with_run_watch())
-        except asyncio.CancelledError:
-            # The run's own cancellation watcher cancelled the task: keep the
-            # existing ResearchStopped semantics for the fallback loop.
-            if run is not None and run.stop_reason:
-                raise ResearchStopped(
-                    run.reason_text, stop_reason=run.stop_reason or "report_budget"
-                ) from None
-            raise
-        finally:
-            attempt = attempt_box.get("attempt")
-            if attempt is not None:
-                attempt.stream_transport = None  # never retain a transport ref
-                last_attempt.set(attempt)
-
-        if raw.get("finish") is None:
-            # A stream that ended without the provider's own finish evidence
-            # (empty body, missing terminal chunk) was never completed by the
-            # provider; LiteLLM synthesizing stop must not turn it into a
-            # success. The attempt becomes a parse failure via the caller.
-            _refine_parse_error(ValueError("model stream ended without finish evidence"))
-            raise ValueError("model stream ended without finish evidence")
-        if aggregated is None or not getattr(aggregated, "choices", None):
-            _refine_parse_error(ValueError("model stream produced no aggregated response"))
-            raise ValueError("model stream produced no aggregated response")
-        return aggregated, raw.get("usage")
-
     def _convert_messages(
         self,
         messages: List[Dict[str, Any]],
         *,
         target_model: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Convert internal message format to OpenAI-compatible format for litellm."""
+        """Convert internal message format to OpenAI-compatible format for the model endpoint."""
         openai_messages: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
         for msg in messages:
@@ -1666,7 +962,7 @@ class LLMToolAdapter:
         model_list: Optional[List[Dict[str, Any]]] = None,
         stream_raw_usage: Any = _NON_STREAM_USAGE,
     ) -> LLMResponse:
-        """Parse litellm OpenAI-compatible response into LLMResponse."""
+        """Parse an OpenAI-compatible response into LLMResponse."""
         choice = response.choices[0]
         tool_calls: List[ToolCall] = []
 
@@ -1767,46 +1063,3 @@ class LLMToolAdapter:
             raw=response,
             finish_reason=getattr(choice, "finish_reason", None),
         )
-
-
-def register_fallback_model_pricing(models: Iterable[str]) -> None:
-    """Register zero-cost pricing for unknown OpenAI-compatible models."""
-    if not models:
-        return
-    register = getattr(litellm, "register_model", None)
-    if not callable(register):
-        return
-    cost_map = getattr(litellm, "model_cost", {})
-    if not isinstance(cost_map, dict):
-        cost_map = {}
-    for model in models:
-        provider, wire_model = _split_provider_model(str(model))
-        if provider != "openai":
-            continue
-        if not wire_model or wire_model.startswith("__legacy_"):
-            continue
-        custom_pricing = _CUSTOM_MODEL_PRICING.get(wire_model)
-        if custom_pricing is not None:
-            if wire_model in cost_map:
-                continue
-            try:
-                register({wire_model: dict(custom_pricing)})
-                logger.debug("Registered custom pricing for %s", wire_model)
-            except Exception as exc:
-                logger.debug(
-                    "Custom pricing registration failed for %s, will try fallback pricing: %s",
-                    wire_model,
-                    exc,
-                )
-            else:
-                continue
-        if wire_model in cost_map or wire_model in _FALLBACK_MODEL_PRICING_REGISTERED:
-            continue
-        try:
-            register({wire_model: dict(_FALLBACK_MODEL_PRICING)})
-            _FALLBACK_MODEL_PRICING_REGISTERED.add(wire_model)
-            logger.debug("Registered fallback pricing for %s", wire_model)
-        except Exception as exc:
-            logger.debug(
-                "Fallback pricing registration skipped for %s: %s", wire_model, exc
-            )

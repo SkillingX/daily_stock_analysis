@@ -11,11 +11,8 @@ Uses LLM to perform subjective analysis and scoring for:
 import json
 import logging
 from typing import Dict, Any, Optional, List
-from datetime import datetime
 
-from src.llm.concurrency import limited_acompletion
 from src.config import get_config
-from src.llm.generation_params import apply_minimax_reasoning_params
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +21,7 @@ class LLMSubjectiveScoringService:
     """
     Service for LLM-driven subjective scoring.
 
-    Uses LiteLLM to call LLM API for:
+    Uses the configured model for:
     - Supply chain positioning analysis
     - Value scenario analysis
     - Sentiment inference
@@ -32,20 +29,6 @@ class LLMSubjectiveScoringService:
 
     def __init__(self, model: Optional[str] = None):
         self.model = model
-        self._client = None
-
-    def _get_client(self):
-        """Lazy initialize LLM client"""
-        if self._client is None:
-            try:
-                from litellm import acompletion
-
-                self._client = acompletion
-                logger.info("[LLMSubjectiveScoring] LiteLLM client initialized")
-            except ImportError:
-                logger.warning("[LLMSubjectiveScoring] LiteLLM not installed")
-                self._client = None
-        return self._client
 
     async def analyze_supply_chain(
         self,
@@ -162,29 +145,26 @@ class LLMSubjectiveScoringService:
             return {"sentiment": "neutral", "confidence": 0.5}
 
     async def _call_llm(self, prompt: str) -> str:
-        """Call LLM API"""
-        client = self._get_client()
-        if client is None:
-            raise RuntimeError("LLM client not available")
+        import asyncio
+        from threading import Event
+        from src.llm.native_transport import native_completion_text, resolve_opted_in_native_plan, stream_stop_probe_scope
+        from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 
-        try:
-            model = self.model or "gpt-3.5-turbo"
-            call_kwargs = apply_minimax_reasoning_params(
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                },
-                [model],
-                get_config().minimax_reasoning_effort,
-            )
-            response = await limited_acompletion(client, **call_kwargs)
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            return content_raw if content_raw is not None else ""
-        except Exception as e:
-            logger.error(f"[LLMSubjectiveScoring] LLM call failed: {e}")
-            raise
+        config = get_config()
+        model = self.model or config.litellm_model
+        plan = resolve_opted_in_native_plan(model, config)
+        if plan is None:
+            raise RuntimeError("No native deployment for subjective scoring")
+        stopped = Event()
+        with attempt_scope_if_unbound(ENTRY_ANALYSIS, "subjective_scoring"), stream_stop_probe_scope(stopped.is_set):
+            try:
+                return await asyncio.to_thread(
+                    native_completion_text, plan,
+                    {"messages": [{"role": "user", "content": prompt}], "temperature": 0.3},
+                    config=config, logger=logger,
+                )
+            finally:
+                stopped.set()
 
     def _parse_supply_chain_response(self, response: str) -> Dict[str, Any]:
         """Parse LLM supply chain response"""

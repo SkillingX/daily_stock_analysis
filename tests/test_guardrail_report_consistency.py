@@ -8,12 +8,6 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
 from src.enums import ReportType

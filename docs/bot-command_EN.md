@@ -1,5 +1,7 @@
 # Bot Integration Guide
 
+> Model calls now use the built-in OpenAI-compatible transport. Use an explicit API base. Legacy SDK and provider notes below apply to older releases. See [migration](llm-native-transport.md).
+
 This document covers the bot module architecture, supported commands, webhook routes, and how to configure platform integrations.
 
 > **Glossary:** "Enterprise bot" in this context means a chatbot that receives commands via webhook from a messaging platform (Feishu / DingTalk / WeChat Work / Telegram) and calls the analysis pipeline to reply inline.
@@ -173,7 +175,6 @@ class BotCommand(ABC):
   - `LLM_CHANNELS`
   - legacy provider keys (`GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`)
 - If the primary model (`LITELLM_MODEL` or `AGENT_LITELLM_MODEL`) has no configured source in the active layer, `/status` shows `AI 服务未配置` and keeps the explicit reason line.
-- Runtime dependency in this repository is the exact pin `litellm==1.106.4`; current status semantics are aligned with that version.
 - This diagnostic follows the same readiness rules as `GET /api/v1/system/config/setup/status` for LLM checks: channels/yaml are active higher priority than legacy keys, and no silent migration is performed when toggling modes.
 
 ### Fallback and migration boundary

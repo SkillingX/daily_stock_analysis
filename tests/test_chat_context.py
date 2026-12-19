@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import math
 import os
 import sys
 from types import SimpleNamespace
@@ -620,6 +619,7 @@ def test_summary_failure_with_old_summary_returns_candidate() -> None:
     assert [msg["content"] for msg in history[1:]] == ["u2"]
 
 
-def test_token_estimator_falls_back_to_character_heuristic() -> None:
-    with patch("src.agent.chat_context.get_effective_agent_primary_model", side_effect=RuntimeError("no model")):
-        assert estimate_text_tokens("abcdefg", _config()) == math.ceil(7 / 3)
+def test_token_estimator_uses_offline_utf8_budget() -> None:
+    assert estimate_text_tokens("", _config()) == 0
+    assert estimate_text_tokens("abcdefg", _config()) == 3
+    assert estimate_text_tokens("行情分析", _config()) == 4

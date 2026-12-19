@@ -8,21 +8,12 @@ Covers:
 - Any provider configuration (Gemini / Anthropic / OpenAI / LLM_CHANNELS)
   does NOT trigger AttributeError (regression guard for the old bypass bug)
 """
-import sys
 from types import SimpleNamespace
 
 import pytest
 
 pytestmark = pytest.mark.xfail(reason="pre-existing litellm stub mismatch; tracked in PR #42 follow-up", strict=False)
-from unittest.mock import MagicMock, patch
-
-# Stub heavy dependencies before project imports
-for _mod in ("litellm", "google.generativeai", "google.genai", "anthropic"):
-    if _mod not in sys.modules:
-        sys.modules[_mod] = MagicMock()
-
-import pytest
-from unittest.mock import PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 
 @pytest.fixture(autouse=True)

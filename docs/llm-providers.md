@@ -1,10 +1,11 @@
 # LLM 服务商配置指南
 
+> 模型调用已切换为内置 OpenAI 兼容传输，需显式指定地址。下文涉及旧 SDK 及其专属协议的说明仅供旧版本参考。见 [迁移说明](llm-native-transport.md)。
+
 本文面向首次配置用户，说明如何选择 LLM 配置方式、如何把 Web 设置页「AI 模型配置」预设映射到 `.env` / GitHub Actions，以及如何处理常见检测错误。
 
 > 本页未引入新的外部 provider、模型名或 Base URL 兼容行为，仅整理配置参考与官方来源；实际兼容性仍以仓库当前运行时依赖与测试结论为准。
 
-> - 运行时基础：`requirements.txt` 当前锁定 `litellm==1.106.4`，兼容语义以该版本实现为准。Gemini 渠道当前暂不支持（无启用用户）；针对 Gemini 的专项发现不作为发布门禁。
 > - 验证闭环：系统配置链路回归见 `tests/test_system_config_service.py` 与 `tests/test_system_config_api.py`，`Web` 侧配置页交互回归见现有组件测试用例。
 > - 回退路径：保留旧变量不做自动迁移；可通过 Web/桌面导出备份后 `POST /api/v1/system/config/import` 回滚，或手动恢复历史 `LLM_*` / `LITELLM_*` / `AGENT_*` / `VISION_MODEL` 配置。
 
@@ -12,13 +13,15 @@
 
 ## 先选配置方式
 
-| 方式 | 适合谁 | 主要变量 | 说明 |
-| --- | --- | --- | --- |
-| 极简 legacy | 只想快速跑通一个模型的用户 | `LITELLM_MODEL` + 对应 provider key | 最少变量，适合本地快速开始；不适合复杂 fallback。 |
-| Channels | 需要多个 provider、多个 key 或 fallback 的用户 | `LLM_CHANNELS` + `LLM_<CHANNEL>_*` | 推荐默认路径；Web 设置页保存的也是这一层配置。 |
-| YAML | 熟悉 LiteLLM 路由、负载均衡和企业网关的用户 | `LITELLM_CONFIG` / `LITELLM_CONFIG_YAML` | 优先级最高；一旦有效生效，Channels 和 legacy 不再参与本次请求。 |
+新部署使用 OpenAI 兼容 Chat Completions。基础配置如下，需将示例地址和模型替换为实际配置并填写同一渠道的密钥。
 
-优先级保持不变：`LITELLM_CONFIG` / `LITELLM_CONFIG_YAML` > `LLM_CHANNELS` > legacy provider keys。P4 只补文档，不迁移、不清空、不静默改写旧配置。
+```dotenv
+OPENAI_BASE_URL=https://gateway.example.com/v1
+OPENAI_API_KEY=
+LITELLM_MODEL=openai/your-model
+```
+
+多模型可用 LLM_CHANNELS，或用优先级更高的 LITELLM_CONFIG 指向 YAML 文件。显式 LITELLM_MODEL 优先，否则按列表首项选择。运行前核对网关地址和套餐路径。
 
 ## Web 设置页路径
 
@@ -33,17 +36,6 @@
 
 ## Channels 示例
 
-### DeepSeek 官方渠道
-
-```env
-LLM_CHANNELS=deepseek
-LLM_DEEPSEEK_PROTOCOL=deepseek
-LLM_DEEPSEEK_BASE_URL=https://api.deepseek.com
-LLM_DEEPSEEK_API_KEY=sk-xxx
-LLM_DEEPSEEK_MODELS=deepseek-v4-flash,deepseek-v4-pro
-LITELLM_MODEL=deepseek/deepseek-v4-flash
-```
-
 ### OpenAI-compatible 聚合或自定义网关
 
 ```env
@@ -57,7 +49,9 @@ LLM_MY_PROXY_MODELS=gpt-5.5,claude-sonnet-4-6
 OpenAI-compatible Base URL 只填到服务商兼容入口，不额外拼接 `/chat/completions`。本地 `.env`、Docker 和自托管脚本可以直接使用自定义 channel；GitHub Actions 需要 workflow 显式透传同名 `LLM_MY_PROXY_*` 变量。
 小米 MiMo 示例同理：适用于本地 `.env`、Docker 或自托管脚本；若在 GitHub Actions 使用 `LLM_CHANNELS=mimo`，需要在 workflow 中手动补齐 `LLM_MIMO_*` 映射后方可生效。
 
-## 常用服务商预设
+## 历史预设与迁移参考
+
+旧版提供的预设仅说明保存格式。新版本需使用服务商提供的 OpenAI 兼容地址和 openai/ 部署；使用服务商专属协议的示例不能直接使用。
 
 | 服务商 | 渠道名 | 协议 | Base URL | 模型示例 |
 | --- | --- | --- | --- | --- |
@@ -96,7 +90,6 @@ OpenAI-compatible Base URL 只填到服务商兼容入口，不额外拼接 `/ch
 | OpenRouter | [Models API](https://openrouter.ai/docs/api/api-reference/models/get-models) | OpenRouter 支持 `~anthropic/claude-sonnet-latest`、`~openai/gpt-latest` 等 latest router alias；2026-05-03 的一次手动 live smoke 以 Claude Sonnet latest 作为默认示例通过，GPT latest 保留为可按账号权限切换的备选。 |
 | LiteLLM | [OpenAI-Compatible Endpoints](https://docs.litellm.ai/docs/providers/openai_compatible) | OpenAI-compatible 端点需要把运行时模型写成 `openai/<model>`，Base URL 只填到服务商兼容入口，不额外拼接 `/chat/completions`。 |
 
-本页预设只保证配置形状与当前依赖的 OpenAI-compatible 路由规则一致；实际连通性仍取决于服务商账号权限、地域、额度和模型开通状态。当前 LiteLLM 版本为精确锁定 `litellm==1.106.4`（见 `requirements.txt`），升级需显式修改该 pin。
 
 ## OpenAI-compatible 与 LiteLLM 规则
 
@@ -172,7 +165,6 @@ Ollama 默认 Base URL `http://127.0.0.1:11434` 主要面向本地、Docker 或�
 - 检测结果只代表当前账号、模型和 endpoint 的一次 best-effort 运行时结果。
 - 检测结果不会写回 `.env`，也不会阻止保存配置。
 - 能力检测失败不等于 provider 全局不支持；失败可能来自账号权限、模型未开通、endpoint 区域、余额、服务商兼容层或 LiteLLM 转换路径。
-- 当前实现未对所有真实 provider 做在线 smoke，兼容依据是 `litellm==1.106.4`（见 `requirements.txt`）、[LiteLLM Python SDK / OpenAI I/O format](https://docs.litellm.ai/)、[LiteLLM OpenAI-compatible 路由](https://docs.litellm.ai/docs/providers/openai_compatible)，以及 OpenAI Chat Completions 的 [JSON mode](https://platform.openai.com/docs/guides/structured-outputs?api-mode=chat)、[tool calling](https://platform.openai.com/docs/guides/function-calling?api-mode=chat)、[streaming](https://platform.openai.com/docs/guides/streaming-responses?api-mode=chat) 和 [vision input](https://platform.openai.com/docs/guides/images-vision?api-mode=chat) 请求形状。
 
 ## 回滚方式
 
