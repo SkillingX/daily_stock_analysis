@@ -52,7 +52,7 @@ const PROMOTION_MAX_CODES = 50;
 const BUILTIN_STRATEGY: AlphaSiftStrategy = {
   id: 'dual_low',
   name: '双低选股（内置）',
-  description: '低 PE + 低 PB 估值筛选，叠加当日活跃度与形态确认；确定性规则评分，零模型调用。',
+  description: '低 PE + 低 PB 估值筛选，叠加当日活跃度与形态确认；确定性规则评分。',
   category: 'value',
   version: '1.2',
   market: 'cn',
@@ -1388,7 +1388,7 @@ const StockScreeningPage: React.FC = () => {
             <h2 className="text-sm font-semibold text-foreground">选择策略</h2>
             <p className="mt-1 text-xs text-secondary-text">
               {isBuiltinRun
-                ? `内置规则引擎：确定性评分、零模型调用；当前策略 ${selectedStrategyTitle}。`
+                ? `内置规则引擎：确定性规则评分；当前策略 ${selectedStrategyTitle}。`
                 : '策略来自 AlphaSift；DSA 会对候选补充行情、基本面和新闻上下文。'}
             </p>
           </div>
