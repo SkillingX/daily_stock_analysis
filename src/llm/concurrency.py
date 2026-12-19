@@ -20,10 +20,12 @@ from src.core.research_run import (
 from src.llm.attempt import (
     ENTRY_ANALYSIS,
     ENTRY_MARKET_REVIEW,
+    ENTRY_SCREEN_RERANK,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
     STATUS_PROVIDER_ERROR,
+    attempt_collector,
     STATUS_QUEUE_TIMEOUT,
     STATUS_STOPPED_PRE_OUTBOUND,
     STATUS_TIMEOUT,
@@ -683,10 +685,10 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     # Per-physical-outbound audit: an outbound attempt whose provider never
     # reported usage still gets its row at final state — never earlier, so
     # late raw usage adoption (stream tail, error body) cannot be masked by
-    # the usage_record_id guard. Ordinary report and market review share the
-    # same rule (one row per physical attempt); other entries keep
-    # usage-only rows.
-    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW) or not attempt.outbound:
+    # the usage_record_id guard. Ordinary report, market review and screening
+    # rerank (#187) share the same rule (one row per physical attempt);
+    # other entries keep usage-only rows.
+    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK) or not attempt.outbound:
         return
     if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
         return
@@ -740,6 +742,9 @@ def limited_completion(call: Callable[..., Any], **kwargs: Any) -> Any:
         return call(**kwargs)
     started = monotonic()
     attempt = _new_attempt(kwargs)
+    collector = attempt_collector.get()
+    if collector is not None:
+        collector.append(attempt)
     token = current_attempt.set(attempt)
     _attach_observer(kwargs, attempt)
     try:

@@ -153,7 +153,7 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertIn("snapshot_observed_at", payload)
         self.assertIn("snapshot_fetched_at", payload)
         self.mock_service.screen.assert_called_once_with(
-            max_results=5, strategy="dual_low", compat_allowed=True
+            max_results=5, strategy="dual_low", compat_allowed=True, enable_model_rerank=False
         )
 
     def test_builtin_screen_refuses_when_disabled(self) -> None:
@@ -163,6 +163,105 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
         self.assertEqual("screening_builtin_disabled", response.json()["detail"]["error"])
+
+    # --- 模型重排逐请求 opt-in（#187）---
+
+    def test_model_rerank_opt_in_passes_through_on_sync(self) -> None:
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        response = self._client(self._config()).post(
+            "/api/v1/alphasift/screen",
+            json={
+                "market": "cn",
+                "strategy": "dual_low",
+                "max_results": 5,
+                "engine": "builtin",
+                "enable_model_rerank": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.mock_service.screen.assert_called_once_with(
+            max_results=5, strategy="dual_low", compat_allowed=True, enable_model_rerank=True
+        )
+
+    def test_model_rerank_opt_in_passes_through_on_enqueue(self) -> None:
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        accepted = self._client(self._config()).post(
+            "/api/v1/alphasift/screen/tasks",
+            json={
+                "market": "cn",
+                "strategy": "dual_low",
+                "max_results": 5,
+                "engine": "builtin",
+                "enable_model_rerank": True,
+            },
+        )
+        self.assertEqual(accepted.status_code, 202)
+        self.mock_service.screen.assert_called_once_with(
+            max_results=5, strategy="dual_low", compat_allowed=True, enable_model_rerank=True
+        )
+
+    def test_model_rerank_rejected_on_external_engine(self) -> None:
+        # 外部引擎不支持内置重排：显式 422，不静默忽略开关。
+        response = self._client(self._config()).post(
+            "/api/v1/alphasift/screen",
+            json={
+                "market": "cn",
+                "strategy": "dual_low",
+                "max_results": 5,
+                "engine": "external",
+                "enable_model_rerank": True,
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(
+            "screening_model_rerank_unsupported", response.json()["detail"]["error"]
+        )
+
+    def test_model_rerank_requires_strict_bool_on_builtin(self) -> None:
+        response = self._client(self._config()).post(
+            "/api/v1/alphasift/screen",
+            json={
+                "market": "cn",
+                "strategy": "dual_low",
+                "max_results": 5,
+                "engine": "builtin",
+                "enable_model_rerank": "true",
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_model_rerank_requires_strict_bool_with_omitted_engine(self) -> None:
+        # builtin 默认部署下省略 engine：lax 值不得收敛成付费请求。
+        for lax in ("true", 1):
+            with self.subTest(lax=lax):
+                response = self._client(self._config()).post(
+                    "/api/v1/alphasift/screen",
+                    json={
+                        "market": "cn",
+                        "strategy": "dual_low",
+                        "max_results": 5,
+                        "enable_model_rerank": lax,
+                    },
+                )
+                self.assertEqual(response.status_code, 422)
+        self.mock_service.screen.assert_not_called()
+
+    def test_model_rerank_true_with_omitted_engine_uses_resolved_builtin(self) -> None:
+        # 省略 engine 的真布尔 opt-in：生效引擎为内置时放行并逐请求传递。
+        self.mock_service.screen.return_value = dict(_BUILTIN_RESULT)
+        response = self._client(self._config()).post(
+            "/api/v1/alphasift/screen",
+            json={
+                "market": "cn",
+                "strategy": "dual_low",
+                "max_results": 5,
+                "enable_model_rerank": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.mock_service.screen.assert_called_once_with(
+            max_results=5, strategy="dual_low", compat_allowed=True, enable_model_rerank=True
+        )
 
     def test_builtin_strict_numbers_rejected(self) -> None:
         """max_results 的 true/字符串在 builtin 路径严格拒绝，不被 lax 转换接受。"""
@@ -217,7 +316,7 @@ class BuiltinScreeningApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual("builtin", response.json()["engine"])
         self.mock_service.screen.assert_called_once_with(
-            max_results=3, strategy="dual_low", compat_allowed=True
+            max_results=3, strategy="dual_low", compat_allowed=True, enable_model_rerank=False
         )
 
     def test_explicit_external_stays_external(self) -> None:

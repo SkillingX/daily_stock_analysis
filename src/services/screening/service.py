@@ -22,7 +22,9 @@ from src.core.trading_calendar import get_market_now
 from src.core.market_policy import require_market
 from src.repositories.screening_repo import ScreeningRunRepository
 from src.services.screening import builtin_engine
+from src.services.screening import rerank
 from src.services.screening.contract import BuiltinScreeningRunResultPayload
+from src.services.screening.rerank import restore_rerank_order_for_replay
 from src.storage import ScreeningRun
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,7 @@ class BuiltinScreeningService:
         max_results: int,
         strategy: str = builtin_engine.STRATEGY_ID,
         compat_allowed: bool = False,
+        enable_model_rerank: bool = False,
     ) -> Dict[str, Any]:
         """运行一次 pinned 规则选股并持久化。
 
@@ -109,6 +112,10 @@ class BuiltinScreeningService:
         resolved engine=builtin 时传 True）：显式开关关闭但旧配置回退生效
         时放行执行，市场准入照常在取数前独立校验。直接调用方不传该参数
         时保持 #180 的严格开关语义。
+
+        ``enable_model_rerank`` 是逐请求显式 opt-in（#187）：True 时规则
+        轮完成后对同轮最终候选尝试一次模型重排——规则默认行为（零模型
+        调用、载荷形状）不变，失败一律保留同轮规则序并披露原因。
         """
         flag_enabled = bool(getattr(self.config, "screening_builtin_enabled", False))
         if not flag_enabled and not compat_allowed:
@@ -139,6 +146,10 @@ class BuiltinScreeningService:
         result["requested_max_results"] = max_results
         # 落库前的诚实状态：是否持久化由 _persist_run 落账后回填。
         result["persisted"] = False
+        if enable_model_rerank:
+            # 同一轮结果上的可选重排：任何失败保留本规则序并披露（不重跑
+            # 规则引擎），随后经同一严格结果契约验证与持久化。
+            result = rerank.apply_model_rerank(result, config=self.config)
         # 结果契约先于存储与成功：结构不合格的运行不落库、不返回成功，
         # 不得制造能经历史读回把 GET /runs 打挂的 completed 行。
         payload = BuiltinScreeningRunResultPayload(**result).model_dump()
@@ -147,6 +158,7 @@ class BuiltinScreeningService:
             normalized,
             captured.captured,
             daily_enrich_max_candidates=daily_enrich_max_candidates,
+            model_rerank_requested=enable_model_rerank,
         )
         return payload
 
@@ -245,6 +257,7 @@ class BuiltinScreeningService:
         daily_features: Optional[Dict[str, Dict[str, Any]]] = None,
         *,
         daily_enrich_max_candidates: Optional[int] = None,
+        model_rerank_requested: bool = False,
     ) -> bool:
         """持久化运行与归一化输入；失败如实返回 False，不伪装成功。
 
@@ -255,12 +268,16 @@ class BuiltinScreeningService:
         ``daily_enrich_max_candidates`` 冻结本次实际应用的日线富化上限到
         params：重启复算与配置变更后的重放使用同一边界，保证存储输入的
         精确入围与诊断可复现；缺省（直接调用方）不写该键。
+        ``model_rerank_requested`` 冻结本次是否显式请求了模型重排（#187）：
+        重启复算据此恢复存储的采用排序；缺省（直接调用方）不写该键。
         """
         result["persisted"] = True
         params = builtin_engine.effective_params(result["strategy"])
         params["requested_max_results"] = result.get("requested_max_results")
         if daily_enrich_max_candidates is not None:
             params["daily_enrich_max_candidates"] = int(daily_enrich_max_candidates)
+        if model_rerank_requested:
+            params["model_rerank_requested"] = True
         run = ScreeningRun(
             run_id=result["run_id"],
             engine=result["engine"],
@@ -329,7 +346,7 @@ class BuiltinScreeningService:
 
             return fetch_codes
 
-        return builtin_engine.run_screen(
+        replay = builtin_engine.run_screen(
             frame,
             max_results=stored["params"].get(
                 "requested_max_results", stored["result"].get("requested_max_results", 20)
@@ -345,6 +362,7 @@ class BuiltinScreeningService:
                 stored["params"].get("daily_enrich_max_candidates", 100)
             ),
         )
+        return restore_rerank_order_for_replay(replay, stored["result"])
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:
         return self._ensure_repo().list(limit=limit, engine=builtin_engine.ENGINE_ID)

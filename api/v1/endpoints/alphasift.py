@@ -7,7 +7,7 @@ import uuid
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from api.deps import get_config_dep, get_system_config_service
 from api.v1.errors import api_error
@@ -65,6 +65,12 @@ class AlphaSiftScreenRequest(BaseModel):
     # /外部适配层可用性/旧配置兼容回退）；显式 external / builtin 覆盖默认，
     # 已安装外部包的用户可显式回退外部路径。
     engine: Optional[ScreeningEngine] = None
+    # #187 逐请求严格 opt-in：builtin 规则轮完成后对同轮最终候选尝试一次
+    # 模型重排。StrictBool 全引擎生效——省略 engine 的 builtin 默认部署下
+    # "true"/1 之类的 lax 收敛不得变成付费请求；engine=external 时不支持
+    # （显式 422，不静默忽略）。重排只经统一原生生成入口发送，路由不可用
+    # 或响应不可采纳时保留同轮规则序并在结果 rerank 块披露原因。
+    enable_model_rerank: StrictBool = False
 
     @property
     def engine_explicit(self) -> bool:
@@ -89,6 +95,19 @@ def _resolved_engine(
     if request.engine_explicit:
         return str(request.engine)
     return str(resolved["engine"])
+
+
+def _ensure_rerank_target(
+    request: AlphaSiftScreenRequest,
+    resolved: Dict[str, Any],
+) -> None:
+    """模型重排只支持内置引擎（#187）：外部路径显式拒绝，不静默忽略。"""
+    if request.enable_model_rerank and _resolved_engine(request, resolved) != "builtin":
+        raise api_error(
+            422,
+            "screening_model_rerank_unsupported",
+            "模型重排仅支持内置选股引擎：请显式指定 engine=builtin",
+        )
 
 
 class AlphaSiftStrategyResponse(BaseModel):
@@ -378,6 +397,7 @@ def alphasift_start_screen_task(
     config: Config = Depends(get_config_dep),
 ) -> AlphaSiftScreenAccepted:
     resolved = compat.resolve_screening_engine(config)
+    _ensure_rerank_target(request, resolved)
     use_builtin = _resolved_engine(request, resolved) == "builtin"
     if use_builtin:
         _ensure_builtin_request(request, resolved, config)
@@ -392,12 +412,17 @@ def alphasift_start_screen_task(
             task_queue.update_task_progress(
                 task_id,
                 20,
-                "正在执行内置规则选股（零生成调用）",
+                (
+                    "正在执行内置规则选股（含模型重排）"
+                    if request.enable_model_rerank
+                    else "正在执行内置规则选股（零生成调用）"
+                ),
             )
             result = _builtin_service(config).screen(
                 max_results=request.max_results,
                 strategy=request.strategy,
                 compat_allowed=compat_allowed,
+                enable_model_rerank=request.enable_model_rerank,
             )
             # 与同步路径共用同一严格结果模型先行验证；结构损坏的任务按
             # failed 落账，不产生 succeeded 的畸形结果。REST 投影附带
@@ -578,6 +603,7 @@ def alphasift_screen(
     config: Config = Depends(get_config_dep),
 ) -> Any:
     resolved = compat.resolve_screening_engine(config)
+    _ensure_rerank_target(request, resolved)
     if _resolved_engine(request, resolved) == "builtin":
         _ensure_builtin_request(request, resolved, config)
         try:
@@ -585,6 +611,7 @@ def alphasift_screen(
                 max_results=request.max_results,
                 strategy=request.strategy,
                 compat_allowed=True,
+                enable_model_rerank=request.enable_model_rerank,
             )
         except (ScreeningDisabledError, MarketDisabledError) as exc:
             raise api_error(

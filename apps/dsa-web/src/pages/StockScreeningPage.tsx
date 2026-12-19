@@ -466,6 +466,8 @@ const StockScreeningPage: React.FC = () => {
   const [engineSource, setEngineSource] = useState<string>('');
   const [builtinStatus, setBuiltinStatus] = useState<BuiltinScreeningStatusBlock | null>(null);
   const [maxResults, setMaxResults] = useState(restoredTask?.maxResults || 3);
+  // #187 模型重排逐请求显式 opt-in（仅内置引擎；默认关，不发模型请求）。
+  const [enableModelRerank, setEnableModelRerank] = useState(false);
   const [candidates, setCandidates] = useState<AlphaSiftCandidate[]>([]);
   const [hotspots, setHotspots] = useState<AlphaSiftHotspot[]>([]);
   const [hotspotsUpdatedAt, setHotspotsUpdatedAt] = useState<string | null>(null);
@@ -1045,7 +1047,14 @@ const StockScreeningPage: React.FC = () => {
     setTaskProgress(0);
     setTaskMessage('正在提交选股任务...');
     try {
-      const task = await alphasiftApi.startScreen({ market, strategy, maxResults, engine: screeningEngine });
+      const task = await alphasiftApi.startScreen({
+        market,
+        strategy,
+        maxResults,
+        engine: screeningEngine,
+        // #187 true-only opt-in：默认请求形状不变，仅显式勾选时携带。
+        ...(screeningEngine === 'builtin' && enableModelRerank ? { enableModelRerank: true } : {}),
+      });
       persistScreenTask({
         taskId: task.taskId,
         market,
@@ -1069,6 +1078,8 @@ const StockScreeningPage: React.FC = () => {
     if (nextEngine !== screeningEngine) {
       clearScreeningResults();
       setScreeningEngine(nextEngine);
+      // 模型重排是内置引擎专属 opt-in：切引擎时回到默认关。
+      setEnableModelRerank(false);
       if (nextEngine === 'builtin') {
         setStrategy(BUILTIN_STRATEGY.id);
       }
@@ -1516,6 +1527,24 @@ const StockScreeningPage: React.FC = () => {
             />
           </label>
 
+          {isBuiltinRun ? (
+            <label className="flex items-start gap-2 self-end pb-2 text-xs font-medium text-secondary-text">
+              <input
+                className="mt-0.5 h-4 w-4 accent-[hsl(var(--primary))]"
+                type="checkbox"
+                checked={enableModelRerank}
+                disabled={loading}
+                onChange={(event) => setEnableModelRerank(event.target.checked)}
+              />
+              <span>
+                模型重排
+                <span className="mt-0.5 block font-normal leading-4 text-secondary-text/80">
+                  经统一原生模型入口对合格候选重排；失败自动保留规则排序
+                </span>
+              </span>
+            </label>
+          ) : null}
+
           <Button
             className="h-11 min-w-40"
             isLoading={loading}
@@ -1559,7 +1588,12 @@ const StockScreeningPage: React.FC = () => {
             {isBuiltinRun && screenMeta ? (
               <>
                 <span>
-                  引擎：内置规则 v{screenMeta.strategyVersion || '-'} · 规则排序（零生成调用）
+                  引擎：内置规则 v{screenMeta.strategyVersion || '-'} ·{' '}
+                  {screenMeta.llmRanked
+                    ? '模型重排（已采用）'
+                    : screenMeta?.rerank
+                      ? '规则排序＋未采纳'
+                      : '规则排序（零生成调用）'}
                 </span>
                 <span>
                   准入 {screenMeta.eligibleCount ?? '-'} · 过滤后 {screenMeta.afterFilterCount ?? '-'} · 候选 {screenMeta.candidateCount ?? candidates.length}
@@ -1588,6 +1622,20 @@ const StockScreeningPage: React.FC = () => {
         {isBuiltinRun && screenMeta && screenMeta.persisted === false ? (
           <p className="mt-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs leading-5 text-destructive">
             存储失败：本次结果未能落库，不可回读、不可晋升；失败原因见降级披露。
+          </p>
+        ) : null}
+        {isBuiltinRun && screenMeta?.rerank ? (
+          <p
+            className={`mt-3 rounded-xl border px-3 py-2 text-xs leading-5 ${
+              screenMeta.rerank.status === 'applied'
+                ? 'border-cyan/40 bg-cyan/10 text-foreground'
+                : 'border-border/70 bg-surface/70 text-secondary-text'
+            }`}
+          >
+            {screenMeta.rerank.status === 'applied'
+              ? `模型重排已采用（${screenMeta.rerank.model || '未知模型'}）：${screenMeta.rerank.summary || screenMeta.rerank.reason}`
+              : // 面向用户只显示可读原因；机器状态码（fallback_* 等）留在数据契约。
+                `模型重排未采用：${screenMeta.rerank.reason}`}
           </p>
         ) : null}
         {isBuiltinRun && screenMeta?.dataScope ? (

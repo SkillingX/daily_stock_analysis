@@ -46,7 +46,54 @@ class BuiltinScreeningCandidate(BaseModel):
     risk_flags: List[str] = Field(default_factory=list)
     portfolio_penalty: Annotated[float, Field(ge=0.0)]
     portfolio_flags: List[str] = Field(default_factory=list)
-    llm_ranked: Literal[False]
+    # #187 模型重排采用序下为 True（规则序保持 False；历史记录不变）。
+    llm_ranked: bool
+
+
+class BuiltinScreeningRerankAttempt(BaseModel):
+    """重排物理请求的 attempt 证据（脱敏摘要；权威逐笔行在 llm_usage）。
+
+    只反映 owning attempt（产出本次响应内容的物理请求）；参数恢复/备用
+    部署产生的更早物理尝试以既有 llm_usage 逐笔行为准，不在结果载荷重复。
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    status: Annotated[str, Field(min_length=1, max_length=40)]
+    outbound: bool
+    wire_model: Annotated[str, Field(max_length=120)] = ""
+    usage_presence: Literal["provided", "absent", "unset"]
+    # known：供应商实际报了可用归一化用量（显式零值也是 known）；
+    # unknown：出站但供应商缺报或报了不可归一的用量。
+    usage_known: Optional[bool] = None
+    usage_record_id: Optional[int] = None
+
+
+class BuiltinScreeningRerankStatus(BaseModel):
+    """模型重排状态块（#187）：实际采用/回退结局与紧凑解释。
+
+    ``status`` 区分采用与各类 fail-closed 回退；``reason`` 面向用户披露
+    准确原因（不回显模型返回的外来标识或异常文本）；``model`` 是实际
+    出站的 wire 模型（来源披露）；``summary`` 是模型给出的有界排序依据
+    （仅 applied 时非空）；``attempts`` 是 owning attempt 的脱敏证据。
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
+
+    status: Literal[
+        "applied",
+        "fallback_invalid_response",
+        "fallback_truncated",
+        "fallback_timeout",
+        "fallback_provider_error",
+        "unavailable",
+        "no_candidates",
+    ]
+    reason: Annotated[str, Field(min_length=1, max_length=300)]
+    requested_count: Annotated[int, Field(ge=0)]
+    model: Annotated[str, Field(max_length=120)] = ""
+    summary: Annotated[str, Field(max_length=300)] = ""
+    attempts: List[BuiltinScreeningRerankAttempt] = Field(default_factory=list, max_length=32)
 
 
 class BuiltinScreeningRunResultPayload(BaseModel):
@@ -87,8 +134,13 @@ class BuiltinScreeningRunResultPayload(BaseModel):
     session_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
     data_scope: Annotated[str, Field(min_length=1, max_length=1000)]
     effective_factor_weights: Dict[str, float]
-    llm_ranked: Literal[False]
-    ranking_mode: Literal["factor"]
+    # #187 模型重排采用序下为 True / "model"（规则序保持 False / "factor"；
+    # 历史规则记录形状不变）。
+    llm_ranked: bool
+    ranking_mode: Literal["factor", "model"]
+    # 模型重排状态块：仅显式请求重排的运行携带；规则默认运行与旧记录无
+    # 该键（None），读回兼容。
+    rerank: Optional[BuiltinScreeningRerankStatus] = None
     degradation: List[str]
     risk_enabled: bool
     portfolio_diversity_enabled: bool

@@ -76,10 +76,29 @@
 - `mypy src data_provider api bot`（0 errors）；pyright `src data_provider api bot`（0 errors）
 - `cd apps/dsa-web && npx vitest run`、`npm run lint`、`npm run build`
 
+## 模型重排（#187：可降级的原生模型重排）
+
+规则引擎仍是唯一候选来源与默认排序；模型重排是**逐请求显式 opt-in** 的可选步骤，不改变成员集合、晋升资格与规则指标（漏斗、瀑布、分数、覆盖全部保留）。
+
+- **请求 opt-in**：`POST /screen` 与 `/screen/tasks` 请求的 `enable_model_rerank` 为 `StrictBool`（全引擎严格，`"true"`/`1` 等 lax 值一律 422——builtin 默认部署下省略 engine 的请求也不会因收敛误触付费请求）；默认 False，规则模式零模型调用不变。Web 选股页内置模式提供「模型重排」勾选（默认关，true-only 请求形状：未勾选不携带该字段）。`engine=external` 下 opt-in 显式 422（`screening_model_rerank_unsupported`），不静默忽略。
+- **候选集合**：规则轮最终 `candidates`（已过全部硬过滤[含 ST]、软风险叠加、组合约束与 `max_results` 截断）。当前 pinned 策略无已启用硬风险否决谓词（`RISK_VETO_HIGH=False` 仅为参数披露），全部现有硬约束天然先于模型 prompt；重排只接收该集合的精确排列，不查新数据、不发明分数（采纳时 `final_score`/`screen_score` 保持规则分，只有顺序与 `rank` 变化）。
+- **统一生成入口**：仅经原生传输（`LLM_NATIVE_TRANSPORT=native` 的已验证形态：openai 兼容 + 显式 api_base）发送一次物理请求，与既有路径共享并发名额、参数恢复与调用预算；不新增 LiteLLM 回退路径。路由不可用（传输未启用/模型别名缺失/形态不接管）时不出站，返回同轮规则序并披露 `unavailable`。审计 entry=`screen_rerank`：出站即有逐笔用量行（供应商显式零值=已知零，缺报=normalized NULL 的未知行），与普通报告入口同一规则。
+- **紧凑响应与精确校验**：请求只带 `code/name/screen_score/industry/factor_scores`（既有字段）；响应要求 `{"order": [全部候选代码的完整排列], "summary": "≤100字"}`。严格 `json.loads`（仅剥一层 Markdown 围栏，不用宽容修复）；未知码、重复码、漏报、畸形 JSON/形状一律拒绝——**数量恰好等于候选数的表面满覆盖也不例外**（未知/重复可能顶替应出现的候选）。拒绝原因只报数量，不回显模型返回的外来标识。
+- **截断 fail-closed**：终结事实取 owning attempt（本次逻辑运行内产出返回内容的物理请求，返回后立即读取，无陈旧上下文）——`status=truncated` 或 `finish_reason=length|content_filter` 时即使 JSON 语法完整也拒绝。合法 JSON 但标记截断的响应不采纳。
+- **回退语义**：超时（`fallback_timeout`）、供应商失败（`fallback_provider_error`）、校验失败（`fallback_invalid_response`）、截断（`fallback_truncated`）、路由不可用（`unavailable`）、空池（`no_candidates`）都保留同轮规则顺序并附准确原因；**绝不为失败结果重跑规则引擎**。采用（`applied`）是成功结局，不追加 degradation。
+- **attempt 证据**：结果 `rerank.attempts` 携带同一逻辑运行内全部物理 attempt 的脱敏摘要（含 503→备用成功、排队超时零出站等情形；`usage_known` 区分已知零与缺报未知，`usage_record_id` 链接既有 llm_usage 逐笔行，不重复记账）。`rerank.model` 是实际出站 wire 模型。
+- **持久化与复算**：实际采用的排序随既有结果契约（`rerank` 状态块、`llm_ranked=true`、`ranking_mode="model"`）持久化；历史读回恢复存储顺序且零模型调用。重启复算 `recompute_run` 在确定性规则重放后按存储采用序恢复（复算集合与存储不一致时保持复算规则序并披露 `model_rerank_replay_diverged`），全程零模型调用。
+- **Web 行为**：结果区「规则排序（零生成调用）」仅在无 rerank 块（纯规则运行）时显示；rerank 存在但未采纳时显示「规则排序＋未采纳」（回退可能已出站计费，不得声称零请求）并只展示可读原因，机器状态码（`fallback_*`）留在数据契约不面向用户。
+
+**回滚边界**（持久化采用序与旧版本契约）：
+
+- **正常回滚 = 按次关闭功能**：不勾选「模型重排」（或请求不带 `enable_model_rerank`）即可回到纯规则行为；已持久化的模型采用序 run 仍可被当前版本读回，规则 run 与历史形状不变。不需要 schema 迁移或额外配置开关。
+- **代码回退 + 保留 SQLite 是不同边界**：旧版本（dev 上 `ranking_mode=Literal["factor"]`、`llm_ranked=Literal[False]`，候选级同样为 `Literal[False]`）无法验证新持久化的模型采用序行——直接把旧二进制指回已写入模型 run 的新库，历史列表/详情可能在契约验证处失败。此情形**不得声称"直接回退旧二进制 + 新库可用"**：要么为模型行保留向后读取的 schema（新列/字段宽松化），要么做带备份保护的显式版本化恢复（先备份 `screening_runs`，再按版本处理模型行）；纯规则部署（从未 opt-in 重排）不受影响，旧二进制照常工作。
+
 ## 范围边界与未决证据
 
-- 不含模型重排（#187）、ETF/可转债轮动。自选/分析写入（#181，见下方「候选晋升」）与旧 AlphaSift 入口接管（#182，见 `docs/alphasift-compat.md`）已交付。
-- **待 live 验证**：东财 clist 字段映射（f115/f124/f23 等）与分页行为基于公开接口惯例、akshare 同源实现与仓库内同端点 provider 证据，本地与协调者的直连探测均被代理拦截；真实网络证据待有可达环境补充，在此之前功能保持默认关闭。
+- 不含 ETF/可转债轮动。自选/分析写入（#181，见下方「候选晋升」）、旧 AlphaSift 入口接管（#182，见 `docs/alphasift-compat.md`）与模型重排（#187，见上方「模型重排」）已交付。
+- **待 live 验证**：东财 clist 字段映射（f115/f124/f23 等）与分页行为基于公开接口惯例、akshare 同源实现与仓库内同端点 provider 证据，本地与协调者的直连探测均被代理拦截；真实网络证据待有可达环境补充，在此之前功能保持默认关闭。模型重排的 failover/截断/用量证据经本机回环真实 HTTP 服务器与协调者独立真实 Uvicorn/SQLite 验证；真实外部模型端点的最终验收由维护者按发布流程另行执行。
 
 ## 候选晋升（#181：自选与分析写入）
 
