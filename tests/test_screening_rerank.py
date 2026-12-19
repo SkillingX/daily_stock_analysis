@@ -26,7 +26,7 @@ import functools
 import tempfile
 import threading
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -108,7 +108,9 @@ class ParseModelRankingTest(unittest.TestCase):
 
     def test_fenced_json_accepted(self) -> None:
         parsed = self._parse(
-            "```json\n" + json.dumps({"order": ["000001", "600000", "600036"]}) + "\n```"
+            "```json\n"
+            + json.dumps({"order": ["000001", "600000", "600036"], "summary": "围栏排序"})
+            + "\n```"
         )
         self.assertEqual(("000001", "600000", "600036"), parsed.order)
 
@@ -148,6 +150,17 @@ class ParseModelRankingTest(unittest.TestCase):
         with self.assertRaises(screening_rerank.RerankRejected):
             self._parse(json.dumps({"order": ["600000", "000001", "600036"], "summary": 7}))
 
+    def test_missing_or_blank_summary_rejected(self) -> None:
+        # 排序依据是采纳条件：缺失（键缺省）与空白（strip 后为空）都拒绝。
+        for summary in (None, "", "   \n\t "):
+            payload = {"order": ["600036", "600000", "000001"]}
+            if summary is not None:
+                payload["summary"] = summary
+            with self.subTest(summary=summary):
+                with self.assertRaises(screening_rerank.RerankRejected) as ctx:
+                    self._parse(json.dumps(payload))
+                self.assertIn("排序依据", ctx.exception.reason)
+
     def test_oversized_summary_bounded_not_rejected(self) -> None:
         parsed = self._parse(
             json.dumps(
@@ -155,6 +168,31 @@ class ParseModelRankingTest(unittest.TestCase):
             )
         )
         self.assertLessEqual(len(parsed.summary), screening_rerank.MAX_SUMMARY_CHARS)
+
+    def test_oversized_payload_rejected_before_parse(self) -> None:
+        # 超长载荷在进入解码器前拒绝（畸形值回退，不撑爆解析）。
+        bloated = '{"order": ["600000", "000001", "600036"], "pad": "' + "x" * 200_000 + '"}'
+        with self.assertRaises(screening_rerank.RerankRejected) as ctx:
+            self._parse(bloated)
+        self.assertIn("解析上界", ctx.exception.reason)
+
+    def test_overly_nested_json_rejected_not_raised(self) -> None:
+        # 病态深嵌套在解码器触发 RecursionError：同样按畸形响应回退，
+        # 不得冒泡成整轮筛选失败。
+        nested = '{"order": %s, "summary": "x"}' % (
+            '[' * 20_000 + ']' * 20_000
+        )
+        with self.assertRaises(screening_rerank.RerankRejected):
+            self._parse(nested)
+
+    def test_wire_escaped_lone_surrogate_summary_rejected(self) -> None:
+        # wire 转义的孤立代理对是合法 JSON escape，但采纳后会在 API 序列
+        # 化与 SQLite 存储处编码失败：连同排列一并拒绝回退，不做清洗采纳。
+        with self.assertRaises(screening_rerank.RerankRejected) as ctx:
+            self._parse(
+                '{"order": ["600036", "000001", "600000"], "summary": "前\\ud800后"}'
+            )
+        self.assertIn("不可序列化", ctx.exception.reason)
 
 
 class ApplyModelRerankTest(unittest.TestCase):
@@ -225,29 +263,79 @@ class ApplyModelRerankTest(unittest.TestCase):
         send.assert_called_once()
         return result
 
-    def test_applied_order_renumbered_scores_preserved(self) -> None:
+    def test_applied_keeps_rule_order_and_records_adopted_metadata(self) -> None:
         result = self._apply(
             json.dumps({"order": ["600036", "600000", "000001"], "summary": "依据"}),
             [_ok_attempt()],
         )
+        # 采纳不改持久化形状：候选保持规则序与 false 旗标，采用序进
+        # rerank.order 元数据（旧 strict reader 可读；回退读到真实规则序）。
         self.assertEqual(
-            ["600036", "600000", "000001"],
+            ["600000", "000001", "600036"],
             [item["code"] for item in result["candidates"]],
         )
-        self.assertEqual([1, 2, 3], [item["rank"] for item in result["candidates"]])
-        # 排序改变，分数与既有字段不被改写（不发明分数）。
-        self.assertEqual(60.0, result["candidates"][0]["screen_score"])
-        self.assertEqual(60.0, result["candidates"][0]["final_score"])
-        self.assertTrue(result["llm_ranked"])
-        self.assertEqual("model", result["ranking_mode"])
+        self.assertFalse(result["llm_ranked"])
+        self.assertEqual("factor", result["ranking_mode"])
         self.assertEqual("applied", result["rerank"]["status"])
+        self.assertEqual(
+            ["600036", "600000", "000001"], result["rerank"]["order"]
+        )
         self.assertEqual("openai/test-model", result["rerank"]["model"])
         self.assertEqual(3, result["rerank"]["requested_count"])
         self.assertEqual("依据", result["rerank"]["summary"])
-        # 漏斗与规则指标不动。
+        # 漏斗与规则指标不动；采纳不是降级，degradation 不追加。
         self.assertEqual(
             [{"stage": "returned", "count_in": 3, "count_out": 3}], result["funnel"]
         )
+        self.assertEqual([], result["degradation"])
+
+    def test_projection_restores_adopted_order_with_true_flags(self) -> None:
+        result = self._apply(
+            json.dumps({"order": ["600036", "600000", "000001"], "summary": "依据"}),
+            [_ok_attempt()],
+        )
+        projected = screening_rerank.project_adopted_result(result)
+        self.assertEqual(
+            ["600036", "600000", "000001"],
+            [item["code"] for item in projected["candidates"]],
+        )
+        self.assertEqual([1, 2, 3], [item["rank"] for item in projected["candidates"]])
+        # 候选级与顶层旗标一致置真；分数保持规则分（不发明分数）。
+        self.assertTrue(all(item["llm_ranked"] for item in projected["candidates"]))
+        self.assertTrue(projected["llm_ranked"])
+        self.assertEqual("model", projected["ranking_mode"])
+        self.assertEqual(60.0, projected["candidates"][0]["screen_score"])
+        self.assertEqual(60.0, projected["candidates"][0]["final_score"])
+        # 原结果对象不被投影改写（单一投影产出新形状）。
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in result["candidates"]],
+        )
+
+    def test_non_stop_finish_reasons_reject_complete_json(self) -> None:
+        # 协调者真实 Uvicorn 反例矩阵：finish_reason 缺失/null/tool_calls/
+        # 未知值都不是显式成功——完整精确排列也不采纳，回退同轮规则序
+        # （原因稳定脱敏，不回显供应商载荷）；只有观察到的 stop 才可能
+        # 采纳（配合精确排列与有用非空 summary）。
+        for finish in (None, "tool_calls", "function_call", ""):
+            with self.subTest(finish=finish):
+                attempt = _ok_attempt()
+                attempt.finish_reason = finish or None
+                result = self._apply(
+                    json.dumps(
+                        {"order": ["600036", "600000", "000001"], "summary": "依据"}
+                    ),
+                    [attempt],
+                )
+                self.assertEqual("fallback_truncated", result["rerank"]["status"])
+                self.assertFalse(result["llm_ranked"])
+                self.assertEqual("factor", result["ranking_mode"])
+                self.assertEqual(
+                    ["600000", "000001", "600036"],
+                    [item["code"] for item in result["candidates"]],
+                )
+                self.assertIn("成功完成", result["rerank"]["reason"])
+                self.assertNotIn("600036", result["rerank"]["reason"])
 
     def test_duplicate_falls_back_with_reason(self) -> None:
         result = self._apply(
@@ -261,7 +349,9 @@ class ApplyModelRerankTest(unittest.TestCase):
         self.assertEqual("factor", result["ranking_mode"])
         self.assertEqual("fallback_invalid_response", result["rerank"]["status"])
         self.assertIn("重复", result["rerank"]["reason"])
-        self.assertTrue(result["degradation"])
+        # 机器编码的回退条目不进 generic degradation（typed rerank.reason
+        # 是唯一权威用户解释）；baseline 披露保持原样。
+        self.assertEqual([], result["degradation"])
 
     def test_truncated_finish_reason_rejected_with_valid_json(self) -> None:
         # 协调者反例：合法完整 JSON 但供应商标记 finish_reason=length。
@@ -297,10 +387,10 @@ class ApplyModelRerankTest(unittest.TestCase):
         winner.usage_provided = {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
         winner.usage_record_id = 102
         result = self._apply(
-            json.dumps({"order": ["600036", "000001", "600000"]}),
+            json.dumps({"order": ["600036", "000001", "600000"], "summary": "依据"}),
             [failed, winner],
         )
-        self.assertTrue(result["llm_ranked"])
+        self.assertEqual("applied", result["rerank"]["status"])
         evidence = result["rerank"]["attempts"]
         self.assertEqual(2, len(evidence))
         self.assertEqual("provider_error", evidence[0]["status"])
@@ -309,6 +399,25 @@ class ApplyModelRerankTest(unittest.TestCase):
         self.assertEqual("openai/backup-model", evidence[1]["wire_model"])
         self.assertEqual(102, evidence[1]["usage_record_id"])
         self.assertEqual("openai/backup-model", result["rerank"]["model"])
+
+    def test_total_only_usage_evidence_is_known(self) -> None:
+        # 协调者反例：供应商只报 total_tokens（如 11）时，llm_usage 行有
+        # known 归一化总量（SQLite normalized_total=11，行 completeness=
+        # partial），rerank.attempts 的 usage_known 与 canonical attempt
+        # 汇总同源（任一核心字段已知即 True）。
+        total_only = _ok_attempt()
+        total_only.usage_presence = "provided"
+        total_only.usage_provided = {"total_tokens": 11}
+        total_only.usage_record_id = 201
+        result = self._apply(
+            json.dumps({"order": ["600036", "600000", "000001"], "summary": "依据"}),
+            [total_only],
+        )
+        self.assertEqual("applied", result["rerank"]["status"])
+        evidence = result["rerank"]["attempts"]
+        self.assertEqual(1, len(evidence))
+        self.assertTrue(evidence[0]["usage_known"])
+        self.assertEqual(201, evidence[0]["usage_record_id"])
 
     def test_queue_timeout_keeps_zero_outbound_attempt_evidence(self) -> None:
         # 排队超时：无出站、无用量行，但证据如实反映未出站的尝试
@@ -458,6 +567,16 @@ class ScreeningServiceRerankTest(unittest.TestCase):
         result["_rerank_send_calls"] = send.call_count
         return result
 
+    def _stored_raw_result(self, run_id: str) -> Dict[str, Any]:
+        """绕过公共投影直读存储 result（持久化形状断言用）。"""
+        from src.repositories.screening_repo import ScreeningRunRepository
+
+        raw = ScreeningRunRepository(db_manager=self.db).get(run_id)
+        assert raw is not None
+        stored = raw.get("result")
+        assert isinstance(stored, dict)
+        return stored
+
     def test_default_off_never_sends_and_payload_stays_rule_shaped(self) -> None:
         result = self._screen()
         self.assertEqual(0, result.pop("_rerank_send_calls"))
@@ -466,37 +585,52 @@ class ScreeningServiceRerankTest(unittest.TestCase):
         # 默认运行无重排块（契约缺省 None，旧客户端读到的既有键不变）。
         self.assertIsNone(result["rerank"])
 
-    def test_enabled_run_uses_model_and_persists_adopted_order(self) -> None:
+    def test_enabled_run_persists_rule_shape_and_projects_adopted_live(self) -> None:
         result = self._screen(
             enable_model_rerank=True,
             content=json.dumps({"order": ["000001", "600036", "600000"], "summary": "测试排序"}),
             attempt=_ok_attempt(),
         )
         self.assertEqual(1, result.pop("_rerank_send_calls"))
+        # live 公共结果 = 投影形状：采用序 + 顶层/候选级旗标一致置真。
         self.assertTrue(result["llm_ranked"])
         self.assertEqual("model", result["ranking_mode"])
         self.assertEqual(
             ["000001", "600036", "600000"],
             [item["code"] for item in result["candidates"]],
         )
+        self.assertTrue(all(item["llm_ranked"] for item in result["candidates"]))
         self.assertTrue(result["persisted"])
-        # 契约验证通过（含重排块）。
+        # 投影形状仍通过严格契约（含重排块与 order 元数据）。
         validated = BuiltinScreeningRunResultPayload(
             **{key: value for key, value in result.items() if key != "_rerank_send_calls"}
         )
         assert validated.rerank is not None
         self.assertEqual("applied", validated.rerank.status)
+        self.assertEqual(["000001", "600036", "600000"], list(validated.rerank.order))
 
         stored = screening_service.BuiltinScreeningService(
             self.config, db_manager=self.db
         ).get_run(result["run_id"])
         assert stored is not None
+        # get_run 读回同一投影：采用序 + 真实旗标（零模型调用）。
         self.assertEqual(
             ["000001", "600036", "600000"],
             [item["code"] for item in stored["result"]["candidates"]],
         )
         self.assertTrue(stored["result"]["llm_ranked"])
         self.assertEqual("model", stored["result"]["ranking_mode"])
+        # 持久化形状（绕过投影直读存储 JSON）= 规则序 + additive 元数据。
+        raw = self._stored_raw_result(result["run_id"])
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in raw["candidates"]],
+        )
+        self.assertFalse(raw["llm_ranked"])
+        self.assertEqual("factor", raw["ranking_mode"])
+        self.assertTrue(all(not item["llm_ranked"] for item in raw["candidates"]))
+        self.assertEqual(["000001", "600036", "600000"], raw["rerank"]["order"])
+        self.assertNotIn("model_rerank_requested", stored["params"])
 
     def test_rerank_failure_persists_rule_order_with_status(self) -> None:
         result = self._screen(
@@ -505,20 +639,23 @@ class ScreeningServiceRerankTest(unittest.TestCase):
             attempt=_ok_attempt(),
         )
         result.pop("_rerank_send_calls")
-        # 模型给了重复码：拒绝，保留规则序并披露。
+        # 模型给了重复码：拒绝，保留规则序；typed rerank 块披露准确原因，
+        # 不再追加机器编码的 generic degradation 条目。
         self.assertFalse(result["llm_ranked"])
-        self.assertTrue(result["degradation"])
         self.assertEqual("fallback_invalid_response", result["rerank"]["status"])
+        self.assertNotIn(
+            "model_rerank_", " ".join(result.get("degradation") or [])
+        )
         stored = screening_service.BuiltinScreeningService(
             self.config, db_manager=self.db
         ).get_run(result["run_id"])
         assert stored is not None
         self.assertFalse(stored["result"]["llm_ranked"])
 
-    def test_history_readback_triggers_no_model_call(self) -> None:
+    def test_history_readback_and_list_project_adopted_without_model(self) -> None:
         result = self._screen(
             enable_model_rerank=True,
-            content=json.dumps({"order": ["600036", "000001", "600000"]}),
+            content=json.dumps({"order": ["600036", "000001", "600000"], "summary": "读回排序"}),
             attempt=_ok_attempt(),
         )
         result.pop("_rerank_send_calls")
@@ -530,10 +667,175 @@ class ScreeningServiceRerankTest(unittest.TestCase):
             side_effect=AssertionError("读回不得触发模型"),
         ):
             stored = svc.get_run(run_id)
+            listed = svc.list_runs()
         assert stored is not None
         self.assertEqual(
             ["600036", "000001", "600000"],
             [item["code"] for item in stored["result"]["candidates"]],
+        )
+        by_id = {run["run_id"]: run for run in listed}
+        self.assertEqual(
+            ["600036", "000001", "600000"],
+            [item["code"] for item in by_id[run_id]["result"]["candidates"]],
+        )
+        self.assertTrue(by_id[run_id]["result"]["llm_ranked"])
+
+    def test_mixed_history_reads_legacy_strict_rows_and_current_rows(self) -> None:
+        # 混合库回归：旧行（当前 dev strict reader 形状：Literal[False]/
+        # Literal["factor"]、无 rerank 键）与新的 applied 行共存时，
+        # get/list/复算全部可读且零额外模型调用；applied 行的**存储形状**
+        # 仍通过旧 strict 形状验证（回滚后旧代码读到真实规则序）。
+        legacy = self._screen()  # 规则运行：存储形状与 dev 旧行同形
+        legacy.pop("_rerank_send_calls")
+        adopted = self._screen(
+            enable_model_rerank=True,
+            content=json.dumps({"order": ["600036", "000001", "600000"], "summary": "混合排序"}),
+            attempt=_ok_attempt(),
+        )
+        adopted.pop("_rerank_send_calls")
+
+        from typing import Literal as _Literal
+
+        from pydantic import ConfigDict as _ConfigDict
+        from pydantic import create_model as _create_model
+        from pydantic import field_validator as _field_validator
+
+        from src.services.screening.contract import BuiltinScreeningCandidate as _Candidate
+
+        class _LegacyReaderCandidate(_Candidate):
+            """当前 dev strict reader 的关键差异形状：候选级 Literal[False]。"""
+
+            model_config = _ConfigDict(strict=True, frozen=True, extra="ignore")
+            llm_ranked: _Literal[False]
+
+        # create_model 构造（字符串下标在注解位置会被 pyflakes 当作前向
+        # 引用误报 F821）；ranking_mode 用校验器表达旧 reader 的
+        # Literal["factor"] 语义：非 "factor" 值验证失败。rerank 等未知键
+        # 按旧 reader 的 extra=ignore 语义跳过。
+        def _ranking_mode_is_factor(value: str) -> str:
+            if value != "factor":
+                raise ValueError("旧 strict reader 只接受 ranking_mode=factor")
+            return value
+
+        _LegacyReaderResult = _create_model(
+            "_LegacyReaderResult",
+            __config__=_ConfigDict(strict=True, frozen=True, extra="ignore"),
+            llm_ranked=(_Literal[False], ...),
+            ranking_mode=(str, ...),
+            candidates=(List[_LegacyReaderCandidate], ...),
+            __validators__={
+                "ranking_mode_is_factor": _field_validator("ranking_mode")(
+                    _ranking_mode_is_factor
+                )
+            },
+        )
+
+        svc = screening_service.BuiltinScreeningService(self.config, db_manager=self.db)
+        with patch.object(
+            screening_rerank,
+            "_send_rerank_content",
+            side_effect=AssertionError("混合读回不得触发模型"),
+        ):
+            listed = svc.list_runs()
+            by_id = {run["run_id"]: run for run in listed}
+            stored_legacy = svc.get_run(legacy["run_id"])
+            stored_adopted = svc.get_run(adopted["run_id"])
+            replay = svc.recompute_run(adopted["run_id"])
+
+        # 两行都经当前公共投影可读：旧行规则序、新行采用序。
+        assert stored_legacy is not None and stored_adopted is not None
+        self.assertFalse(stored_legacy["result"]["llm_ranked"])
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in stored_legacy["result"]["candidates"]],
+        )
+        self.assertTrue(stored_adopted["result"]["llm_ranked"])
+        self.assertEqual(
+            ["600036", "000001", "600000"],
+            [item["code"] for item in stored_adopted["result"]["candidates"]],
+        )
+        self.assertIn(legacy["run_id"], by_id)
+        self.assertIn(adopted["run_id"], by_id)
+        assert replay is not None
+        self.assertEqual(
+            ["600036", "000001", "600000"],
+            [item["code"] for item in replay["candidates"]],
+        )
+
+        # 存储形状（非投影）通过当前 dev strict reader 差异形状验证：
+        # 旧二进制读新库的两行都落在真实规则序 + false 旗标上。
+        for run_id in (legacy["run_id"], adopted["run_id"]):
+            raw = self._stored_raw_result(run_id)
+            reader = _LegacyReaderResult(**raw)
+            self.assertFalse(reader.llm_ranked)
+            self.assertEqual("factor", reader.ranking_mode)
+            self.assertEqual(
+                ["600000", "000001", "600036"],
+                [item.code for item in reader.candidates],
+            )
+
+    def test_corrupted_stored_order_surfaces_plain_rules_with_disclosure(self) -> None:
+        # 存储元数据损坏（重复码顶替缺失码、长度不变）：投影清除 applied
+        # 状态块、保持规则序 + 旗标 false + 诚实披露，不留 applied 配
+        # factor 旗标的沉默矛盾；存储侧 audit 证据不变。
+        result = self._screen(
+            enable_model_rerank=True,
+            content=json.dumps({"order": ["600036", "600000", "000001"], "summary": "损坏矩阵"}),
+            attempt=_ok_attempt(),
+        )
+        result.pop("_rerank_send_calls")
+        run_id = result["run_id"]
+
+        raw = self._stored_raw_result(run_id)
+        raw["rerank"]["order"] = ["600036", "600036", "600000"]
+        projected = screening_rerank.project_adopted_result(raw)
+        self.assertIsNone(projected["rerank"])
+        self.assertFalse(projected["llm_ranked"])
+        self.assertEqual("factor", projected["ranking_mode"])
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in projected["candidates"]],
+        )
+        self.assertTrue(
+            any("metadata_diverged" in note for note in projected["degradation"])
+        )
+
+        # order 缺失同样清除状态块；存储内 order 元数据保持不动。
+        raw = self._stored_raw_result(run_id)
+        self.assertTrue(raw["rerank"]["order"])  # 存储未被动过
+        raw["rerank"].pop("order")
+        projected_missing = screening_rerank.project_adopted_result(raw)
+        self.assertIsNone(projected_missing["rerank"])
+        self.assertFalse(projected_missing["llm_ranked"])
+        self.assertTrue(
+            any("metadata_diverged" in note for note in projected_missing["degradation"])
+        )
+
+        # 非字符串条目（数字码）不逐条强转：强转能让相等性检查通过、却把
+        # 非字符串留在 rerank.order 里撞 strict 历史序列化——按损坏走
+        # plain-rules 投影。
+        raw = self._stored_raw_result(run_id)
+        raw["rerank"]["order"] = [600036, "600000", "000001"]
+        projected_numeric = screening_rerank.project_adopted_result(raw)
+        self.assertIsNone(projected_numeric["rerank"])
+        self.assertFalse(projected_numeric["llm_ranked"])
+        self.assertTrue(
+            any("metadata_diverged" in note for note in projected_numeric["degradation"])
+        )
+
+        # 复算遇损坏元数据：保持复算规则序 + replay_diverged 披露（零模型）。
+        replay = {
+            "candidates": [dict(item) for item in raw["candidates"]],
+            "degradation": [],
+        }
+        restored = screening_rerank.restore_rerank_order_for_replay(replay, raw)
+        self.assertFalse(restored.get("llm_ranked"))
+        self.assertEqual(
+            ["600000", "000001", "600036"],
+            [item["code"] for item in restored["candidates"]],
+        )
+        self.assertTrue(
+            any("replay_diverged" in note for note in restored["degradation"])
         )
 
     def test_recompute_restores_stored_adopted_order_without_model(self) -> None:
@@ -618,10 +920,13 @@ class LoopbackNativeRerankTest(unittest.TestCase):
         return self.response_body, 200
 
     def _rerank_rows(self) -> List[Dict[str, Any]]:
+        # 用量行时间戳来自真实写入墙钟：查询窗口相对当前时间（±1 天），
+        # 不锚定会被日历抛下的固定月份。
+        now = datetime.now()
         return [
             row
             for row in self.db.get_llm_usage_records(
-                from_dt=datetime(2026, 12, 1), to_dt=datetime(2027, 1, 1), limit=50
+                from_dt=now - timedelta(days=1), to_dt=now + timedelta(days=1), limit=50
             )
             if row.get("call_type") == ENTRY_SCREEN_RERANK
         ]
@@ -659,7 +964,7 @@ class LoopbackNativeRerankTest(unittest.TestCase):
                     {
                         "message": {
                             "content": json.dumps(
-                                {"order": ["600036", "600000", "000001"]}
+                                {"order": ["600036", "600000", "000001"], "summary": "备用排序"}
                             )
                         },
                         "finish_reason": "stop",
@@ -741,6 +1046,57 @@ class LoopbackNativeRerankTest(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertEqual(120, rows[0]["prompt_tokens"])
         self.assertEqual(30, rows[0]["completion_tokens"])
+        self.assertEqual("known", rows[0]["completeness"])
+
+    def test_native_loopback_missing_stop_terminal_falls_back(self) -> None:
+        # 协调者真实 Uvicorn 反例：完整 reversed JSON 但响应没有终结帧
+        # （finish_reason 缺失）——不构成显式成功，回退同轮规则序并保持
+        # 审计行（normalized 全 NULL 的 unknown 行）。
+        self.response_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"order": ["600036", "600000", "000001"], "summary": "依据"}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+            }
+        ).encode()
+        result = self._screen(enable_model_rerank=True)
+        self.assertFalse(result["llm_ranked"])
+        self.assertEqual("fallback_truncated", result["rerank"]["status"])
+        self.assertIn("成功完成", result["rerank"]["reason"])
+        evidence = result["rerank"]["attempts"]
+        self.assertEqual(1, len(evidence))
+        self.assertTrue(evidence[0]["usage_known"])
+        self.assertEqual(1, len(self.requests))
+        rows = self._rerank_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual(18, rows[0]["total_tokens"])
+
+    def test_native_loopback_tool_calls_terminal_falls_back(self) -> None:
+        # finish_reason=tool_calls：非显式成功终结，同样 fail-closed。
+        self.response_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"order": ["600036", "600000", "000001"], "summary": "依据"}
+                            )
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ).encode()
+        result = self._screen(enable_model_rerank=True)
+        self.assertFalse(result["llm_ranked"])
+        self.assertEqual("fallback_truncated", result["rerank"]["status"])
 
     def test_native_loopback_truncated_valid_json_falls_back(self) -> None:
         # 语法合法、看似完整，但供应商标记 length：拒绝并回退同轮规则序。
@@ -771,7 +1127,7 @@ class LoopbackNativeRerankTest(unittest.TestCase):
                     {
                         "message": {
                             "content": json.dumps(
-                                {"order": ["600036", "600000", "000001"]}
+                                {"order": ["600036", "600000", "000001"], "summary": "依据"}
                             )
                         },
                         "finish_reason": "stop",
@@ -781,23 +1137,25 @@ class LoopbackNativeRerankTest(unittest.TestCase):
             }
         ).encode()
         result = self._screen(enable_model_rerank=True)
-        # 供应商显式零用量不阻止采用合法排序。
+        # 供应商显式零用量不阻止采用合法排序（显式零是 known）。
         self.assertTrue(result["llm_ranked"])
+        self.assertTrue(result["rerank"]["attempts"][0]["usage_known"])
         rows = self._rerank_rows()
         self.assertEqual(1, len(rows))
         self.assertEqual(0, rows[0]["prompt_tokens"])
         self.assertEqual(0, rows[0]["completion_tokens"])
+        self.assertEqual("known", rows[0]["completeness"])
 
     def test_native_loopback_missing_usage_stays_unknown(self) -> None:
         # 供应商缺报用量：出站仍有一条 screen_rerank 行（归一化数值 NULL），
-        # 不得把未知记成确认零。
+        # 不得把未知记成确认零；读回 API 以 unknown completeness 披露。
         self.response_body = json.dumps(
             {
                 "choices": [
                     {
                         "message": {
                             "content": json.dumps(
-                                {"order": ["600000", "000001", "600036"]}
+                                {"order": ["600000", "000001", "600036"], "summary": "依据"}
                             )
                         },
                         "finish_reason": "stop",
@@ -805,11 +1163,49 @@ class LoopbackNativeRerankTest(unittest.TestCase):
                 ]
             }
         ).encode()
-        self._screen(enable_model_rerank=True)
+        result = self._screen(enable_model_rerank=True)
+        self.assertFalse(result["rerank"]["attempts"][0]["usage_known"])
         rows = self._rerank_rows()
         self.assertEqual(1, len(rows))
-        self.assertIsNone(rows[0].get("normalized_prompt_tokens"))
-        self.assertIsNone(rows[0].get("normalized_completion_tokens"))
+        self.assertEqual("unknown", rows[0]["completeness"])
+        self.assertEqual(
+            ["prompt_tokens", "completion_tokens", "total_tokens"],
+            rows[0]["unknown_fields"],
+        )
+
+    def test_native_loopback_total_only_usage_known_total_unknown_evidence(self) -> None:
+        # 协调者反例：供应商只报 total_tokens=11（无 prompt/completion）时，
+        # 审计行如实记账 known 总量（SQLite normalized_total=11；读回 API
+        # 用 legacy total_tokens 与 completeness/unknown_fields 披露分项缺
+        # 报），rerank.attempts 的 usage_known 与 canonical 汇总同源为 True。
+        self.response_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"order": ["600036", "600000", "000001"], "summary": "依据"}
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"total_tokens": 11},
+            }
+        ).encode()
+        result = self._screen(enable_model_rerank=True)
+        self.assertEqual("applied", result["rerank"]["status"])
+        evidence = result["rerank"]["attempts"]
+        self.assertEqual(1, len(evidence))
+        self.assertTrue(evidence[0]["usage_known"])
+        self.assertIsInstance(evidence[0]["usage_record_id"], int)
+        rows = self._rerank_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual(11, rows[0]["total_tokens"])
+        self.assertEqual("partial", rows[0]["completeness"])
+        self.assertEqual(
+            ["prompt_tokens", "completion_tokens"], rows[0]["unknown_fields"]
+        )
 
 
 class _LoopbackHandler(BaseHTTPRequestHandler):

@@ -174,7 +174,10 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["strategy"], "volume_breakout")
         service_mock.return_value.screen.assert_called_once_with(
-            max_results=5, strategy="volume_breakout", compat_allowed=True
+            max_results=5,
+            strategy="volume_breakout",
+            compat_allowed=True,
+            enable_model_rerank=False,
         )
 
     def test_queued_compat_task_pins_builtin_engine_and_projects_score(self) -> None:
@@ -208,7 +211,10 @@ class AlphaSiftCompatApiTestCase(unittest.TestCase):
                 body["result"]["candidates"][0]["final_score"],
             )
             service_mock.return_value.screen.assert_called_once_with(
-                max_results=3, strategy="dual_low", compat_allowed=True
+                max_results=3,
+                strategy="dual_low",
+                compat_allowed=True,
+                enable_model_rerank=False,
             )
         finally:
             task_queue._tasks.pop(task_id, None)
@@ -484,7 +490,10 @@ class BuiltinExecutionGateTestCase(unittest.TestCase):
                     response = self._post_builtin(config, task=False)
                 self.assertEqual(response.status_code, 200)
                 service_mock.return_value.screen.assert_called_once_with(
-                    max_results=5, strategy="dual_low", compat_allowed=True
+                    max_results=5,
+                    strategy="dual_low",
+                    compat_allowed=True,
+                    enable_model_rerank=False,
                 )
 
     def test_omitted_and_explicit_external_keep_strict_unavailable(self) -> None:

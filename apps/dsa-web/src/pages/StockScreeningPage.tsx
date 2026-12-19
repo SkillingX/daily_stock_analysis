@@ -1671,7 +1671,9 @@ const StockScreeningPage: React.FC = () => {
             <h2 className="text-base font-semibold text-foreground">选股结果</h2>
             <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary-text">
               {isBuiltinRun
-                ? '内置引擎按固定规则评分排序；候选不追加新闻或基本面增强，因子披露见展开详情。'
+                ? screenMeta?.llmRanked
+                  ? '候选顺序为已采用的模型重排结果，评分与因子披露仍来自内置固定规则；候选不追加新闻或基本面增强，因子披露见展开详情。'
+                  : '内置引擎按固定规则评分排序；候选不追加新闻或基本面增强，因子披露见展开详情。'
                 : 'AlphaSift 返回候选后，DSA 会对前几名补充行情、基本面、新闻和辅助摘要。'}
             </p>
           </div>

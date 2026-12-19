@@ -1258,19 +1258,28 @@ describe('StockScreeningPage', () => {
       await screen.findByText(/模型重排已采用（test-model）：回环排序/)
     ).toBeInTheDocument();
     expect(screen.getByText(/引擎：内置规则 v1\.2 · 模型重排（已采用）/)).toBeInTheDocument();
+    // 采用结果的结果介绍如实说明顺序来源与规则分事实。
+    expect(
+      screen.getByText(/候选顺序为已采用的模型重排结果，评分与因子披露仍来自内置固定规则/)
+    ).toBeInTheDocument();
   });
 
   it('shows the fallback reason without machine status or the zero-request claim', async () => {
     getAlphaSiftStatus.mockResolvedValueOnce(builtinRerankStatus());
-    screenStocks.mockResolvedValueOnce(
-      builtinRerankResult({
+    // 后端不再把模型回退写入 generic degradation（typed rerank.reason 是
+    // 唯一权威解释）；无关 baseline 降级保持原样可见。
+    screenStocks.mockResolvedValueOnce({
+      ...builtinRerankResult({
         status: 'fallback_truncated',
-        reason: '模型响应被截断或终结状态不可确认（finish_reason=length），拒绝采纳',
+        reason: '模型响应终结状态不可确认为成功完成（finish_reason=length），拒绝采纳',
         requestedCount: 1,
         model: 'test-model',
         summary: '',
       }),
-    );
+      degradation: [
+        'snapshot_vendor_clock_age_hours=23.5: 供应商观测时点早于抓取墙钟',
+      ],
+    });
 
     render(<StockScreeningPage />);
 
@@ -1278,10 +1287,16 @@ describe('StockScreeningPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /内置引擎/ }));
     fireEvent.click(screen.getByRole('button', { name: /运行选股/ }));
     // 回退可能已经计费：不得声称「零生成调用」，机器状态码不面向用户。
-    expect(await screen.findByText(/模型重排未采用：模型响应被截断/)).toBeInTheDocument();
+    expect(await screen.findByText(/模型重排未采用：模型响应终结状态不可确认/)).toBeInTheDocument();
     expect(await screen.findByText(/规则排序＋未采纳/)).toBeInTheDocument();
     expect(screen.queryByText(/零生成调用/)).not.toBeInTheDocument();
     expect(screen.queryByText(/fallback_truncated/)).not.toBeInTheDocument();
+    // 机器编码的回退条目不再在 generic 降级区重复出现；baseline 降级保留。
+    expect(screen.queryByText(/model_rerank_fallback_truncated/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/模型响应终结状态不可确认为成功完成/)).toHaveLength(1);
+    expect(
+      screen.getByText(/供应商观测时点早于抓取墙钟/)
+    ).toBeInTheDocument();
   });
 
   const _builtinUiStatus = (builtinEnabled: boolean) => ({

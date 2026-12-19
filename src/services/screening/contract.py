@@ -53,8 +53,9 @@ class BuiltinScreeningCandidate(BaseModel):
 class BuiltinScreeningRerankAttempt(BaseModel):
     """重排物理请求的 attempt 证据（脱敏摘要；权威逐笔行在 llm_usage）。
 
-    只反映 owning attempt（产出本次响应内容的物理请求）；参数恢复/备用
-    部署产生的更早物理尝试以既有 llm_usage 逐笔行为准，不在结果载荷重复。
+    反映同一逻辑运行内**全部**物理 attempt：参数恢复、备用部署、排队
+    超时与产出本次响应内容的出站请求都在列，各自链接自己的审计行 id；
+    只观测，不重复记账。
     """
 
     model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
@@ -63,8 +64,9 @@ class BuiltinScreeningRerankAttempt(BaseModel):
     outbound: bool
     wire_model: Annotated[str, Field(max_length=120)] = ""
     usage_presence: Literal["provided", "absent", "unset"]
-    # known：供应商实际报了可用归一化用量（显式零值也是 known）；
-    # unknown：出站但供应商缺报或报了不可归一的用量。
+    # known：供应商实际报了任一可归一化核心用量（显式零值、仅 total 同样
+    # 算，与 summarize_attempts/审计行 completeness 同源）；unknown：出站
+    # 但供应商缺报或报了不可归一的用量；None：未观测到响应。
     usage_known: Optional[bool] = None
     usage_record_id: Optional[int] = None
 
@@ -75,7 +77,10 @@ class BuiltinScreeningRerankStatus(BaseModel):
     ``status`` 区分采用与各类 fail-closed 回退；``reason`` 面向用户披露
     准确原因（不回显模型返回的外来标识或异常文本）；``model`` 是实际
     出站的 wire 模型（来源披露）；``summary`` 是模型给出的有界排序依据
-    （仅 applied 时非空）；``attempts`` 是 owning attempt 的脱敏证据。
+    （仅 applied 时非空）；``attempts`` 是同一逻辑运行全部物理 attempt
+    的脱敏证据；``order`` 是 applied 时的紧凑采用序（additive 元数据：
+    持久化候选保持规则序，公共响应经 ``project_adopted_result`` 恢复此
+    序，回退旧代码读到真实规则序）。
     """
 
     model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
@@ -91,9 +96,13 @@ class BuiltinScreeningRerankStatus(BaseModel):
     ]
     reason: Annotated[str, Field(min_length=1, max_length=300)]
     requested_count: Annotated[int, Field(ge=0)]
+    # 采用序 = 候选代码从高到低、恰好一次（长度由候选集决定，随
+    # requested_max_results ≤ 100 的契约有界）；回退运行恒为空。
+    order: List[str] = Field(default_factory=list)
     model: Annotated[str, Field(max_length=120)] = ""
     summary: Annotated[str, Field(max_length=300)] = ""
-    attempts: List[BuiltinScreeningRerankAttempt] = Field(default_factory=list, max_length=32)
+    # 无数量上限：有界 failover 链的完整证据不得把整轮契约验证变成失败。
+    attempts: List[BuiltinScreeningRerankAttempt] = Field(default_factory=list)
 
 
 class BuiltinScreeningRunResultPayload(BaseModel):
