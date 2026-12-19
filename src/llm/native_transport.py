@@ -1090,14 +1090,40 @@ class _PumpedByteStream:
         级探针；``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。
         非流式响应体读取（``check_stop=False``）不在途中中断：#183 语义是
         已出站的完整响应返回后按取消事实记账，取消只阻止新工作。
+
+        body 读取阶段（流式 SSE 与非流式 JSON 共用的唯一 body 边界）的
+        传输失败在这里归一为既有可回退 native 错误，不再把 httpx 原始
+        异常漏过部署循环（对端在声明 Content-Length 前断开、半截响应等）：
+        header 等待期的 send/连接归因仍由 ``wait_for_headers`` →
+        ``_raise_for_send_failure`` 专用路径持有，出站事实已在 header
+        成功后记账。零交付时 ``failoverable=True`` 交还部署推进；已有
+        交付事实的部分交付终局优先级由 ``NativeStreamIterator``
+        ``_finalize_stop`` 既有裁定保持。
         """
-        for kind, payload in self._events(deadline, check_stop=check_stop, window=window):
-            if kind == "eof":
-                return
-            if kind == "headers":
-                # headers 已被 wait_for_headers 消费；body 模式不会出现。
-                continue
-            yield payload
+        try:
+            for kind, payload in self._events(
+                deadline, check_stop=check_stop, window=window
+            ):
+                if kind == "eof":
+                    return
+                if kind == "headers":
+                    # headers 已被 wait_for_headers 消费；body 模式不会出现。
+                    continue
+                yield payload
+        except httpx.TimeoutException as exc:
+            # 传输层超时：有窗口路径已在 _events 按阶段归属转换（到不了
+            # 这里）；无窗口（普通路径）body 读同受共享总体预算。
+            raise NativeTimeoutError(
+                "native transport read timeout while bytes were "
+                "still arriving",
+                failoverable=True,
+                timeout_phase="response_total",
+            ) from exc
+        except httpx.HTTPError as exc:
+            # 类型化保持与 send 失败同一文案家族（只含异常类名，无请求内容）。
+            raise NativeProviderError(
+                f"native transport request failed: {type(exc).__name__}"
+            ) from exc
 
     def stop(self) -> None:
         # 幂等：终结出口（_finalize_stop 与既有 close 收尾）会先后到达，

@@ -223,12 +223,17 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                         pass
                     return
                 if mode == "sse_then_drop":
-                    # 发出给定帧后直接断开连接（无终结帧）。
+                    # 发出给定帧后直接断开连接（无终结帧）。content_length_extra
+                    # 声明超出实际写出的 Content-Length：对端在声明长度前关闭
+                    # → httpx 截断传输失败（区别于不声明长度时的干净 EOF）。
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
-                    self.end_headers()
                     payload = sse_bytes(behavior["frames"], done=False)
+                    extra = int(behavior.get("content_length_extra") or 0)
+                    if extra:
+                        self.send_header("Content-Length", str(len(payload) + extra))
+                    self.end_headers()
                     self.wfile.write(payload)
                     self.wfile.flush()
                     self.close_connection = True
@@ -632,19 +637,32 @@ with run.bind():
     assert rows[1]["outbound"] is False
 
 
+@pytest.mark.parametrize(
+    ("content_length_extra", "expected_cause"),
+    [(0, "eof_without_terminal"), (512, "transport_error")],
+)
 def test_buffered_stream_drop_structured_partial_no_replay(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path,
+    provider: tuple[str, dict[str, Any]],
+    content_length_extra: int,
+    expected_cause: str,
 ) -> None:
     """分析器私有缓冲的流中断（部分文本从未到达调用方）→ 结构化部分交付终局。
 
     #194 时序契约：已向流消费交付过有意义文本的物理请求不得被同请求
     重放（同别名部署推进/非流式回退都不再重发）——progress 回调只收到
     字符计数值，"PARTIAL-" 文本从未作为文本暴露给调用方，调用方拿到
-    结构化部分交付错误（零内部重试、恰好一次物理出站、截断终态）。
+    结构化部分交付错误（零内部重试、恰好一次物理出站、截断终态）。中断
+    形态参数化：干净 EOF（cause=eof_without_terminal）与声明 Content-Length
+    超出实际写出的截断（cause=transport_error），两者都保持零重放优先。
     """
     base, observed = provider
     observed["script"] = [
-        {"mode": "sse_then_drop", "frames": [_content_frame("PARTIAL-")]},
+        {
+            "mode": "sse_then_drop",
+            "frames": [_content_frame("PARTIAL-")],
+            "content_length_extra": content_length_extra,
+        },
         {"content": "FRESH-FULL-TEXT"},
     ]
     result = run_native(
@@ -665,7 +683,7 @@ with run.bind():
         raise SystemExit("expected partial delivery error")
     except NativePartialDeliveryError as exc:
         assert exc.delivered_chars == len("PARTIAL-"), vars(exc)
-        assert exc.cause == "eof_without_terminal", exc.cause
+        assert exc.cause == {expected_cause!r}, exc.cause
     assert all(isinstance(v, int) for v in progress), progress  # 只交付计数，不交付文本
 {print_attempts_expr()}''',
     )
@@ -756,19 +774,26 @@ with run.bind():
     assert rows[1]["status"] == "ok" and rows[1]["outbound"] is True
 
 
+@pytest.mark.parametrize("content_length_extra", [0, 512])
 def test_ordinary_same_alias_metadata_eof_advances_deployment(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], content_length_extra: int
 ) -> None:
     """同别名双部署的纯元数据 EOF：普通分析流式推进到同别名下一部署（#194）。
 
-    两个部署同 model_name 不同 api_base：首部署只回角色帧后干净 EOF，
-    第二部署健康——普通分析不得退回首部署重发 JSON（基线缺陷：SSE+JSON
-    两次出站同落首部署），而是同别名推进并取回备用部署完整流。
+    两个部署同 model_name 不同 api_base：首部署只回角色帧后断流，第二
+    部署健康——普通分析不得退回首部署重发 JSON（基线缺陷：SSE+JSON 两次
+    出站同落首部署），而是同别名推进并取回备用部署完整流。断流形态参数
+    化：不声明长度的干净 EOF，与声明 Content-Length 超出实际写出的截断
+    （httpx 截断传输失败同归一为可回退 native 错误，#194 审查复现形态）。
     """
     base, observed = provider
     backup_text = "BACKUP-FINISH-" + "甲" * 200
     observed["script"] = [
-        {"mode": "sse_then_drop", "frames": [_metadata_frame()]},
+        {
+            "mode": "sse_then_drop",
+            "frames": [_metadata_frame()],
+            "content_length_extra": content_length_extra,
+        },
         {
             "mode": "sse",
             "frames": [_content_frame(backup_text), _finish_frame()],
@@ -795,7 +820,12 @@ with run.bind():
     assert observed["requests"][0]["path"] == "/v1/chat/completions"
     assert observed["requests"][1]["path"] == "/v1/backup/chat/completions"
     rows = attempt_rows(result)
-    assert rows[0]["status"] == "truncated" and rows[0]["outbound"] is True
+    # 干净 EOF（流不完整）落 truncated；声明长度的物理截断是传输失败
+    # （provider_error）；两者都记出站并交还部署推进。
+    assert rows[0]["status"] == (
+        "truncated" if not content_length_extra else "provider_error"
+    )
+    assert rows[0]["outbound"] is True
     assert rows[1]["status"] == "ok" and rows[1]["outbound"] is True
 
 
@@ -878,25 +908,36 @@ assert text == {answer.strip()!r}, text
     assert request.get("thinking") == {"type": "adaptive"}, request
 
 
+@pytest.mark.parametrize(
+    ("failure_usage", "failed_row"),
+    [
+        ({"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}, ["market_review", 5, 5, 1]),
+        ({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, ["market_review", 0, 0, 1]),
+        # 供应商未报用量的真实被拒出站：恰一未知行——legacy 兼容列保持 0
+        # 表示，normalized 列 NULL，与显式已知零（normalized=0）可区分。
+        (None, ["market_review", 0, None, 1]),
+    ],
+)
 def test_market_review_generate_text_reports_known_failed_and_winner_usage(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path,
+    provider: tuple[str, dict[str, Any]],
+    failure_usage: dict[str, int] | None,
+    failed_row: list[Any],
 ) -> None:
-    """大盘复盘原生逐物理请求记账（#194）：失败已报用量与胜者各行一条。
+    """大盘复盘原生逐物理请求记账（#194）：失败部署与胜者各行一条。
 
-    两个同别名部署（不同网关路径）：首部署 503 且已报 usage 5，第二部署
-    成功报 usage 18——SQLite 恰两行 market_review 审计（含失败已报用量），
+    两个同别名部署（不同网关路径）：首部署 503（usage 形态参数化：显式
+    5 / 显式 0 / 缺席），第二部署成功报 usage 18——SQLite 恰两行
+    market_review 审计。被拒部署的真实出站无论是否报用量都恰一行：已报
+    用量按原值落行（含已知零），未报用量落未知行（normalized NULL），
     winner 不重复写第二行；两行都带既有 legacy winner 的消息指纹元数据。
     """
     base, observed = provider
+    rejection: dict[str, Any] = {"error": {"message": "Controlled primary rejection"}}
+    if failure_usage is not None:
+        rejection["usage"] = failure_usage
     observed["script"] = [
-        {
-            "mode": "status",
-            "code": 503,
-            "payload": {
-                "error": {"message": "Controlled primary rejection"},
-                "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
-            },
-        },
+        {"mode": "status", "code": 503, "payload": rejection},
         {"content": "market winner", "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}},
     ]
     result = run_native(
@@ -909,7 +950,8 @@ DatabaseManager.get_instance()
 assert GeminiAnalyzer().generate_text("market review") == "market winner"
 conn = sqlite3.connect(os.environ["DATABASE_PATH"])
 print("USAGE-ROWS:" + json.dumps(conn.execute(
-    "SELECT call_type, total_tokens, messages_hmac IS NOT NULL FROM llm_usage ORDER BY id"
+    "SELECT call_type, total_tokens, normalized_total_tokens, "
+    "messages_hmac IS NOT NULL FROM llm_usage ORDER BY id"
 ).fetchall()))
 ''',
         deployments=[
@@ -926,8 +968,8 @@ print("USAGE-ROWS:" + json.dumps(conn.execute(
         if line.startswith("USAGE-ROWS:")
     ][0]
     assert rows == [
-        ["market_review", 5, 1],
-        ["market_review", 18, 1],
+        failed_row,
+        ["market_review", 18, 18, 1],
     ], rows
 
 

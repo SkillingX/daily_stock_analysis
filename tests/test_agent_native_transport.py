@@ -85,6 +85,20 @@ def native_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tupl
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
+                body_extra = int(behavior.get("content_length_extra") or 0)
+                if body_extra:
+                    # 声明超出实际写出的 Content-Length：对端在声明长度前
+                    # 截断（httpx 截断传输失败），区别于不声明长度时的干净 EOF。
+                    declared = b"".join(
+                        ("data: " + json.dumps({
+                            "id": "fixture", "object": "chat.completion.chunk",
+                            "created": 0, "model": "fixture", **frame,
+                        }) + "\n\n").encode()
+                        for frame in frames
+                    )
+                    if behavior.get("done", True):
+                        declared += b"data: [DONE]\n\n"
+                    self.send_header("Content-Length", str(len(declared) + body_extra))
                 self.end_headers()
                 for index, frame in enumerate(frames):
                     frame_gap = float(state.get("frame_delay") or 0)
@@ -314,14 +328,17 @@ def test_native_metadata_only_drop_falls_back_to_backup_model(
     assert rows and rows[0]["total_tokens"] == 5
 
 
+@pytest.mark.parametrize("content_length_extra", [0, 512])
 def test_native_same_alias_metadata_eof_advances_same_alias_deployment(
-    native_env: tuple[dict[str, Any], dict[str, Any]],
+    native_env: tuple[dict[str, Any], dict[str, Any]], content_length_extra: int
 ) -> None:
-    """同别名部署的纯元数据 EOF：共享预算内推进到同别名下一部署（#194）。
+    """同别名部署的纯元数据断流：共享预算内推进到同别名下一部署（#194）。
 
     主别名两个部署（同 model_name 不同 api_base）：首个部署只回角色帧后
-    干净 EOF，第二个部署健康——Agent 不得只停在首部署报终结证据失败，
-    而是逐部署推进并取回备用部署的完整回合。
+    断流，第二个部署健康——Agent 不得只停在首部署报终结证据失败，
+    而是逐部署推进并取回备用部署的完整回合。断流形态参数化：不声明长度
+    的干净 EOF，与声明 Content-Length 超出实际写出的截断（httpx 截断
+    传输失败同归一为可回退 native 错误，#194 审查复现形态）。
     """
     env, state = native_env
     config = env["config"]
@@ -329,8 +346,12 @@ def test_native_same_alias_metadata_eof_advances_same_alias_deployment(
     config.llm_model_list[1]["model_name"] = config.agent_litellm_model
     config.litellm_fallback_models = []
     state["script_queue"] = [
-        # 首部署：合法角色元数据帧后干净 EOF（无终结帧，零交付）。
-        {"frames": [{"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}], "done": False},
+        # 首部署：合法角色元数据帧后断流（无终结帧，零交付）。
+        {
+            "frames": [{"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}],
+            "done": False,
+            "content_length_extra": content_length_extra,
+        },
         # 同别名第二部署：完整文本回合。
         {"frames": [
             {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "同别名恢复"}, "finish_reason": None}]},
@@ -405,18 +426,27 @@ def test_native_failed_deployment_usage_stays_isolated_from_winner(
     assert not winner.usage_provided and winner.usage_presence == "absent", winner
 
 
+@pytest.mark.parametrize("content_length_extra", [0, 512])
 def test_native_delivered_tool_delta_drop_ends_without_fallback_or_execution(
-    native_env: tuple[dict[str, Any], dict[str, Any]],
+    native_env: tuple[dict[str, Any], dict[str, Any]], content_length_extra: int
 ) -> None:
-    """已交付工具 delta 后断流：结构化部分交付终局——零回退、零执行。"""
+    """已交付工具 delta 后断流：结构化部分交付终局——零回退、零执行。
+
+    断流形态参数化：干净 EOF 与声明 Content-Length 超出实际写出的截断
+    （httpx 截断传输失败），两者都保持部分交付终局优先于回退。
+    """
     env, state = native_env
     state["script_queue"] = [
-        {"done": False, "frames": [
-            {"choices": [{"index": 0, "delta": {"tool_calls": [
-                {"index": 0, "id": "incomplete-native", "type": "function",
-                 "function": {"name": "get_stock_backtest_summary", "arguments": "{"}},
-            ]}, "finish_reason": None}]},
-        ]},
+        {
+            "done": False,
+            "content_length_extra": content_length_extra,
+            "frames": [
+                {"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "incomplete-native", "type": "function",
+                     "function": {"name": "get_stock_backtest_summary", "arguments": "{"}},
+                ]}, "finish_reason": None}]},
+            ],
+        },
     ]
     from src.agent.llm_adapter import LLMToolAdapter
 

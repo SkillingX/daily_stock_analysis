@@ -634,15 +634,15 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     Exactly one row per attempt: rows with real provider usage (including
     failures that carried provider usage and each parameter-recovery/
     fallback retry) keep their normalized fields; for the ordinary report
-    entry an actual outbound whose provider never reported usage still owns
-    one unknown row — the numeric compatibility columns keep the legacy 0
-    representation while the normalized columns stay NULL and
-    cache_observation stays ``no_usage``, so dashboards can distinguish an
-    explicit known zero from an unreported outbound. Pre-outbound
-    terminations (queue timeout, stopped before outbound) and in-flight
-    cancellations write nothing and never fabricate a row id. A db failure
-    leaves the id None (the row was not written), so a later finalize may
-    retry — unchanged failure semantics.
+    and market review entries an actual outbound whose provider never
+    reported usage still owns one unknown row — the numeric compatibility
+    columns keep the legacy 0 representation while the normalized columns
+    stay NULL and cache_observation stays ``no_usage``, so dashboards can
+    distinguish an explicit known zero from an unreported outbound. Pre-
+    outbound terminations (queue timeout, stopped before outbound) and
+    in-flight cancellations write nothing and never fabricate a row id.
+    A db failure leaves the id None (the row was not written), so a later
+    finalize may retry — unchanged failure semantics.
     """
     # The attempt's entry snapshot, not the ContextVar: streams may be
     # consumed after the business scope that created them has exited.
@@ -683,8 +683,10 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     # Per-physical-outbound audit: an outbound attempt whose provider never
     # reported usage still gets its row at final state — never earlier, so
     # late raw usage adoption (stream tail, error body) cannot be masked by
-    # the usage_record_id guard. Other entries keep usage-only rows.
-    if entry != ENTRY_ANALYSIS or not attempt.outbound:
+    # the usage_record_id guard. Ordinary report and market review share the
+    # same rule (one row per physical attempt); other entries keep
+    # usage-only rows.
+    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW) or not attempt.outbound:
         return
     if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
         return

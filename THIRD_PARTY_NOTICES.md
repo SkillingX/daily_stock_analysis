@@ -36,7 +36,7 @@ engine module, the completed-daily-bar features module, and the strategy
 YAML assets) records the source revisions and modification status in its
 module docstring or file header. The repository root `LICENSE`
 remains the MIT license of this repository and covers original code; the
-Apache License applies only to the AlphaSift-derived screening module
-identified above. The external AlphaSift engine (`alphasift` dependency in
+Apache License applies only to the AlphaSift-derived files identified
+above. The external AlphaSift engine (`alphasift` dependency in
 `requirements.txt`) is consumed through its own adapter layer and remains
 governed by its upstream license.
