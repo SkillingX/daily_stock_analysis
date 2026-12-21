@@ -339,7 +339,8 @@ def run_supply_chain_agent(
         "chokepoints(数组，元素：{type(取 patent/capacity/geo/tech/cert 之一), description(字符串), "
         "confidence(取 high/medium/low)})、upstream(字符串数组)、downstream(字符串数组)、"
         "bargaining_power(字符串)、us_china_chain(对象：{role, substitution_progress, sanction_risk, "
-        "dual_chain_impact}，低相关行业可省略该对象)、"
+        "dual_chain_impact}；与中美双链低相关的行业输出 null 或省略该键，"
+        "该字段只能是对象或 null，禁止写字符串说明)、"
         "verification_status(取 confirmed/partial/conflict/unverified/not_applicable 之一)。\n"
         "所有具体客户/份额/产能数字必须带来源等级标签；取不到就写 inferred 并说明依据。"
     )

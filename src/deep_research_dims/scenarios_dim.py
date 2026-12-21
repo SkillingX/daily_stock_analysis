@@ -33,6 +33,24 @@ NON_VALUATION_SCOPE = (
 # 前缀不动，不会跨原句拼出动作；载荷文本不变。
 QUALITATIVE_SCENARIOS_TAIL = "；以下为基于已完成研究的定性情景与观察条件。"
 
+# Choice 域 SourceReadError reason_code → 人话（600519 二轮从 targets 分支提取
+# 共享）：键是内部受控错误码（cross_source_validator 白名单归一），不是供应商
+# 原始文本；未知码由调用方以固定文案兜底，不透传未经校验的供应商字符串。
+# 文案保持 targets 分支既有原文（带 Choice 前缀与目标价语境），sector_dim 的
+# choice:industry:* 诊断直接复用同一映射，iFinD 域码用 sector_dim 自身文案表。
+SOURCE_READ_ERROR_CAUSES = {
+    "authentication_failed": "Choice登录验证暂未通过",
+    "permission_denied": "Choice权限未覆盖此项数据",
+    "quota_exhausted": "Choice调用额度受限",
+    "rate_limited": "Choice接口临时限流",
+    "timeout": "Choice查询超时",
+    "query_timeout": "Choice查询超时",
+    "login_timeout": "Choice登录超时",
+    "lock_wait_timeout": "Choice连接排队等待超时",
+    "budget_exhausted": "本次取数预算已用尽，目标价查询未发出",
+    "sdk_unavailable": "Choice数据连接尚未就绪",
+}
+
 
 def catalyst_segment(catalysts: Sequence[str]) -> str:
     """情景回退叙事的催化块「后续观察/催化：A；B。」（取前三条原文）：builder 与报告展示层的
@@ -165,18 +183,11 @@ def build_scenarios_dim(
         # 在查询失败时不写入 targets 键，因此错误分支必须先于契约检查。
         target_errors = [error for error in research.get("errors") or [] if error.startswith("choice:targets:")]
         if target_errors:
-            cause = {
-                "authentication_failed": "Choice登录验证暂未通过",
-                "permission_denied": "当前Choice权限未覆盖此项数据",
-                "quota_exhausted": "Choice调用额度受限",
-                "rate_limited": "Choice接口临时限流",
-                "timeout": "Choice查询超时",
-                "query_timeout": "Choice查询超时",
-                "login_timeout": "Choice登录超时",
-                "lock_wait_timeout": "Choice连接排队等待超时",
-                "budget_exhausted": "本次取数预算已用尽，目标价查询未发出",
-                "sdk_unavailable": "Choice数据连接尚未就绪",
-            }.get(target_errors[0].rsplit(":", 1)[-1], "Choice查询未完成")
+            cause = SOURCE_READ_ERROR_CAUSES.get(
+                target_errors[0].rsplit(":", 1)[-1], "Choice查询未完成"
+            )
+            if target_errors[0].rsplit(":", 1)[-1] == "budget_exhausted":
+                cause = "本次取数预算已用尽，目标价查询未发出"
             suffix = "" if target_errors[0].rsplit(":", 1)[-1] in {"budget_exhausted", "lock_wait_timeout"} else "恢复数据连接后可重新生成。"
             reason = f"机构目标价尚未取得：{cause}，暂时无法提供估值参考。{suffix}".rstrip("。") + "。"
         else:
