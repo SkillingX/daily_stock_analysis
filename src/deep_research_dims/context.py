@@ -144,6 +144,10 @@ def industry_hint_from_research(research: Dict[str, Any], boards: Any) -> str:
 
     issue #71：iFinD 行业要求名称齐备且无错误；供应商未回显分类版本，提示只
     用名称文本，不把请求里的版本写成返回事实；boards 兜底语义不变。
+    600519 二轮收敛：严格口径保持——级别/截止日期未回显（仅
+    ``industry_metadata_missing``）的名称不作行业提示，不覆盖具备口径的
+    Choice 值（与 research_omit 的省去判定同口径）；该名称仅由 sector_dim
+    列作低优先级未核验提示，完整正式记录优先。
     """
     hint = ""
     choice_industry = (research or {}).get("industry") or {}

@@ -177,6 +177,19 @@ def test_industry_probe_keeps_confirmed_metadata_only():
     assert missing["name"] is None and "no_sw_industry" in missing["errors"]
 
 
+def test_industry_empty_cell_is_missing_not_placeholder():
+    """空行业单元格按缺失处理（行业如实缺席），不得造占位名。
+
+    生产链路 `_ifind_tables` 的行值恒为 str（markdown 单元格），None 防御
+    （`str(None)` → 字面 "None" 名）为纵深防御，由解析处显式判空承载。
+    """
+    env = deepcopy(INDUSTRY_ENV)
+    env["data"]["answer"] = INDUSTRY_ENV["data"]["answer"].replace("|电子|", "||")
+    industry = _parse_industry(_ifind_data(env), "688183")
+    assert industry["name"] is None
+    assert "no_sw_industry" in industry["errors"]
+
+
 def test_undated_combined_reply_is_not_qualified_and_reason_is_kept(monkeypatch):
     """「最新」字面日期回执：候选不得合格，行业元数据缺失原因保留。"""
     from data_provider.cross_source_validator import reading_input_reasons
@@ -318,8 +331,63 @@ def test_undated_ifind_candidates_do_not_overwrite_qualified_choice(choice_trans
     assert valuation["pe_ratio"] == 11.0 and valuation["pb_ratio"] == 2.5
     assert valuation["total_mv"] == 56200860000.0
     assert result["valuation"]["field_meta"]["pe_ratio"]["source"] == "choice"
-    # 行业不合格原因保留在诊断，不静默丢弃
-    assert any("ifind:industry:industry_metadata_missing" in item for item in result["research"]["errors"])
+    # 600519 二轮收敛：级别/截止日期未回显（industry_metadata_missing）的名称
+    # 不作为正式行业——正式 industry_ifind 键不出现，仅落入独立提示键供
+    # sector_dim 列作低优先级未核验提示；拒绝诊断照常保留（既有传播不变）。
+    assert "industry_ifind" not in result["research"]
+    unverified = result["research"].get("industry_name_unverified") or {}
+    assert unverified.get("name") == "电子"
+    assert unverified.get("errors") == ["industry_metadata_missing"]
+    assert any("ifind:industry:industry_metadata_missing" in item
+               for item in result["research"]["errors"])
+    # 端到端：manager → compact → 行业提示同链路——严格口径下提示键不作 hint，
+    # Choice 无合格行业时 hint 保持为空（不覆盖、不提升）。
+    from src.agent.tools.data_tools import _compact_fundamental_context
+
+    compact = _compact_fundamental_context(result)
+    hint = industry_hint_from_research(compact.get("research") or {},
+                                       (compact.get("boards") or {}).get("data") or {})
+    assert hint == ""
+
+
+def test_industry_batch_budget_exhausted_gets_diagnostic(choice_transport, monkeypatch):
+    """600519 二轮诊断收敛：阶段预算耗尽批次未发出时不再零诊断。
+
+    iFinD 主源 + 财务批次吃穿全局 deadline（行业/估值同批未发出）→
+    research.errors 记 ``ifind:current_info:budget_exhausted``；已停止/非
+    iFinD 主源不写。
+    """
+    from src.core.research_run import ResearchRun
+    from src.agent.tools.data_tools import _compact_fundamental_context
+    from src.deep_research_dims.context import industry_hint_from_research as hint_of
+
+    import data_provider.base as base_mod
+
+    choice_transport.enable_ifind_mcp = True
+    choice_transport.ifind_mcp_endpoint = "https://fixture.invalid/mcp"
+    choice_transport.ifind_mcp_token = "test-only"
+    choice_transport.financial_primary_source = "ifind"
+
+    original = base_mod.IfindFetcher
+
+    class SpentFetcher(original):  # noqa: F821 - 测试内引用原类
+        def financial_snapshot(self, code, period, *, deadline, **_):
+            # 财务批次吃穿全局 deadline：返回时行业/估值同批已不发出
+            import time as _t
+            _t.sleep(2.5)
+            return {}
+
+    monkeypatch.setattr(base_mod, "IfindFetcher", SpentFetcher)
+    with ResearchRun(60).bind():
+        result = base_mod.DataFetcherManager().get_fundamental_context(
+            "688183", budget_seconds=2,
+        )
+    monkeypatch.setattr(base_mod, "IfindFetcher", original)
+
+    research = _compact_fundamental_context(result).get("research") or {}
+    assert "ifind:current_info:budget_exhausted" in (research.get("errors") or [])
+    assert "industry_ifind" not in research
+    assert hint_of(research, {}) == ""
 
 
 def test_pb_latest_requires_basis_date_evidence_p2_gate(monkeypatch):
@@ -783,9 +851,16 @@ def test_prefer_ifind_full_current_migration_with_choice_down(probe_transport, m
 def test_industry_hint_prefers_ifind_then_choice_then_boards():
     ifind_ok = {"source": "ifind", "name": "电子", "code": "S27", "errors": []}
     ifind_bad = {"source": "ifind", "name": None, "errors": ["no_sw_industry"]}
+    # 600519 二轮收敛：严格口径——级别/截止日期未回显的名称不作行业提示，
+    # 不覆盖合格 Choice（正式记录优先；低优先级提示由 sector_dim 承载）
+    ifind_meta_missing = {"source": "ifind", "name": "电子", "errors": ["industry_metadata_missing"]}
+    ifind_conflict = {"source": "ifind", "name": "电子",
+                      "errors": ["industry_metadata_conflict", "industry_metadata_missing"]}
     assert industry_hint_from_research({"industry_ifind": ifind_ok, "industry": {"HISSW2021": "通信"}}, {}) == "电子"
     assert industry_hint_from_research({"industry_ifind": ifind_bad, "industry": {"HISSW2021": "通信"}}, {}) == "通信"
     assert industry_hint_from_research({"industry_ifind": ifind_bad}, {"industry": "元器件"}) == "元器件"
+    assert industry_hint_from_research({"industry_ifind": ifind_meta_missing, "industry": {"HISSW2021": "通信"}}, {}) == "通信"
+    assert industry_hint_from_research({"industry_ifind": ifind_conflict, "industry": {"HISSW2021": "通信"}}, {}) == "通信"
     assert industry_hint_from_research({}, {}) == ""
 
 
