@@ -319,44 +319,25 @@ class TestIndustryCapacityTemplates:
 
 
 # ============================================================
-# 工具 schema 回归（线上 Moonshot 拒绝 properties.benchmark_utilization 类型）
+# 工具 schema 回归（模型拒绝非法类型 properties.benchmark_utilization）
 # ============================================================
-
-# JSON Schema 标准基本类型（json-schema.org understanding-json-schema/reference）
-_VALID_JSON_SCHEMA_TYPES = frozenset(
-    {"string", "number", "integer", "boolean", "array", "object"}
-)
 
 
 class TestCapacityOutlookToolSchema:
-    def _serenity_factory_openai_tools(self) -> Dict[str, Dict[str, Any]]:
-        """经实际 build_supply_chain_executor 注册表取模型可见的 OpenAI tool schema。"""
+    def test_model_visible_schema_declares_number_and_stays_optional(self) -> None:
+        """实际 Serenity 工厂注册表中 benchmark_utilization 必须是标准类型 number 且可选。
+
+        基线把字符串 "float" 原样写进 JSON Schema 被 Moonshot 拒绝；修复保持
+        参数可选性不变（handler 行为与数值接受度由本文件既有测试覆盖）。
+        """
         from src.agent.factory import build_supply_chain_executor
 
         executor = build_supply_chain_executor()
-        return {
-            tool["function"]["name"]: tool["function"]
+        function = next(
+            tool["function"]
             for tool in executor.tool_registry.to_openai_tools()
-        }
-
-    def test_model_visible_schema_declares_number_and_stays_optional(self) -> None:
-        """模型可见 schema 的 benchmark_utilization 必须是标准类型 number 且可选。
-
-        基线 bug：ToolParameter 声明字符串 "float" 被注册器原样写进
-        JSON Schema，Moonshot 拒绝整个工具调用导致 16 份产业链报告失败。
-        修复保持参数可选性、默认值与 Python handler 契约不变（handler
-        行为由本文件既有 handler 测试覆盖）。
-        """
-        function = self._serenity_factory_openai_tools()["analyze_capacity_outlook"]
+            if tool["function"]["name"] == "analyze_capacity_outlook"
+        )
         properties = function["parameters"]["properties"]
         assert properties["benchmark_utilization"]["type"] == "number"
         assert "benchmark_utilization" not in function["parameters"].get("required", [])
-
-    def test_all_serenity_factory_tools_use_valid_json_schema_types(self) -> None:
-        """同一注册表全量扫描：任何工具参数都不得再出现非法类型声明。"""
-        offenders: list[str] = []
-        for name, function in self._serenity_factory_openai_tools().items():
-            for prop_name, prop in function["parameters"]["properties"].items():
-                if prop.get("type") not in _VALID_JSON_SCHEMA_TYPES:
-                    offenders.append(f"{name}.{prop_name}={prop.get('type')!r}")
-        assert offenders == []

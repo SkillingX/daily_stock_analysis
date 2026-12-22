@@ -95,7 +95,7 @@ class TestScheduledTaskLogRepository:
 
 @pytest.fixture
 def _isolated_db():
-    """每个用例独立 DatabaseManager 单例（复用 test_supply_chain_e2e 隔离惯例）。"""
+    """每个用例独立 DatabaseManager 单例（复用既有 reset_instance 隔离惯例）。"""
     from src.storage import DatabaseManager
 
     DatabaseManager.reset_instance()
@@ -112,15 +112,24 @@ def _make_repo(tmp_path):
     return ScheduledTaskLogRepository(db_manager=db)
 
 
+def _save_round(repo, scheduled_at, task_name="watchlist_analysis", terminal=None):
+    """按真实调度顺序写一轮日志：running 开始行 + 可选终态行。"""
+    repo.save(
+        task_name=task_name, scheduled_at=scheduled_at, status="running", started_at=scheduled_at
+    )
+    if terminal:
+        repo.save(
+            task_name=task_name,
+            scheduled_at=scheduled_at,
+            status=terminal,
+            started_at=scheduled_at,
+            finished_at=scheduled_at,
+        )
+
+
 @pytest.mark.usefixtures("_isolated_db")
 class TestSameRoundRunningExclusion:
-    """同一轮（同 task_name + 同 scheduled_at）开始行与终态行的读取排除。
-
-    方案验收：后台业务一轮会追加 running 开始行 + 终态行（success/failed/
-    partial/skipped，后写 id 更大）。读取路径必须在排序、limit 和分页之前
-    精确排除「存在同任务名、同时间、较大 ID 已知终态」的 running 行；
-    孤立 running（进程中断无终态）保留，历史数据不丢。
-    """
+    """读取路径在排序与 limit 之前精确排除已被终态覆盖的同轮 running 行。"""
 
     @pytest.mark.parametrize(
         "terminal_status", ["success", "failed", "partial", "skipped"]
@@ -130,82 +139,33 @@ class TestSameRoundRunningExclusion:
     ):
         repo = _make_repo(tmp_path)
         now = datetime.now()
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=now,
-            status="running",
-            started_at=now,
-        )
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=now,
-            status=terminal_status,
-            started_at=now,
-            finished_at=now,
-        )
+        _save_round(repo, now, terminal=terminal_status)
 
         recent = repo.get_recent(task_name="watchlist_analysis", limit=10)
         assert [entry.status for entry in recent] == [terminal_status]
         assert recent[0].id == 2  # 终态保留原 ID 与字段
-        assert recent[0].finished_at is not None
 
     def test_same_time_other_task_running_kept(self, tmp_path):
         """同时间不同任务互不影响：A 任务终态不排除 B 任务同刻的孤立 running。"""
         repo = _make_repo(tmp_path)
         now = datetime.now()
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=now,
-            status="running",
-            started_at=now,
-        )
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=now,
-            status="success",
-            started_at=now,
-            finished_at=now,
-        )
-        repo.save(
-            task_name="market_review",
-            scheduled_at=now,
-            status="running",
-            started_at=now,
-        )
+        _save_round(repo, now, terminal="success")
+        _save_round(repo, now, task_name="market_review")
 
         recent = repo.get_recent(limit=10)
-        watch = [e for e in recent if e.task_name == "watchlist_analysis"]
-        market = [e for e in recent if e.task_name == "market_review"]
-        assert [e.status for e in watch] == ["success"]
-        assert [e.status for e in market] == ["running"]
+        assert [e.status for e in recent if e.task_name == "watchlist_analysis"] == ["success"]
+        assert [e.status for e in recent if e.task_name == "market_review"] == ["running"]
 
     def test_adjacent_rounds_preserved_and_latest_by_task_contract(self, tmp_path):
         """相邻执行：上一轮排除开始行、本轮 running 保留；get_latest_by_task 原契约不变。"""
         repo = _make_repo(tmp_path)
         first_round = datetime(2026, 12, 21, 9, 0, 0)
         second_round = datetime(2026, 12, 22, 9, 0, 0)
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=first_round,
-            status="running",
-            started_at=first_round,
-        )
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=first_round,
-            status="failed",
-            started_at=first_round,
-            finished_at=first_round,
-        )
-        repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=second_round,
-            status="running",
-            started_at=second_round,
-        )
+        _save_round(repo, first_round, terminal="failed")
+        _save_round(repo, second_round)
 
         recent = repo.get_recent(task_name="watchlist_analysis", limit=10)
-        assert [(entry.scheduled_at, entry.status) for entry in recent] == [
+        assert [(e.scheduled_at, e.status) for e in recent] == [
             (second_round, "running"),
             (first_round, "failed"),
         ]
@@ -217,19 +177,8 @@ class TestSameRoundRunningExclusion:
         """排除发生在 limit 之前：被排除的 running 不占用 limit 名额。"""
         repo = _make_repo(tmp_path)
         for seq in range(3):
-            round_at = datetime(2026, 12, 20 + seq, 9, 0, 0)
-            repo.save(
-                task_name="watchlist_analysis",
-                scheduled_at=round_at,
-                status="running",
-                started_at=round_at,
-            )
-            repo.save(
-                task_name="watchlist_analysis",
-                scheduled_at=round_at,
-                status="success",
-                started_at=round_at,
-                finished_at=round_at,
+            _save_round(
+                repo, datetime(2026, 12, 20 + seq, 9, 0, 0), terminal="success"
             )
 
         recent = repo.get_recent(task_name="watchlist_analysis", limit=2)

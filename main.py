@@ -73,6 +73,7 @@ from data_provider.base import canonical_stock_code
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
+from src.utils.sanitize import sanitize_decision_signal_text
 
 
 logger = logging.getLogger(__name__)
@@ -1463,11 +1464,13 @@ def main() -> int:
                                         stock_code, query_id, result["report_id"], result.get("md_path", "")
                                     )
                             except Exception as exc:
-                                logger.exception(
+                                logger.error(
                                     "[SerenityAsync] 线程异常: stock_code=%s query_id=%s error=%s",
                                     stock_code,
                                     query_id,
-                                    exc,
+                                    sanitize_decision_signal_text(
+                                        f"{type(exc).__name__}: {exc}"
+                                    ),
                                 )
 
                         def _backfill_serenity_report_url(
@@ -1518,15 +1521,20 @@ def main() -> int:
                                     )
                                 else:
                                     logger.warning(
-                                        "[SerenityAsync] 回填失败: update 未生效 stock_code=%s query_id=%s",
+                                        "[SerenityAsync] 回填失败: update 未生效 stock_code=%s query_id=%s report_id=%s",
                                         stock_code,
                                         query_id,
+                                        report_id,
                                     )
                             except Exception as exc2:
                                 logger.warning(
-                                    "[SerenityAsync] 回填失败: stock_code=%s error=%s",
+                                    "[SerenityAsync] 回填失败: stock_code=%s query_id=%s report_id=%s error=%s",
                                     stock_code,
-                                    exc2,
+                                    query_id,
+                                    report_id,
+                                    sanitize_decision_signal_text(
+                                        f"{type(exc2).__name__}: {exc2}"
+                                    ),
                                 )
 
                         from src.scheduler import stop_requested

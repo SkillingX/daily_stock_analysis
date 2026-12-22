@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -223,28 +224,27 @@ class TestGenerateReport:
 class TestGenerateReportAsyncLogging:
     """后台异步生成的终态日志契约。
 
-    成功、部分落盘、未落盘（写盘失败）、异常四类终态都输出同一条
-    action=report_terminal 结构化日志（含 stock_code + trace_id +
-    report_id + status）；未落盘显式标注不冒充成功；不记录响应全文。
-    返回对象保持 generate_report 既有契约不变。
+    成功、部分落盘、空正文失败、写盘失败、元数据落库失败与异常都输出同一条
+    action=report_terminal 结构化日志；未落盘报 unarchived，空正文失败报
+    failed；error 完整脱敏；返回对象契约除附加 archived 标记外不变。
     """
 
     LOGGER_NAME = "src.services.supply_chain_report_service"
 
-    # (case, 生成结果 kwargs / chat 异常, 期望终态 status 标注, report_id 是否在日志)
+    # (case, 生成结果 kwargs, 期望终态 status, 期望 generate_status)
     CASES = [
-        ("success", dict(success=True), "status=success", True),
-        ("partial", dict(success=False, error="upstream degraded"), "status=partial", True),
-        ("unarchived", dict(success=True, _no_write=True), "status=unarchived", False),
-        ("exception", dict(_raise="boom"), "status=failed", False),
+        ("success", dict(success=True), "success", "success"),
+        ("partial", dict(success=False, error="upstream degraded"), "partial", "partial"),
+        ("failed_no_content", dict(success=False, content=""), "failed", "failed"),
+        ("write_fail", dict(success=True, _no_write=True), "unarchived", "success"),
+        ("metadata_save_fail", dict(success=True, _save_false=True), "unarchived", "success"),
     ]
 
     def _run_async(self, monkeypatch, tmp_path, caplog, result_kwargs):
-        import logging
-
         result_kwargs = dict(result_kwargs)
         raise_exc = result_kwargs.pop("_raise", None)
         no_write = result_kwargs.pop("_no_write", False)
+        save_false = result_kwargs.pop("_save_false", False)
 
         fake_executor = MagicMock()
         if raise_exc:
@@ -256,6 +256,8 @@ class TestGenerateReportAsyncLogging:
         mock_db = MagicMock()
         mock_db.get_supply_chain_report.return_value = None
         mock_db.prune_supply_chain_reports.return_value = []
+        if save_false:
+            mock_db.save_supply_chain_report.return_value = False
         monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
         if no_write:
             def _boom(*_a, **_k):
@@ -272,42 +274,80 @@ class TestGenerateReportAsyncLogging:
         return out, terminal
 
     @pytest.mark.parametrize(
-        "case, result_kwargs, expected_status, report_id_expected",
+        "case, result_kwargs, expected_status, expected_generate_status",
         CASES,
         ids=[case for case, *_ in CASES],
     )
     def test_terminal_log_by_outcome(
-        self, monkeypatch, tmp_path, caplog, case, result_kwargs, expected_status, report_id_expected
+        self,
+        monkeypatch,
+        tmp_path,
+        caplog,
+        case,
+        result_kwargs,
+        expected_status,
+        expected_generate_status,
     ):
         out, terminal = self._run_async(monkeypatch, tmp_path, caplog, result_kwargs)
-        # 返回对象契约不变：异常 failed；未落盘 report_id=None 但原始 status 保留
-        if case == "exception":
-            assert out["status"] == "failed"
-            assert out["report_id"] is None
+        # 返回对象契约：原始 status 不变；不可回填场景后台无可用 report ID。
+        assert out["status"] == expected_generate_status
+        if case in ("success", "partial"):
+            assert out["report_id"] is not None
         else:
-            assert out["status"] == ("success" if result_kwargs["success"] else "partial")
-            assert (out["report_id"] is not None) == (case != "unarchived")
+            assert out["report_id"] is None
         assert len(terminal) == 1
         record = terminal[0]
         message = record.getMessage()
-        assert expected_status in message
+        assert f"status={expected_status}" in message
+        assert f"generate_status={expected_generate_status}" in message
         assert "stock_code=600519" in message
         assert "trace_id=q1" in message
-        # 日志级别与终态匹配：成功 info；partial/未落盘 warning；异常 error。
-        if case == "success":
-            assert record.levelname == "INFO"
-        elif case == "exception":
-            assert record.levelname == "ERROR"
-        else:
-            assert record.levelname == "WARNING"
+        # 日志级别：成功 info；partial/failed/unarchived warning（异常见脱敏反例测试）。
+        assert record.levelname == ("INFO" if case == "success" else "WARNING")
         if case == "partial":
             assert "error=upstream degraded" in message  # 失败原因保留供诊断
-        if case == "unarchived":
-            assert "generate_status=success" in message  # 原始状态单独披露
-        if report_id_expected:
-            assert f"report_id={out['report_id']}" in message
-        else:
+        if case in ("write_fail", "metadata_save_fail", "failed_no_content", "exception"):
             assert "report_id=None" in message
+        else:
+            assert f"report_id={out['report_id']}" in message
+
+    def test_metadata_save_fail_keeps_file_but_no_usable_report_id(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """元数据落库失败：报告文件在盘但后台无可用 ID，正常落库仍可供回填。"""
+        out, _ = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True, _save_false=True)
+        )
+        # Markdown 已写出，但后台不返回可用 report ID（调度回填判定自然跳过）。
+        assert out["md_path"] and Path(out["md_path"]).exists()
+        assert out["report_id"] is None
+        assert out["archived"] is False
+
+        normal, _ = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True)
+        )
+        assert normal["report_id"] is not None
+        assert normal["archived"] is True
+
+    def test_exception_log_sanitizes_secrets_and_keeps_diagnostic(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """生成异常日志复用完整脱敏：合成 api_key/sk- 占位值不得出现，诊断短文本保留。"""
+        message = (
+            "401 at https://api.example.com/v1/chat?api_key=SYNTHKEY1234567890 "
+            "header sk-synthetic0123456789abcdef 供应商配额不足"
+        )
+        out, terminal = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(_raise=message)
+        )
+        assert out["status"] == "failed"
+        assert len(terminal) == 1
+        assert terminal[0].levelname == "ERROR"
+        logged = terminal[0].getMessage()
+        assert "SYNTHKEY1234567890" not in logged
+        assert "sk-synthetic0123456789abcdef" not in logged
+        assert "供应商配额不足" in logged
+        assert "trace_id=q1" in logged
 
     def test_terminal_log_never_contains_response_text(
         self, monkeypatch, tmp_path, caplog
