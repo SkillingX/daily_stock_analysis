@@ -216,6 +216,112 @@ class TestGenerateReport:
 
 
 # ============================================================
+# 后台生成终态可观察性（generate_report_async）
+# ============================================================
+
+
+class TestGenerateReportAsyncLogging:
+    """后台异步生成的终态日志契约。
+
+    成功、部分落盘、未落盘（写盘失败）、异常四类终态都输出同一条
+    action=report_terminal 结构化日志（含 stock_code + trace_id +
+    report_id + status）；未落盘显式标注不冒充成功；不记录响应全文。
+    返回对象保持 generate_report 既有契约不变。
+    """
+
+    LOGGER_NAME = "src.services.supply_chain_report_service"
+
+    # (case, 生成结果 kwargs / chat 异常, 期望终态 status 标注, report_id 是否在日志)
+    CASES = [
+        ("success", dict(success=True), "status=success", True),
+        ("partial", dict(success=False, error="upstream degraded"), "status=partial", True),
+        ("unarchived", dict(success=True, _no_write=True), "status=unarchived", False),
+        ("exception", dict(_raise="boom"), "status=failed", False),
+    ]
+
+    def _run_async(self, monkeypatch, tmp_path, caplog, result_kwargs):
+        import logging
+
+        result_kwargs = dict(result_kwargs)
+        raise_exc = result_kwargs.pop("_raise", None)
+        no_write = result_kwargs.pop("_no_write", False)
+
+        fake_executor = MagicMock()
+        if raise_exc:
+            fake_executor.chat.side_effect = RuntimeError(raise_exc)
+        else:
+            fake_executor.chat.return_value = _fake_result(**result_kwargs)
+        monkeypatch.setattr(svc_mod, "_get_executor", lambda: fake_executor)
+        monkeypatch.setattr(svc_mod, "get_supply_chain_report_dir", lambda: tmp_path)
+        mock_db = MagicMock()
+        mock_db.get_supply_chain_report.return_value = None
+        mock_db.prune_supply_chain_reports.return_value = []
+        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
+        if no_write:
+            def _boom(*_a, **_k):
+                raise OSError("disk full")
+            monkeypatch.setattr(Path, "write_text", _boom)
+        caplog.set_level(logging.INFO, logger=self.LOGGER_NAME)
+        out = SupplyChainReportService().generate_report_async(
+            stock_code="600519",
+            stock_name="贵州茅台",
+            trace_id="q1",
+        )
+        records = [r for r in caplog.records if r.name == self.LOGGER_NAME]
+        terminal = [r for r in records if "action=report_terminal" in r.getMessage()]
+        return out, terminal
+
+    @pytest.mark.parametrize(
+        "case, result_kwargs, expected_status, report_id_expected",
+        CASES,
+        ids=[case for case, *_ in CASES],
+    )
+    def test_terminal_log_by_outcome(
+        self, monkeypatch, tmp_path, caplog, case, result_kwargs, expected_status, report_id_expected
+    ):
+        out, terminal = self._run_async(monkeypatch, tmp_path, caplog, result_kwargs)
+        # 返回对象契约不变：异常 failed；未落盘 report_id=None 但原始 status 保留
+        if case == "exception":
+            assert out["status"] == "failed"
+            assert out["report_id"] is None
+        else:
+            assert out["status"] == ("success" if result_kwargs["success"] else "partial")
+            assert (out["report_id"] is not None) == (case != "unarchived")
+        assert len(terminal) == 1
+        record = terminal[0]
+        message = record.getMessage()
+        assert expected_status in message
+        assert "stock_code=600519" in message
+        assert "trace_id=q1" in message
+        # 日志级别与终态匹配：成功 info；partial/未落盘 warning；异常 error。
+        if case == "success":
+            assert record.levelname == "INFO"
+        elif case == "exception":
+            assert record.levelname == "ERROR"
+        else:
+            assert record.levelname == "WARNING"
+        if case == "partial":
+            assert "error=upstream degraded" in message  # 失败原因保留供诊断
+        if case == "unarchived":
+            assert "generate_status=success" in message  # 原始状态单独披露
+        if report_id_expected:
+            assert f"report_id={out['report_id']}" in message
+        else:
+            assert "report_id=None" in message
+
+    def test_terminal_log_never_contains_response_text(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """终态日志不记录响应全文（只记状态字段）。"""
+        marker = "SECRET-RESPONSE-BODY-XYZ"
+        out, terminal = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True, content=f"# 报告 {marker}")
+        )
+        assert marker in out["markdown"]
+        assert marker not in "\n".join(r.getMessage() for r in terminal)
+
+
+# ============================================================
 # list / get / delete（代理层）
 # ============================================================
 

@@ -1456,33 +1456,28 @@ def main() -> int:
                                     stock_name=stock_name,
                                     trace_id=query_id,
                                 )
+                                # 生成终态由报告服务的 report_terminal 结构化日志
+                                # 统一记录；调用方只负责回填（成败由 helper 记录）。
                                 if result.get("report_id") and result.get("status") == "success":
-                                    # 回填 history 表的 supply_chain report_url
                                     _backfill_serenity_report_url(
                                         stock_code, query_id, result["report_id"], result.get("md_path", "")
                                     )
-                                    logger.info(
-                                        "[SerenityAsync] 完成: stock_code=%s report_id=%s",
-                                        stock_code,
-                                        result["report_id"],
-                                    )
-                                else:
-                                    logger.warning(
-                                        "[SerenityAsync] 生成失败: stock_code=%s error=%s",
-                                        stock_code,
-                                        result.get("error"),
-                                    )
                             except Exception as exc:
                                 logger.exception(
-                                    "[SerenityAsync] 线程异常: stock_code=%s error=%s",
+                                    "[SerenityAsync] 线程异常: stock_code=%s query_id=%s error=%s",
                                     stock_code,
+                                    query_id,
                                     exc,
                                 )
 
                         def _backfill_serenity_report_url(
                             stock_code: str, query_id: str, report_id: str, md_path: str
                         ) -> None:
-                            """在 history 表中回填 Serenity 报告的 report_url（按 query_id 精确关联）。"""
+                            """在 history 表中回填 Serenity 报告的 report_url（按 query_id 精确关联）。
+
+                            回填成败按数据库 update 的返回值记录日志；
+                            未找到记录、update 未生效或异常各记跳过/失败。
+                            """
                             try:
                                 from src.storage import get_db
 
@@ -1510,9 +1505,23 @@ def main() -> int:
                                 sc["report_url"] = md_path
                                 sc["report_id"] = report_id
                                 sc["report_generated_at"] = datetime.now().isoformat()
-                                db.update_analysis_history_supply_chain(
+                                updated = db.update_analysis_history_supply_chain(
                                     history_id=record.id, supply_chain_json=_json.dumps(sc, ensure_ascii=False)
                                 )
+                                if updated:
+                                    logger.info(
+                                        "[SerenityAsync] component=serenity_async action=backfill "
+                                        "status=backfilled stock_code=%s query_id=%s report_id=%s",
+                                        stock_code,
+                                        query_id,
+                                        report_id,
+                                    )
+                                else:
+                                    logger.warning(
+                                        "[SerenityAsync] 回填失败: update 未生效 stock_code=%s query_id=%s",
+                                        stock_code,
+                                        query_id,
+                                    )
                             except Exception as exc2:
                                 logger.warning(
                                     "[SerenityAsync] 回填失败: stock_code=%s error=%s",

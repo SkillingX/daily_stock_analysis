@@ -26,6 +26,7 @@ from src.config import get_config
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.storage import get_db
+from src.utils.sanitize import sanitize_diagnostic_text
 
 if TYPE_CHECKING:
     # 仅类型检查期导入（from __future__ annotations 使运行期注解为字符串，无循环 import）
@@ -446,6 +447,10 @@ class SupplyChainReportService:
         构建 prompt，生成完整 Serenity 9 步报告并落库。
         成功后不回填 history（由调用方 main.py 定时任务线程负责）。
         线程安全：report_id 生成与 executor 单例初始化均已加锁，可多线程并发调用。
+        终态可观察性：成功、部分落盘、未落盘（写盘失败 report_id=None）与
+        异常统一输出同一条 ``action=report_terminal`` 结构化终态日志（含
+        stock_code/trace_id/status/report_id），调度侧可按个股历史 query ID
+        追踪四类终态；只记状态字段，不记录响应全文或凭据。
         """
         logger.info(
             "[SerenityAsync] 开始生成: stock_code=%s trace_id=%s", stock_code, trace_id
@@ -458,16 +463,10 @@ class SupplyChainReportService:
                 raw_name=stock_name,
                 analysis_trace_id=trace_id,
             )
-            if result.get("report_id"):
-                logger.info(
-                    "[SerenityAsync] 完成: stock_code=%s report_id=%s",
-                    stock_code,
-                    result["report_id"],
-                )
-            return result
         except Exception as exc:
             logger.exception(
-                "[SerenityAsync] 生成失败: stock_code=%s trace_id=%s error=%s",
+                "[SerenityAsync] component=serenity_async action=report_terminal "
+                "status=failed stock_code=%s trace_id=%s report_id=None error=%s",
                 stock_code,
                 trace_id,
                 exc,
@@ -478,6 +477,41 @@ class SupplyChainReportService:
                 "error": str(exc),
                 "trace_id": trace_id,
             }
+        status = str(result.get("status", ""))
+        report_id = result.get("report_id")
+        if report_id and status not in ("failed", "partial"):
+            logger.info(
+                "[SerenityAsync] component=serenity_async action=report_terminal "
+                "status=%s stock_code=%s trace_id=%s report_id=%s",
+                status,
+                stock_code,
+                trace_id,
+                report_id,
+            )
+        elif report_id:
+            # 归档但 partial/failed：保留脱敏失败原因供运维诊断。
+            logger.warning(
+                "[SerenityAsync] component=serenity_async action=report_terminal "
+                "status=%s stock_code=%s trace_id=%s report_id=%s error=%s",
+                status,
+                stock_code,
+                trace_id,
+                report_id,
+                sanitize_diagnostic_text(result.get("error")),
+            )
+        else:
+            # 未落盘（写盘失败）用独立 unarchived 状态，不冒充终态成功；
+            # 写盘失败本身已由 _write_markdown_file 记 error。
+            logger.warning(
+                "[SerenityAsync] component=serenity_async action=report_terminal "
+                "status=unarchived generate_status=%s stock_code=%s trace_id=%s "
+                "report_id=None error=%s",
+                status,
+                stock_code,
+                trace_id,
+                sanitize_diagnostic_text(result.get("error")),
+            )
+        return result
 
     # ------------------------------------------------------------------
     # 查询
