@@ -332,9 +332,10 @@ class TestGenerateReportAsyncLogging:
     def test_exception_log_sanitizes_secrets_and_keeps_diagnostic(
         self, monkeypatch, tmp_path, caplog
     ):
-        """生成异常日志复用完整脱敏：合成 api_key/sk- 占位值不得出现，诊断短文本保留。"""
+        """生成异常日志复用完整脱敏：URL 凭据、带引号 JSON 字段与裸 token 都不得进日志，诊断短文本保留。"""
         message = (
             "401 at https://api.example.com/v1/chat?api_key=SYNTHKEY1234567890 "
+            'provider reject: {"api_key":"SYNTH-QUOTED-VALUE"} '
             "header sk-synthetic0123456789abcdef 供应商配额不足"
         )
         out, terminal = self._run_async(
@@ -344,10 +345,14 @@ class TestGenerateReportAsyncLogging:
         assert len(terminal) == 1
         assert terminal[0].levelname == "ERROR"
         logged = terminal[0].getMessage()
-        assert "SYNTHKEY1234567890" not in logged
-        assert "sk-synthetic0123456789abcdef" not in logged
-        assert "供应商配额不足" in logged
+        for secret in (
+            "SYNTHKEY1234567890",
+            "SYNTH-QUOTED-VALUE",
+            "sk-synthetic0123456789abcdef",
+        ):
+            assert secret not in logged
         assert "trace_id=q1" in logged
+        assert "供应商配额不足" in logged
 
     def test_terminal_log_never_contains_response_text(
         self, monkeypatch, tmp_path, caplog

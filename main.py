@@ -73,6 +73,7 @@ from data_provider.base import canonical_stock_code
 from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
+from src.services.run_diagnostics import sanitize_diagnostic_text
 from src.utils.sanitize import sanitize_decision_signal_text
 
 
@@ -1468,9 +1469,12 @@ def main() -> int:
                                     "[SerenityAsync] 线程异常: stock_code=%s query_id=%s error=%s",
                                     stock_code,
                                     query_id,
-                                    sanitize_decision_signal_text(
-                                        f"{type(exc).__name__}: {exc}"
-                                    ),
+                                    sanitize_diagnostic_text(
+                                        sanitize_decision_signal_text(
+                                            f"{type(exc).__name__}: {exc}"
+                                        )
+                                    )
+                                    or "",
                                 )
 
                         def _backfill_serenity_report_url(
@@ -1532,9 +1536,12 @@ def main() -> int:
                                     stock_code,
                                     query_id,
                                     report_id,
-                                    sanitize_decision_signal_text(
-                                        f"{type(exc2).__name__}: {exc2}"
-                                    ),
+                                    sanitize_diagnostic_text(
+                                        sanitize_decision_signal_text(
+                                            f"{type(exc2).__name__}: {exc2}"
+                                        )
+                                    )
+                                    or "",
                                 )
 
                         from src.scheduler import stop_requested

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from src.config import get_config
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
+from src.services.run_diagnostics import sanitize_diagnostic_text
 from src.storage import get_db
 from src.utils.sanitize import sanitize_decision_signal_text
 
@@ -452,7 +453,8 @@ class SupplyChainReportService:
     ) -> None:
         """终态日志唯一格式：status 区分 success/partial/failed/unarchived。
 
-        error 经完整脱敏（覆盖 api_key=、裸 sk- 等），不记录响应全文或凭据。
+        error 组合两个通用脱敏器（裸 token/sk- 先脱，引号 JSON/字典字段再脱并
+        限长），不记录响应全文或凭据；供应商诊断短文本保留。
         """
         if status == "success":
             level = logging.INFO
@@ -465,7 +467,7 @@ class SupplyChainReportService:
             stock_code,
             trace_id,
             report_id,
-            sanitize_decision_signal_text(error),
+            sanitize_diagnostic_text(sanitize_decision_signal_text(error)) or "",
         )
 
     def generate_report_async(
