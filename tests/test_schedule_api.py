@@ -315,3 +315,58 @@ class ScheduleLogsEndpointTestCase(unittest.TestCase):
         body = resp.json()
         self.assertEqual(body["page"], 2)
         self.assertEqual(body["page_size"], 10)
+
+
+def test_schedule_read_apis_exclude_superseded_running_before_paging(
+    tmp_path, monkeypatch
+):
+    """两条读取 API 经真实仓储（临时 SQLite）证明分页前排除同轮 running 行。
+
+    repo 层场景细节见 test_scheduled_task_log_repo.py；此处以最小数据集
+    （两轮完整的 running+success）覆盖 /schedule/status 与 /schedule/logs
+    两条真实读取路径。total 沿用现有口径（len(get_recent(limit=page*page_size))）。
+    """
+    from src.repositories.scheduled_task_log_repo import ScheduledTaskLogRepository
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    try:
+        db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'schedule.sqlite'}")
+        repo = ScheduledTaskLogRepository(db_manager=db)
+        first_round = datetime(2026, 12, 21, 9, 0, 0)
+        second_round = datetime(2026, 12, 22, 9, 0, 0)
+        for round_at in (first_round, second_round):
+            repo.save(
+                task_name="watchlist_analysis",
+                scheduled_at=round_at,
+                status="running",
+                started_at=round_at,
+            )
+            repo.save(
+                task_name="watchlist_analysis",
+                scheduled_at=round_at,
+                status="success",
+                started_at=round_at,
+                finished_at=round_at,
+            )
+        monkeypatch.setattr(
+            "api.v1.endpoints.schedule.ScheduledTaskLogRepository", lambda: repo
+        )
+        client = TestClient(create_app(static_dir=Path(tmp_path)))
+
+        status_body = client.get("/api/v1/schedule/status").json()
+        assert [entry["status"] for entry in status_body["recent_logs"]] == [
+            "success",
+            "success",
+        ]  # 不是 4 行：两轮开始行已排除
+        assert [entry["id"] for entry in status_body["recent_logs"]] == [4, 2]
+
+        page1 = client.get("/api/v1/schedule/logs?page=1&page_size=1").json()
+        assert page1["total"] == 1  # 现有口径：total = len(get_recent(limit=1))
+        assert [entry["id"] for entry in page1["logs"]] == [4]  # 最新轮终态原 ID
+
+        page2 = client.get("/api/v1/schedule/logs?page=2&page_size=1").json()
+        assert page2["total"] == 2  # limit=2 → 排除后恰为 2 行（分页前排除证据）
+        assert [entry["id"] for entry in page2["logs"]] == [2]  # 上一轮终态原 ID
+    finally:
+        DatabaseManager.reset_instance()

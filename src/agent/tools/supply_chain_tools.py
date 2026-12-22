@@ -2824,7 +2824,7 @@ analyze_capacity_outlook_tool = ToolDefinition(
         ),
         ToolParameter(
             "benchmark_utilization",
-            "float",
+            "number",
             "行业产能利用率均值（%）",
             required=False,
             default=75.0,
