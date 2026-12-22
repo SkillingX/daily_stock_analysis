@@ -28,12 +28,6 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 try:
     from fastapi.testclient import TestClient

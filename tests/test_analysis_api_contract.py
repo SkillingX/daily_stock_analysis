@@ -2910,32 +2910,14 @@ class BatchTaskQueueContractTestCase(unittest.TestCase):
 
 
 class ImageStockExtractorContractTestCase(unittest.TestCase):
-    def test_litellm_completion_patch_target_remains_available(self) -> None:
-        cfg = SimpleNamespace(
-            vision_model="",
-            openai_vision_model=None,
-            litellm_model="",
-            gemini_api_keys=["sk-gemini-testkey-1234"],
-            gemini_model="gemini-2.0-flash",
-            anthropic_api_keys=[],
-            anthropic_model="claude-3-5-sonnet-20241022",
-            openai_api_keys=[],
-            openai_model="gpt-4o-mini",
-            openai_base_url=None,
-        )
-        # LiteLLM chat.completion shape with explicit no-usage contract; a
-        # spec-less MagicMock would auto-synthesize usage/model_dump and break
-        # limited_completion's usage adoption.
-        response = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content='["600519"]'), finish_reason="stop")],
-            model="gemini/gemini-2.0-flash",
-            usage=None,
-            usage_metadata=None,
-            _hidden_params=None,
-        )
+    def test_native_vision_completion(self) -> None:
+        from src.config import Config
 
+        cfg = Config(vision_model="openai/fixture", openai_api_keys=["fixture-key"],
+                     openai_base_url="https://example.test/v1")
+        response = {"choices": [{"message": {"content": '["600519"]'}}]}
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion", return_value=response) as mock_completion:
+             patch("src.services.image_stock_extractor.dispatch_native_plan", return_value=response) as mock_completion:
             result = _call_litellm_vision("base64data", "image/jpeg")
 
         self.assertEqual(result, '["600519"]')

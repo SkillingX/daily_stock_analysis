@@ -12,17 +12,50 @@ from typing import Any, Iterator
 import pytest
 
 
+_FIXTURE_KEY = "fixture-secret"
+_REPORT_MARK = "候选联动的本机验收报告"
+_FIXTURE_REPORT = {
+    "stock_name": "候选验收样本",
+    "sentiment_score": 53,
+    "trend_prediction": "震荡",
+    "operation_advice": "观望",
+    "decision_type": "hold",
+    "confidence_level": "中",
+    "analysis_summary": f"{_REPORT_MARK}。数据为确定性合成回放。",
+    "risk_warning": "合成回放，不用于投资。",
+    "dashboard": {
+        "core_conclusion": {
+            "one_sentence": _REPORT_MARK,
+            "time_sensitivity": "本机回放",
+        },
+        "battle_plan": {"sniper_points": {"stop_loss": "仅作验收演示"}},
+        "intelligence": {"risk_alerts": ["数据为合成样本"]},
+    },
+}
+
+
 @pytest.fixture
-def model_server() -> Iterator[tuple[str, list[str], dict[str, bool]]]:
+def model_server() -> Iterator[tuple[str, list[str], dict[str, Any]]]:
     paths: list[str] = []
-    state = {"fail_scheduler": False}
+    state: dict[str, Any] = {"fail_scheduler": False, "serve_report": False, "requests": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             paths.append(self.path)
+            state["requests"].append({
+                "path": self.path,
+                "model": request.get("model"),
+                "stream": bool(request.get("stream")),
+                "reasoning_effort": request.get("reasoning_effort"),
+                "allowed_openai_params_on_wire": "allowed_openai_params" in request,
+                "expected_key": self.headers.get("Authorization") == f"Bearer {_FIXTURE_KEY}",
+            })
             failed = state["fail_scheduler"] and self.path.startswith("/scheduler/")
-            if failed:
+            if state.get("quota") and self.path.startswith("/scheduler"):
+                payload = b'{"error":{"code":"insufficient_quota"}}'
+                status, content_type = 429, "application/json"
+            elif failed:
                 payload = json.dumps({"error": {"message": "controlled rejection", "type": "authentication_error"}}).encode()
                 status, content_type = 401, "application/json"
             else:
@@ -34,12 +67,15 @@ def model_server() -> Iterator[tuple[str, list[str], dict[str, bool]]]:
                     else:
                         chunk["usage"] = usage
                     return f"data: {json.dumps(chunk)}\n\n"
-                content = '{"status":"ok"}'
+                if state["serve_report"]:
+                    content = json.dumps(_FIXTURE_REPORT, ensure_ascii=False)
+                    usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+                else:
+                    content = '{"status":"ok"}'
+                    usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
                 events = [sse_event({"role": "assistant"})]
                 events += [sse_event({"content": content[at:at+8]}) for at in range(0, len(content), 8)]
-                events += [sse_event(finish="stop"),
-                           sse_event(usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}),
-                           "data: [DONE]\n\n"]
+                events += [sse_event(finish="stop"), sse_event(usage=usage), "data: [DONE]\n\n"]
                 payload = "".join(events).encode()
                 status, content_type = 200, "text/event-stream"
             self.send_response(status)
@@ -74,21 +110,102 @@ def write_config(tmp_path: Path, base: str) -> Path:
         f"LITELLM_CONFIG={tmp_path / 'api.yaml'}\n"
         f"SCHEDULER_LITELLM_CONFIG={tmp_path / 'scheduler.yaml'}\n"
         "LITELLM_MODEL=openai/api-fixture\nAGENT_LITELLM_MODEL=openai/api-fixture\n"
-        "LITELLM_FALLBACK_MODELS=openai/api-fixture\nFIXTURE_KEY=fixture-secret\n"
+        f"LITELLM_FALLBACK_MODELS=openai/api-fixture\nFIXTURE_KEY={_FIXTURE_KEY}\n"
         "STOCK_LIST=600519\n"
     )
     return env_file
 
 
-def run_process(env_file: Path, script: str) -> subprocess.CompletedProcess[str]:
+def write_kimi_profile(path: Path, base: str, segment: str) -> None:
+    """docs/examples/litellm_kimi_code.example.yaml 的配置形状（端点指向本机 fixture）。"""
+    path.write_text(
+        "model_list:\n"
+        "  - model_name: openai/kimi-coding-plan\n"
+        "    litellm_params:\n"
+        "      model: openai/k3.1-pro\n"
+        f"      api_base: {base}/{segment}/v1\n"
+        "      api_key: os.environ/FIXTURE_KEY\n"
+        "      reasoning_effort: low\n"
+        "      allowed_openai_params: [reasoning_effort]\n",
+        encoding="utf-8",
+    )
+
+
+def extend_env_for_batch(tmp_path: Path, env_file: Path) -> None:
+    """真实批次所需的离线/传输/调度环境（既有最小配置保持不变）。"""
+    reports = tmp_path / "reports"
+    logs = tmp_path / "logs"
+    reports.mkdir()
+    logs.mkdir()
+    with env_file.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "\n".join([
+                "LLM_NATIVE_TRANSPORT=native",
+                "WATCHLIST_ANALYSIS_TIME=17:05",
+                "ENABLED_MARKETS=cn",
+                "STOCK_INDEX_REMOTE_UPDATE_ENABLED=false",
+                "ALPHASIFT_ENABLED=false",
+                "AGENT_MODE=false",
+                "DAILY_MARKET_CONTEXT_ENABLED=false",
+                "ENABLE_REALTIME_QUOTE=false",
+                "ENABLE_FUNDAMENTAL_PIPELINE=false",
+                "SUPPLY_CHAIN_ANALYSIS_ENABLED=false",
+                "RESEARCH_FRAMEWORK_ENABLED=false",
+                "MARKET_REVIEW_ENABLED=false",
+                "ENABLE_FILE_STORAGE=false",
+                f"REPORT_DIR={reports}",
+                f"LOG_DIR={logs}",
+            ])
+            + "\n"
+        )
+
+
+def _install_quote_fixture() -> None:
+    """合成日线回放 + 限定本地行情源；真实分析管线其余不变（子进程内使用）。"""
+    import pandas as pd
+
+    from data_provider.base import DataFetcherManager
+    from data_provider.tencent_fetcher import TencentFetcher
+
+    def historical_quotes(
+        self: Any, stock_code: str, start_date: str, end_date: str
+    ) -> Any:
+        dates = pd.bdate_range(start_date, end_date)
+        return pd.DataFrame(
+            [
+                {
+                    "date": day.date().isoformat(),
+                    "open": 10 + index * 0.015,
+                    "close": 10 + index * 0.015 + 0.05,
+                    "high": 10 + index * 0.015 + 0.12,
+                    "low": 10 + index * 0.015 - 0.08,
+                    "volume": 75_000_000 + index * 800,
+                    "amount": 780_000_000 + index * 7000,
+                }
+                for index, day in enumerate(dates)
+            ]
+        )
+
+    TencentFetcher._fetch_raw_data = historical_quotes
+    DataFetcherManager._get_fetchers_snapshot = lambda self: [TencentFetcher()]
+    DataFetcherManager.get_stock_name = (
+        lambda self, code, *args, **kwargs: "候选验收样本"
+    )
+    DataFetcherManager.get_main_indices = lambda self, region="cn": []
+    DataFetcherManager.get_market_stats = lambda self, *, purpose="unspecified": {}
+
+
+def run_process(
+    env_file: Path, script: str, timeout: int = 45
+) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
     env.update(ENV_FILE=str(env_file), LITELLM_LOCAL_MODEL_COST_MAP="True",
                NO_PROXY="127.0.0.1,localhost", DATABASE_PATH=str(env_file.parent / "db.sqlite"))
     result = subprocess.run(
         [sys.executable, "-c", "import main\nfrom src.config import Config, get_config\n" + script],
-        env=env, capture_output=True, text=True, timeout=45,
+        env=env, capture_output=True, text=True, timeout=timeout,
     )
-    assert "fixture-secret" not in result.stdout + result.stderr
+    assert _FIXTURE_KEY not in result.stdout + result.stderr
     return result
 
 
@@ -257,3 +374,327 @@ with patch("main._setup_bootstrap_logging"), patch("main._setup_runtime_logging"
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
     assert paths == []
+
+
+_API_MANUAL_BATCH_SCRIPT = '''
+import json
+import os
+import socket
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import requests
+import uvicorn
+
+import tests.test_scheduler_llm_routing as routing
+
+routing._install_quote_fixture()
+
+from api.app import create_app
+
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+port = listener.getsockname()[1]
+server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error"))
+thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+thread.start()
+while not server.started:
+    time.sleep(0.01)
+api = f"http://127.0.0.1:{port}/api/v1"
+session = requests.Session()
+session.trust_env = False
+
+watchlist = session.get(api + "/stocks/watchlist", timeout=10)
+assert watchlist.status_code == 200 and "600519" in watchlist.text, watchlist.text
+
+# WebUI 同款活体改写持久化自选，并把专用 YAML 弄成无效形态：API 进程必须不受影响。
+env_path = Path(os.environ["ENV_FILE"])
+env_path.write_text(env_path.read_text().replace("STOCK_LIST=600519", "STOCK_LIST=600002"))
+env_path.with_name("scheduler.yaml").write_text("model_list: []\\n")
+
+trigger = session.post(api + "/schedule/trigger", params={"task": "watchlist"}, timeout=10)
+assert trigger.status_code == 202, trigger.text
+task_id = trigger.json()["task_id"]
+
+
+def wait_terminal(id_):
+    status = {}
+    for _ in range(240):
+        status = session.get(api + f"/analysis/status/{id_}", timeout=10).json()
+        if status["status"] in ("completed", "failed"):
+            return status
+        time.sleep(0.25)
+    raise AssertionError(f"task {id_} not terminal: {status}")
+
+
+task = wait_terminal(task_id)
+assert task["status"] == "completed", task
+# 同一次运行的多行共享 scheduled_at：终态行（id 更大）必须排在最前。
+logs = session.get(api + "/schedule/logs", timeout=10).json()["logs"]
+assert logs[0]["task_name"] == "watchlist_analysis" and logs[0]["status"] == "success", logs
+
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+usage_rows = db.execute(
+    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis'"
+).fetchall()
+assert usage_rows == [("600002", 18)], usage_rows
+history = session.get(
+    api + "/history", params={"stock_code": "600002", "normal_only": "true"}, timeout=10
+).json()
+assert history.get("items"), json.dumps(history, ensure_ascii=False)[:800]
+detail = session.get(api + f"/history/{history['items'][0]['id']}", timeout=10)
+assert "候选联动的本机验收报告" in detail.text, detail.text[:400]
+
+# 手动触发后 API 角色全局未被专用配置污染；后续普通 API 分析继续使用 API 模型。
+assert get_config().litellm_model == "openai/api-fixture", get_config().litellm_model
+follow = session.post(
+    api + "/analysis/analyze",
+    json={"stock_code": "600002", "async_mode": True, "force_refresh": True,
+          "notify": False, "report_type": "simple"},
+    timeout=10,
+)
+assert follow.status_code == 202, follow.text
+follow_task = wait_terminal(follow.json()["task_id"])
+assert follow_task["status"] == "completed", follow_task
+assert "候选联动的本机验收报告" in json.dumps(follow_task, ensure_ascii=False), follow_task
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+assert db.execute(
+    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis'"
+).fetchall() == [("600002", 18)] * 2
+
+server.should_exit = True
+thread.join(timeout=15)
+'''
+
+
+def test_manual_api_trigger_runs_real_batch_on_api_role(
+    tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
+) -> None:
+    """手动触发批次（issue #184）：共用 .env 含无效专用 YAML 时仍走 API 模型，
+    队列终态与任务日志一致，活体自选改写在本次触发生效，落库真实报告与用量。"""
+    base, paths, state = model_server
+    env_file = write_config(tmp_path, base)
+    extend_env_for_batch(tmp_path, env_file)
+    state["serve_report"] = True
+    result = run_process(env_file, _API_MANUAL_BATCH_SCRIPT, timeout=240)
+    assert result.returncode == 0, result.stdout + result.stderr
+    wire = state["requests"]
+    assert [entry["path"] for entry in wire] == ["/api/v1/chat/completions"] * 2, wire
+    assert all(
+        entry["model"] == "api-fixture"
+        and entry["stream"]
+        and entry["reasoning_effort"] is None
+        and not entry["allowed_openai_params_on_wire"]
+        and entry["expected_key"]
+        for entry in wire
+    ), wire
+    assert paths == ["/api/v1/chat/completions"] * 2
+
+
+_API_MANUAL_BATCH_SAVE_LOSS_SCRIPT = '''
+import json
+import os
+import socket
+import sqlite3
+import threading
+import time
+
+import requests
+import uvicorn
+
+import tests.test_scheduler_llm_routing as routing
+
+routing._install_quote_fixture()
+
+from api.app import create_app
+from src.storage import DatabaseManager
+
+# 真实失败契约（实际 Uvicorn 独立复现）：history 写入返回 0 时非空 refs 仍会
+# 存活；队列与任务日志的 DB 写入不受该补丁影响，必须保持一致终态。
+DatabaseManager.save_analysis_history = lambda self, *args, **kwargs: 0
+
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+port = listener.getsockname()[1]
+server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error"))
+thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+thread.start()
+while not server.started:
+    time.sleep(0.01)
+api = f"http://127.0.0.1:{port}/api/v1"
+session = requests.Session()
+session.trust_env = False
+
+
+def wait_terminal(id_):
+    status = {}
+    for _ in range(240):
+        status = session.get(api + f"/analysis/status/{id_}", timeout=10).json()
+        if status["status"] in ("completed", "failed"):
+            return status
+        time.sleep(0.25)
+    raise AssertionError(f"task {id_} not terminal: {status}")
+
+
+trigger = session.post(api + "/schedule/trigger", params={"task": "watchlist"}, timeout=10)
+assert trigger.status_code == 202, trigger.text
+task = wait_terminal(trigger.json()["task_id"])
+assert task["status"] == "failed", task
+
+# 任务日志与队列终态一致：非空 refs 不得伪装 success。
+logs = session.get(api + "/schedule/logs", timeout=10).json()["logs"]
+assert logs[0]["task_name"] == "watchlist_analysis" and logs[0]["status"] == "failed", logs
+
+# 模型分发确实发生（失败被隔离在持久化边界），但 history 保持为空。
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+assert db.execute(
+    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis'"
+).fetchall() == [("600519", 18)]
+history = session.get(
+    api + "/history", params={"stock_code": "600519", "normal_only": "true"}, timeout=10
+).json()
+assert not history.get("items"), json.dumps(history, ensure_ascii=False)[:800]
+
+# 失败路径释放任务锁：再次手动触发可被接受并得到同样真实的失败终态。
+retry = session.post(api + "/schedule/trigger", params={"task": "watchlist"}, timeout=10)
+assert retry.status_code == 202, retry.text
+assert wait_terminal(retry.json()["task_id"])["status"] == "failed"
+
+server.should_exit = True
+thread.join(timeout=15)
+'''
+
+
+def test_manual_trigger_reports_failure_when_history_save_loses_rows(
+    tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
+) -> None:
+    """history 写入返回 0 的真实批次（issue #184 复现）：返回的非空 refs 在
+    持久化校验下不得发布 completed/success；队列与任务日志一致 failed，
+    history 为空，模型分发照常发生，任务锁仍随失败路径释放。"""
+    base, paths, state = model_server
+    env_file = write_config(tmp_path, base)
+    extend_env_for_batch(tmp_path, env_file)
+    state["serve_report"] = True
+    result = run_process(env_file, _API_MANUAL_BATCH_SAVE_LOSS_SCRIPT, timeout=240)
+    assert result.returncode == 0, result.stdout + result.stderr
+    wire = state["requests"]
+    assert [entry["path"] for entry in wire] == ["/api/v1/chat/completions"] * 2, wire
+    assert all(
+        entry["model"] == "api-fixture" and entry["stream"] and entry["expected_key"]
+        for entry in wire
+    ), wire
+    assert paths == ["/api/v1/chat/completions"] * 2
+
+
+_SCHEDULER_CALLBACK_BATCH_SCRIPT = '''
+import os
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import src.services.supply_chain_report_service as serenity_module
+
+import tests.test_scheduler_llm_routing as routing
+
+routing._install_quote_fixture()
+
+# 隔离与本测试无关的自动 Serenity 守护：真实 generate_report_async 会向真实
+# 公共域发起请求（产品侧原生 Serenity 由 #186 覆盖）。替身在任务执行前安装
+# 且保留到子进程退出，派生线程任何时刻都只会看到替身。
+serenity_seen = threading.Event()
+serenity_calls = []
+
+
+def _stub_generate_report_async(*, stock_code, stock_name, trace_id):
+    serenity_calls.append({"stock_code": stock_code, "trace_id": trace_id})
+    serenity_seen.set()
+    return {"report_id": None, "status": "stubbed"}
+
+
+serenity_module.supply_chain_report_service.generate_report_async = (
+    _stub_generate_report_async
+)
+
+captured = {}
+
+
+def fake_run_with_schedule(**kwargs):
+    captured.update(kwargs)
+
+
+with patch("main._setup_bootstrap_logging"), patch("main._setup_runtime_logging"), \\
+     patch("src.scheduler.run_with_schedule", side_effect=fake_run_with_schedule):
+    sys.argv = ["main.py", "--schedule", "--no-run-immediately", "--force-run", "--no-notify"]
+    assert main.main() == 0
+
+entries = captured["daily_tasks"]
+assert len(entries) == 1 and entries[0]["name"].startswith("watchlist_analysis"), entries
+assert entries[0]["run_immediately"] is False
+
+# 任务前重载：改写专用 YAML 端点后，回调内的 reload 必须生效。
+yaml_path = Path(os.environ["ENV_FILE"]).with_name("scheduler.yaml")
+yaml_path.write_text(yaml_path.read_text().replace("/scheduler/v1", "/scheduler-reloaded/v1"))
+entries[0]["task"]()
+
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+status = db.execute(
+    "SELECT status FROM scheduled_task_log WHERE task_name = 'watchlist_analysis' "
+    "ORDER BY id DESC LIMIT 1"
+).fetchone()
+assert status and status[0] == "success", status
+usage = db.execute(
+    "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis' ORDER BY id"
+).fetchall()
+expected = [("600519", 18)]
+if os.getenv("SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG"):
+    expected.insert(0, ("600519", 0))
+assert usage == expected, usage
+rows = db.execute(
+    "SELECT code, raw_result, query_id FROM analysis_history WHERE code = '600519'"
+).fetchall()
+assert len(rows) == 1 and "候选联动的本机验收报告" in rows[0][1], rows
+assert get_config().litellm_model == "openai/kimi-coding-plan"
+
+# 自动 Serenity 派生确实发生且被替身接住：trace_id 精确等于落库 history 的 query_id。
+assert serenity_seen.wait(timeout=10), serenity_calls
+assert serenity_calls == [
+    {"stock_code": "600519", "trace_id": rows[0][2]}
+], serenity_calls
+'''
+
+
+@pytest.mark.parametrize("quota", [False, True])
+def test_scheduler_registered_callback_runs_batch_through_reload(
+    quota: bool,
+    tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
+) -> None:
+    """真实注册回调（issue #184）：Kimi 套餐形状专用 YAML 在任务前重载后生效，
+    reasoning_effort=low 上送而 allowed_openai_params 不上线，落库真实报告与用量；
+    自动 Serenity 守护在子进程内被替身隔离，不触达真实公共域。"""
+    base, paths, state = model_server
+    env_file = write_config(tmp_path, base)
+    write_kimi_profile(tmp_path / "scheduler.yaml", base, "scheduler")
+    extend_env_for_batch(tmp_path, env_file)
+    state["serve_report"] = True
+    if quota:
+        state["quota"] = True
+        with env_file.open("a") as f:
+            f.write(f"\nSCHEDULER_LLM_QUOTA_FALLBACK_CONFIG={tmp_path / 'api.yaml'}\n")
+    result = run_process(env_file, _SCHEDULER_CALLBACK_BATCH_SCRIPT, timeout=240)
+    assert result.returncode == 0, result.stdout + result.stderr
+    wire = state["requests"]
+    assert len(wire) == (2 if quota else 1), wire
+    entry = wire[0]
+    assert entry["path"] == "/scheduler-reloaded/v1/chat/completions", wire
+    assert entry["model"] == "k3.1-pro" and entry["stream"], wire
+    assert entry["reasoning_effort"] == "low", wire
+    assert not entry["allowed_openai_params_on_wire"] and entry["expected_key"], wire
+    if quota:
+        assert wire[1]["model"] == "api-fixture" and wire[1]["reasoning_effort"] is None
+        assert paths == ["/scheduler-reloaded/v1/chat/completions", "/api/v1/chat/completions"]
+    else:
+        assert paths == ["/scheduler-reloaded/v1/chat/completions"]

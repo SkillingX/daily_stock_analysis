@@ -28,9 +28,10 @@ import multiprocessing
 import os
 import random
 import time
+from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Optional, Dict, Any, List, Tuple, cast
+from typing import Optional, Dict, Any, List, Set, Tuple, cast
 
 import pandas as pd
 import requests
@@ -421,6 +422,150 @@ def _terminate_akshare_process(process) -> None:
     if process.is_alive():
         process.kill()
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
+
+
+# 东财 clist 全市场快照（push2.eastmoney.com/api/qt/clist/get）：
+# 与 AkshareFetcher 的东方财富爬虫家族同端点同参数惯例（fltt=2 已格式化实值、
+# 短退避重试、UA、有限超时）。A 股市场过滤（fs 组合）与字段编号参考
+# akshare（MIT License）stock_zh_a_spot_em 的公开实现；字段映射依据东财
+# clist 公开接口惯例与仓库内同端点 provider（AlphaSift 热点源）证据。
+# f115 为市盈率 TTM，f124 为行情观测时间戳（Unix 秒），f23 为市净率——
+# 三者在 ak.stock_zh_a_spot_em 包装层中被丢弃或不完整。
+_EASTMONEY_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+_EASTMONEY_CLIST_UT = "bd1d9ddb04089700cf9c27f6f7426281"
+_EASTMONEY_CLIST_FIELDS = "f12,f13,f14,f2,f3,f6,f8,f10,f20,f21,f23,f100,f115,f124"
+# A 股市场过滤：深主板、创业板、沪主板、科创板、北交所。
+_EASTMONEY_CLIST_FS_A_SHARES = "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048"
+_EASTMONEY_CLIST_PAGE_SIZE = 500
+_EASTMONEY_CLIST_MAX_PAGES = 120
+_EASTMONEY_CLIST_TIMEOUT_SECONDS = 15.0
+# 端到端有限总预算：覆盖分页循环整体，防止 15s × N 页无限拉长。
+_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS = 60.0
+
+
+def _fetch_eastmoney_clist_page(page: int, *, deadline: float) -> Dict[str, Any]:
+    """拉取东财 clist 一页原始响应；超时/重试绑定到剩余总预算。"""
+    params = {
+        "pn": str(page),
+        "pz": str(_EASTMONEY_CLIST_PAGE_SIZE),
+        "po": "1",
+        "np": "1",
+        "ut": _EASTMONEY_CLIST_UT,
+        "fltt": "2",
+        "invt": "2",
+        "fid": "f12",
+        "fs": _EASTMONEY_CLIST_FS_A_SHARES,
+        "fields": _EASTMONEY_CLIST_FIELDS,
+    }
+    last_error: Optional[BaseException] = None
+    for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"eastmoney clist 快照总预算耗尽（页 {page} 前）：预算 {_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS:g}s"
+            )
+        try:
+            response = requests.get(
+                _EASTMONEY_CLIST_URL,
+                params=params,
+                timeout=max(min(_EASTMONEY_CLIST_TIMEOUT_SECONDS, remaining), 0.1),
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json,text/plain,*/*",
+                },
+            )
+            response.raise_for_status()
+            # 浮点字面量按 Decimal 解析：默认 float 解析会在供应商边界丢
+            # 超精度（如 f115=15.000000000000000001 被舍入为 15.0，越过
+            # pe_ttm_max=15 硬阈值的行被误判合格）。下游 normalize_snapshot
+            # 以原始十进制文本做阈值判定，Decimal 在 DataFrame/to_numeric
+            # 中按既有 float 路径收敛，评分语义不变。
+            payload = response.json(parse_float=Decimal)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+                raise RuntimeError("eastmoney clist 响应形状异常（缺 data 对象）")
+            return cast(Dict[str, Any], payload)
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            last_error = exc
+            if attempt >= 2 or time.monotonic() >= deadline:
+                break
+            time.sleep(min((0.3, 0.8)[attempt], max(deadline - time.monotonic(), 0.0)))
+    raise RuntimeError(f"eastmoney clist 快照获取失败：{last_error}")
+
+
+def fetch_full_market_spot_frame() -> pd.DataFrame:
+    """A 股全市场快照原始帧（东财 clist 直连，raw f 字段列）。
+
+    返回的列保持供应商原始字段名（f12/f13/f14/f2/f3/f6/f8/f10/f20/f21/
+    f100/f115/f124），由调用方（内置选股 normalize_snapshot）绑定解析与
+    单位换算。分页完整性契约：首页与后续页都声明正数且一致的 total；
+    跨页行以 f12 稳定标识校验唯一性，重复/重叠页不能补足 total；总预算
+    在每页响应处理完成后（含最后一页）检查，超预算的部分数据明确失败。
+    """
+    rows: List[Dict[str, Any]] = []
+    seen_identities: Set[str] = set()
+    declared_total: Optional[int] = None
+    page = 1
+    deadline = time.monotonic() + _EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS
+    while page <= _EASTMONEY_CLIST_MAX_PAGES:
+        payload = _fetch_eastmoney_clist_page(page, deadline=deadline)
+        data = payload.get("data") or {}
+        diff = data.get("diff") or []
+        raw_total = data.get("total")
+        try:
+            page_total = int(raw_total)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                f"eastmoney clist 页 {page} 缺少有效 total（got {raw_total!r}），分页收敛不可靠"
+            ) from None
+        if page_total <= 0:
+            raise RuntimeError(
+                f"eastmoney clist 返回空 A 股快照（页 {page} 声明 total={page_total}）"
+            )
+        if declared_total is None:
+            declared_total = page_total
+        elif page_total != declared_total:
+            raise RuntimeError(
+                f"eastmoney clist total 跨页不一致：首页声明 {declared_total}，页 {page} 声明 {page_total}"
+            )
+        for item in diff:
+            if not isinstance(item, dict):
+                continue
+            identity = item.get("f12")
+            key = str(identity) if identity is not None else ""
+            if not key:
+                raise RuntimeError(
+                    f"eastmoney clist 页 {page} 存在缺少 f12 稳定标识的行，分页完整性不可验证"
+                )
+            if key in seen_identities:
+                raise RuntimeError(
+                    f"eastmoney clist 页 {page} 出现重复/重叠行（f12={key}），重复页不能补足 total"
+                )
+            seen_identities.add(key)
+            rows.append(item)
+        # 每页成功处理完成后即检查总预算（含最后一页），杜绝超预算的
+        # "最后一页成功"部分结果。
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"eastmoney clist 快照总预算耗尽（页 {page} 后）：预算 {_EASTMONEY_CLIST_TOTAL_DEADLINE_SECONDS:g}s"
+            )
+        if len(rows) >= declared_total:
+            break
+        if not diff:
+            break
+        page += 1
+    if declared_total is not None and len(rows) != declared_total:
+        raise RuntimeError(
+            f"eastmoney clist 行数不一致：预期 {declared_total} 行，实得 {len(rows)} 行"
+        )
+    if not rows:
+        raise RuntimeError("eastmoney clist 返回空 A 股快照")
+    return pd.DataFrame(rows)
 
 
 class AkshareFetcher(BaseFetcher):
@@ -1026,6 +1171,18 @@ class AkshareFetcher(BaseFetcher):
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
 
+        return df
+
+    def get_market_snapshot(self) -> pd.DataFrame:
+        """
+        获取 A 股全市场实时快照（东方财富）。
+
+        供内置规则选股（src/services/screening/）使用：单次调用返回
+        全市场原始帧，列保持供应商原样，由调用方归一化。
+        """
+        df = fetch_full_market_spot_frame()
+        if df is None or df.empty:
+            raise RuntimeError("akshare 返回空 A 股快照")
         return df
 
     def get_realtime_quote(

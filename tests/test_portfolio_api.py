@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import unittest
 from datetime import date
@@ -16,10 +15,6 @@ import pandas as pd
 from fastapi.testclient import TestClient
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.app import create_app

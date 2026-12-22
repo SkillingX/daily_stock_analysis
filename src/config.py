@@ -10,6 +10,7 @@ A股自选股智能分析系统 - 配置管理模块
 3. 提供类型安全的配置访问接口
 """
 
+from copy import copy
 import ipaddress
 import json
 import logging
@@ -43,7 +44,7 @@ from src.llm import generation_params as llm_generation_params
 logger = logging.getLogger(__name__)
 
 
-class _SchedulerModelParams(BaseModel):
+class _SingleModelParams(BaseModel):
     model_config = ConfigDict(
         strict=True, frozen=True, validate_assignment=True,
         extra="allow", hide_input_in_errors=True,
@@ -53,13 +54,13 @@ class _SchedulerModelParams(BaseModel):
     api_key: Annotated[SecretStr, Field(min_length=8)]
 
 
-class _SchedulerModelDeployment(BaseModel):
+class _SingleModelDeployment(BaseModel):
     model_config = ConfigDict(
         strict=True, frozen=True, validate_assignment=True,
         extra="allow", hide_input_in_errors=True,
     )
     model_name: Annotated[str, Field(pattern=r"^\S+$")]
-    litellm_params: _SchedulerModelParams
+    litellm_params: _SingleModelParams
 
 
 DEFAULT_ALPHASIFT_INSTALL_SPEC = "git+https://github.com/ZhuLinsen/alphasift.git@14e74fc0819267f7c04c3117a0dd0fe3f9b19404"
@@ -99,6 +100,7 @@ SUPPORTED_LLM_CHANNEL_PROTOCOLS = (
     "deepseek",
     "ollama",
 )
+
 _FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 # Fallback defaults used when ANSPIRE_API_KEYS is reused as legacy OpenAI-compatible source.
 # These are compatibility examples; actual availability should be validated by Anspire console/model entitlement.
@@ -586,6 +588,16 @@ def llm_channel_effective_api_keys(
     return []
 
 
+def legacy_openai_credentials(get_value: Callable[[str], Optional[str]]) -> tuple[list[str], Optional[str]]:
+    """Keep credential and endpoint precedence identical in setup and runtime."""
+    hub = (get_value("AIHUBMIX_KEY") or "").strip()
+    keys = llm_channel_effective_api_keys(get_value("OPENAI_API_KEYS"), hub or get_value("OPENAI_API_KEY"))
+    base = get_value("OPENAI_BASE_URL") or (
+        "https://aihubmix.com/v1" if hub else get_value("OPENAI_API_BASE")
+    )
+    return keys, base
+
+
 @dataclass(frozen=True)
 class LLMChannelEnvFields:
     """Declared environment fields of one LLM channel, shared by all consumers."""
@@ -942,6 +954,25 @@ def get_effective_agent_primary_model(config: "Config") -> str:
     return (getattr(config, "litellm_model", "") or "").strip()
 
 
+def queue_quota_backup(config: "Config", models: list[str], index: int) -> bool:
+    """Insert the quota-only route once into this call's private attempt order."""
+    backup = getattr(config, "quota_fallback_deployment", None)
+    if not isinstance(backup, dict) or backup["model_name"] in models:
+        return False
+    models.insert(index + 1, backup["model_name"])
+    return True
+
+
+def model_attempt_config(config: "Config", model: str) -> "Config":
+    """Keep the reserve out of normal routing, discovery and unrelated model calls."""
+    backup = getattr(config, "quota_fallback_deployment", None)
+    if not isinstance(backup, dict) or model != backup["model_name"]:
+        return config
+    attempt = copy(config)
+    attempt.llm_model_list = [backup]
+    return attempt
+
+
 def get_effective_agent_models_to_try(config: "Config") -> List[str]:
     """Return Agent model try-order: primary + global fallbacks (deduped)."""
     configured_router_models = set(
@@ -1060,6 +1091,10 @@ class Config:
     # === AlphaSift optional stock screening integration ===
     alphasift_enabled: bool = False
     alphasift_install_spec: str = DEFAULT_ALPHASIFT_INSTALL_SPEC
+    # === 内置规则选股引擎（A 股 pinned 策略，默认关闭，见 src/services/screening/） ===
+    screening_builtin_enabled: bool = False
+    # 带日线硬过滤策略的临时入围富化上限（沿用旧 AlphaSift 环境变量名）。
+    screening_daily_enrich_max_candidates: int = 100
 
     # === AI 分析配置 ===
     # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
@@ -1069,6 +1104,8 @@ class Config:
     litellm_fallback_models: List[str] = field(
         default_factory=list
     )  # Cross-model fallback list
+
+    quota_fallback_deployment: dict[str, Any] | None = field(default=None, repr=False)
 
     # Unified temperature for all LLM calls (LLM_TEMPERATURE); legacy per-provider temps are fallback only.
     # C fix (2026-07-17): default lowered from 0.7 → 0.2 to reduce
@@ -1082,6 +1119,8 @@ class Config:
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
     litellm_config_path: Optional[str] = None
+    # Kept for callers reading the effective transport.
+    llm_native_transport: str = "native"
     # Internal metadata: which config layer actually produced llm_model_list
     llm_models_source: str = "legacy_env"
     # LLM_CHANNELS: list of channel dicts, each with name/base_url/api_keys/models
@@ -1741,18 +1780,7 @@ class Config:
         if not anthropic_api_keys and _single_anthropic:
             anthropic_api_keys = [_single_anthropic]
 
-        # OPENAI_API_KEYS > AIHUBMIX_KEY > OPENAI_API_KEY
-        _aihubmix = os.getenv("AIHUBMIX_KEY", "").strip()
-        _openai_keys_raw = os.getenv("OPENAI_API_KEYS", "")
-        openai_api_keys = [k.strip() for k in _openai_keys_raw.split(",") if k.strip()]
-        if not openai_api_keys:
-            _single_openai = os.getenv("OPENAI_API_KEY", "").strip()
-            _fallback_key = _aihubmix or _single_openai
-            if _fallback_key:
-                openai_api_keys = [_fallback_key]
-        openai_base_url = os.getenv("OPENAI_BASE_URL") or (
-            "https://aihubmix.com/v1" if _aihubmix else None
-        )
+        openai_api_keys, openai_base_url = legacy_openai_credentials(os.getenv)
 
         # DEEPSEEK_API_KEYS > DEEPSEEK_API_KEY (independent from OpenAI-compatible layer)
         _deepseek_keys_raw = os.getenv("DEEPSEEK_API_KEYS", "")
@@ -1852,6 +1880,7 @@ class Config:
                 litellm_fallback_models = []
 
         # === LLM Channels + YAML config ===
+        llm_native_transport = "native"
         scheduler_config_path = (
             os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip() if scheduler else ""
         )
@@ -1876,7 +1905,7 @@ class Config:
                     "refusing to fall back to the API process model"
                 )
             try:
-                deployment = _SchedulerModelDeployment.model_validate(llm_model_list[0])
+                deployment = _SingleModelDeployment.model_validate(llm_model_list[0])
             except ValueError:
                 raise ValueError(
                     "Invalid SCHEDULER_LITELLM_CONFIG: model_name, model, api_base "
@@ -1920,12 +1949,12 @@ class Config:
                 "please migrate to deepseek-v4-flash."
             )
 
-        # Auto-infer LITELLM_MODEL from channels when not explicitly set
-        if not litellm_model and llm_channels:
-            for _ch in llm_channels:
-                if _ch.get("models"):
-                    litellm_model = _ch["models"][0]
-                    break
+        # Explicit role aliases win. Otherwise use the first configured deployment
+        # before inferring a model from lower priority legacy credentials.
+        if not scheduler_config_path and not os.getenv("LITELLM_MODEL", "").strip():
+            configured = get_configured_llm_models(llm_model_list)
+            if configured:
+                litellm_model = configured[0]
 
         # Auto-infer LITELLM_FALLBACK_MODELS from channels when not explicitly set
         if not litellm_fallback_models and llm_channels and litellm_model:
@@ -1946,6 +1975,28 @@ class Config:
                 os.getenv("AGENT_LITELLM_MODEL", ""),
                 configured_models=set(get_configured_llm_models(llm_model_list)),
             )
+        quota_key = "SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG" if scheduler else "LLM_QUOTA_FALLBACK_CONFIG"
+        quota_path = os.getenv(quota_key, "").strip()
+        quota_fallback_deployment = None
+        if quota_path:
+            from src.llm.native_transport import resolve_native_plan
+
+            backups = cls._parse_litellm_yaml(quota_path)
+            if len(backups) != 1:
+                raise ValueError(f"{quota_key} requires one backup deployment")
+            try:
+                backup = _SingleModelDeployment.model_validate(backups[0])
+            except ValueError:
+                raise ValueError(f"Invalid {quota_key} deployment or unresolved API key") from None
+            quota_fallback_model = backup.model_name
+            reserved = {litellm_model, agent_litellm_model, *litellm_fallback_models,
+                        *get_configured_llm_models(llm_model_list)}
+            if quota_fallback_model in reserved or quota_fallback_model.startswith("__legacy_"):
+                raise ValueError(f"{quota_key} needs a distinct backup alias")
+            if resolve_native_plan(quota_fallback_model, backups) is None:
+                raise ValueError(f"{quota_key} requires an OpenAI-compatible deployment")
+            quota_fallback_deployment = backups[0]
+
         agent_context_compression_profile = normalize_agent_context_compression_profile(
             os.getenv("AGENT_CONTEXT_COMPRESSION_PROFILE")
         )
@@ -2153,8 +2204,10 @@ class Config:
             ),
             litellm_model=litellm_model,
             litellm_fallback_models=litellm_fallback_models,
+            quota_fallback_deployment=quota_fallback_deployment,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
+            llm_native_transport=llm_native_transport,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,
             llm_channel_names=llm_channel_names,
@@ -2819,6 +2872,15 @@ class Config:
             alphasift_enabled=parse_env_bool(
                 os.getenv("ALPHASIFT_ENABLED"), default=False
             ),
+            screening_builtin_enabled=parse_env_bool(
+                os.getenv("SCREENING_BUILTIN_ENABLED"), default=False
+            ),
+            screening_daily_enrich_max_candidates=parse_env_int(
+                os.getenv("DAILY_ENRICH_MAX_CANDIDATES"),
+                100,
+                field_name="DAILY_ENRICH_MAX_CANDIDATES",
+                minimum=1,
+            ),
             alphasift_install_spec=(
                 DEFAULT_ALPHASIFT_INSTALL_SPEC
                 if os.getenv("ALPHASIFT_INSTALL_SPEC") is None
@@ -2827,7 +2889,7 @@ class Config:
         )
 
     @classmethod
-    def _parse_litellm_yaml(cls, config_path: str) -> List[Dict[str, Any]]:
+    def _parse_litellm_yaml(cls, config_path: str, *, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         """Parse a standard LiteLLM config YAML file into Router model_list.
 
         Supports the ``os.environ/VAR_NAME`` syntax for secret references.
@@ -2870,7 +2932,9 @@ class Config:
                 val = params.get(key)
                 if isinstance(val, str) and val.startswith("os.environ/"):
                     env_name = val.split("/", 1)[1]
-                    params[key] = os.getenv(env_name, "")
+                    params[key] = os.getenv(env_name, env.get(env_name, "") if env is not None else "")
+                    if key == "api_key" and not params[key].strip():
+                        entry["missing_api_key_reference"] = True
 
         _logger.info(
             f"LITELLM_CONFIG: loaded {len(model_list)} model deployment(s) from {path}"
@@ -2878,7 +2942,7 @@ class Config:
         return model_list
 
     @classmethod
-    def _parse_llm_channels(cls, channels_str: str) -> List[Dict[str, Any]]:
+    def _parse_llm_channels(cls, channels_str: str, *, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         """Parse LLM_CHANNELS env var and per-channel env vars.
 
         Format:
@@ -2900,19 +2964,22 @@ class Config:
                 continue
             ch_upper = ch_name.upper()
 
-            fields = read_llm_channel_env_fields(ch_name, os.getenv)
+            get_value = os.getenv if env is None else env.get
+            fields = read_llm_channel_env_fields(ch_name, get_value)
             base_url = fields.base_url or None
             protocol_raw = fields.protocol_raw
             enabled = fields.enabled
             api_keys = list(fields.api_keys)
             raw_models = fields.raw_models
+            if not enabled or not raw_models:
+                continue
             protocol = fields.resolved_protocol()
             models = [
                 normalize_llm_channel_model(m, protocol, base_url) for m in raw_models
             ]
 
             # Extra headers (JSON string, optional)
-            extra_headers_raw = os.getenv(f"LLM_{ch_upper}_EXTRA_HEADERS", "").strip()
+            extra_headers_raw = (get_value(f"LLM_{ch_upper}_EXTRA_HEADERS") or "").strip()
             extra_headers = None
             if extra_headers_raw:
                 try:
@@ -2921,10 +2988,6 @@ class Config:
                     _logger.warning(
                         f"LLM_{ch_upper}_EXTRA_HEADERS: invalid JSON, ignored"
                     )
-
-            if not enabled:
-                _logger.info(f"LLM channel '{ch_name}': disabled, skipped")
-                continue
 
             if (
                 protocol_raw
@@ -2946,12 +3009,6 @@ class Config:
                     f"LLM channel '{ch_name}': no API key configured, skipped"
                 )
                 continue
-            if not models:
-                _logger.warning(
-                    f"LLM channel '{ch_name}': no models configured, skipped"
-                )
-                continue
-
             channels.append(
                 {
                     "name": ch_name.lower(),
@@ -3973,7 +4030,7 @@ class Config:
                 for p in _all_providers
                 if p in _VISION_KEY_MAP
             )
-            if not _has_any_key:
+            if not _has_any_key and not self._native_vision_credentials_present():
                 _checked = sorted(_all_providers & _VISION_KEY_MAP.keys())
                 issues.append(
                     ConfigIssue(
@@ -3988,6 +4045,34 @@ class Config:
                 )
 
         return issues
+
+    def _native_vision_credentials_present(self) -> bool:
+        """原生接管已覆盖生效 Vision 别名时不发 legacy 缺钥告警。
+
+        仅在 ``LLM_NATIVE_TRANSPORT=native`` 且生效 Vision 别名可被原生
+        完全接管时成立：凭据以部署声明为准（部署 ``api_key`` 或显式
+        ``authorization`` 附加头）。判定走共享 ``resolve_native_plan``，
+        不在此重复路由规则；不可接管（含缺 key 的部署）时保持既有缺钥
+        告警输出。
+        """
+        if (self.llm_native_transport or "") != "native":
+            return False
+        vision_alias = (self.vision_model or "").strip()
+        if not vision_alias:
+            return False
+        from src.llm.native_transport import resolve_native_plan
+
+        plan = resolve_native_plan(vision_alias, self.llm_model_list)
+        if plan is None:
+            return False
+        return any(
+            deployment.api_key
+            or any(
+                str(name).lower() == "authorization" and str(value).strip()
+                for name, value in deployment.extra_headers.items()
+            )
+            for deployment in plan.deployments
+        )
 
     def validate(self) -> List[str]:
         """Return validation messages as plain strings (backward-compatible).

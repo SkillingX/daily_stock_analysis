@@ -10,16 +10,10 @@ Tests for AnalysisReportSchema validation and analyzer fallback behavior.
 import pytest
 
 import json
-import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 # Mock litellm before importing analyzer (optional runtime dep)
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.schemas.report_schema import AnalysisReportSchema
 from src.analyzer import GeminiAnalyzer, AnalysisResult
@@ -226,8 +220,7 @@ class TestAnalyzerSchemaFallback(unittest.TestCase):
 
     def test_parse_text_response_honors_injected_runtime_report_language(self) -> None:
         """Fallback text parsing should use the analyzer's injected config, not the global singleton."""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(config=SimpleNamespace(report_language="en"))
+        analyzer = GeminiAnalyzer(config=SimpleNamespace(report_language="en"))
 
         result = analyzer._parse_text_response("bullish buy setup", "AAPL", "Apple")
 

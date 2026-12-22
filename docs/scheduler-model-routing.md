@@ -23,7 +23,7 @@ Kimi Code 套餐 Key 与 Moonshot 开放平台按量计费 Key 不通用。
 
 Scheduler YAML 必须只有一个 deployment，包含非空 `model_name`、
 `litellm_params.model`、HTTP(S) `api_base` 和有效密钥引用。
-该 deployment 同时用于 Scheduler 的普通分析和 Agent，备用模型列表为空。
+该 deployment 同时用于 Scheduler 的普通分析和 Agent，常规备用列表为空。若授权在限额时切换，另设 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指向单独的单部署 YAML，见[限额备用模型](llm-native-transport.md#限额备用模型)。
 配置文件缺失、为空、多个 deployment 或密钥未解析时明确失败，避免退回 API 模型。
 未设置 `SCHEDULER_LITELLM_CONFIG` 时保留原有行为。
 
@@ -47,7 +47,12 @@ Web 设置页的普通模型设置只管理 API 模型，不管理 Scheduler YAM
 两侧的模型并发额度仍分别在各自进程内计算。
 
 分流按执行进程决定：定时自动触发使用 Scheduler 模型；页面/API 手动触发
-`/api/v1/schedule/trigger` 当前在 API 进程执行，因此使用 API 模型。
+`/api/v1/schedule/trigger` 当前在 API 进程执行，因此使用 API 模型——触发
+直接使用请求时的 API 角色配置，不读取 `SCHEDULER_LITELLM_CONFIG`，也不
+重载 API 进程全局（Web 设置页保存已负责 API 配置重载；本次执行内重读
+最新持久化自选）。任务锁保持到任务日志终态落库后释放；队列状态与任务
+日志一致：成功必须落库真实报告，无结果、无任何股票报告或执行失败一律
+记失败。手动大盘复盘共用同一 API 角色全局，同样不读取专用配置。
 搜索服务、Choice、iFinD、任务时间、通知和报告规则沿用各自现有配置。
 
 ## 验证与回滚
@@ -59,7 +64,10 @@ python -m pytest tests/test_scheduler_llm_routing.py -q
 ```
 
 检查独立进程请求去向、任务重载、模型拒绝时不跨渠道回退、无效专用配置明确失败，
-以及未启用专用模型时的兼容行为。真实验收分别从 API 与 Scheduler 执行一项业务任务，
+以及未启用专用模型时的兼容行为。同一测试还包含两条真实批次案例：API 手动触发
+经真实任务队列完成普通自选分析（核对队列终态与任务日志一致、history 与用量归属），
+Scheduler 真实注册回调执行普通自选批次（核对任务前重载后的端点、
+`reasoning_effort=low` 与用量）。真实验收分别从 API 与 Scheduler 执行一项业务任务，
 核对日志中的模型及供应商控制台用量；接口路由成功本身不替代套餐用量核对。
 
 已有模型诊断入口也可单独验证 Scheduler，以下命令会实际请求模型，
@@ -72,5 +80,5 @@ python scripts/probe_agent_model.py request.json --scheduler --timeout 120
 `request.json` 沿用该脚本原有的 `messages` / `tools` JSON 格式；不加
 `--scheduler` 则验证普通 API 模型配置。它验证模型链路，不替代完整业务报告验收。
 
-回滚时删除或清空 `SCHEDULER_LITELLM_CONFIG`，重启 Scheduler，恢复共用全局模型配置。
+关闭限额备用时清空 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG`。回滚独立主模型时删除或清空 `SCHEDULER_LITELLM_CONFIG`，重启 Scheduler，恢复共用全局模型配置。
 API 配置无需调整；无需修改数据库或报告历史。

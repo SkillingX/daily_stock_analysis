@@ -13,11 +13,17 @@ import re
 from datetime import datetime, timezone
 from typing import cast, Any, Dict, List, Optional, Tuple
 
-from src.llm.concurrency import limited_completion
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.config import get_config
-from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    native_completion_text,
+    resolve_opted_in_native_plan,
+)
 
 logger = logging.getLogger(__name__)
+
+# 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
+_NATIVE_LABELS: set[str] = set()
 
 # 产业链占位符关键词（company_position 精确匹配 + 文本意义判定 stripped 匹配共用）
 SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS: Tuple[str, ...] = (
@@ -599,23 +605,26 @@ class SupplyChainDataService:
 只输出JSON，不要其他内容。如果文本中没有相关信息，字段值填null或空数组。"""
 
         try:
-            from litellm import completion
-
-            call_kwargs = apply_minimax_reasoning_params(
-                {
-                    "model": self._llm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 800,
-                },
-                [self._llm_model],
-                get_config().minimax_reasoning_effort,
+            config = get_config()
+            model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or self._llm_model
             )
-            response = limited_completion(completion, **call_kwargs)
-
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
+            native_plan = resolve_opted_in_native_plan(
+                model, config, labels_seen=_NATIVE_LABELS
+            )
+            if native_plan is None:
+                raise ValueError("No supported native deployment for extraction")
+            base_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 800,
+            }
+            with attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_base_extraction", stock_code=stock_code):
+                content: str = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
 
             try:
                 import json_repair

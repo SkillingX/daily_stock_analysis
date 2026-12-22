@@ -447,12 +447,20 @@ class AnalysisTaskQueue:
         notify: bool = True,
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
+        admission_callback: Optional[
+            Callable[[List["TaskInfo"], List["DuplicateTaskError"]], None]
+        ] = None,
     ) -> Tuple[List[TaskInfo], List[DuplicateTaskError]]:
         """
         Submit analysis tasks in batch.
 
         - Duplicate stocks are skipped and recorded in duplicates.
         - If executor submission fails, the current batch is rolled back.
+        - ``admission_callback``（可选）在本批任务 ID 与重复项全部确定
+          之后、任何任务开始执行之前、``_data_lock`` 临界区内被调用一次
+          （含仅重复的批次）：调用方可在此原子写入准入凭据（如晋升账
+          本）。回调失败视同整批失败——按既有回滚语义撤销本批任务，不
+          执行任何作业，标准调用方不传该参数时行为不变。
         """
         self.validate_selection_source(selection_source)
 
@@ -500,27 +508,41 @@ class AnalysisTaskQueue:
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
+                accepted.append(task_info)
+                created_task_ids.append(task_id)
 
+            if admission_callback is not None:
+                try:
+                    admission_callback(accepted, duplicates)
+                except Exception:
+                    # 准入凭据写入失败：整批不执行任何作业，按既有回滚
+                    # 语义撤销本批已分配的任务，调用方可安全重试。
+                    self._rollback_submitted_tasks_locked(created_task_ids)
+                    raise
+
+            for task_info in accepted:
                 try:
                     future = self.executor.submit(
                         self._execute_task,
-                        task_id,
-                        stock_code,
+                        task_info.task_id,
+                        task_info.stock_code,
                         report_type,
                         force_refresh,
                         notify,
-                        task_skills,
+                        task_info.skills,
                         report_language,
                     )
                 except Exception:
                     # Roll back the current batch to avoid partial submission.
-                    self._rollback_submitted_tasks_locked(created_task_ids + [task_id])
+                    # task_info.task_id 已在创建循环内记入 created_task_ids，
+                    # 直接整表回滚即可（重复条目幂等但语义上属重复记账）。
+                    self._rollback_submitted_tasks_locked(created_task_ids)
                     raise
 
-                self._futures[task_id] = future
-                accepted.append(task_info)
-                created_task_ids.append(task_id)
-                logger.info(f"[TaskQueue] 任务已提交: {stock_code} -> {task_id}")
+                self._futures[task_info.task_id] = future
+                logger.info(
+                    f"[TaskQueue] 任务已提交: {task_info.stock_code} -> {task_info.task_id}"
+                )
 
             # Keep task_created ordered before worker-emitted task_started/task_completed.
             # Broadcasting here also preserves batch rollback semantics because we only

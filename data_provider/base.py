@@ -5327,7 +5327,9 @@ class DataFetcherManager:
         ifind_capital_flow: Dict[str, Any] | None = None
         ifind_info_error: str | None = None
         research_omit: tuple[str, ...] = ()
+        info_batch_attempted = False
         if prefer_ifind and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
+            info_batch_attempted = True
             from data_provider.cross_source_validator import AnchorQuality, adopted_field_record, reading_input_reasons
             # issue #71：必要查询之间做简单剩余预算预留——估值/行业批次超时也
             # 给资金窗口留有界机会；不重置全局截止时间，不加队列。
@@ -5536,12 +5538,35 @@ class DataFetcherManager:
                 snapshot["field_meta"][field] = merged
         if ifind_industry.get("name") and not ifind_industry.get("errors"):
             snapshot.setdefault("research", {})["industry_ifind"] = ifind_industry
-        elif prefer_ifind and ifind_industry.get("errors"):
-            # 行业未合格的原因保留在诊断里，不因估值批次成功而静默丢弃
+        else:
+            industry_errors = list(ifind_industry.get("errors") or [])
+            if ifind_industry.get("name") and industry_errors and all(
+                    code == "industry_metadata_missing" for code in industry_errors):
+                # 600519 二轮收敛（真实验收证实该批次确实命中 industry_metadata_missing）：
+                # 级别/截止日期未回显时名称不作为正式行业——不作提示、不覆盖合格
+                # Choice、不标 ok（与 research_omit 省去判定同口径），仅落入独立提示键
+                # 供 sector_dim 列作低优先级未核验提示；含任何其他错误码（矛盾/未来
+                # 日期等）不写入。
+                snapshot.setdefault("research", {})["industry_name_unverified"] = {
+                    "name": ifind_industry["name"],
+                    "source": "ifind",
+                    "errors": industry_errors,
+                }
+            if prefer_ifind and industry_errors:
+                # 行业未合格的原因保留在诊断里，不因估值批次成功而静默丢弃
+                # （phase limitations / fundamental warnings 沿既有传播消费）
+                research_errors = snapshot.setdefault("research", {}).setdefault("errors", [])
+                reason = "ifind:industry:" + ",".join(str(item) for item in industry_errors or ["unknown"])
+                if reason not in research_errors:
+                    research_errors.append(reason)
+        if prefer_ifind and not info_batch_attempted and not (run and (run.stop_reason or run.finalized)):
+            # 600519 二轮诊断收敛：iFinD 主源下行业/估值同批因阶段预算耗尽未发出时，
+            # 此前零诊断（无 industry record 也无 errors），行业缺失不可归因。已停止
+            # 不写拒绝原因（issue #73 语义：取消不是供应商失败），非 iFinD 主源不写
+            # ifind 诊断（Choice 路径自带行业诊断）。
             research_errors = snapshot.setdefault("research", {}).setdefault("errors", [])
-            reason = "ifind:industry:" + ",".join(str(item) for item in ifind_industry.get("errors") or ["unknown"])
-            if reason not in research_errors:
-                research_errors.append(reason)
+            if "ifind:current_info:budget_exhausted" not in research_errors:
+                research_errors.append("ifind:current_info:budget_exhausted")
         if ifind_info_error:
             snapshot.setdefault("errors", []).append(ifind_info_error)
         ifind_research: Dict[str, Any] = {}

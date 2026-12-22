@@ -15,12 +15,6 @@ naive heuristic.
 import unittest
 from typing import cast
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.analyzer import GeminiAnalyzer
 

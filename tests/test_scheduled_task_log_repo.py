@@ -2,7 +2,7 @@
 """Tests for src/repositories/scheduled_task_log_repo.py."""
 
 from datetime import datetime
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -25,7 +25,7 @@ class TestScheduledTaskLogRepository:
 
         repo = ScheduledTaskLogRepository(db_manager=db)
         now = datetime.now()
-        entry_id = repo.save(
+        repo.save(
             task_name="watchlist_analysis",
             scheduled_at=now,
             status="success",
@@ -91,3 +91,95 @@ class TestScheduledTaskLogRepository:
 
         assert result is mock_entry
         session.close.assert_called_once()
+
+
+@pytest.fixture
+def _isolated_db():
+    """每个用例独立 DatabaseManager 单例（复用既有 reset_instance 隔离惯例）。"""
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    yield
+    DatabaseManager.reset_instance()
+
+
+def _make_repo(tmp_path):
+    """真实临时 SQLite + 真实仓储（单例已被 _isolated_db 重置）。"""
+    from src.repositories.scheduled_task_log_repo import ScheduledTaskLogRepository
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'log.sqlite'}")
+    return ScheduledTaskLogRepository(db_manager=db)
+
+
+def _save_round(repo, scheduled_at, task_name="watchlist_analysis", terminal=None):
+    """按真实调度顺序写一轮日志：running 开始行 + 可选终态行。"""
+    repo.save(
+        task_name=task_name, scheduled_at=scheduled_at, status="running", started_at=scheduled_at
+    )
+    if terminal:
+        repo.save(
+            task_name=task_name,
+            scheduled_at=scheduled_at,
+            status=terminal,
+            started_at=scheduled_at,
+            finished_at=scheduled_at,
+        )
+
+
+@pytest.mark.usefixtures("_isolated_db")
+class TestSameRoundRunningExclusion:
+    """读取路径在排序与 limit 之前精确排除已被终态覆盖的同轮 running 行。"""
+
+    @pytest.mark.parametrize(
+        "terminal_status", ["success", "failed", "partial", "skipped"]
+    )
+    def test_same_round_running_excluded_once_terminal_exists(
+        self, tmp_path, terminal_status
+    ):
+        repo = _make_repo(tmp_path)
+        now = datetime.now()
+        _save_round(repo, now, terminal=terminal_status)
+
+        recent = repo.get_recent(task_name="watchlist_analysis", limit=10)
+        assert [entry.status for entry in recent] == [terminal_status]
+        assert recent[0].id == 2  # 终态保留原 ID 与字段
+
+    def test_same_time_other_task_running_kept(self, tmp_path):
+        """同时间不同任务互不影响：A 任务终态不排除 B 任务同刻的孤立 running。"""
+        repo = _make_repo(tmp_path)
+        now = datetime.now()
+        _save_round(repo, now, terminal="success")
+        _save_round(repo, now, task_name="market_review")
+
+        recent = repo.get_recent(limit=10)
+        assert [e.status for e in recent if e.task_name == "watchlist_analysis"] == ["success"]
+        assert [e.status for e in recent if e.task_name == "market_review"] == ["running"]
+
+    def test_adjacent_rounds_preserved_and_latest_by_task_contract(self, tmp_path):
+        """相邻执行：上一轮排除开始行、本轮 running 保留；get_latest_by_task 原契约不变。"""
+        repo = _make_repo(tmp_path)
+        first_round = datetime(2026, 12, 21, 9, 0, 0)
+        second_round = datetime(2026, 12, 22, 9, 0, 0)
+        _save_round(repo, first_round, terminal="failed")
+        _save_round(repo, second_round)
+
+        recent = repo.get_recent(task_name="watchlist_analysis", limit=10)
+        assert [(e.scheduled_at, e.status) for e in recent] == [
+            (second_round, "running"),
+            (first_round, "failed"),
+        ]
+        latest = repo.get_latest_by_task("watchlist_analysis")
+        assert latest is not None
+        assert (latest.scheduled_at, latest.status) == (second_round, "running")
+
+    def test_exclusion_applies_before_limit(self, tmp_path):
+        """排除发生在 limit 之前：被排除的 running 不占用 limit 名额。"""
+        repo = _make_repo(tmp_path)
+        for seq in range(3):
+            _save_round(
+                repo, datetime(2026, 12, 20 + seq, 9, 0, 0), terminal="success"
+            )
+
+        recent = repo.get_recent(task_name="watchlist_analysis", limit=2)
+        assert [entry.status for entry in recent] == ["success", "success"]

@@ -24,10 +24,6 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Keep this test runnable when optional LLM runtime deps are not installed.
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.agent.executor import (
     AGENT_SYSTEM_PROMPT,
@@ -41,7 +37,6 @@ from src.agent.stock_scope import StockScope, resolve_stock_scope
 from src.agent.tools.registry import ToolRegistry, ToolDefinition, ToolParameter
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.config import Config
-from src.llm.usage import normalize_litellm_usage
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
@@ -2614,7 +2609,6 @@ class TestSummarizeCollectedDataGuard(unittest.TestCase):
     def test_structured_failure_payload_not_summarized(self):
         """携带 source/summary 的顶层结构化失败不得进入汇总。"""
         from src.agent.deep_research_executor import DeepResearchExecutor
-        from src.agent.llm_adapter import LLMResponse
 
         loop_result = SimpleNamespace(
             messages=[

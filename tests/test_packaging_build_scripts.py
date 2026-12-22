@@ -24,33 +24,33 @@ def _read_hidden_import_modules(path: Path) -> list[str]:
     return modules
 
 
-def test_windows_backend_build_script_collects_alphasift_adapter() -> None:
+def test_windows_backend_build_script_collects_builtin_screening() -> None:
     script = _read_text(REPO_ROOT / "scripts" / "build-backend.ps1")
     main_py = _read_text(REPO_ROOT / "main.py")
 
-    assert "Checking AlphaSift adapter availability" in script
-    assert "import alphasift.dsa_adapter" in script
+    assert "Checking built-in screening availability" in script
+    assert "import src.services.screening.service" in script
     assert "--collect-all" in script
-    assert "alphasift.dsa_adapter" in script
+    assert "src.services.screening.service" in script
     assert "hiddenImports" in script
-    assert "Verifying packaged AlphaSift importability" in script
+    assert "Verifying packaged built-in screening importability" in script
     assert "DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE" in script
     assert "Start-Process -FilePath $packagedEntry -Wait -PassThru" in script
     assert "$probeProcess.ExitCode" in script
     assert "& $packagedEntry" not in script
-    assert "Packaged backend cannot import alphasift.dsa_adapter" in script
+    assert "Packaged backend cannot import src.services.screening.service" in script
     assert "DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE" in main_py
-    assert 'importlib.import_module("alphasift.dsa_adapter")' in main_py
+    assert 'importlib.import_module("src.services.screening.service")' in main_py
 
 
-def test_macos_backend_build_script_collects_alphasift_adapter() -> None:
+def test_macos_backend_build_script_collects_builtin_screening() -> None:
     script = _read_text(REPO_ROOT / "scripts" / "build-backend-macos.sh")
     main_py = _read_text(REPO_ROOT / "main.py")
 
-    assert "Checking AlphaSift adapter availability..." in script
-    assert "import alphasift.dsa_adapter" in script
+    assert "Checking built-in screening availability..." in script
+    assert "import src.services.screening.service" in script
     assert "--collect-all" in script
-    assert "cmd+=(\"--collect-all\" \"alphasift\")" in script
+    assert "cmd+=(\"--collect-all\" \"src.services.screening\")" in script
     assert "packaged_entry=\"${packaged_root}/stock_analysis\"" in script
     assert "--help" in script
     assert "DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE=1" in script
@@ -59,7 +59,7 @@ def test_macos_backend_build_script_collects_alphasift_adapter() -> None:
     assert "zipfile" not in script
     assert 'normalized.startswith("alphasift/dsa_adapter.")' not in script
     assert "DSA_PACKAGED_ALPHASIFT_IMPORT_PROBE" in main_py
-    assert 'importlib.import_module("alphasift.dsa_adapter")' in main_py
+    assert 'importlib.import_module("src.services.screening.service")' in main_py
 
 
 def test_shared_hidden_import_list_file_is_well_formed() -> None:
@@ -75,7 +75,7 @@ def test_shared_hidden_import_list_file_is_well_formed() -> None:
         "multipart.multipart",
         "tiktoken_ext.openai_public",
         "api.v1.endpoints.alphasift",
-        "alphasift.dsa_adapter",
+        "src.services.screening.service",
         "src.services.task_queue",
         "uvicorn.lifespan.on",
     ):

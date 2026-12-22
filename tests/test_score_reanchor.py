@@ -17,12 +17,6 @@ from __future__ import annotations
 import unittest
 from typing import Any, Dict, Optional
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.services.score_reanchor import extract_reanchor_inputs, reanchor_score
 

@@ -5,12 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-
-    ensure_litellm_stub()
 
 from src.analyzer import (
     GeminiAnalyzer,
@@ -140,8 +134,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_analysis_prompt_resolves_shared_skill_prompt_state_by_default(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         fake_state = SimpleNamespace(
             skill_instructions="### 技能 1: 波段低吸\n- 关注支撑确认",
@@ -158,11 +151,10 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_analysis_prompt_uses_injected_skill_sections_instead_of_hardcoded_trend_baseline(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
-                default_skill_policy="",
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
+            default_skill_policy="",
+        )
 
         prompt = analyzer._get_analysis_system_prompt("zh", stock_code="600519")
 
@@ -173,12 +165,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_analysis_prompt_keeps_injected_default_policy_for_implicit_default_run(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 默认多头趋势",
-                default_skill_policy="## 默认技能基线（必须严格遵守）\n- **多头排列必须条件**：MA5 > MA10 > MA20",
-                use_legacy_default_prompt=True,
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 默认多头趋势",
+            default_skill_policy="## 默认技能基线（必须严格遵守）\n- **多头排列必须条件**：MA5 > MA10 > MA20",
+            use_legacy_default_prompt=True,
+        )
 
         prompt = analyzer._get_analysis_system_prompt("zh", stock_code="600519")
 
@@ -190,12 +181,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self,
     ) -> None:
         for legacy in (False, True):
-            with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-                analyzer = GeminiAnalyzer(
-                    skill_instructions="",
-                    default_skill_policy="",
-                    use_legacy_default_prompt=legacy,
-                )
+            analyzer = GeminiAnalyzer(
+                skill_instructions="",
+                default_skill_policy="",
+                use_legacy_default_prompt=legacy,
+            )
 
             prompt = analyzer._get_analysis_system_prompt("zh", stock_code="600519")
 
@@ -209,8 +199,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
             self.assertIn("`confidence_level` 不得为高", prompt)
 
     def test_analysis_prompt_contains_actionability_guardrails(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         prompt = analyzer._get_analysis_system_prompt("zh", stock_code="002812")
 
@@ -220,8 +209,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("洗盘观察", prompt)
 
     def test_prompt_contains_time_constraints(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -258,8 +246,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("禁止编造", prompt)
 
     def test_prompt_includes_capital_flow_as_operation_filter(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "002812",
@@ -293,8 +280,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("洗盘观察", prompt)
 
     def test_prompt_prefers_context_news_window_days(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -316,8 +302,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_injects_market_phase_and_pack_summary_before_technical_data(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -352,8 +337,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("不得描述“今日走势已经发生”", prompt)
 
     def test_format_prompt_omits_market_phase_section_without_context(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -368,8 +352,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertNotIn("分析上下文包摘要", prompt)
 
     def test_format_prompt_labels_intraday_partial_quote_as_estimated(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -393,8 +376,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_uses_complete_daily_labels_for_premarket_and_non_trading(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         for phase in ("premarket", "non_trading"):
             context = {
@@ -427,8 +409,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_does_not_label_realtime_overlay_as_previous_close(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         for phase in ("premarket", "non_trading"):
             context = {
@@ -471,8 +452,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
             self.assertNotIn("| 成交额 | 2.26 亿元 |", prompt)
 
     def test_format_prompt_does_not_label_date_mismatch_as_previous_close(self) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600519",
@@ -506,8 +486,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_keeps_legacy_quote_labels_without_partial_intraday_context(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         for phase_context in (
             {"phase": "intraday", "is_partial_bar": False, "warnings": []},
@@ -533,12 +512,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_omits_legacy_trend_checks_for_nondefault_skill_mode(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
-                default_skill_policy="",
-                use_legacy_default_prompt=False,
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
+            default_skill_policy="",
+            use_legacy_default_prompt=False,
+        )
 
         context = {
             "code": "600519",
@@ -569,12 +547,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_removes_bullish_reasons_when_final_trend_is_bearish(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
-                default_skill_policy="",
-                use_legacy_default_prompt=False,
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
+            default_skill_policy="",
+            use_legacy_default_prompt=False,
+        )
 
         context = {
             "code": "603259",
@@ -614,12 +591,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_removes_bearish_risks_when_final_trend_is_bullish(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
-                default_skill_policy="",
-                use_legacy_default_prompt=False,
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
+            default_skill_policy="",
+            use_legacy_default_prompt=False,
+        )
 
         context = {
             "code": "600519",
@@ -653,12 +629,11 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
     def test_format_prompt_removes_bullish_reasons_when_final_trend_is_weak_bearish(
         self,
     ) -> None:
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer(
-                skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
-                default_skill_policy="",
-                use_legacy_default_prompt=False,
-            )
+        analyzer = GeminiAnalyzer(
+            skill_instructions="### 技能 1: 缠论\n- 关注中枢与背驰",
+            default_skill_policy="",
+            use_legacy_default_prompt=False,
+        )
 
         context = {
             "code": "300750",
@@ -724,8 +699,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self,
     ) -> None:
         """当 fundamental_context.growth.data 有任意非 None 字段时，prompt 必须包含「基本面快照」段，并显示 4 个字段和 as_of 日期。"""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "300260",
@@ -765,8 +739,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self,
     ) -> None:
         """growth.data 全 None 且 as_of 也缺失时，不渲染基本面快照段（避免空表）。"""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "600000",
@@ -782,8 +755,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
 
     def test_format_prompt_falls_back_to_as_of_date_for_legacy_snapshot(self) -> None:
         """当 fundamental_context.as_of 缺失但 as_of_date 存在（DB 旧快照）时，as_of 回退到 as_of_date。"""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "002617",
@@ -803,8 +775,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
 
     def test_format_prompt_fundamentals_snapshot_english(self) -> None:
         """英文 report_language 下，段头/字段/备注为英文。"""
-        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
-            analyzer = GeminiAnalyzer()
+        analyzer = GeminiAnalyzer()
 
         context = {
             "code": "AAPL",

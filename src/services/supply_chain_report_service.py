@@ -25,11 +25,14 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from src.config import get_config
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
+from src.services.run_diagnostics import sanitize_diagnostic_text
 from src.storage import get_db
+from src.utils.sanitize import sanitize_decision_signal_text
 
 if TYPE_CHECKING:
     # 仅类型检查期导入（from __future__ annotations 使运行期注解为字符串，无循环 import）
     from src.agent.supply_chain_executor import SupplyChainExecutor
+    from src.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,7 @@ _MAX_REPORTS = 200
 from src.md2pdf import strip_emoji_for_pdf  # noqa: E402,F401  (re-export for back-compat)
 
 _executor_instance: Optional["SupplyChainExecutor"] = None
+_executor_config: Optional["Config"] = None
 _executor_lock = threading.Lock()
 _report_id_lock = threading.Lock()
 
@@ -66,16 +70,23 @@ def get_supply_chain_report_dir() -> Path:
 def _get_executor() -> "SupplyChainExecutor":
     """获取（缓存的）SupplyChainExecutor 单例（复用问股工具集 + 供应链打分工具）。
 
-    双检加锁：并发后台生成（方案 C 多线程）时只构建一次。
+    执行器与其构建时使用的确切 Config 对象一起缓存，检查与返回都在同一
+    把锁内完成（``get_config`` 也在锁内读一次）：读者不会看到「新执行器
+    旧配置」的错配，也不会用过时的锁前快照覆写缓存。按对象同一性判定：
+    调度进程 YAML 重载（``reload_for_scheduler``）或 Web 设置保存
+    （``reset_instance``）替换单例后重建已缓存执行器——同端点的参数/
+    凭据/开关变化同样生效（issue #186 验收项：独立 Scheduler 的热身
+    执行器不得在重载后继续向旧端点出站）。同一 Config 快照内保持温暖。
     """
-    global _executor_instance
-    if _executor_instance is None:
-        with _executor_lock:
-            if _executor_instance is None:
-                from src.agent.factory import build_supply_chain_executor
+    global _executor_instance, _executor_config
+    with _executor_lock:
+        config = get_config()
+        if _executor_instance is None or config is not _executor_config:
+            from src.agent.factory import build_supply_chain_executor
 
-                _executor_instance = build_supply_chain_executor(get_config())
-    return _executor_instance
+            _executor_instance = build_supply_chain_executor(config)
+            _executor_config = config
+        return _executor_instance
 
 
 def build_supply_chain_user_message(topic: str, research_hint: Optional[str]) -> str:
@@ -306,23 +317,25 @@ class SupplyChainReportService:
         result_error: Optional[str],
         deep_dive_json: Optional[str],
         analysis_trace_id: Optional[str] = None,
-    ) -> None:
-        """[拆分] 落库 supply_chain_reports 表（含所有字段映射）。"""
-        get_db().save_supply_chain_report(
-            report_id=report_id,
-            topic=topic,
-            research_hint=hint,
-            stock_code=code,
-            stock_name=name,
-            md_path=str(md_path),
-            status=status,
-            total_steps=int(getattr(result, "total_steps", 0) or 0),
-            total_tokens=int(getattr(result, "total_tokens", 0) or 0),
-            provider=str(getattr(result, "provider", "") or ""),
-            model=getattr(result, "model", None),
-            error=result_error if status != "success" else None,
-            deep_dive_json=deep_dive_json,
-            analysis_trace_id=analysis_trace_id,
+    ) -> bool:
+        """[拆分] 落库 supply_chain_reports 表（含所有字段映射），返回落库结果。"""
+        return bool(
+            get_db().save_supply_chain_report(
+                report_id=report_id,
+                topic=topic,
+                research_hint=hint,
+                stock_code=code,
+                stock_name=name,
+                md_path=str(md_path),
+                status=status,
+                total_steps=int(getattr(result, "total_steps", 0) or 0),
+                total_tokens=int(getattr(result, "total_tokens", 0) or 0),
+                provider=str(getattr(result, "provider", "") or ""),
+                model=getattr(result, "model", None),
+                error=result_error if status != "success" else None,
+                deep_dive_json=deep_dive_json,
+                analysis_trace_id=analysis_trace_id,
+            )
         )
 
     # ------------------------------------------------------------------
@@ -372,8 +385,9 @@ class SupplyChainReportService:
         write_ok = self._write_markdown_file(md_path, markdown)
 
         result_error: Optional[str] = getattr(result, "error", None)
+        saved_ok = False
         if write_ok:
-            self._save_report_to_db(
+            saved_ok = self._save_report_to_db(
                 report_id=report_id,
                 topic=topic,
                 hint=hint,
@@ -407,6 +421,8 @@ class SupplyChainReportService:
 
         return {
             "report_id": report_id if write_ok else None,
+            # 附加轻量标记：元数据落库失败时后台不得把 report ID 当可读产物回填。
+            "archived": bool(write_ok and saved_ok),
             "topic": topic,
             "research_hint": hint,
             "stock_code": code,
@@ -425,6 +441,35 @@ class SupplyChainReportService:
     # 后台生成（方案 C：独立任务类型，复用 watchlist/market_review 调度框架）
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _log_report_terminal(
+        stock_code: str,
+        trace_id: str,
+        status: str,
+        report_id: Optional[str],
+        error: Any,
+        generate_status: Optional[str] = None,
+        level: int = logging.WARNING,
+    ) -> None:
+        """终态日志唯一格式：status 区分 success/partial/failed/unarchived。
+
+        error 组合两个通用脱敏器（裸 token/sk- 先脱，引号 JSON/字典字段再脱并
+        限长），不记录响应全文或凭据；供应商诊断短文本保留。
+        """
+        if status == "success":
+            level = logging.INFO
+        logger.log(
+            level,
+            "[SerenityAsync] component=serenity_async action=report_terminal "
+            "status=%s generate_status=%s stock_code=%s trace_id=%s report_id=%s error=%s",
+            status,
+            generate_status or status,
+            stock_code,
+            trace_id,
+            report_id,
+            sanitize_diagnostic_text(sanitize_decision_signal_text(error)) or "",
+        )
+
     def generate_report_async(
         self,
         stock_code: str,
@@ -433,10 +478,9 @@ class SupplyChainReportService:
     ) -> Dict[str, Any]:
         """后台生成 Serenity 深度报告，绑定 trace_id 用于后续回填。
 
-        直接复用前台 ``generate_report`` 的核心逻辑，以 ``stock_code`` 为 topic
-        构建 prompt，生成完整 Serenity 9 步报告并落库。
-        成功后不回填 history（由调用方 main.py 定时任务线程负责）。
-        线程安全：report_id 生成与 executor 单例初始化均已加锁，可多线程并发调用。
+        复用 ``generate_report`` 核心逻辑并落库；成功后不回填 history（由
+        调用方 main.py 定时任务线程负责）。终态（成功/部分落盘/未落盘/异常）
+        输出一条 ``action=report_terminal`` 结构化日志，可按个股 query ID 追踪。
         """
         logger.info(
             "[SerenityAsync] 开始生成: stock_code=%s trace_id=%s", stock_code, trace_id
@@ -449,19 +493,14 @@ class SupplyChainReportService:
                 raw_name=stock_name,
                 analysis_trace_id=trace_id,
             )
-            if result.get("report_id"):
-                logger.info(
-                    "[SerenityAsync] 完成: stock_code=%s report_id=%s",
-                    stock_code,
-                    result["report_id"],
-                )
-            return result
         except Exception as exc:
-            logger.exception(
-                "[SerenityAsync] 生成失败: stock_code=%s trace_id=%s error=%s",
+            self._log_report_terminal(
                 stock_code,
                 trace_id,
-                exc,
+                status="failed",
+                report_id=None,
+                error=f"{type(exc).__name__}: {exc}",
+                level=logging.ERROR,
             )
             return {
                 "report_id": None,
@@ -469,6 +508,29 @@ class SupplyChainReportService:
                 "error": str(exc),
                 "trace_id": trace_id,
             }
+        status = str(result.get("status", ""))
+        report_id = result.get("report_id")
+        if not result.get("archived"):
+            # 元数据落库失败（写盘成功）：报告非可读产物，后台不返回可用 ID，
+            # 调度侧现有回填判定自然跳过；终态按 unarchived 报告。
+            report_id = None
+            result["report_id"] = None
+        # failed 且无正文从未写盘 → failed；已有成功/部分结果但缺存档 → unarchived。
+        if report_id:
+            terminal_status = status
+        elif status == "failed":
+            terminal_status = "failed"
+        else:
+            terminal_status = "unarchived"
+        self._log_report_terminal(
+            stock_code,
+            trace_id,
+            status=terminal_status,
+            report_id=report_id,
+            error=result.get("error"),
+            generate_status=status,
+        )
+        return result
 
     # ------------------------------------------------------------------
     # 查询

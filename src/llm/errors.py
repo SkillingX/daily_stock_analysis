@@ -129,6 +129,10 @@ def call_litellm_with_param_recovery(
     try:
         return call(effective_kwargs)
     except Exception as exc:
+        from src.llm.native_transport import NativeRateLimitError
+
+        if isinstance(exc, NativeRateLimitError) or getattr(exc, "partial_delivery", False):
+            raise
         recovery = classify_litellm_generation_param_error(exc)
         if recovery is None:
             raise

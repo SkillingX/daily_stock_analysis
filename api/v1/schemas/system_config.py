@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 LLMCapabilityCheck = Literal["json", "tools", "vision", "stream"]
+LLMChannelTransport = Literal["litellm", "native"]
 NotificationTestChannel = Literal[
     "wechat",
     "feishu",
@@ -200,6 +201,8 @@ class TestLLMChannelRequest(BaseModel):
     enabled: bool = True
     timeout_seconds: float = 20.0
     capability_checks: List[LLMCapabilityCheck] = Field(default_factory=list)
+    # 接受旧客户端传入的 litellm 标签。实际测试统一使用原生传输。
+    transport: Optional[LLMChannelTransport] = None
 
 
 class LLMCapabilityCheckResult(BaseModel):

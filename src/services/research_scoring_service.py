@@ -13,13 +13,15 @@ import os
 from typing import cast, Dict, Any, Optional, List
 
 from data_provider.supply_chain import latest_fiscal_year
-from src.llm.concurrency import limited_completion
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.config import get_config
-from src.llm.generation_params import apply_minimax_reasoning_params
+from src.llm.native_transport import (
+    native_completion_text,
+    resolve_opted_in_native_plan,
+)
 from src.scoring import (
     aggregate_framework,
     calculate_bayesian,
-    get_default_weights,
     FrameworkScore,
     BayesianResult,
 )
@@ -31,11 +33,13 @@ from src.scoring.indicators import (
     score_sentiment,
     score_macro,
 )
-from src.repositories import PositionLedgerRepo, ScoreLedgerRepo
+from src.repositories import ScoreLedgerRepo
 from src.storage import DatabaseManager
-import json_repair  # type: ignore[import-not-found]
 
 logger = logging.getLogger(__name__)
+
+# 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
+_NATIVE_LABELS: set[str] = set()
 
 
 class ResearchScoringService:
@@ -763,19 +767,27 @@ class ResearchScoringService:
 只输出JSON，不要其他内容。"""
 
         try:
-            from litellm import completion
-
-            response = limited_completion(completion,
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=500,
+            extraction_model = "gpt-4o-mini"
+            config = get_config()
+            model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or extraction_model
             )
-
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
-            import json
+            native_plan = resolve_opted_in_native_plan(
+                model, config, labels_seen=_NATIVE_LABELS
+            )
+            if native_plan is None:
+                raise ValueError("No supported native deployment for extraction")
+            base_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 500,
+            }
+            with attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_annual_extraction", stock_code=stock_code):
+                content: str = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
             import json_repair
 
             result = json_repair.loads(content)
@@ -845,28 +857,30 @@ class ResearchScoringService:
 只输出JSON，不要其他内容。如果文本中没有相关信息，字段值填null或空数组。"""
 
         try:
-            from litellm import completion
+            config = get_config()
 
-            model = os.environ.get("LITELLM_MODEL", "openai/MiniMax-M3.1-Flash")
-
-            call_kwargs = apply_minimax_reasoning_params(
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 500,
-                },
-                [model],
-                get_config().minimax_reasoning_effort,
+            model = (
+                (getattr(config, "litellm_model", "") or "").strip()
+                or "openai/MiniMax-M3.1-Flash"
             )
-            response = limited_completion(completion, **call_kwargs)
-
-            response_obj: Any = response
-            content_raw: Any = response_obj.choices[0].message.content
-            content: str = content_raw if content_raw is not None else ""
+            native_plan = resolve_opted_in_native_plan(
+                model, config, labels_seen=_NATIVE_LABELS
+            )
+            if native_plan is None:
+                raise ValueError("No supported native deployment for extraction")
+            base_kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 500,
+            }
+            with attempt_scope_if_unbound(ENTRY_ANALYSIS, "research_scoring_enrichment", stock_code=stock_code):
+                content_raw: Any = native_completion_text(
+                    native_plan, base_kwargs, config=config, logger=logger, allow_quota_backup=True
+                )
+            content = content_raw if isinstance(content_raw, str) else ""
 
             try:
-                import json
                 import json_repair
 
                 result = json_repair.loads(content)

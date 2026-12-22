@@ -5,6 +5,16 @@ import { toCamelCase } from './utils';
 const ALPHASIFT_SCREEN_TIMEOUT_MS = 180000;
 const ALPHASIFT_INSTALL_TIMEOUT_MS = 300000;
 
+export type ScreeningEngine = 'external' | 'builtin';
+
+export type BuiltinScreeningStatusBlock = {
+  enabled: boolean;
+  engine?: string;
+  strategy?: string;
+  strategyVersion?: string;
+  market?: string;
+};
+
 export type AlphaSiftStatus = {
   enabled: boolean;
   available: boolean;
@@ -13,6 +23,12 @@ export type AlphaSiftStatus = {
   version?: string | null;
   strategyCount?: number | null;
   diagnostics?: Record<string, string>;
+  // 生效引擎与来源（additive，#182）：engine 为省略 engine 字段请求的
+  // 服务端默认；engineSource 区分显式开关/外部适配层/旧配置兼容回退。
+  engine?: ScreeningEngine;
+  engineSource?: string;
+  compatibilityNote?: string;
+  builtin?: BuiltinScreeningStatusBlock | null;
 };
 
 export type AlphaSiftInstallResponse = {
@@ -27,6 +43,8 @@ export type AlphaSiftCandidate = {
   name: string;
   score?: number | null;
   screenScore?: number | null;
+  finalScore?: number | null;
+  missingFactors?: string[];
   reason: string;
   riskLevel?: string;
   riskFlags?: string[];
@@ -69,7 +87,7 @@ export type AlphaSiftCandidate = {
     publishedDate?: string | null;
   }>;
   dsaAnalysisSummary?: string;
-  raw: Record<string, unknown>;
+  raw?: Record<string, unknown>;
 };
 
 export type AlphaSiftStrategy = {
@@ -180,15 +198,42 @@ export type AlphaSiftHotspotsResponse = {
 };
 
 export type AlphaSiftScreenResponse = {
-  enabled: boolean;
+  enabled?: boolean;
+  engine?: ScreeningEngine;
   candidates: AlphaSiftCandidate[];
   candidateCount: number;
   runId?: string;
   strategy?: string;
+  strategyVersion?: string;
   market?: string;
   snapshotCount?: number;
+  eligibleCount?: number;
   afterFilterCount?: number;
+  funnel?: Array<{ stage: string; countIn: number; countOut: number }>;
+  filterWaterfall?: Array<{ filter: string; before: number; after: number; removed: number }>;
+  persisted?: boolean;
+  requestedMaxResults?: number;
+  returnedCount?: number;
+  qualificationCounts?: Record<string, number>;
+  snapshotSource?: string;
+  snapshotObservedAt?: string;
+  snapshotFetchedAt?: string;
+  snapshotPhase?: string;
+  sessionDate?: string;
+  dataScope?: string;
+  effectiveFactorWeights?: Record<string, number>;
+  rankingMode?: string;
+  degradation?: string[];
   llmRanked?: boolean;
+  // #187 模型重排状态块：默认规则运行缺省（null）；显式 opt-in 的运行
+  // 携带采用/回退结局与原因。
+  rerank?: {
+    status: string;
+    reason: string;
+    requestedCount: number;
+    model?: string;
+    summary?: string;
+  } | null;
   llmMarketView?: string;
   llmSelectionLogic?: string;
   llmPortfolioRisk?: string;
@@ -220,6 +265,7 @@ export type AlphaSiftScreenAccepted = {
   strategy: string;
   market: string;
   maxResults: number;
+  engine?: ScreeningEngine;
 };
 
 export type AlphaSiftScreenTaskStatus = {
@@ -230,6 +276,37 @@ export type AlphaSiftScreenTaskStatus = {
   message?: string | null;
   error?: string | null;
   result?: AlphaSiftScreenResponse | null;
+  engine?: ScreeningEngine | null;
+};
+
+export type PromotionAction = 'watchlist' | 'analysis';
+
+export type PromotionItemStatus =
+  | 'added'
+  | 'submitted'
+  | 'duplicate'
+  | 'already_promoted'
+  | 'rejected';
+
+export type AlphaSiftPromotionItem = {
+  code: string;
+  requestedCode: string;
+  status: PromotionItemStatus;
+  taskId?: string | null;
+  existingTaskId?: string | null;
+  reason?: string | null;
+};
+
+export type AlphaSiftPromotionResponse = {
+  runId: string;
+  action: PromotionAction;
+  sessionDate: string;
+  items: AlphaSiftPromotionItem[];
+  addedCount: number;
+  submittedCount: number;
+  duplicateCount: number;
+  alreadyPromotedCount: number;
+  rejectedCount: number;
 };
 
 async function setAlphaSiftEnabled(value: 'true' | 'false'): Promise<void> {
@@ -248,20 +325,26 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftStatus>(response.data);
   },
 
-  async screen(payload: { market: string; strategy: string; maxResults: number }): Promise<AlphaSiftScreenResponse> {
+  async screen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine; enableModelRerank?: boolean }): Promise<AlphaSiftScreenResponse> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
+      ...(payload.engine ? { engine: payload.engine } : {}),
+      // #187 true-only：默认请求形状与既有客户端完全一致，仅显式勾选时
+      // 才携带 enable_model_rerank。
+      ...(payload.enableModelRerank === true ? { enable_model_rerank: true } : {}),
     }, { timeout: ALPHASIFT_SCREEN_TIMEOUT_MS });
     return toCamelCase<AlphaSiftScreenResponse>(response.data);
   },
 
-  async startScreen(payload: { market: string; strategy: string; maxResults: number }): Promise<AlphaSiftScreenAccepted> {
+  async startScreen(payload: { market: string; strategy: string; maxResults: number; engine?: ScreeningEngine; enableModelRerank?: boolean }): Promise<AlphaSiftScreenAccepted> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/alphasift/screen/tasks', {
       market: payload.market,
       strategy: payload.strategy,
       max_results: payload.maxResults,
+      ...(payload.engine ? { engine: payload.engine } : {}),
+      ...(payload.enableModelRerank === true ? { enable_model_rerank: true } : {}),
     });
     return toCamelCase<AlphaSiftScreenAccepted>(response.data);
   },
@@ -271,8 +354,21 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftScreenTaskStatus>(response.data);
   },
 
-  async getStrategies(): Promise<AlphaSiftStrategiesResponse> {
-    const response = await apiClient.get<Record<string, unknown>>('/api/v1/alphasift/strategies', { timeout: ALPHASIFT_INSTALL_TIMEOUT_MS });
+  async promoteCandidates(payload: { runId: string; action: PromotionAction; codes: string[] }): Promise<AlphaSiftPromotionResponse> {
+    const response = await apiClient.post<Record<string, unknown>>(
+      `/api/v1/alphasift/screen/runs/${encodeURIComponent(payload.runId)}/promote`,
+      { action: payload.action, codes: payload.codes },
+      { timeout: ALPHASIFT_SCREEN_TIMEOUT_MS },
+    );
+    return toCamelCase<AlphaSiftPromotionResponse>(response.data);
+  },
+
+  async getStrategies(options: { engine?: ScreeningEngine } = {}): Promise<AlphaSiftStrategiesResponse> {
+    // 省略 engine 返回服务端生效默认目录；显式 engine 加载所选引擎目录。
+    const response = await apiClient.get<Record<string, unknown>>('/api/v1/alphasift/strategies', {
+      params: options.engine ? { engine: options.engine } : undefined,
+      timeout: ALPHASIFT_INSTALL_TIMEOUT_MS,
+    });
     return toCamelCase<AlphaSiftStrategiesResponse>(response.data);
   },
 
@@ -315,14 +411,18 @@ export const alphasiftApi = {
     return toCamelCase<AlphaSiftInstallResponse>(response.data);
   },
 
-  async enable(): Promise<void> {
+  async enable(): Promise<AlphaSiftStatus> {
     await setAlphaSiftEnabled('true');
     try {
       const status = await alphasiftApi.getStatus();
-      if (!status.available) {
+      // 内置可用（显式开关或兼容回退）即视为开启成功：外部适配层缺失不
+      // 阻断内置-only 部署的启用，页面按 status 生效引擎承接。
+      if (!status.available && !status.builtin?.enabled) {
         const reason = status.diagnostics?.reason ? `（${status.diagnostics.reason}）` : '';
-        throw new Error(`AlphaSift 适配层不可用${reason}。请确认后端已安装项目依赖，必要时执行 pip install -r requirements.txt 或重建 Docker/桌面后端。`);
+        throw new Error(`AlphaSift 适配层不可用${reason}。请检查内置策略和后端服务状态。`);
       }
+      // 返回启用后取得的同一份 status：页面直接应用，不重复 GET。
+      return status;
     } catch (error) {
       try {
         await setAlphaSiftEnabled('false');

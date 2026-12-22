@@ -173,6 +173,26 @@ _EVENT_ITEM_LIMIT = 500
 _OUTCOMES_MAX = 8
 _PLANS_MAX = 8
 _CALENDAR_MAX = 10
+# us_china_chain 显式不适用说明（600519 真实反例）的独立声明识别（三轮收敛）。
+# fullmatch 只认简短独立声明：声明词锚定开头（「并不是不适用」等否定前缀不
+# 构成声明）、全部片段拒绝换行（模型原文换行不得改变报告 Markdown 结构）、
+# 尾部补充有界。转折后缀（「不适用，但美国客户贡献三成」）与实质关系词
+# （制裁/关税等）黑名单另行排除——含任何实质判断的字符串仍走契约失败。
+# 披露用固定文案，不嵌入模型原文。
+_US_CHAIN_SUBSTANTIVE_PATTERN = re.compile(r"制裁|关税|出口管制|实体清单|脱钩|供应链|替代")
+_US_CHAIN_TAIL_BAN_PATTERN = re.compile(r"但|不过|然而|只是")
+_US_CHAIN_NA_FULLMATCH = re.compile(
+    r"(?:us_china_chain(?:键|字段)?(?:因|为)?|该(?:行业|标的)?)?"
+    r"(?:与?中美[^\n，,；;]{0,10})?"
+    r"(?:低相关|无关|不相关|关联度低|不适用|不涉及|无需提供)"
+    r"(?:[的]?行业|标的?)?"
+    r"(?:[（(][^\n，,；;()）]{0,12}[)）])?"
+    r"(?:与?中美[^\n，,；;]{0,10}(?:关联度低|低相关|无关|不相关|不适用|不涉及))?"
+    r"(?:[，,][^\n]{0,18})?"
+    r"(?:us_china_chain(?:键|字段)?)?"
+    r"(?:省略[了。]?)?"
+)
+_US_CHAIN_NA_NOTE = "中美双链分析未适用：该行业与中美双链关联度低，未提供结构化关系。"
 
 
 def _bounded(text: Any, limit: int) -> str:
@@ -423,6 +443,21 @@ def _parse_intel(parsed: Dict[str, Any], steps: int) -> tuple[IntelDim, int]:
 def _parse_supply_chain(
     parsed: Dict[str, Any], steps: int
 ) -> tuple[SupplyChainDim, int]:
+    us_chain_raw: Any = parsed.get("us_china_chain")
+    us_chain_note = ""
+    if isinstance(us_chain_raw, str) and _US_CHAIN_NA_FULLMATCH.fullmatch(us_chain_raw) \
+            and not _US_CHAIN_SUBSTANTIVE_PATTERN.search(us_chain_raw) \
+            and not _US_CHAIN_TAIL_BAN_PATTERN.search(us_chain_raw):
+        # 真实报告反例（600519 白酒）：提示词允许低相关行业省略 us_china_chain，
+        # 模型却把「省略」理解成在该字段写字符串说明，整维 Pydantic 校验失败，
+        # 合法产业链内容全部丢弃。简短独立不适用声明按 schema 既有语义取 None
+        # （Optional[USChinaChain]=None 本就表示无中美双链分析），披露用固定
+        # 文案（不嵌入模型原文，换行/长文不进报告）；否定前缀（「并不是不
+        # 适用」）、转折后缀（「不适用，但…」）与实质关系内容仍走契约失败，
+        # 不放宽全局契约。披露经 SupplyChainDim.narrative 既有字段随维度载荷
+        # 进渲染/API 正常入口。
+        us_chain_note = _US_CHAIN_NA_NOTE
+        us_chain_raw = None
     try:
         model = SupplyChain(
             company_position=str(parsed.get("company_position") or "数据不足"),
@@ -431,13 +466,14 @@ def _parse_supply_chain(
             upstream=list(parsed.get("upstream") or []),
             downstream=list(parsed.get("downstream") or []),
             bargaining_power=parsed.get("bargaining_power"),
-            us_china_chain=parsed.get("us_china_chain"),
+            us_china_chain=us_chain_raw,
         )
     except ValidationError as exc:
         raise ValueError(f"产业链契约校验失败: {exc}") from exc
     dim = SupplyChainDim(
         supply_chain=model,
         verification_status=str(parsed.get("verification_status") or "unverified"),
+        narrative=us_chain_note,
     )
     return dim, steps
 

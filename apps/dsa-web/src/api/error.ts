@@ -343,30 +343,10 @@ export function parseApiError(error: unknown): ParsedApiError {
     });
   }
 
-  if (errorCode === 'alphasift_install_failed') {
+  if (['alphasift_install_failed', 'alphasift_install_spec_missing', 'alphasift_install_spec_not_allowed'].includes(errorCode ?? '')) {
     return createParsedApiError({
-      title: 'AlphaSift 修复安装失败',
-      message: 'DSA 已尝试修复安装 AlphaSift，但 pip 安装未成功。请检查 ALPHASIFT_INSTALL_SPEC、网络代理或后端 Python 环境。',
-      rawMessage,
-      status,
-      category: 'http_error',
-    });
-  }
-
-  if (errorCode === 'alphasift_install_spec_missing') {
-    return createParsedApiError({
-      title: 'AlphaSift 安装来源未配置',
-      message: '请先确认后端依赖已安装；如需使用修复安装入口，请配置受信任的 ALPHASIFT_INSTALL_SPEC。',
-      rawMessage,
-      status,
-      category: 'http_error',
-    });
-  }
-
-  if (errorCode === 'alphasift_install_spec_not_allowed') {
-    return createParsedApiError({
-      title: 'AlphaSift 安装来源受限',
-      message: '修复安装仅允许使用受信任的 AlphaSift GitHub 来源；如需本地路径或 wheel，请先手动安装到当前 Python 环境。',
+      title: '选股服务不可用',
+      message: '请检查后端版本并启用内置选股引擎。',
       rawMessage,
       status,
       category: 'http_error',

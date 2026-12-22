@@ -31,14 +31,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
-try:
-    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    import sys
-    from unittest.mock import MagicMock
-
-    sys.modules["litellm"] = MagicMock()
 
 from fastapi.testclient import TestClient
 
@@ -218,6 +210,7 @@ class SectorReportApiV100TestCase(unittest.TestCase):
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "LITELLM_MODEL": "openai/synthetic-standard",
             "OPENAI_API_KEYS": "synthetic-placeholder",
+            "OPENAI_BASE_URL": "https://llm.example.com/v1",
         }
         for name, value in self._controlled_env.items():
             self._env_backup[name] = os.environ.get(name)

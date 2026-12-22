@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any, Dict
 
 import pytest
 
@@ -315,3 +316,28 @@ class TestIndustryCapacityTemplates:
         assert battery_template is not None
         assert battery_template["capacity_unit_hint"] == "GWh/年"
         assert battery_template["benchmark_utilization"] == 80.0
+
+
+# ============================================================
+# 工具 schema 回归（模型拒绝非法类型 properties.benchmark_utilization）
+# ============================================================
+
+
+class TestCapacityOutlookToolSchema:
+    def test_model_visible_schema_declares_number_and_stays_optional(self) -> None:
+        """实际 Serenity 工厂注册表中 benchmark_utilization 必须是标准类型 number 且可选。
+
+        基线把字符串 "float" 原样写进 JSON Schema 被 Moonshot 拒绝；修复保持
+        参数可选性不变（handler 行为与数值接受度由本文件既有测试覆盖）。
+        """
+        from src.agent.factory import build_supply_chain_executor
+
+        executor = build_supply_chain_executor()
+        function = next(
+            tool["function"]
+            for tool in executor.tool_registry.to_openai_tools()
+            if tool["function"]["name"] == "analyze_capacity_outlook"
+        )
+        properties = function["parameters"]["properties"]
+        assert properties["benchmark_utilization"]["type"] == "number"
+        assert "benchmark_utilization" not in function["parameters"].get("required", [])

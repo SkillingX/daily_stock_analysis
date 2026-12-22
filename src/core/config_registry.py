@@ -638,7 +638,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ALPHASIFT_ENABLED": {
         "title": "AlphaSift Screening",
-        "description": "Enable the built-in AlphaSift stock screening tab. Disabled by default. This switch only affects the AlphaSift screening path; it does not migrate, sanitize, or clear existing LLM/runtime fields in `.env`.",
+        "description": "Enable legacy screening and hotspot endpoints using the built-in strategies.",
         "category": "data_source",
         "data_type": "boolean",
         "ui_control": "switch",
@@ -675,7 +675,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ALPHASIFT_INSTALL_SPEC": {
         "title": "AlphaSift Install Spec",
-        "description": "Pinned AlphaSift pip source used for explicit repair installs and source verification. It is not used for normal runtime calls after startup dependency installation; runtime compatibility is built from DSA's resolved LLM/runtime context.",
+        "description": "Retained for existing configurations. The repair endpoint never installs external packages.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",
@@ -698,6 +698,31 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             {
                 "label": "AlphaSift 集成说明",
                 "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/alphasift-integration.md",
+            },
+        ],
+    },
+    "SCREENING_BUILTIN_ENABLED": {
+        "title": "Builtin Rule Screening",
+        "description": "Enable the built-in A-share dual-low rule screening engine (deterministic, zero model generation calls). Disabled by default; independent from the external AlphaSift switch.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 19,
+        "help_key": "settings.data_source.SCREENING_BUILTIN_ENABLED",
+        "examples": [
+            "SCREENING_BUILTIN_ENABLED=false",
+            "SCREENING_BUILTIN_ENABLED=true",
+        ],
+        "docs": [
+            {
+                "label": "内置选股说明",
+                "href": "https://github.com/SkillingX/daily_stock_analysis/blob/main/docs/builtin-screening.md",
             },
         ],
     },

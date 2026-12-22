@@ -263,34 +263,6 @@ asyncio.run(main())
     assert observed["peak"] == 1
 
 
-def test_alphasift_bridge_and_router_do_not_bypass_or_double_acquire(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
-    base, observed = provider
-    result = run_application(tmp_path, base, '''
-import concurrent.futures
-import litellm
-from litellm import Router
-from src.config import get_config
-from src.services.alphasift_service import _alphasift_litellm_headers
-config = get_config()
-def foreign(i):
-    with _alphasift_litellm_headers(config):
-        if i:
-            router = Router(model_list=config.llm_model_list, num_retries=0)
-            response = router.completion(model="openai/fixture", messages=[{"role":"user","content":"hi"}], timeout=5)
-        else:
-            response = litellm.completion(model="openai/fixture", api_base=base, api_key="fixture-key", messages=[{"role":"user","content":"hi"}], timeout=5)
-        assert response.choices[0].message.content
-with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-    assert pool.submit(agent).result().provider != "error"
-    list(pool.map(foreign, [0,1]))
-    # Our regular routed entrypoint now traverses the installed foreign bridge.
-    assert pool.submit(agent).result().provider != "error"
-''')
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert observed["count"] == 4
-    assert observed["peak"] == 1
-
-
 @pytest.mark.parametrize("limit,expected", [("", 3), ("2", 2), ("0", None), ("-1", None), ("bad", None), ("1.5", None)])
 def test_startup_validates_model_limit(tmp_path: Path, limit: str, expected: int | None) -> None:
     result = run_application(tmp_path, "http://127.0.0.1:1/v1", f'from src.config import get_config\nassert get_config().deep_research_llm_concurrency == {expected!r}\n', limit)

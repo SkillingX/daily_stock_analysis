@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -213,6 +214,156 @@ class TestGenerateReport:
         assert e["status"] == "success"
         assert e["markdown"].startswith("# 供应链分析报告")
         assert e["total_steps"] == 24 and e["provider"] == "test"
+
+
+# ============================================================
+# 后台生成终态可观察性（generate_report_async）
+# ============================================================
+
+
+class TestGenerateReportAsyncLogging:
+    """后台异步生成的终态日志契约。
+
+    成功、部分落盘、空正文失败、写盘失败、元数据落库失败与异常都输出同一条
+    action=report_terminal 结构化日志；未落盘报 unarchived，空正文失败报
+    failed；error 完整脱敏；返回对象契约除附加 archived 标记外不变。
+    """
+
+    LOGGER_NAME = "src.services.supply_chain_report_service"
+
+    # (case, 生成结果 kwargs, 期望终态 status, 期望 generate_status)
+    CASES = [
+        ("success", dict(success=True), "success", "success"),
+        ("partial", dict(success=False, error="upstream degraded"), "partial", "partial"),
+        ("failed_no_content", dict(success=False, content=""), "failed", "failed"),
+        ("write_fail", dict(success=True, _no_write=True), "unarchived", "success"),
+        ("metadata_save_fail", dict(success=True, _save_false=True), "unarchived", "success"),
+    ]
+
+    def _run_async(self, monkeypatch, tmp_path, caplog, result_kwargs):
+        result_kwargs = dict(result_kwargs)
+        raise_exc = result_kwargs.pop("_raise", None)
+        no_write = result_kwargs.pop("_no_write", False)
+        save_false = result_kwargs.pop("_save_false", False)
+
+        fake_executor = MagicMock()
+        if raise_exc:
+            fake_executor.chat.side_effect = RuntimeError(raise_exc)
+        else:
+            fake_executor.chat.return_value = _fake_result(**result_kwargs)
+        monkeypatch.setattr(svc_mod, "_get_executor", lambda: fake_executor)
+        monkeypatch.setattr(svc_mod, "get_supply_chain_report_dir", lambda: tmp_path)
+        mock_db = MagicMock()
+        mock_db.get_supply_chain_report.return_value = None
+        mock_db.prune_supply_chain_reports.return_value = []
+        if save_false:
+            mock_db.save_supply_chain_report.return_value = False
+        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
+        if no_write:
+            def _boom(*_a, **_k):
+                raise OSError("disk full")
+            monkeypatch.setattr(Path, "write_text", _boom)
+        caplog.set_level(logging.INFO, logger=self.LOGGER_NAME)
+        out = SupplyChainReportService().generate_report_async(
+            stock_code="600519",
+            stock_name="贵州茅台",
+            trace_id="q1",
+        )
+        records = [r for r in caplog.records if r.name == self.LOGGER_NAME]
+        terminal = [r for r in records if "action=report_terminal" in r.getMessage()]
+        return out, terminal
+
+    @pytest.mark.parametrize(
+        "case, result_kwargs, expected_status, expected_generate_status",
+        CASES,
+        ids=[case for case, *_ in CASES],
+    )
+    def test_terminal_log_by_outcome(
+        self,
+        monkeypatch,
+        tmp_path,
+        caplog,
+        case,
+        result_kwargs,
+        expected_status,
+        expected_generate_status,
+    ):
+        out, terminal = self._run_async(monkeypatch, tmp_path, caplog, result_kwargs)
+        # 返回对象契约：原始 status 不变；不可回填场景后台无可用 report ID。
+        assert out["status"] == expected_generate_status
+        if case in ("success", "partial"):
+            assert out["report_id"] is not None
+        else:
+            assert out["report_id"] is None
+        assert len(terminal) == 1
+        record = terminal[0]
+        message = record.getMessage()
+        assert f"status={expected_status}" in message
+        assert f"generate_status={expected_generate_status}" in message
+        assert "stock_code=600519" in message
+        assert "trace_id=q1" in message
+        # 日志级别：成功 info；partial/failed/unarchived warning（异常见脱敏反例测试）。
+        assert record.levelname == ("INFO" if case == "success" else "WARNING")
+        if case == "partial":
+            assert "error=upstream degraded" in message  # 失败原因保留供诊断
+        if case in ("write_fail", "metadata_save_fail", "failed_no_content", "exception"):
+            assert "report_id=None" in message
+        else:
+            assert f"report_id={out['report_id']}" in message
+
+    def test_metadata_save_fail_keeps_file_but_no_usable_report_id(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """元数据落库失败：报告文件在盘但后台无可用 ID，正常落库仍可供回填。"""
+        out, _ = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True, _save_false=True)
+        )
+        # Markdown 已写出，但后台不返回可用 report ID（调度回填判定自然跳过）。
+        assert out["md_path"] and Path(out["md_path"]).exists()
+        assert out["report_id"] is None
+        assert out["archived"] is False
+
+        normal, _ = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True)
+        )
+        assert normal["report_id"] is not None
+        assert normal["archived"] is True
+
+    def test_exception_log_sanitizes_secrets_and_keeps_diagnostic(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """生成异常日志复用完整脱敏：URL 凭据、带引号 JSON 字段与裸 token 都不得进日志，诊断短文本保留。"""
+        message = (
+            "401 at https://api.example.com/v1/chat?api_key=SYNTHKEY1234567890 "
+            'provider reject: {"api_key":"SYNTH-QUOTED-VALUE"} '
+            "header sk-synthetic0123456789abcdef 供应商配额不足"
+        )
+        out, terminal = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(_raise=message)
+        )
+        assert out["status"] == "failed"
+        assert len(terminal) == 1
+        assert terminal[0].levelname == "ERROR"
+        logged = terminal[0].getMessage()
+        for secret in (
+            "SYNTHKEY1234567890",
+            "SYNTH-QUOTED-VALUE",
+            "sk-synthetic0123456789abcdef",
+        ):
+            assert secret not in logged
+        assert "trace_id=q1" in logged
+        assert "供应商配额不足" in logged
+
+    def test_terminal_log_never_contains_response_text(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """终态日志不记录响应全文（只记状态字段）。"""
+        marker = "SECRET-RESPONSE-BODY-XYZ"
+        out, terminal = self._run_async(
+            monkeypatch, tmp_path, caplog, dict(success=True, content=f"# 报告 {marker}")
+        )
+        assert marker in out["markdown"]
+        assert marker not in "\n".join(r.getMessage() for r in terminal)
 
 
 # ============================================================
@@ -421,8 +572,12 @@ class TestMisc:
     def test_get_executor_caches(self, monkeypatch):
         import src.agent.factory as fac
 
+        # 模块级缓存全局一并复原（含按 Config 对象同一性判定的缓存键）。
         monkeypatch.setattr(svc_mod, "_executor_instance", None)
-        monkeypatch.setattr(svc_mod, "get_config", lambda: SimpleNamespace())
+        monkeypatch.setattr(svc_mod, "_executor_config", None)
+        # 两次调用必须读到同一份 Config 快照：缓存键是构建时的 Config 对象。
+        fixture_config = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: fixture_config)
         monkeypatch.setattr(
             fac, "build_supply_chain_executor", lambda _cfg: "FAKE_EXEC", raising=False
         )
@@ -437,6 +592,28 @@ class TestMisc:
             raising=False,
         )
         assert _get_executor() == "FAKE_EXEC"
+
+    def test_get_executor_rebuilds_on_config_reload(self, monkeypatch):
+        """配置重载（新 Config 对象，含同端点参数变化）后必须重建缓存执行器。"""
+        import src.agent.factory as fac
+
+        monkeypatch.setattr(svc_mod, "_executor_instance", None)
+        monkeypatch.setattr(svc_mod, "_executor_config", None)
+        config_a = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: config_a)
+        monkeypatch.setattr(
+            fac, "build_supply_chain_executor", lambda _cfg: "EXEC_A", raising=False
+        )
+        from src.services.supply_chain_report_service import _get_executor
+
+        assert _get_executor() == "EXEC_A"
+        # 模拟调度重载/设置保存：单例换成新 Config 对象 → 不再命中旧缓存。
+        config_b = SimpleNamespace()
+        monkeypatch.setattr(svc_mod, "get_config", lambda: config_b)
+        monkeypatch.setattr(
+            fac, "build_supply_chain_executor", lambda _cfg: "EXEC_B", raising=False
+        )
+        assert _get_executor() == "EXEC_B"
 
 
 class TestValidateDeepDivePayload:

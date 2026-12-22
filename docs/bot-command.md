@@ -1,5 +1,7 @@
 
 
+> 模型调用已切换为内置 OpenAI 兼容传输，需显式指定地址。下文涉及旧 SDK 及其专属协议的说明仅供旧版本参考。见 [迁移说明](llm-native-transport.md)。
+
 ## 一、整体设计
 
 ```mermaid
@@ -204,7 +206,6 @@ class CommandDispatcher:
   - `LLM_CHANNELS`
   - legacy provider 键（`GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY`）
 - 当主模型（`LITELLM_MODEL` 或 `AGENT_LITELLM_MODEL`）在当前激活层无可用来源时，会展示“AI 服务未配置”，并保留用户可见原因行。
-- 本仓库 `requirements.txt` 的运行时依赖为精确锁定 `litellm==1.106.4`，本链路以该版本实现为准。
 - 该诊断规则与 `GET /api/v1/system/config/setup/status` 的 LLM 检查保持一致：`LITELLM_CONFIG`/`LLM_CHANNELS` 为高优先级；模式切换时不会做静默迁移，切回旧模式由用户显式恢复历史值或回滚。
 
 ### 回退与迁移边界

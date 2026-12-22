@@ -17,10 +17,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests.litellm_stub import remove_litellm_stub
 
-# 先清掉其他测试模块可能安装的 litellm 桩再导入 pipeline（真实 SDK）。
-remove_litellm_stub()
 
 from data_provider.realtime_types import (
     RealtimeSource,

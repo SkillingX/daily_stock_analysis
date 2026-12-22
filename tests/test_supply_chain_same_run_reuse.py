@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """#139 回归：同一次内嵌长线分析复用同一份产业链取数。
 
-派发边界为 ``supply_chain_data_service.limited_completion``（按 model + prompt
+派发边界为 ``supply_chain_data_service.native_completion_text``（按 model + prompt
 识别同一次基础推断）。仅覆盖同轮复用契约：
 - 评分回填与展示各消费一次取数时，基础推断从 2 次降为 1 次；
 - 推断异常 / 解析空时，展示按原路径再次取数恢复；
@@ -52,13 +52,6 @@ def _result(**extra: Any) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
-def _respond(payload: Dict[str, Any]) -> SimpleNamespace:
-    content = payload if isinstance(payload, str) else json.dumps(payload)
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-    )
-
-
 class _Boundary:
     """可控供应商派发边界：记录 (model, prompt) 并按脚本回放。"""
 
@@ -66,12 +59,12 @@ class _Boundary:
         self.script = list(script)
         self.calls: List[Tuple[str, str]] = []
 
-    def __call__(self, _completion: Any, **kwargs: Any) -> SimpleNamespace:
+    def __call__(self, plan: Any, kwargs: Dict[str, Any], **options: Any) -> str:
         self.calls.append((kwargs["model"], kwargs["messages"][-1]["content"]))
         step = self.script.pop(0) if self.script else _FULL_BODY
         if isinstance(step, Exception):
             raise step
-        return _respond(step)
+        return step if isinstance(step, str) else json.dumps(step)
 
     @property
     def base_calls(self) -> List[Tuple[str, str]]:
@@ -100,7 +93,12 @@ def _run(
     enrich_return: Dict[str, Any] | None = None,
     cached_report: Dict[str, Any] | None = None,
 ) -> Any:
-    monkeypatch.setattr(scs, "limited_completion", boundary)
+    from src.config import Config
+
+    cfg = Config(litellm_model="openai/fixture", openai_api_keys=["fixture-key"],
+                 openai_base_url="https://fixture.example/v1")
+    monkeypatch.setattr(scs, "get_config", lambda: cfg)
+    monkeypatch.setattr(scs, "native_completion_text", boundary)
     monkeypatch.setattr(rf, "_get_cached_serenity_report", lambda code: dict(cached_report) if cached_report else None)
     monkeypatch.setattr(
         scs.SupplyChainDataService,

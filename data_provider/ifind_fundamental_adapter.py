@@ -901,7 +901,10 @@ def _parse_industry(data: IfindData, code: str) -> Dict[str, Any]:
 
     只消费 所属申万行业/所属申万行业代码 列（不把 所属同花顺行业 或概念当
     行业）；供应商未回显分类版本，``classification_version`` 保持 None，
-    不把请求文本里的版本写成返回事实。
+    不把请求文本里的版本写成返回事实。列单元格为 None 时按缺失处理（不得
+    经 ``str(None)`` 变成字面 "None" 行业名）；级别/截止日期未回显记
+    ``industry_metadata_missing``，正式资格（名称+元数据齐备）判定不变，
+    名称仅经 ``industry_name_unverified`` 低优先级提示通道传递。
     """
     errors: list[str] = []
     saw_security_column = False
@@ -915,12 +918,14 @@ def _parse_industry(data: IfindData, code: str) -> Dict[str, Any]:
             if not _same_security(row.get("证券代码"), code):
                 continue
             matched = True
-            name = str(row.get("所属申万行业", "")).strip()
+            raw_name = row.get("所属申万行业")
+            name = "" if raw_name is None else str(raw_name).strip()
             if not name:
                 continue
             field_present = True
             name_params = data.indicators_params.get("所属申万行业", {})
-            code_column = str(row.get("所属申万行业代码", "")).strip()
+            raw_code_column = row.get("所属申万行业代码")
+            code_column = "" if raw_code_column is None else str(raw_code_column).strip()
             code_params = data.indicators_params.get("所属申万行业代码", {})
             level = str(name_params.get("行业级别") or code_params.get("行业级别") or "").strip() or None
             name_date = normalize_report_period(name_params.get("截止日期"))[0]

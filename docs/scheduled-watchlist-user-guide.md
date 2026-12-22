@@ -182,6 +182,8 @@ curl -X POST "http://localhost:8000/api/v1/schedule/trigger?task=market_review"
 curl "http://localhost:8000/api/v1/schedule/logs?page=1&page_size=10"
 ```
 
+> **同轮开始行读取排除**：一轮任务会先写 `running` 开始行、后写终态行（`success`/`failed`/`partial`/`skipped`，同一 `task_name` 与 `scheduled_at`、更大 id）。`/schedule/status` 与 `/schedule/logs` 在排序、limit 和分页之前精确排除已被终态覆盖的 `running` 行——终态行保留原 id 与字段；孤立 `running`（进程中断未写终态）与全部历史记录保留。`total` 沿用现有口径（`len(get_recent(limit=page*page_size))`）。
+
 ### 4.5 健康检查
 
 调度器每分钟向心跳文件写入时间戳：

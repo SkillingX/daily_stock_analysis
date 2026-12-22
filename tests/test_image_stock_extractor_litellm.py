@@ -3,20 +3,14 @@
 
 Covers:
 - _resolve_vision_model(): priority chain (vision_model > openai_vision_model > litellm_model > inferred)
-- _get_api_keys_for_model(): provider key routing
 - _call_litellm_vision(): request payload / timeout / error handling
 - extract_stock_codes_from_image(): magic bytes check, parsing
 """
 import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Stub out litellm and heavy chain-imports before any project code is loaded,
 # so these tests run without the package installed in this environment.
-try:
-    import litellm  # Prefer the installed SDK; do not poison later test imports.
-except ImportError:
-    sys.modules["litellm"] = MagicMock()
 # Stub google.generativeai if absent (imported transitively by some modules)
 for _stub in ("google.generativeai", "google.genai", "anthropic"):
     if _stub not in sys.modules:
@@ -27,7 +21,6 @@ from unittest.mock import patch
 
 from src.services.image_stock_extractor import (
     _resolve_vision_model,
-    _get_api_keys_for_model,
     _call_litellm_vision,
     _parse_codes_from_text,
     _parse_items_from_text,
@@ -70,6 +63,9 @@ def _cfg(**kwargs) -> Config:
         config_validate_mode="warn",
     )
     defaults.update(kwargs)
+    defaults["llm_model_list"] = Config._legacy_keys_to_model_list(
+        [], [], defaults["openai_api_keys"], defaults["openai_base_url"], []
+    )
     return Config(**defaults)
 
 
@@ -78,30 +74,8 @@ def _make_jpeg_bytes() -> bytes:
     return b"\xff\xd8\xff" + b"\x00" * 20
 
 
-def _llm_response(
-    content: str | None = None,
-    *,
-    choices: list[SimpleNamespace] | None = None,
-    model: str = "gemini/gemini-3.1-pro-preview",
-) -> SimpleNamespace:
-    """LiteLLM chat.completion response fixture with an explicit no-usage contract.
-
-    Real LiteLLM responses expose absent provider usage as None (usage /
-    usage_metadata / _hidden_params); spec-less MagicMocks would auto-synthesize
-    those attributes plus a self-replicating model_dump, which breaks the
-    usage-adoption path in limited_completion.
-    """
-    if choices is None:
-        choices = [
-            SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")
-        ]
-    return SimpleNamespace(
-        choices=choices,
-        model=model,
-        usage=None,
-        usage_metadata=None,
-        _hidden_params=None,
-    )
+def _llm_response(content=None, *, choices=None, model="openai/fixture"):
+    return {"choices": [{"message": {"content": content}}] if choices is None else choices, "model": model}
 
 
 # ---------------------------------------------------------------------------
@@ -153,46 +127,17 @@ class TestResolveVisionModel:
 
 
 # ---------------------------------------------------------------------------
-# _get_api_keys_for_model
-# ---------------------------------------------------------------------------
-
-class TestGetApiKeysForModel:
-    def test_returns_gemini_keys_for_gemini_model(self):
-        cfg = _cfg(gemini_api_keys=[_GEMINI_KEY], openai_api_keys=[_OPENAI_KEY])
-        keys = _get_api_keys_for_model("gemini/gemini-2.0-flash", cfg)
-        assert _GEMINI_KEY in keys
-
-    def test_returns_anthropic_keys_for_anthropic_model(self):
-        cfg = _cfg(anthropic_api_keys=[_ANTHROPIC_KEY], openai_api_keys=[_OPENAI_KEY])
-        keys = _get_api_keys_for_model("anthropic/claude-3-5-sonnet-20241022", cfg)
-        assert _ANTHROPIC_KEY in keys
-
-    def test_returns_openai_keys_for_openai_model(self):
-        cfg = _cfg(openai_api_keys=[_OPENAI_KEY], gemini_api_keys=[_GEMINI_KEY])
-        keys = _get_api_keys_for_model("openai/gpt-4o-mini", cfg)
-        assert _OPENAI_KEY in keys
-
-    def test_filters_out_short_keys(self):
-        cfg = _cfg(gemini_api_keys=["short", _GEMINI_KEY])
-        keys = _get_api_keys_for_model("gemini/gemini-2.0-flash", cfg)
-        assert "short" not in keys
-        assert _GEMINI_KEY in keys
-
-
-# ---------------------------------------------------------------------------
-# _call_litellm_vision
-# ---------------------------------------------------------------------------
 
 class TestCallLitellmVision:
-    def test_calls_litellm_with_image(self):
-        cfg = _cfg(openai_vision_model=None, litellm_model="", gemini_api_keys=[_GEMINI_KEY])
+    def test_calls_native_with_image(self):
+        cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_native_plan",
                    return_value=_llm_response('["600519"]')) as mock_comp:
             result = _call_litellm_vision("base64data", "image/jpeg")
             assert result == '["600519"]'
             mock_comp.assert_called_once()
-            kwargs = mock_comp.call_args[1]
+            kwargs = mock_comp.call_args.args[1]
             assert 0 < kwargs["timeout"] <= VISION_API_TIMEOUT
             assert kwargs["max_tokens"] == 1024
 
@@ -203,12 +148,12 @@ class TestCallLitellmVision:
             openai_base_url="https://aihubmix.com/v1",
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_native_plan",
                    return_value=_llm_response('["600519"]', model="openai/gpt-4o-mini")) as mock_comp:
             _call_litellm_vision("b64", "image/jpeg")
-            kwargs = mock_comp.call_args[1]
-            assert kwargs["api_base"] == "https://aihubmix.com/v1"
-            assert kwargs["extra_headers"]["APP-Code"] == "GPIJ3886"
+            deployment = mock_comp.call_args.args[0].deployments[0]
+            assert deployment.api_base == "https://aihubmix.com/v1"
+            assert deployment.extra_headers["APP-Code"] == "GPIJ3886"
 
     def test_raises_when_model_not_configured(self):
         cfg = _cfg(openai_vision_model=None, litellm_model="", gemini_api_keys=[], anthropic_api_keys=[], openai_api_keys=[])
@@ -219,14 +164,14 @@ class TestCallLitellmVision:
     def test_raises_when_no_key_for_model(self):
         cfg = _cfg(openai_vision_model="openai/gpt-4o-mini", openai_api_keys=[])
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg):
-            with pytest.raises(ValueError, match="No API key found"):
+            with pytest.raises(ValueError, match="No supported native vision deployment"):
                 _call_litellm_vision("b64", "image/jpeg")
 
     def test_raises_when_completion_returns_empty(self):
-        cfg = _cfg(gemini_api_keys=[_GEMINI_KEY])
+        cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         empty_resp = _llm_response(choices=[])
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_native_plan",
                    return_value=empty_resp):
             with pytest.raises(ValueError, match="returned empty response"):
                 _call_litellm_vision("b64", "image/jpeg")
@@ -311,10 +256,10 @@ class TestParseItemsFromText:
 
 class TestExtractStockCodesFromImage:
     def test_returns_items_and_raw(self):
-        cfg = _cfg(gemini_api_keys=[_GEMINI_KEY])
+        cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_native_plan",
                    return_value=_llm_response('["600519", "300750"]')):
             items, raw = extract_stock_codes_from_image(jpeg, "image/jpeg")
             codes = [i[0] for i in items]
@@ -337,10 +282,10 @@ class TestExtractStockCodesFromImage:
             extract_stock_codes_from_image(fake, "image/jpeg")
 
     def test_wraps_litellm_error_message(self):
-        cfg = _cfg(gemini_api_keys=[_GEMINI_KEY])
+        cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.litellm.completion",
+             patch("src.services.image_stock_extractor.dispatch_native_plan",
                    side_effect=RuntimeError("network down")):
             with pytest.raises(ValueError, match="Vision API 调用失败"):
                 extract_stock_codes_from_image(jpeg, "image/jpeg")

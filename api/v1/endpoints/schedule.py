@@ -6,7 +6,7 @@ import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -23,6 +23,10 @@ from api.v1.schemas.schedule import (
 from src.config import Config
 from src.repositories.scheduled_task_log_repo import ScheduledTaskLogRepository
 from src.services.task_queue import get_task_queue
+from src.storage import get_db
+
+if TYPE_CHECKING:
+    from src.core.scheduled_task_lock import TaskLockToken
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +219,7 @@ def get_schedule_logs(
 def _build_default_args() -> argparse.Namespace:
     """Build a minimal args namespace for manual trigger (mirrors CLI defaults)."""
     return argparse.Namespace(
+        workers=None,  # argparse 默认契约：使用配置并发数
         no_notify=False,
         no_market_review=False,
         single_notify=False,
@@ -226,34 +231,72 @@ def _build_default_args() -> argparse.Namespace:
     )
 
 
-def _run_watchlist_task(config: Config) -> None:
-    """Execute the watchlist analysis task (manual trigger, no market review)."""
-    from main import _reload_runtime_config, run_full_analysis
+def _has_persisted_history_ref(refs: List[Tuple[str, str]]) -> bool:
+    """复核至少一个 (stock_code, query_id) 已持久化（双列精确查询）。
 
-    runtime_config = _reload_runtime_config()
+    run_full_analysis 的 refs 取自 pipeline 内存结果，history 写入失败（返回
+    0）时仍非空，不得作为成功依据；查询异常交由外层任务守卫记 failed 并释放锁。
+    """
+    db = get_db()
+    return any(
+        db.search_analysis_history(stock_code=stock_code, query_id=query_id, limit=1)
+        for stock_code, query_id in refs
+    )
+
+
+def _run_watchlist_task(
+    config: Config,
+) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
+    """Execute the watchlist analysis task (manual trigger, no market review).
+
+    手动触发在 API 进程执行：直接使用请求时的 API 角色配置，不读取
+    `SCHEDULER_LITELLM_CONFIG`，也不重载进程全局（docs/scheduler-model-routing.md）。
+    持久化自选股由 ``run_full_analysis`` 内的 ``refresh_stock_list`` 重读最新 `.env`。
+    """
+    from main import run_full_analysis
+
     args = _build_default_args()
     args.no_market_review = True
-    run_full_analysis(runtime_config, args, None)
+    return run_full_analysis(config, args, None)
 
 
-def _run_watchlist_background(config: Config, lock_token: Any) -> None:
+def _run_watchlist_background(
+    config: Config, lock_token: "TaskLockToken"
+) -> Tuple[str, List[Tuple[str, str]]]:
     """Run the watchlist task in the background with task-log bookkeeping.
 
-    Mirrors main.py's ``watchlist_analysis_task`` lifecycle: running/success/
-    failed entries in the scheduled task log, lock released in ``finally``.
+    Mirrors main.py's ``watchlist_analysis_task`` lifecycle in one guarded
+    block: repo creation, the running entry, the analysis and the terminal
+    success/failure entry all stay inside a single try/finally, so the task
+    lock is never stranded by an early error and terminal publication cannot
+    interleave with a new trigger. 成功时返回 run_full_analysis 既有非空结果
+    元组供队列记完成；整体无结果、无任何实际报告、或返回的 (stock_code,
+    query_id) 均未持久化到 history 时任务日志记 failed 并向队列传播失败——
+    队列状态与任务日志一致。
     """
     from src.core.scheduled_task_lock import release_task_lock
 
-    task_repo = ScheduledTaskLogRepository()
+    task_repo: Optional[ScheduledTaskLogRepository] = None
     scheduled_at = datetime.now()
-    task_repo.save(
-        task_name="watchlist_analysis",
-        scheduled_at=scheduled_at,
-        status="running",
-        started_at=scheduled_at,
-    )
     try:
-        _run_watchlist_task(config)
+        task_repo = ScheduledTaskLogRepository()
+        task_repo.save(
+            task_name="watchlist_analysis",
+            scheduled_at=scheduled_at,
+            status="running",
+            started_at=scheduled_at,
+        )
+        analysis_run = _run_watchlist_task(config)
+        if analysis_run is None or not analysis_run[1]:
+            raise RuntimeError(
+                "run_full_analysis 未产出结果（详见运行日志）"
+                if analysis_run is None
+                else "run_full_analysis 未产出任何股票报告（详见运行日志）"
+            )
+        if not _has_persisted_history_ref(analysis_run[1]):
+            raise RuntimeError(
+                "run_full_analysis 返回的股票报告均未持久化到分析历史（详见运行日志）"
+            )
         task_repo.save(
             task_name="watchlist_analysis",
             scheduled_at=scheduled_at,
@@ -261,15 +304,19 @@ def _run_watchlist_background(config: Config, lock_token: Any) -> None:
             started_at=scheduled_at,
             finished_at=datetime.now(),
         )
+        return analysis_run
     except Exception as exc:
         logger.exception("Manual trigger failed for watchlist: %s", exc)
-        task_repo.save(
-            task_name="watchlist_analysis",
-            scheduled_at=scheduled_at,
-            status="failed",
-            started_at=scheduled_at,
-            detail={"error": str(exc)},
-        )
+        if task_repo is not None:
+            task_repo.save(
+                task_name="watchlist_analysis",
+                scheduled_at=scheduled_at,
+                status="failed",
+                started_at=scheduled_at,
+                finished_at=datetime.now(),
+                detail={"error": str(exc)},
+            )
+        raise
     finally:
         release_task_lock(lock_token)
 
