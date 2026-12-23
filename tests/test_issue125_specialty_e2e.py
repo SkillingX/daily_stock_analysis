@@ -298,9 +298,15 @@ class TestThreeSpecialtiesLinked:
                               ("sector-analysis", sa_linked[0])):
                 url = f"/api/v1/{path}/reports/{rid}"
                 detail = client.get(url)
-                download = client.get(f"{url}/markdown?download=1")
-                assert detail.status_code == download.status_code == 200
-                assert detail.json()["data"]["markdown"] == download.text
+                assert detail.status_code == 200
+                body = detail.json()["data"]["markdown"]
+                download_url = f"{url}/markdown?download=1"
+                if path in {"fundamentals", "financial-analysis"}:
+                    link = re.search(r"\[下载 Markdown\]\(([^)]+)\)", body)
+                    assert link is not None
+                    download_url = link[1]
+                download = client.get(download_url)
+                assert download.status_code == 200 and body == download.text
                 assert "attachment" in download.headers["content-disposition"]
 
             report_url = f"/api/v1/deep-research/reports/{done['report_id']}"

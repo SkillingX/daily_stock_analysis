@@ -2042,12 +2042,6 @@ def build_view(
         if title_angle:
             _remember(title_angle)
 
-    executive_summary = ""
-    if investment_available:
-        executive_summary = _drop_seen(str(manager.get("executive_summary") or "").strip(), seen_keys)
-        if executive_summary:
-            _remember(executive_summary)
-
     investment_narrative = ""
     if investment_available:
         # 经理叙事与信号回退走共用的展示选择。
@@ -2063,6 +2057,9 @@ def build_view(
         if candidate:
             investment_narrative = candidate
             _remember(candidate)
+    executive_summary = _drop_seen(str(manager.get("executive_summary") or "").strip(), seen_keys)
+    if executive_summary:
+        _remember(executive_summary)
     kept_points: List[Dict[str, str]] = []
     seen_headers: set[str] = set()
     # 论点标题只对照进入循环前已展示正文句（首屏/叙事/概括）的快照整条比较：

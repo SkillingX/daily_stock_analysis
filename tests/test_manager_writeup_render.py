@@ -378,11 +378,11 @@ class TestRenderV2:
         md = render_markdown(self._view(_MANAGER))
         assert validate_structure(md) == []
         assert md.startswith("# 贵州茅台（600519）深度投研：高端白酒现金流平台")
-        # 合格概括只在首屏展示一次。
+        # 经理概括保留在结论段，首屏展示规则判断与已有事实。
         front = md.split("## 一、结论")[0]
         conclusion = md.split("## 一、结论")[1].split("## 二、盘面")[0]
-        assert "## 内容概括" not in md and "不是简单的板块β标的" in front
-        assert "不是简单的板块β标的" not in conclusion
+        assert "## 内容概括" not in md and "不是简单的板块β标的" not in front
+        assert conclusion.count("不是简单的板块β标的") == 1
         # P0-1 后节标题只在 ## 行渲染一次，节首不再重复粗体行
         assert "## 一、结论：不是板块β，而是独立现金流" in md
         assert md.count("**不是板块β，而是独立现金流**") == 0

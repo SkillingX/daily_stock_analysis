@@ -1471,7 +1471,7 @@ def _clean_header(value: Any, limit: int = 20) -> str:
 
 
 def _clean_thesis_points(value: Any) -> List[Dict[str, str]]:
-    """首屏 ■ 论点清洗：每条 = 粗体判断句 header（≤20字）+ 3-5句含数字 body。"""
+    """结论节论点：清理标题和基于证据的正文，过滤空标题或过短的正文。"""
     if not isinstance(value, list):
         return []
     out: List[Dict[str, str]] = []
@@ -1898,8 +1898,11 @@ def generate_manager_writeup(
             + "\n\ncompleted_research 是各研究员已完成的结论（含状态、实际时点、核心字段与叙述），"
             "title_angle、executive_summary 与 dim_verdicts 必须与这些已完成事实一致，"
             "禁止对已完成维度声称「缺少数据/行情缺失」；capital/technical 两节的标题与小计由系统按规则给出，无需输出。"
+            "\n内容概括选有明确来源的发现，并说明一项可核验的观察。"
+            "事实须在同一句交代来自供应商读数、公告还是研报转述，未核验的因素写为待核实。"
+            "不把新闻线索和管理层计划写成已经证实的增长原因。省去重复的评分、评级、估值和现价，必要数字要保留来源和原始口径。"
             + "\n\n输出 JSON 契约：{\"title_angle\": \"…(≤25字定性短语)\", "
-            "\"executive_summary\": \"…(首屏约100字：用已完成研究说明最重要的发现及一项可核验的后续观察。不要罗列数值、复述评级或解释目标价查询)\", "
+            "\"executive_summary\": \"…(简短说明主要证据及一项后续观察)\", "
             "\"section_titles\": {"
             + ", ".join(f'\"{k}\": \"…\"' for k in MANAGER_SECTION_KEYS)
             + "}, \"dim_verdicts\": {"
@@ -1925,9 +1928,9 @@ def generate_manager_writeup(
             llm_adapter,
             base_system
             + "\n\n输出 JSON 契约：{\"section_narratives\": {"
-            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，按需要组织篇幅)\"' for k in SECTION_FALLBACK_TITLES)
+            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，正文至少30字，按需要组织段落)\"' for k in SECTION_FALLBACK_TITLES)
             + "}, \"thesis_points\": ["
-            "{\"header\": \"…(≤20字，点明论点)\", \"body\": \"…(用能追溯的证据解释论点，篇幅按内容决定)\"}"
+            "{\"header\": \"…(≤20字，点明论点)\", \"body\": \"…(用能追溯的证据解释论点，正文至少30字，无独有内容时省略条目)\"}"
             " × ≤3 条], \"risk_matrix\": ["
             "{\"risk\": \"…(≤30字)\", \"impact\": \"…(≤40字影响路径)\", \"trigger\": \"…(≤40字事实验证条件，如 毛利率低于已披露阈值，不写交易条件)\"}"
             " × ≤5 条], \"money_paths\": ["
@@ -1964,7 +1967,7 @@ def generate_manager_writeup(
             llm_adapter,
             base_system
             + "\n\n输出 JSON 契约：{\"section_narratives\": {"
-            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，按需要组织篇幅)\"' for k in MANAGER_DIM_SECTION_KEYS)
+            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，正文至少30字，按需要组织段落)\"' for k in MANAGER_DIM_SECTION_KEYS)
             + "}}",
             _wave_c_facts(stock_name, stock_code, dims),
             wave="wave_c_dim_sections",
