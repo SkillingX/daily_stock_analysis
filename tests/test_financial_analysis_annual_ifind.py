@@ -953,8 +953,8 @@ class TestReviewRoundTwo:
         assert len(trend_lines) == 1, "趋势只出现一次"
         trend_index = lines.index(trend_lines[0])
         assert lines[trend_index + 1].startswith("3. 评价"), "评价行独立成行，不被拼接"
-        pe_index = next(i for i, line in enumerate(lines) if line.startswith("1. 🔴 **PE（TTM）**"))
-        assert lines[pe_index + 1].startswith("2. **PB**"), "估值 PB 行独立成行"
+        pe_index = next(i for i, line in enumerate(lines) if line.startswith("1. **过去 12 个月市盈率（PE TTM）**"))
+        assert lines[pe_index + 1].startswith("2. **市净率（PB）**"), "估值 PB 行独立成行"
         assert lines[pe_index].endswith("（观测 2026-10-13）"), "PE 观测日在同一行内"
         # 字段级证据缺失（fixture 无 field_meta.gross_margin）→ 保守不比较
         assert "无相邻可比期，不比较" in markdown
@@ -1142,6 +1142,7 @@ class TestReviewRoundThree:
         markdown = _render("fixture", "600519", "2026-12-02T10:00:00", "fa_test", out)
         assert "增收不增利" not in markdown
         assert "利润增速低于收入增速" in markdown
+        assert "归母净利润同比减营收同比：-15.00 个百分点" in markdown
 
 
 class TestValuationTruthTable:

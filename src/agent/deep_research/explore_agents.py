@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.runner import run_agent_loop
 from src.agent.tools.registry import ToolRegistry
-from src.deep_research_dims.narrate import load_constitution, load_dim_prompt
+from src.deep_research_dims.narrate import RESEARCH_PROSE_GUIDANCE, load_constitution, load_dim_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,8 @@ def _run_explore(
         + prompt
         + ("\n\n" + _PILOT_SCOPE if dim_id in _PILOT_DIMS else "")
         + ("\n\n" + _INTEL_SCOPE if dim_id == "intel" else "")
-        + "\n\n最终回答必须是且仅是一个 JSON 对象（不要 Markdown 代码围栏外的任何文字）。"
+        + "\n\n" + RESEARCH_PROSE_GUIDANCE
+        + "\n最终回答必须是且仅是一个 JSON 对象（不要 Markdown 代码围栏外的任何文字）。"
     )
     if dim_id == "business":
         system += f"\n分析日期：{date.today().isoformat()}；日期未知的资料不得称为最新。"

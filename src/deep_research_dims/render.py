@@ -260,7 +260,7 @@ def _format_metric_block(block: Any) -> str:
         lines.append(f"- {zh}：{value}%{suffix}" if isinstance(value, (int, float)) else f"- {zh}：{value}{suffix}")
     scissors = block.get("scissors")
     if scissors not in (None, "", "缺失"):
-        lines.append(f"- 剪刀差（营收-净利增速差）：{scissors}%")
+        lines.append(f"- 增速差（归母净利润同比减营收同比）：{scissors} 个百分点")
     return "\n".join(lines)
 
 
@@ -1998,13 +1998,14 @@ def build_view(
     us_china: Any = dims["us_china"]
 
     from src.deep_research_dims.manager_writeup import (
-        INCOMPLETE_EVIDENCE_NOTE, SIGNAL_NOT_SELECTED_NOTE,
-        manager_evidence_complete, plan_has_valid_points, qualified_manager_writeup,
+        SIGNAL_NOT_SELECTED_NOTE, investment_evidence_gaps,
+        plan_has_valid_points, qualified_manager_writeup,
         rule_statements, section_title,
     )
     rules = rule_statements(dims)
     manager = qualified_manager_writeup(manager or {}, dims, rules)
-    investment_available = manager_evidence_complete(dims)
+    evidence_gaps = investment_evidence_gaps(dims)
+    investment_available = not evidence_gaps
     # 规则计划有效点位判定（状态先行）在视图内只求一次：规则作战计划表、事件表
     # 尾注与买卖脚注同值。
     plan_has_points = plan_has_valid_points(plan)
@@ -2041,6 +2042,12 @@ def build_view(
         if title_angle:
             _remember(title_angle)
 
+    executive_summary = ""
+    if investment_available:
+        executive_summary = _drop_seen(str(manager.get("executive_summary") or "").strip(), seen_keys)
+        if executive_summary:
+            _remember(executive_summary)
+
     investment_narrative = ""
     if investment_available:
         # 经理叙事与信号回退走共用的展示选择。
@@ -2056,9 +2063,6 @@ def build_view(
         if candidate:
             investment_narrative = candidate
             _remember(candidate)
-    executive_summary = _drop_seen(str(manager.get("executive_summary") or "").strip(), seen_keys)
-    if executive_summary:
-        _remember(executive_summary)
     kept_points: List[Dict[str, str]] = []
     seen_headers: set[str] = set()
     # 论点标题只对照进入循环前已展示正文句（首屏/叙事/概括）的快照整条比较：
@@ -2150,6 +2154,11 @@ def build_view(
         if getattr(signal, "status", None) == "degraded"
         else ""
     )
+    if not investment_available and not signal_degraded_reason and signal.status != "skipped":
+        signal_degraded_reason = "、".join(
+            f"{DIM_LABELS[key]}{'未选择' if getattr(dims.get(key), 'status', None) == 'skipped' else '未完成'}"
+            for key in evidence_gaps
+        )
     # 市场价唯一事实来源（issue #117 复审根因化）：orchestrator 两个入口透传
     # 阶段 0 已采用 quote price 原值（同一 valid_quote_price 谓词判定有效性），
     # 视图按该实际状态统一决定首屏现价、目标价差与规则表行标签——不再逐个
@@ -2191,11 +2200,7 @@ def build_view(
             else (
                 SIGNAL_NOT_SELECTED_NOTE
                 if getattr(signal, "status", None) == "skipped"
-                else (
-                    f"本次仅呈现已有研究及观察依据，未提供综合评级或操作建议（{signal_degraded_reason}）。"
-                    if signal_degraded_reason
-                    else INCOMPLETE_EVIDENCE_NOTE
-                )
+                else f"本次仅呈现已有研究及观察依据，未提供综合评级或操作建议（{signal_degraded_reason}）。"
             )
         ),
         "final_note": final_note,
@@ -2516,16 +2521,16 @@ def build_dim_report(
     section_markdown: str,
     stock_name: str,
     stock_code: str,
-    as_of: str,
+    archived_at: str,
     report_id: str = "",
 ) -> str:
-    """单维度子报告：小头（标题/数据截至/免责）+ 章节正文。"""
+    """单维度子报告：小头（标题/存档时间/免责）+ 章节正文。"""
     label = DIM_LABELS.get(dim_id, DIM_SECTION_ANCHORS.get(dim_id, dim_id).lstrip("# ").strip())
     header = (
         f"# {stock_name}（{stock_code}）· {label}（子报告）\n\n"
-        f"> 数据截至：{as_of}｜摘自双轨深度投研报告，单维度详版\n"
-        f"> 本报告链接：查看 /api/v1/deep-research/reports/{report_id}/dims/{dim_id}"
-        f" ｜ 下载加 ?download=1\n\n"
+        f"> 存档时间：{archived_at}。本篇是深度投研的分项分析。\n\n"
     )
+    if report_id:
+        header += f"[查看完整投研 Markdown](/api/v1/deep-research/reports/{report_id}/markdown)\n\n"
     footer = "\n---\n\n*本报告由 AI 生成，不构成投资建议。*\n"
     return header + section_markdown.rstrip() + "\n" + footer

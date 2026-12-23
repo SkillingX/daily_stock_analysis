@@ -179,24 +179,24 @@ def _conclusion_part(md: str) -> str:
 
 def test_single_judgment_outlet_full_report_with_manager():
     """#114 复审：完整报告首屏唯一判断出口（信号一句话）；独有叙事/概括/论点
-    只在结论节各一次；含总分的终读文本不进正文渲染，评分表总分保持唯一。"""
+    各展示一次，摘要在首屏；含总分的终读文本不进正文渲染，评分表总分保持唯一。"""
     dims = _scored_six_dim(_all_default_dims())
     dims['signal'] = dims['signal'].model_copy(update={'one_sentence': _ONE_SENTENCE})
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
                                     final_conclusion=_FINAL, manager=_manager_fixt()))
     front = md.split('## 一、结论')[0]
     conclusion = _conclusion_part(md)
-    # 首屏唯一判断出口：信号一句话恰好一次；无综合判断节、无终读/概括/论点
+    # 首屏给出唯一判断与独有依据，详细论点和终读仍在结论节。
     assert '核心逻辑：' + _ONE_SENTENCE in front
     assert md.count(_ONE_SENTENCE) == 1
     assert '## 综合判断' not in md and '总评分50.0分' not in md
-    assert _EXEC_SUMMARY not in front and _INV_NARRATIVE not in front
+    assert _EXEC_SUMMARY in front and _INV_NARRATIVE not in front
     assert '■ **现金流平台。**' not in front and '核心论点' not in front
     # 引言块保留：数据截至/现价/综合评级/置信度/估值口径/章节完成状态
     assert '数据截至：2026-11-20' in front and '估值口径：**非估值分析' in front
     assert '评级：**' in front and '置信度：' in front and '本次章节：' not in front
-    # 结论节承载合格正文：叙事/概括/论点各恰好一次
-    assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
+    # 结论节承载独有叙事与论点，首屏摘要不再重复。
+    assert conclusion.count(_INV_NARRATIVE) == 1 and _EXEC_SUMMARY not in conclusion
     assert '核心论点' in conclusion and md.count('■ **现金流平台。**') == 1
     # issue #117 复审：终读独有内容保留——风险/核验/论据句进结论节恰好一次，
     # 评分+行动首句不重印（_FINAL 整串不再原样出现）
@@ -289,7 +289,9 @@ def test_title_subtitle_yields_to_same_core_logic_and_partial_passages_keep_uniq
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [], manager=manager))
     conclusion = _conclusion_part(md)
     assert md.count(thesis) == 1
-    assert conclusion.count('现金流附注待核。') == 1 and conclusion.count('客户合同待核。') == 1
+    front = md.split('## 一、结论')[0]
+    assert '现金流附注待核。' not in conclusion
+    assert front.count('现金流附注待核。') == 1 and conclusion.count('客户合同待核。') == 1
     assert '■ **要点。** 客户合同待核。' in conclusion
     # 第十一轮：多句标题与核心逻辑同句时首屏只展示核心逻辑，独有后句标题继续显示
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
@@ -333,7 +335,7 @@ def test_single_judgment_outlet_partial_report_note_once():
     })
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
                                     final_conclusion=_FINAL))
-    note = '财务估值或资金依据不完整，暂不形成综合目标价或操作建议'
+    note = '未提供综合评级或操作建议（情景与时间层级未完成）'
     assert md.count(note) == 1
     front = md.split('## 一、结论')[0]
     conclusion = _conclusion_part(md)
@@ -368,7 +370,7 @@ def test_single_judgment_outlet_valid_valuation_report():
     front = md.split('## 一、结论')[0]
     assert '机构目标价综合值：**32.32 元**' in front
     assert md.count(_ONE_SENTENCE) == 1 and '总评分50.0分' not in md
-    assert _EXEC_SUMMARY not in front and '## 综合判断' not in md
+    assert _EXEC_SUMMARY in front and '## 综合判断' not in md
     assert md.count('加权总分') == 1
 
 

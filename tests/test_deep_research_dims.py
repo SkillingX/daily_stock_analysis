@@ -761,7 +761,7 @@ class TestDimSubReports:
 
         md = build_dim_report("intel", "#### 消息面详析\n\n内容", "贵州茅台", "600519", "2026-09-29T10:00:00")
         assert md.startswith("# 贵州茅台（600519）· 消息面详析（子报告）")
-        assert "数据截至：2026-09-29T10:00:00" in md
+        assert "存档时间：2026-09-29T10:00:00" in md
         assert "不构成投资建议" in md
         assert "内容" in md
 

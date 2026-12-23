@@ -14,6 +14,13 @@ from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
+RESEARCH_PROSE_GUIDANCE = (
+    "面向普通投资者写研究正文。先说本节最重要的发现，再解释关键指标或事件与判断的关系；"
+    "按内容确定段落和句子数量。区分已披露事实、来源转述与推断，保留财期、单位及来源。"
+    "引用冲突资料时说明差异及采用依据；推断写明条件，缺口说明它限制了哪些判断。"
+    "省去内部流程术语与换词重复，保留反面证据和风险。"
+)
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _AGENTS_DIR = os.path.join(_REPO_ROOT, "data", "deep_research", "agents")
 
@@ -89,8 +96,9 @@ def narrate(
 
     system = (
         load_constitution()
-        + "\n\n你是投研报告的分区叙述作者。只输出本分区的中文叙述段落（200 字内），"
-        "禁止输出标题/列表/JSON；输入中的数字与结论必须原样复述，不得修改、不得新增数字。"
+        + "\n\n" + RESEARCH_PROSE_GUIDANCE
+        + "\n只输出本分区的中文叙述段落（200 字内），"
+        "禁止输出标题/列表/JSON；引用输入中的数字与结论时必须保持原义，不得修改、不得新增数字。"
     )
     user = f"## 分区职责\n{prompt}\n\n## 已算好的事实（JSON）\n```json\n{json.dumps(facts, ensure_ascii=False, default=str)[:3000]}\n```"
     from src.llm.attempt import ENTRY_NARRATE, attempt_scope

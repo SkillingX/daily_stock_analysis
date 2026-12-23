@@ -321,7 +321,7 @@ class TestGenerateManagerWriteup:
             "title_angle": "",
             "executive_summary": "",
             "section_titles": {
-                "market": "盘面解读", "valuation": "估值锚从哪里来",
+                "market": "盘面解读", "valuation": "估值依据",
                 "technical": DIM_SECTION_KEYS["technical"], "capital": DIM_SECTION_KEYS["capital"],
             },
             "section_narratives": {"market": "", "valuation": "", "technical": "", "capital": ""},
@@ -378,11 +378,11 @@ class TestRenderV2:
         md = render_markdown(self._view(_MANAGER))
         assert validate_structure(md) == []
         assert md.startswith("# 贵州茅台（600519）深度投研：高端白酒现金流平台")
-        # issue #114：内容概括不再是首屏节；独有合格概括落结论节正文
+        # 合格概括只在首屏展示一次。
         front = md.split("## 一、结论")[0]
         conclusion = md.split("## 一、结论")[1].split("## 二、盘面")[0]
-        assert "## 内容概括" not in md and "不是简单的板块β标的" not in front
-        assert conclusion.count("不是简单的板块β标的") == 1
+        assert "## 内容概括" not in md and "不是简单的板块β标的" in front
+        assert "不是简单的板块β标的" not in conclusion
         # P0-1 后节标题只在 ## 行渲染一次，节首不再重复粗体行
         assert "## 一、结论：不是板块β，而是独立现金流" in md
         assert md.count("**不是板块β，而是独立现金流**") == 0
@@ -534,7 +534,7 @@ class TestInvestorReadableFormatting:
         assert "- ROE（净资产收益率）：7.9%（评价：偏弱）" in md
         assert "- 毛利率：30.93%（评价：中高）" in md
         assert "营收同比增速：" not in md
-        assert "剪刀差（营收-净利增速差）：-3.5%" in md
+        assert "增速差（归母净利润同比减营收同比）：-3.5 个百分点" in md
         assert "score" not in md  # 内部评分不进投资人文本
 
     def test_bayes_summary_percent(self):
