@@ -97,7 +97,7 @@ class TestFullLoopWithCatalystsAndSynthesis(SectorResearchApiV3TestCase):
         markdown = download.text
         # Markdown 渲染含催化与综合章节、证据 ID 可追溯
         self.assertIn("行业催化", markdown)
-        self.assertIn("证据化综合研判", markdown)
+        self.assertIn("行业事件如何影响公司", markdown)
         self.assertIn("cat-1", markdown)
         self.assertNotIn("sk-", markdown)  # 无凭据泄漏
         # 列表可见

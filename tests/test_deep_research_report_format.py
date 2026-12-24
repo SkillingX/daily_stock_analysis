@@ -186,16 +186,16 @@ def test_single_judgment_outlet_full_report_with_manager():
                                     final_conclusion=_FINAL, manager=_manager_fixt()))
     front = md.split('## 一、结论')[0]
     conclusion = _conclusion_part(md)
-    # 首屏唯一判断出口：信号一句话恰好一次；无综合判断节、无终读/概括/论点
+    # 首屏展示规则判断，模型摘要和详细论点留在结论节。
     assert '核心逻辑：' + _ONE_SENTENCE in front
     assert md.count(_ONE_SENTENCE) == 1
     assert '## 综合判断' not in md and '总评分50.0分' not in md
     assert _EXEC_SUMMARY not in front and _INV_NARRATIVE not in front
     assert '■ **现金流平台。**' not in front and '核心论点' not in front
     # 引言块保留：数据截至/现价/综合评级/置信度/估值口径/章节完成状态
-    assert '数据截至：2026-11-20' in front and '估值口径：**非估值分析' in front
+    assert '数据快照时间：2026-11-20' in front and '估值口径：**非估值分析' in front
     assert '评级：**' in front and '置信度：' in front and '本次章节：' not in front
-    # 结论节承载合格正文：叙事/概括/论点各恰好一次
+    # 结论节承载独有叙事、概括和论点。
     assert conclusion.count(_INV_NARRATIVE) == 1 and conclusion.count(_EXEC_SUMMARY) == 1
     assert '核心论点' in conclusion and md.count('■ **现金流平台。**') == 1
     # issue #117 复审：终读独有内容保留——风险/核验/论据句进结论节恰好一次，
@@ -327,17 +327,31 @@ def test_single_judgment_outlet_full_report_without_manager():
 def test_single_judgment_outlet_partial_report_note_once():
     """部分报告：依据不足说明全文恰好一次（首屏），结论节/评分表不重印；
     含总分的终读不渲染；局部评分适用范围只在评分表。"""
+    from data_provider.cross_source_validator import AnchorQuality, AnchorReading
+    from src.schemas.deep_research_dims import FinancialFieldQuality
+
     dims = _scored_six_dim(_all_default_dims())
     dims['scenarios'] = dims['scenarios'].model_copy(update={
         'status': 'degraded', 'degraded_reason': '模型请求超时，未完成本维度研究',
     })
+    dims['fundamental'] = dims['fundamental'].model_copy(update={
+        'financial_snapshot': {'net_profit_yoy': FinancialFieldQuality(
+            reading=AnchorReading("ifind", 12.22, caliber="parent_net_profit_yoy",
+                                  period="2026-09-30", period_basis="YTD", unit="percentage_point"),
+            quality=AnchorQuality(status="single_source"),
+            rule_eligible=True,
+        )},
+    })
     md = render_markdown(build_view('样本', '300260', '2026-11-20', [], dims, [],
                                     final_conclusion=_FINAL))
-    note = '财务估值或资金依据不完整，暂不形成综合目标价或操作建议'
+    note = '未提供综合评级或操作建议（情景与时间层级未完成）'
     assert md.count(note) == 1
     front = md.split('## 一、结论')[0]
     conclusion = _conclusion_part(md)
     assert note in front and note not in conclusion
+    assert '归母净利润同比 12.22%' in front
+    assert '2026-09-30 / 年初至今累计，单源，尚未独立核验' in front
+    assert '补齐影响综合判断的资料后，再复核结论' in front
     assert '总评分50.0分' not in md and '## 综合判断' not in md
     # 降级场景终读独有段不渲染（证据不完整时的结论出口是首屏降级说明）
     assert '风险是毛利率回落' not in md

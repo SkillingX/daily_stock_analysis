@@ -2794,11 +2794,12 @@ class TestSynthesisPromptFidelity(SectorReportApiV2TestCase):
         self.assertNotIn("不得出现任何数量字符", messages[0]["content"])
         self.assertNotIn("换用同义定性说法", messages[0]["content"])
         # B2 任务收敛（B1 真实验收语义 FAIL 收敛；单句存在性非逐句镜像）：
-        # identity 边界（含材料明示事实例外）、显式篇幅目标、观察关系推断禁令
+        # identity 边界（含材料明示事实例外）、篇幅上限、观察关系推断禁令
         self.assertIn("identity 只确立目标股的行业归属",
                       messages[0]["content"])
         self.assertIn("才可依材料原意陈述", messages[0]["content"])
-        self.assertIn("目标篇幅 200–300 字", messages[0]["content"])
+        self.assertNotIn("目标篇幅 200–300 字", messages[0]["content"])
+        self.assertIn("硬上限 500 字", messages[0]["content"])
         self.assertIn("不作为因果、归因或市场效率判断的证据",
                       messages[0]["content"])
         self.assertIn("市场事实已由服务端以定性观察关系提供",
@@ -2842,10 +2843,11 @@ class TestSynthesisPromptFidelity(SectorReportApiV2TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         md = resp.json()["markdown"]
-        # server_facts 分支：新合同措辞（数值表达规则），旧「纯定性校验」措辞不再出现
-        self.assertIn("已通过结构、引用与本报告的数值表达规则", md)
+        # 新版说明分别交代事实出处、输出检查，以及读者仍需核对的解读。
+        self.assertIn("市场观察取自上表已采纳的行情和同业资料", md)
+        self.assertIn("通过了格式和引用检查", md)
+        self.assertIn("观点仍需结合表格及所引原文核对", md)
         self.assertNotIn("已通过结构/引用与纯定性校验", md)
-        self.assertIn("语义准确性不由此保证", md)
         # legacy 分支：历史描述原样保留（真实 renderer 重渲染，不改写旧口径）
         payload = resp.json()["analysis"]
         payload["sector_synthesis"]["summary_origin"] = "legacy_model_claims"

@@ -1,21 +1,24 @@
 # 【{{ stock_name }}】（{{ stock_code }}）基本面分析报告
 
 > 报告日期：{{ as_of }} ｜ AI 生成，不构成投资建议
-> 本报告链接：查看 /api/v1/fundamentals/reports/{{ report_id }} ｜ 下载加 ?download=1
+
+{% if report_id %}
+[下载 Markdown](/api/v1/fundamentals/reports/{{ report_id }}/markdown?download=1)
+{% endif %}
 
 ---
 
 ## 一、公司是做什么的
 
-{{ degraded_note(business) }}
 {% if business.narrative %}{{ business.narrative }}
 
 {% endif %}
+{{ degraded_note(business) }}
 {% if business.data_gaps %}
 - 业务资料缺口：{{ business.data_gaps|join("、") }}
 {% endif %}
 {% if business.business_model %}
-**要点**
+**公司如何赚钱**
 
 {{ business.business_model|cn }}
 {% endif %}
@@ -30,7 +33,6 @@
 
 ## 二、行业地位与竞争格局
 
-{{ degraded_note(business) }}
 {% if business.competitive_position is mapping %}
 {{ business.competitive_position|cn }}
 {% endif %}
@@ -42,7 +44,6 @@
 
 ## 三、与龙头和大盘对比
 
-{{ degraded_note(business) }}
 {% set vs = business['vs_market_leader'] if business['vs_market_leader'] is defined else {} %}
 {% set comparison = vs.comparison if vs is mapping and vs.comparison is defined else none %}
 {% set table_rows = comparison|select('mapping')|list if comparison is sequence and comparison is not string and comparison is not mapping else [] %}
@@ -59,22 +60,21 @@
 {% for note in comparison if note is string and note|trim %}
 - {{ note|trim }}
 {% endfor %}
-{% elif vs is mapping %}
+{% elif vs is mapping and vs %}
 {{ vs|cn }}
 {% elif vs %}
 {{ vs }}
 {% else %}
-（对比数据缺口：iFinD 成分股接口配额恢复后自动补全，当前不编造）
+本次没有可用的对比资料。
 {% endif %}
 
-## 四、财务体检
+## 四、盈利、增长与估值
 
 {% include "fundamental_quality.j2" %}
 
 {{ degraded_note(financial) }}
 {% if financial.profitability %}
-**要点**
-1. 🔴 **盈利质量**：ROE {{ financial.profitability.roe.value if financial.profitability.roe.value is not none else '缺失' }}（{{ financial.profitability.roe.label }}）｜ 毛利率 {{ financial.profitability.gross_margin.value if financial.profitability.gross_margin.value is not none else '缺失' }}（{{ financial.profitability.gross_margin.label }}）
+1. **盈利能力**：ROE {{ financial.profitability.roe.value if financial.profitability.roe.value is not none else '缺失' }}（{{ financial.profitability.roe.label }}）｜ 毛利率 {{ financial.profitability.gross_margin.value if financial.profitability.gross_margin.value is not none else '缺失' }}（{{ financial.profitability.gross_margin.label }}）
 2. **成长质量**：营收同比 {{ financial.growth_quality.revenue_yoy.value if financial.growth_quality.revenue_yoy.value is not none else '缺失' }}（{{ financial.growth_quality.revenue_yoy.label }}）｜ 净利同比 {{ financial.growth_quality.net_profit_yoy.value if financial.growth_quality.net_profit_yoy.value is not none else '缺失' }}（{{ financial.growth_quality.net_profit_yoy.label }}）
 3. **估值**：{{ financial.valuation_detail.assessment }}
 {% if financial.data_gaps %}
@@ -83,14 +83,11 @@
 {% if financial.narrative %}{{ financial.narrative }}{% endif %}
 {% endif %}
 
-## 五、结论与关注点
+## 五、下次财报看什么
 
-{% if business.narrative and financial.narrative %}
-1. 🔴 **盯住基本面**：季报营收/净利增速剪刀差是否收窄
-2. **盯住板块**：政策与龙头对比位次变化
-3. **数据恢复后**：补全年报分产品收入与可比公司估值表，再出方向性评级
-{% else %}
-- （研究员产出不足，本节待数据恢复后补全。）
+- 下次财报披露后，可核对主营产品的收入占比，以及利润增速是否跟得上营收增速。
+{% if not business.narrative or not financial.narrative %}
+- 本次经营或财务解读不完整，已取得的资料见上文。
 {% endif %}
 
 ---

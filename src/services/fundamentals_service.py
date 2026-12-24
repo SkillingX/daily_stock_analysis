@@ -480,5 +480,5 @@ def _render_markdown(name: str, code: str, as_of: str, dims: Dict[str, Any], rep
 
 def _degraded_note(dim: Dict[str, Any]) -> str:
     if (dim or {}).get("status") == "degraded":
-        return f"> ⚠️ 本节生成不充分：{dim.get('degraded_reason') or '未知原因'}\n\n"
+        return f"> 资料说明：{dim.get('degraded_reason') or '未知原因'}\n\n"
     return ""

@@ -32,10 +32,15 @@ SIGNAL_NOT_SELECTED_NOTE = (
 )
 
 
+def investment_evidence_gaps(dims: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the required dimensions that did not complete."""
+    return tuple(key for key in ("fundamental", "capital", "scenarios", "conclusion", "signal")
+                 if getattr(dims.get(key), "status", None) != "ok")
+
+
 def manager_evidence_complete(dims: Mapping[str, Any]) -> bool:
-    """Global investment prose combines these inputs and cannot outvote their quality."""
-    return all(getattr(dims.get(key), "status", None) == "ok"
-               for key in ("fundamental", "capital", "scenarios", "conclusion", "signal"))
+    """Global investment prose requires all of its inputs to be available."""
+    return not investment_evidence_gaps(dims)
 
 
 # 交易动作词表（issue #39 经理指令拒绝；issue #68 情报事件预案槽位复用同一
@@ -1223,8 +1228,8 @@ def qualified_manager_writeup(
 SECTION_FALLBACK_TITLES: Dict[str, str] = {
     "investment": "投资判断",
     "market": "盘面解读",
-    "worldview": "走势推演：三种世界观",
-    "valuation": "估值锚从哪里来",
+    "worldview": "走势情景及成立条件",
+    "valuation": "估值依据",
 }
 
 # 维度节 key → 规则回退标题（issue #64：ownership 已退役，不再出现在新报告）
@@ -1257,34 +1262,32 @@ _PROTECTED_VERDICT_KEYS: Dict[str, str] = {"technical": "技术面", "capital": 
 
 _STYLE_RULES = (
     "写作规范（必须遵守）：\n"
-    "1. 面向普通投资人，大白话讲清楚；专业名词（PE/PB/ROE/EV/MACD 等）保留原文。\n"
-    "2. 只允许使用输入事实中出现的数字，禁止新增或修改任何数字。\n"
-    "3. 节标题必须是斩钉截铁的判断句（例如「不是 X，而是 Y」「为什么 X」「X 背后的 Y」），"
-    "不超过 40 字，标题内部不要用冒号（用逗号或顿号代替）。\n"
-    "4. 每节叙事按四段式写：先给明确判断 → 再讲机制（为什么会这样）→ 引用数据支撑 → "
-    "最后给研究判断的验证条件（例如营收增速低于或毛利率低于某个已知财务阈值，"
-    "禁止用「若」「如果」开头的假设句式）。\n"
-    "5. 禁用模糊词（零容忍）：可能、或许、大概、也许、一定程度上、或将、有望、预期向好、"
-    "存在不确定性、需谨慎、建议关注、值得关注、拭目以待。这些词一个都不允许出现。\n"
-    "6. 每个判断必须用确定性动词收口：是/不是、会/不会、已经/尚未、强/弱、值得/不值得、"
-    "观察、低估/高估、拐点已到/拐点未到。\n"
-    "7. 观点必须独有、有差异化认知：不要重复市场共识（「国产替代空间广阔」「AI 带来增长」这类"
-    "所有人都会说的话），必须给出你自己基于输入事实推出的、市场尚未充分定价的判断"
-    "（例如「市场按晶闸管给估值，但增长引擎已经切换成 MOSFET，这是定价错位」）。\n"
-    "8. 禁用英文内部标签：inferred 写「推断」、unverified 写「未经证实」、data gap 写「数据缺口」。\n"
-    "9. 数据缺失就正面说「这一节缺少数据」，禁止编造；更禁止把「检索失败」「搜索源不可用」「数据缺失」"
+    "1. 用普通投资者能理解的中文写作，先说具体发现，再解释指标与判断有什么关系。"
+    "PE、PB、ROE 等常用术语在影响理解时用一句话解释。\n"
+    "2. 只允许使用输入事实中出现的数字，禁止新增或修改任何数字。引用时保留主体、"
+    "财期、单位和来源。供应商读数按实际来源归因，无独立原文核验时不得称为公告核验；"
+    "缺少记录、来源未查询、查询得到空结果分别按实际状态描述。材料冲突时说明差异和采用依据。\n"
+    "3. 标题点明本节发现，证据不足时可用中性标题。不超过 40 字，标题内部不要用冒号。\n"
+    "4. 按证据多少自然分段。开头给主要发现和依据，后续段落补充独有的机制、"
+    "限制或核验条件；同一观点不换词复述。\n"
+    "5. 写清哪些来自已披露事实、哪些来自转述、哪些属于推断。"
+    "允许用「如果」说明条件，用「尚不能确认」表达证据边界。\n"
+    "6. 把空泛的「值得关注」「有望向好」写成具体事实或可验证的观察。"
+    "缺少依据时不强求独特观点或断言市场定价有误。\n"
+    "7. 禁用英文内部标签：inferred 写「推断」、unverified 写「未经证实」、data gap 写「数据缺口」。\n"
+    "8. 数据缺失就正面说「这一节缺少数据」，禁止编造；更禁止把「检索失败」「搜索源不可用」「数据缺失」"
     "本身当成投资结论。\n"
-    "10. 某一节关键数据缺失时，结尾必须给投资人两三条「补齐数据后看什么」的具体建议"
+    "9. 某一节关键数据缺失时，说明缺口如何影响判断，并指出有依据的下一项核验"
     "（例如：年报披露后看分产品收入拆分；机构持仓季报后看基金进出名单），不要只说缺什么。\n"
-    "11. 不要泄露内部流水线状态：禁止出现 score_journal、recommendation_journal、GR8/GR9、"
+    "10. 不要泄露内部流水线状态：禁止出现 score_journal、recommendation_journal、GR8/GR9、"
     "先验 0.27、Edge -0.23 等标签或数值；这些是内部状态，不是投资论点。\n"
-    "12. 结论段解释研究依据及下一项待验证的事实；操作及仓位条件只引用报告规则计划，"
+    "11. 结论段解释研究依据及下一项待验证的事实；操作及仓位条件只引用报告规则计划，"
     "不得自行生成或重复转述交易指令。\n"
-    "13. 全部经理字段（含标题、小计、风险、情景和路径）只作事实分析与定性解释，"
+    "12. 全部经理字段（含标题、小计、风险、情景和路径）只作事实分析与定性解释，"
     "不写交易动作或风控执行条件（包括买、卖、建仓、止损、止盈、清仓等表述），"
     "无论是否带价格、是否与方案一致，都不重复；统一写「操作条件见规则作战计划」。"
     "可引用现价、估值、量比等事实数字，财务阈值不等于交易条件。\n"
-    "14. 只输出 JSON，不要输出任何 JSON 以外的内容。"
+    "13. 只输出 JSON，不要输出任何 JSON 以外的内容。"
 )
 
 
@@ -1468,7 +1471,7 @@ def _clean_header(value: Any, limit: int = 20) -> str:
 
 
 def _clean_thesis_points(value: Any) -> List[Dict[str, str]]:
-    """首屏 ■ 论点清洗：每条 = 粗体判断句 header（≤20字）+ 3-5句含数字 body。"""
+    """结论节论点：清理标题和基于证据的正文，过滤空标题或过短的正文。"""
     if not isinstance(value, list):
         return []
     out: List[Dict[str, str]] = []
@@ -1895,8 +1898,11 @@ def generate_manager_writeup(
             + "\n\ncompleted_research 是各研究员已完成的结论（含状态、实际时点、核心字段与叙述），"
             "title_angle、executive_summary 与 dim_verdicts 必须与这些已完成事实一致，"
             "禁止对已完成维度声称「缺少数据/行情缺失」；capital/technical 两节的标题与小计由系统按规则给出，无需输出。"
+            "\n内容概括选有明确来源的发现，并说明一项可核验的观察。"
+            "事实须在同一句交代来自供应商读数、公告还是研报转述，未核验的因素写为待核实。"
+            "不把新闻线索和管理层计划写成已经证实的增长原因。省去重复的评分、评级、估值和现价，必要数字要保留来源和原始口径。"
             + "\n\n输出 JSON 契约：{\"title_angle\": \"…(≤25字定性短语)\", "
-            "\"executive_summary\": \"…(150-250字，按：定性→判断公式→成立条件→跟踪清单 四句式)\", "
+            "\"executive_summary\": \"…(简短说明主要证据及一项后续观察)\", "
             "\"section_titles\": {"
             + ", ".join(f'\"{k}\": \"…\"' for k in MANAGER_SECTION_KEYS)
             + "}, \"dim_verdicts\": {"
@@ -1922,10 +1928,10 @@ def generate_manager_writeup(
             llm_adapter,
             base_system
             + "\n\n输出 JSON 契约：{\"section_narratives\": {"
-            + ", ".join(f'\"{k}\": \"…(150-300字四段式论述)\"' for k in SECTION_FALLBACK_TITLES)
+            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，正文至少30字，按需要组织段落)\"' for k in SECTION_FALLBACK_TITLES)
             + "}, \"thesis_points\": ["
-            "{\"header\": \"…(≤20字斩钉截铁判断句)\", \"body\": \"…(3-5句，第一句必须含数字)\"}"
-            " × 3 条], \"risk_matrix\": ["
+            "{\"header\": \"…(≤20字，点明论点)\", \"body\": \"…(用能追溯的证据解释论点，正文至少30字，无独有内容时省略条目)\"}"
+            " × ≤3 条], \"risk_matrix\": ["
             "{\"risk\": \"…(≤30字)\", \"impact\": \"…(≤40字影响路径)\", \"trigger\": \"…(≤40字事实验证条件，如 毛利率低于已披露阈值，不写交易条件)\"}"
             " × ≤5 条], \"money_paths\": ["
             "{\"name\": \"…(≤16字路径名，如 财报验证驱动)\", "
@@ -1961,7 +1967,7 @@ def generate_manager_writeup(
             llm_adapter,
             base_system
             + "\n\n输出 JSON 契约：{\"section_narratives\": {"
-            + ", ".join(f'\"{k}\": \"…(150-300字四段式论述)\"' for k in MANAGER_DIM_SECTION_KEYS)
+            + ", ".join(f'\"{k}\": \"…(具体发现、独有解释和证据限制，正文至少30字，按需要组织段落)\"' for k in MANAGER_DIM_SECTION_KEYS)
             + "}}",
             _wave_c_facts(stock_name, stock_code, dims),
             wave="wave_c_dim_sections",

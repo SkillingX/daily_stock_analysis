@@ -34,7 +34,7 @@ class TestFundamentalsService:
         out = svc.generate_fundamentals_report("600519", "贵州茅台")
         assert out["report_id"]  # 原子独占存档分配真实 ID
         md = out["markdown"]
-        for kw in ["经营模式", "主营产品", "行业地位", "龙头", "财务体检", "ROE 16.8", "不构成投资建议"]:
+        for kw in ["经营模式", "主营产品", "行业地位", "龙头", "盈利、增长与估值", "ROE 16.8", "不构成投资建议"]:
             assert kw in md, kw
         assert (tmp_path / f"{out['report_id']}.md").exists()
         from src.storage import get_db

@@ -6,7 +6,7 @@ from __future__ import annotations
 FAKE_ANALYSIS = {
     "dims": {
         "profitability": {"score": 70.0, "label": "ROE 良好 / 毛利率 中高"},
-        "growth": {"score": 55.0, "label": "剪刀差 -5.0%"},
+        "growth": {"score": 55.0, "label": "归母净利润同比减营收同比：-3.20 个百分点"},
         "safety": {"score": 70.0, "label": "资产负债率 适中"},
         "valuation": {"score": None, "label": "PE(TTM) 19.09 ｜ PB 6.19"},
     },
@@ -18,6 +18,7 @@ FAKE_ANALYSIS = {
                "gross_margin": 89.56, "roe": 16.8, "debt_ratio": 25.0,
                "op_cash_flow": 9.2e10, "eps": 68.5}],
     "rev_yoy": 1.3, "np_yoy": -1.9, "scissors": -3.2,
+    "rev_yoy_fmt": "+1.30", "np_yoy_fmt": "-1.90", "scissors_fmt": "-3.20",
     "valuation": {"pe_ttm": 19.09, "pb": 6.19, "summary": "PE(TTM) 19.09 ｜ PB 6.19",
                   "score": None, "observed_at": "2026-11-27", "note": None},
 }
@@ -88,7 +89,7 @@ class TestService:
         assert report_id and re.fullmatch(r"fa_\d{14}(_\d+)?", report_id) and len(report_id) <= 32
         assert (tmp_path / f"{report_id}.md").read_text(encoding="utf-8") == out["markdown"]
         md = out["markdown"]
-        for kw in ["盈利质量", "剪刀差", "资产负债率", "PB", "PE(TTM) 19.09", "🔴 **盈利质量**"]:
+        for kw in ["盈利质量", "个百分点", "资产负债率", "PB", "PE(TTM) 19.09", "- **盈利质量**"]:
             assert kw in md, kw
         assert "财务健康分" not in md
         assert "持有或加仓" not in md
