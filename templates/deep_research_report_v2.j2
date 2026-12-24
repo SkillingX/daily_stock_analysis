@@ -3,11 +3,12 @@
 {%- endmacro -%}
 {#- v2 卖方笔记体：首屏投资更新页 + 六段正文；<!-- dim:{id} --> 切分标记不动 -#}
 {#- 行尾紧跟块标签会被 trim_blocks 吃掉换行，52周 段预拼为变量、行尾用变量收口 -#}
+{% import 'financial_display.j2' as display %}
 {% set range_bit -%}{% if data.distance_from_52w_high_pct is not none %} ｜ 距 52 周高点：{{ data.distance_from_52w_high_pct }}%{% endif %}{% endset -%}
 {% set valuation_basis_bit -%}{% if scenarios.valuation_basis != 'none' %}（{{ scenarios.valuation_basis }} 口径）{% endif %}{% endset -%}
 # {{ stock_name }}（{{ stock_code }}）深度投研{% if title_angle %}：{{ title_angle }}{% endif %}
 
-> 报告类型：{{ report_type }} ｜ 数据截至：{{ as_of }}（阶段 0 快照时点）
+> 报告类型：{{ report_type }} ｜ 数据快照时间：{{ as_of }}
 {% set summary_fields -%}
 {% if investment_available %}评级：**{{ signal.rating }}** ｜ 置信度：{{ signal.confidence }}{% endif %}
 {%- if non_valuation %}{% if investment_available %} ｜ {% endif %}估值口径：**非估值分析（无目标价，不提供收益空间）**{% elif valuation_price is not none %}{% if investment_available %} ｜ {% endif %}{{ valuation_label }}：**{{ valuation_price|round(2) }} 元**{% endif %}
@@ -18,16 +19,25 @@
 {% if current_price is not none %}> 现价：**{{ current_price }}**{{ range_bit }}
 {% endif %}
 {% if investment_available %}> 核心逻辑：{{ signal.one_sentence }}
-{% else %}> 阅读范围：{{ final_conclusion }}
+{% else %}> 研究范围：{{ final_conclusion }}
 {% endif %}
-> 本报告为模拟盘研究记录，不构成投资建议
+{% set profit = fundamental.financial_snapshot.get('net_profit_yoy') %}
+{% set profit_available = profit and profit.rule_eligible and profit.reading and profit.reading.period %}
+{% if profit_available %}
+> 财务观察：归母净利润同比 {{ display.value(profit.reading) }}（{{ profit.reading.source }}，{{ profit.reading.period }} / {{ display.label(profit.reading.period_basis) }}，{{ display.label(profit.quality.status) }}）。
+{% endif %}
+{% if not investment_available and signal.status != 'skipped' %}
+> 后续核验：见分项依据中的已取得资料与缺口。补齐影响综合判断的资料后，再复核结论。
+{% elif investment_available and profit_available %}
+> 后续核验：下次财报披露后，可复核归母净利润增速及其变化原因。
+{% endif %}> 本报告为模拟盘研究记录，不构成投资建议
 
 ## 目录
 
 1. 结论：投资判断
 2. 盘面：当下价格在反映什么
-3. 走势：三种世界观与钥匙事件
-4. 风险矩阵：什么会打掉上面的判断
+3. 走势：不同走势及其成立条件
+4. 风险矩阵：哪些变化会影响判断
 5. 评分表：六维加权
 6. 分项依据：深度研究
 7. 附录
@@ -93,7 +103,7 @@
 {% endif %}
 {% endif %}
 
-**根因四要素**（消息面 Agent 产出）：
+**事件及其影响**：
 {% if intel.root_cause %}
 - 事件：{{ intel.root_cause.event or '未提取' }}
 - 机制：{{ intel.root_cause.mechanism or '未提取' }}
@@ -137,7 +147,7 @@
 {% endfor %}
 
 {% if scenarios.expected_value is not none %}
-**期望值桥**（概率加权，可回推）：
+**期望值的计算依据**（概率加权，可回推）：
 {% for s in scenarios.scenarios.scenarios %}
 - {{ s.type }}：{{ s.value_anchor or 'N/A' }} × {{ (s.probability * 100)|round(0) }}% = {{ ((s.value_anchor or 0) * s.probability)|round(2) }}
 {% endfor %}
@@ -145,7 +155,7 @@
 {% endif %}
 
 {% if ev_sensitivity %}
-**期望值敏感性**（中性假设松动能动摇结论吗）：
+**期望值敏感性**（中性情景变化时的估值影响）：
 
 {{ ev_sensitivity }}
 
@@ -178,7 +188,7 @@
 
 ---
 
-## 四、风险矩阵：什么会打掉上面的判断
+## 四、风险矩阵：哪些变化会影响判断
 
 {% if risk_matrix %}
 | 风险 | 影响路径 | 触发阈值（到了就认错） |

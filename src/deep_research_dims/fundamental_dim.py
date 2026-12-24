@@ -156,7 +156,7 @@ def build_fundamental_dim(
     growth_quality = {
         "revenue_yoy": {"value": rev, "score": rev_score, "label": rev_label},
         "net_profit_yoy": {"value": np_yoy, "score": np_score, "label": np_label},
-        "scissors": scissors,  # 净利-营收增速剪刀差：负值=增收不增利
+        "scissors": scissors,  # 归母净利润同比减营收同比，单位为百分点
     }
     if rev_score is None:
         gaps.append("营收增速")

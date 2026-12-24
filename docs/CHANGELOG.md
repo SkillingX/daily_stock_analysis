@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+
+- [改进] 深度投研首屏补充判断依据与后续观察，维度子报告及基本面、财务和板块专项使用更直接的研究表述，并明确增速差的方向与单位（#201）。
 - [修复] 调度派生的 Serenity 产业链报告不再被模型拒绝工具参数：`analyze_capacity_outlook` 的 `benchmark_utilization` 参数类型从非法的 `float` 改为标准 `number`，工具其余契约不变。
 - [修复] 调度状态/日志 API 不再对同一轮任务同时显示 running 与终态：已被终态覆盖的 running 开始行在排序与分页前排除，终态与历史记录原样保留，见 `docs/scheduled-watchlist-user-guide.md` §4.4。
 - [改进] 调度后台 Serenity 报告生成可按个股 query ID 追踪全部终态：成功、部分落盘、未落盘与异常输出同一条结构化终态日志并保留脱敏失败原因，回填成败如实记录。

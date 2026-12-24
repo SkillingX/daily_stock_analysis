@@ -242,8 +242,8 @@ class TestFullQualifyingReportLoop(SectorReportApiV101TestCase):
         self.assertIn("## 四、行业催化", md)
         self.assertIn(item["title"], md)
         self.assertIn(item["published_date"], md)
-        self.assertIn("## 六、证据化综合研判与风险", md)
-        self.assertIn("服务端事实摘要", md)
+        self.assertIn("## 六、行业事件如何影响公司", md)
+        self.assertIn("市场观察（事实摘要）", md)
 
         # ---- 存档一致：详情读回与下载 ----
         rid = body["report_id"]

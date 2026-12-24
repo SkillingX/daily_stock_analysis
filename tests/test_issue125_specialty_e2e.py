@@ -293,13 +293,32 @@ class TestThreeSpecialtiesLinked:
             sa_linked = _SA_RE.findall(markdown)
             assert len(sa_linked) == 1 and sa_linked[0] != sa
             assert client.get("/api/v1/sector-analysis/reports").json()["total"] == sectors_before + 1
-            # 三模块详情读同一版本（真实 HTTP GET）
-            for path, rid in (("fundamentals", fd), ("financial-analysis", fa), ("sector-analysis", sa)):
-                detail = client.get(f"/api/v1/{path}/reports/{rid}")
-                assert detail.status_code == 200, (path, detail.text[:200])
-            # 下载端点同一正文
-            download = client.get(f"/api/v1/financial-analysis/reports/{fa}/markdown?download=1")
-            assert download.status_code == 200 and download.text.strip()
+            # 三个已关联版本的详情与 Markdown 附件来自同一份存档。
+            for path, rid in (("fundamentals", fd), ("financial-analysis", fa),
+                              ("sector-analysis", sa_linked[0])):
+                url = f"/api/v1/{path}/reports/{rid}"
+                detail = client.get(url)
+                assert detail.status_code == 200
+                body = detail.json()["data"]["markdown"]
+                download_url = f"{url}/markdown?download=1"
+                if path in {"fundamentals", "financial-analysis"}:
+                    link = re.search(r"\[下载 Markdown\]\(([^)]+)\)", body)
+                    assert link is not None
+                    download_url = link[1]
+                download = client.get(download_url)
+                assert download.status_code == 200 and body == download.text
+                assert "attachment" in download.headers["content-disposition"]
+
+            report_url = f"/api/v1/deep-research/reports/{done['report_id']}"
+            detail = client.get(report_url)
+            download = client.get(f"{report_url}/markdown?download=1")
+            assert detail.status_code == download.status_code == 200
+            assert detail.json()["data"]["markdown"] == download.text
+            subreport = client.get(f"{report_url}/dims/business")
+            attached_subreport = client.get(f"{report_url}/dims/business?download=1")
+            assert subreport.status_code == attached_subreport.status_code == 200
+            assert "样本（600519）" in subreport.text and "存档时间" in subreport.text
+            assert subreport.text == attached_subreport.text
 
     def test_main_publishes_deduped_detail_keeps_verification_semantics(
         self, specialty_http: Tuple[str, Dict[str, Any]],

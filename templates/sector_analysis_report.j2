@@ -61,7 +61,7 @@
 > 报告 id：{{ report_id }} ｜ 生成时间：{{ as_of }}
 > 主行业身份：**{{ st_label }}** ｜ 资料状态：{{ status_text }} ｜ 完整性：{{ completeness_text }}
 {% if a.get('research_basis') %}
-> 研究口径：{{ {'sw2021_l1': '申万 2021 一级行业（iFinD 标准 HTTP）', 'eastmoney_board': '东财行业板块（有界兜底链路）'}[a.research_basis] }}{% if a.get('research_outcome') == 'switched_fallback' %}（东财兜底成功切换）{% elif a.get('research_outcome') == 'partial_recovery' %}（**东财兜底部分恢复，未达切换门槛**；同业与研究未运行，非成功切换）{% endif %}
+> 研究口径：{{ {'sw2021_l1': '申万 2021 一级行业（iFinD 标准 HTTP）', 'eastmoney_board': '东财行业板块（有界兜底链路）'}[a.research_basis] }}{% if a.get('research_outcome') == 'switched_fallback' %}（东财兜底成功切换）{% elif a.get('research_outcome') == 'partial_recovery' %}（**东财兜底部分恢复，未达切换门槛**；同业与研究未运行，非成功切换）{% endif +%}
 {% endif %}
 > 采集时点：{{ a.identity.observed_at or '未记录' }} ｜ 供应商数据截止：{{ as_of_text }}
 > 本报告基于公开数据与启发式规则，仅供研究参考，不构成投资建议
@@ -477,15 +477,15 @@
 {% endif %}
 {% endif %}
 
-## 六、证据化综合研判与风险
+## 六、行业事件如何影响公司
 
 {% set syn = a.get('sector_synthesis') %}
 {% if syn %}
 {% if syn.eligible and syn.status == 'ok' %}
 {% if syn.summary_origin == 'server_facts' %}
-- 综合（服务端事实摘要）：{{ syn.summary }}
+- 市场观察（事实摘要）：{{ syn.summary }}
 {% if syn.uncertainty_note %}
-- 观察限制与不确定性：{{ syn.uncertainty_note }}
+- 这些数据能说明什么：{{ syn.uncertainty_note }}
 {% endif %}
 {% else %}
 - 综合：{{ syn.summary }}
@@ -514,12 +514,9 @@
 {% endfor %}
 {% endif %}
 {% if syn.summary_origin == 'server_facts' %}
-> ⚠️ 口径说明：上方「综合（服务端事实摘要）」与观察限制由服务端从已采纳
-> 事实程序化生成（精确数值以各节表格为准）；「解读/反面证据/风险」条目为
-> 模型生成的催化与条件风险观点（已通过结构、引用与本报告的数值表达规则
-> 检查，但**语义准确性不由此保证**，可能仍有误读——请以上方表格与所引
-> 原始材料为准）；
-> 静态政策 DNA 与基率先验是报告背景，不作为综合依据；综合判断不构成投资建议。
+> 市场观察取自上表已采纳的行情和同业资料，精确数值见各节。模型对行业事件的解读、反面证据
+> 与风险通过了格式和引用检查，观点仍需结合表格及所引原文核对。政策倾向和行业基率
+> 仅用于了解背景。报告仅供研究参考。
 {% else %}
 > ⚠️ 口径说明：本报告摘要与不确定性说明由历史版本系统从合格结论派生
 > （模型自由摘要不直接采纳；模型陈述为纯定性，不含数字/日期/价格/比率/倍数词，
@@ -537,9 +534,11 @@
 - ⚠️ {{ g }}
 {% endfor %}
 {% endif %}
+{% else %}
+本次没有行业事件的综合解读，各项资料及其缺口见前文。
 {% endif %}
 
-## 七、政策倾向（行业 DNA 库·静态规则背景）
+## 七、政策背景（行业规则）
 
 {% set p = a.background.policy %}
 {% if p.lean %}
@@ -551,7 +550,7 @@
 - 说明：政策倾向来自本地行业 DNA 库的关键词匹配（supportive=支持 / neutral=中性 / restrictive=限制），
   反映产业目录、政策文件对该行业的**总体取向**，属于静态规则背景，不是近期新闻事件或已落地的资金支持。
 
-## 八、行业基率（启发式先验背景，非实测胜率）
+## 八、行业基率（规则给出的参考值，非历史实测胜率）
 
 {% set b = a.background.base_rate %}
 {% if b.percentile is not none %}

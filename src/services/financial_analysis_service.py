@@ -559,7 +559,7 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any],
         },
         "growth": {
             "score": growth_score,
-            "label": (f"剪刀差 {scissors:+.2f}%" if scissors is not None
+            "label": (f"归母净利润同比减营收同比：{scissors:+.2f} 个百分点" if scissors is not None
                       else "增速数据不足"),
         },
         "safety": {
