@@ -3463,3 +3463,33 @@ def test_recovery_spends_only_remaining_budget(provider: tuple[str, dict[str, An
             {"messages": [{"role": "user", "content": "test"}], "temperature": 0.5, "timeout": 1.0},
         )
     assert [r["body"].get("temperature") for r in state["requests"]] == [0.5, None]
+
+
+def test_saved_channel_checks_siblings_but_only_sends_its_own_headers(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    result = run_native(tmp_path, base, '''
+from src.config import Config
+from src.services.system_config_service import SystemConfigService
+config = Config.get_instance()
+service = SystemConfigService()
+def check(name):
+    return service.test_llm_channel(name=name, protocol="openai", base_url=base,
+                                    api_key="fixture-key", models=["fixture"])
+env = dict(LLM_A_PROTOCOL="openai", LLM_B_PROTOCOL="openai", LLM_A_MODELS="fixture", LLM_B_MODELS="fixture",
+           LLM_A_BASE_URL=base, LLM_B_BASE_URL="", LLM_A_API_KEY="fixture-key", LLM_B_API_KEY="fixture-key",
+           LLM_A_EXTRA_HEADERS='{"X-Fixture-Account":"a"}', LLM_B_EXTRA_HEADERS='{"X-Fixture-Account":"b"}')
+for url in ("", base):
+    env["LLM_B_BASE_URL"] = url
+    config.llm_channels = Config._parse_llm_channels("a,b", env=env)
+    config.llm_model_list = Config._channels_to_model_list(config.llm_channels)
+    assert len(config.llm_model_list) == 2
+    if not url:
+        assert check("a")["error_code"] == "unsupported_transport"
+    else:
+        assert check("b")["success"]
+        assert check("draft")["success"]
+''')
+    assert result.returncode == 0, result.stderr
+    assert [{k.lower(): v for k, v in r["headers"].items()}.get("x-fixture-account") for r in state["requests"]] == ["b", None]

@@ -1060,9 +1060,13 @@ class SystemConfigService:
         config = Config.get_instance()
         entries = config.llm_model_list
         if config.llm_channels:
-            entries = Config._channels_to_model_list([
-                channel for channel in config.llm_channels if channel["name"] == channel_name.lower()
-            ])
+            # Keep every sibling for alias preflight. Only match the named
+            # channel when deciding whether this draft owns the saved headers.
+            entries = [
+                {**entry, "channel_name": channel["name"]}
+                for channel in config.llm_channels
+                for entry in Config._channels_to_model_list([channel])
+            ]
         native_deployment = build_draft_native_deployment(
             model=resolved_model,
             base_url=base_url,
@@ -1076,6 +1080,8 @@ class SystemConfigService:
             # the entire plan unavailable, not a new draft of the surviving row.
             group = _resolve_litellm_model_list_entries(resolved_model, entries)
             for index, row in enumerate(group):
+                if config.llm_channels and row["channel_name"] != channel_name.lower():
+                    continue
                 params = row.get("litellm_params") or {}
                 if (
                     str(params.get("model") or "").strip() == resolved_model
