@@ -43,7 +43,6 @@ from src.config import (
     queue_quota_backup,
 )
 from src.llm.generation_params import (
-    apply_litellm_generation_params,
     apply_minimax_reasoning_params,
 )
 from src.llm.errors import call_litellm_with_param_recovery
@@ -2879,15 +2878,8 @@ class GeminiAnalyzer:
                 call_kwargs["timeout"] = float(request_timeout_seconds)
                 if extra:
                     call_kwargs["extra_body"] = extra
-                call_kwargs = apply_litellm_generation_params(
-                    call_kwargs,
-                    model,
-                    requested_temperature,
-                    model_list=recovery_model_list,
-                )
-                # Preserve the caller temperature for a mixed alias whose first target omits it.
-                if len(resolve_fallback_litellm_wire_models(model, recovery_model_list)) > 1:
-                    call_kwargs["_dsa_requested_temperature"] = requested_temperature
+                # Each wire deployment applies its own fixed/omitted temperature.
+                call_kwargs["temperature"] = 0.7 if requested_temperature is None else float(requested_temperature)
                 if native_call_deadline is not None:
                     # 单一预算所有者：本别名（含其部署与恢复尝试）只拿剩余值。
                     remaining_budget = native_call_deadline - time.monotonic()

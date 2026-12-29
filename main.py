@@ -1679,7 +1679,7 @@ def main() -> int:
                         notifier, analyzer, search_service = (
                             build_market_review_runtime(runtime_config)
                         )
-                        _run_market_review_with_shared_lock(
+                        review = _run_market_review_with_shared_lock(
                             runtime_config,
                             run_market_review,
                             notifier=notifier,
@@ -1687,7 +1687,10 @@ def main() -> int:
                             search_service=search_service,
                             send_notification=not args.no_notify,
                             merge_notification=False,
+                            trigger_source="schedule",
                         )
+                        if not review:
+                            raise RuntimeError("大盘复盘未返回可持久化报告")
                         task_repo.save(
                             task_name="market_review",
                             scheduled_at=scheduled_at,

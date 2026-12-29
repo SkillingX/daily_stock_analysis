@@ -23,7 +23,7 @@ from src.llm.generation_params import (
     get_cached_litellm_generation_param_recovery,
     remember_litellm_generation_param_recovery,
 )
-from src.llm.native_resolve import resolve_deployment
+from src.llm.native_resolve import ALLOWED_REQUEST_DEFAULT_KEYS, resolve_deployment
 from src.llm.openai_transport import parse_chat_completion_stream_chunk, parse_openai_response
 from src.llm.sse import SSEStreamState, iter_sse_json_events
 from src.llm.transport import _prepare_protocol_request
@@ -46,8 +46,13 @@ def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
         raise local.NativeProviderError("Empty credential header", failoverable=False)
     params["_dsa_disable_env_expansion"] = True
     allowed = params.pop("allowed_openai_params", None)
-    if allowed is not None and "reasoning_effort" not in allowed:
-        params.pop("reasoning_effort", None)
+    if allowed is not None:
+        if not isinstance(allowed, list) or any(
+            not isinstance(key, str) or key not in ALLOWED_REQUEST_DEFAULT_KEYS for key in allowed
+        ):
+            raise local.NativeProviderError("Invalid allowed_openai_params", failoverable=False)
+        if "reasoning_effort" not in allowed:
+            params.pop("reasoning_effort", None)
     params.update(
         model="openai/" + d.wire_model, api_base=d.api_base, api_key=d.api_key, extra_headers=dict(d.extra_headers)
     )
@@ -66,6 +71,16 @@ def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
 def resolve_analysis_deployments(plan: local.NativePlan) -> list[types.DeploymentSpec]:
     """Use the identical preflight for CLI validation and ordinary analysis."""
     return [_resolve(d) for d in plan.deployments]
+
+
+def analysis_plan_ready(plan: local.NativePlan | None) -> bool:
+    """Preflight the entire alias without sending a request or exposing credentials."""
+    if not plan:
+        return False
+    try:
+        return bool(resolve_analysis_deployments(plan))
+    except (local.NativeTransportError, ValueError):
+        return False
 
 
 def _prepare(

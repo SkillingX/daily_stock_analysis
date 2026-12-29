@@ -249,14 +249,17 @@ assert response.provider == "error"
     assert paths and all(path.startswith("/scheduler/") for path in paths)
 
 
-@pytest.mark.parametrize("invalid", ["missing", "empty", "missing_key", "two_models"])
+@pytest.mark.parametrize("invalid", ["missing", "empty", "missing_key", "two_models", "unknown", "invalid_allowlist"])
 def test_invalid_scheduler_config_fails_before_provider_fallback(
     tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]], invalid: str,
 ) -> None:
     base, paths, _state = model_server
     env_file = write_config(tmp_path, base)
     profile = tmp_path / "scheduler.yaml"
-    if invalid == "missing":
+    if invalid in ("unknown", "invalid_allowlist"):
+        key = "unknown_param: true" if invalid == "unknown" else "allowed_openai_params: [unknown_param]"
+        profile.write_text(profile.read_text() + "      " + key + "\n")
+    elif invalid == "missing":
         profile.unlink()
     elif invalid == "empty":
         profile.write_text("model_list: []\n")
