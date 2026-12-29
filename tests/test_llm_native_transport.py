@@ -1219,7 +1219,7 @@ def test_ordinary_dribbled_headers_bounded_by_total_deadline(
     from src.llm.native_transport import (
         NativeDeployment,
         NativeTimeoutError,
-        native_completion,
+        NativePlan,
     )
 
     deployment = NativeDeployment(
@@ -1232,12 +1232,14 @@ def test_ordinary_dribbled_headers_bounded_by_total_deadline(
         started = time.monotonic()
         phase = ""
         try:
-            response = native_completion(
-                deployment,
+            from src.llm.analysis_transport import dispatch_analysis
+
+            response = dispatch_analysis(
+                NativePlan(deployment.alias, (deployment,)), dict(
                 messages=[{"role": "user", "content": "ordinary"}],
                 stream=stream,
                 timeout=0.45,
-            )
+            ))
             if stream:
                 list(response)
             raise AssertionError("expected timeout")
@@ -1421,16 +1423,16 @@ def test_resolver_scopes_native_to_verified_shape() -> None:
     assert resolve_native_plan("alias", mixed) is None
 
 
-def test_request_build_maps_entry_params_and_extra_body() -> None:
-    from src.llm.native_transport import (
-        NativeDeployment,
-        build_chat_completions_request,
-    )
+def test_request_build_maps_entry_params_and_extra_body(provider: tuple[str, dict[str, Any]]) -> None:
+    from src.llm.analysis_transport import dispatch_analysis
+    from src.llm.native_transport import NativeDeployment, NativePlan
+
+    base, observed = provider
 
     deployment = NativeDeployment(
         alias="openai/glm-5.3",
         wire_model="glm-5.3",
-        api_base="https://gw.example/v4",
+        api_base=base,
         api_key="k-secret",
         extra_headers={"X-Fixture-Trace": "1"},
         entry_params={
@@ -1438,8 +1440,8 @@ def test_request_build_maps_entry_params_and_extra_body() -> None:
             "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
         },
     )
-    url, headers, body = build_chat_completions_request(
-        deployment,
+    dispatch_analysis(
+        NativePlan(deployment.alias, (deployment,)),
         {
             "model": "openai/glm-5.3",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1449,7 +1451,9 @@ def test_request_build_maps_entry_params_and_extra_body() -> None:
             "extra_body": {"thinking": {"type": "enabled"}},
         },
     )
-    assert url == "https://gw.example/v4/chat/completions"
+    [request] = observed["requests"]
+    assert request["path"] == "/v1/chat/completions"
+    headers, body = request["headers"], request["body"]
     assert headers["Authorization"] == "Bearer k-secret"
     assert headers["X-Fixture-Trace"] == "1"
     assert body["model"] == "glm-5.3"
@@ -1463,42 +1467,43 @@ def test_request_build_maps_entry_params_and_extra_body() -> None:
     kimi = NativeDeployment(
         alias="openai/k3.1-pro",
         wire_model="k3.1-pro",
-        api_base="https://api.kimi.com/coding/v1",
+        api_base=base,
         api_key="k",
         entry_params={
             "reasoning_effort": "low",
             "allowed_openai_params": ["reasoning_effort"],
         },
     )
-    _, _, kimi_body = build_chat_completions_request(
-        kimi, {"messages": [], "temperature": 0.2}
-    )
+    dispatch_analysis(NativePlan(kimi.alias, (kimi,)), {"messages": [], "temperature": 0.2})
+    kimi_body = observed["requests"][1]["body"]
     assert kimi_body["reasoning_effort"] == "low"
 
     # allowed_openai_params 未放行 → 不外发。
     gated = NativeDeployment(
         alias="openai/x",
         wire_model="x",
-        api_base="https://x/v1",
+        api_base=base,
         api_key="k",
         entry_params={"reasoning_effort": "high", "allowed_openai_params": ["top_p"]},
     )
-    _, _, gated_body = build_chat_completions_request(gated, {"messages": []})
+    dispatch_analysis(NativePlan(gated.alias, (gated,)), {"messages": []})
+    assert observed["count"] == 3
+    gated_body = observed["requests"][2]["body"]
     assert "reasoning_effort" not in gated_body
 
 
-def test_minimax_profile_semantics_preserved_through_native_build() -> None:
+def test_minimax_profile_semantics_preserved_through_native_build(provider: tuple[str, dict[str, Any]]) -> None:
     """MiniMax-M3.1-Flash 的 reasoning/温度语义经原生构造保持不变。"""
     from src.llm.generation_params import apply_minimax_reasoning_params
-    from src.llm.native_transport import (
-        NativeDeployment,
-        build_chat_completions_request,
-    )
+    from src.llm.analysis_transport import dispatch_analysis
+    from src.llm.native_transport import NativeDeployment, NativePlan
+
+    base, observed = provider
 
     deployment = NativeDeployment(
         alias="openai/MiniMax-M3.1-Flash",
         wire_model="MiniMax-M3.1-Flash",
-        api_base="https://api.minimax.chat/v1",
+        api_base=base,
         api_key="k",
     )
     call_kwargs = apply_minimax_reasoning_params(
@@ -1511,11 +1516,45 @@ def test_minimax_profile_semantics_preserved_through_native_build() -> None:
         ["openai/MiniMax-M3.1-Flash"],
         "low",
     )
-    _, _, body = build_chat_completions_request(deployment, call_kwargs)
+    dispatch_analysis(NativePlan(deployment.alias, (deployment,)), call_kwargs)
+    [request] = observed["requests"]
+    body = request["body"]
     # 与 LiteLLM openai 兼容路径一致：extra_body 顶层合并进请求体。
     assert body["thinking"] == {"type": "adaptive"}
     assert body["reasoning_effort"] == "low"
     assert body["temperature"] == 0.2
+
+
+def test_legacy_openai_model_default_uses_minimax_m31_flash() -> None:
+    from src.config import Config
+
+    assert Config().openai_model == "MiniMax-M3.1-Flash"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_effort"),
+    [
+        ("openai/MiniMax-M3.1-Flash", "low"),
+        ("openai/glm-5.3", None),
+    ],
+)
+def test_analyzer_dispatch_applies_reasoning_only_to_minimax_m31(
+    model: str,
+    expected_effort: str | None,
+    provider: tuple[str, dict[str, Any]],
+    tmp_path: Path,
+) -> None:
+    base, observed = provider
+    result = run_native(
+        tmp_path, base, 'assert GeminiAnalyzer().generate_text("fixture")',
+        deployments=[{"model_name": model, "api_base": base, "api_key": "fixture-key"}],
+        extra_env={"LITELLM_MODEL": model, "MINIMAX_REASONING_EFFORT": "low"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    [request] = observed["requests"]
+    body = request["body"]
+    assert body.get("reasoning_effort") == expected_effort
+    assert body.get("thinking") == ({"type": "adaptive"} if expected_effort else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1664,7 +1703,7 @@ def test_direct_native_stream_partial_independent_of_attempt(
 from src.llm.native_transport import (
     NativeDeployment,
     NativePartialDeliveryError,
-    native_completion,
+    NativePlan,
 )
 deployment = NativeDeployment(
     alias="openai/fixture",
@@ -1672,13 +1711,14 @@ deployment = NativeDeployment(
     api_base=base,
     api_key="direct-key",
 )
-stream = native_completion(
-    deployment,
+from src.llm.analysis_transport import dispatch_analysis
+stream = dispatch_analysis(
+    NativePlan(deployment.alias, (deployment,)), dict(
     messages=[{"role": "user", "content": "hi"}],
     max_tokens=32,
     stream=True,
     timeout=10.0,
-)
+))
 first = next(iter(stream))
 assert first["choices"][0]["delta"]["content"] == "DIRECT-VISIBLE", first
 try:
@@ -3348,3 +3388,11 @@ assert GeminiAnalyzer().generate_text("scheduled") is None
     ], extra_env=env)
     assert result.returncode == 0, result.stderr
     assert [r["body"]["model"] for r in state["requests"]] == ["fixture", "api-reserve", "fixture", "daily-reserve"]
+
+
+def test_no_standalone_model_sender_or_request_builder() -> None:
+    """Callers must use the authorized deployment path for both JSON and SSE."""
+    from src.llm import native_transport
+
+    assert not hasattr(native_transport, "native_completion")
+    assert not hasattr(native_transport, "build_chat_completions_request")

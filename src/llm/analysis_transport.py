@@ -107,15 +107,13 @@ def _usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     return dict(value) if isinstance(value, Mapping) else None
 
 
-class _AnalysisPump(local._PumpedByteStream):
+class _AnalysisPump(local._ResponsePump):
     def __init__(self, entry: types.DeploymentSpec, kwargs: dict[str, Any]) -> None:
         self.entry = entry
         self.kwargs = kwargs
-        self.latest: dict[str, Any] | None = None
-        self.done = False
         self.status = 0
         client = httpx.Client(event_hooks={"request": [self._trace], "response": [self._received]})
-        super().__init__(client=client, request=None)
+        super().__init__(client, self._pump)
 
     def _trace(self, request: httpx.Request) -> None:
         request.extensions["trace"] = self._trace_send_milestone
@@ -245,31 +243,6 @@ class _AnalysisPump(local._PumpedByteStream):
             local._native_send_redact.reset(token)
 
 
-class _AnalysisStream(local.NativeStreamIterator):
-    _pump: _AnalysisPump
-    consumed = False
-
-    def _adopt_observed_usage(self, *, natural: bool) -> None:
-        if self._pump.latest is not None:
-            self._usage = self._pump.latest
-        super()._adopt_observed_usage(natural=natural)
-
-    def _produce_chunks(self) -> Iterator[dict[str, Any]]:
-        for kind, data in self._pump._events(self._deadline, window=self._window):
-            if kind == "eof":
-                self._terminal_seen |= self._pump.done
-                if self._pump.latest is not None:
-                    yield {"choices": [], "usage": self._pump.latest}
-                self.consumed = True
-                return
-            chunk = self._chunk_from_frame(data)
-            if self._idle_chunk_timeout is not None:
-                self._window_deadline = monotonic() + self._idle_chunk_timeout
-            self._window_phase = "idle_chunk"
-            if chunk is not None:
-                yield chunk
-
-
 def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
     windows = kwargs.pop("_native_stream_windows", None)
     attempt = local._current_attempt()
@@ -287,7 +260,7 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
             window=(lambda: (first, "first_response")) if windows else None,
         )
         if kwargs.get("stream"):
-            stream = _AnalysisStream(
+            stream = local.NativeStreamIterator(
                 pump=pump,
                 client=pump._client,
                 attempt=attempt,
@@ -298,6 +271,7 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
             )
             handed_off = True
             return stream
+        assert response is not None
         local._adopt_non_stream_response(attempt, response)
         return response
     finally:

@@ -513,11 +513,16 @@ def install_frozen_suppliers() -> None:
     def _sample() -> dict[str, Any]:
         return FIXTURE["samples"][_CURRENT_SAMPLE["id"]]
 
-    def frozen_fundamental(code_arg: str, budget_seconds: float | None = None, run: Any = None) -> dict[str, Any]:
+    def frozen_fundamental(
+        code_arg: str, budget_seconds: float | None = None, run: Any = None,
+        include_sector_flows: bool = True, valuation_omit: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
         _count(NATIVE_CALLS, f"choice|fundamental_full|{code_arg}")
         return json.loads(json.dumps(_sample()["fundamental_bundle"], ensure_ascii=False))
 
-    def frozen_capital_series(code_arg: str, deadline: float | None = None) -> dict[str, Any]:
+    def frozen_capital_series(
+        code_arg: str, *, deadline: float | None = None, current_time: Any = None, allow_choice_fallback: bool = True,
+    ) -> dict[str, Any]:
         _count(NATIVE_CALLS, f"choice|capital_series|{code_arg}")
         return json.loads(json.dumps(_sample()["capital_flow"], ensure_ascii=False))
 
@@ -625,9 +630,9 @@ def install_frozen_suppliers() -> None:
         _count(LOGICAL_CALLS, f"get_stock_info|{code_arg}")
         return original_stock_info(code_arg, **kw)
 
-    def counted_capital_flow(code_arg: str) -> dict[str, Any]:
+    def counted_capital_flow(code_arg: str, include_sector_flows: bool = True) -> dict[str, Any]:
         _count(LOGICAL_CALLS, f"get_capital_flow|{code_arg}")
-        return original_capital_flow(code_arg)
+        return original_capital_flow(code_arg, include_sector_flows=include_sector_flows)
 
     data_tools._handle_get_stock_info = counted_stock_info
     data_tools._handle_get_capital_flow = counted_capital_flow

@@ -64,8 +64,8 @@ def main() -> int:
     report = preflight()
     if args.routes:
         from src.config import Config, model_attempt_config
-        from src.llm.analysis_transport import resolve_analysis_deployments
-        from src.llm.native_transport import NativeTransportError, resolve_opted_in_native_plan
+        from src.llm.analysis_transport import analysis_plan_ready
+        from src.llm.native_transport import resolve_opted_in_native_plan
 
         for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
             config = load()
@@ -80,12 +80,7 @@ def main() -> int:
                 if not model:
                     continue
                 plan = resolve_opted_in_native_plan(model, model_attempt_config(config, model))
-                if plan is not None and model in models:
-                    try:
-                        resolve_analysis_deployments(plan)
-                    except (NativeTransportError, ValueError):
-                        plan = None
-                if plan is None:
+                if not analysis_plan_ready(plan):
                     print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
                     return 1
     if args.json:

@@ -108,3 +108,28 @@ def test_aihubmix_key_never_inherits_legacy_api_base(monkeypatch):
     monkeypatch.setenv("OPENAI_API_BASE", "https://other.example/v1")
     config = Config._load_from_env()
     assert config.openai_base_url == "https://aihubmix.com/v1"
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+@pytest.mark.parametrize("selection", ["AGENT_LITELLM_MODEL", "VISION_MODEL"])
+def test_routes_validate_every_selected_deployment(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    from scripts.check_tool_deps import main
+    from src.config import Config
+
+    routes = tmp_path / "routes.yaml"
+    routes.write_text(
+        "model_list:\n"
+        "  - model_name: primary\n    litellm_params: {model: openai/chat, api_base: https://primary.example/v1}\n"
+        "  - model_name: extra\n    litellm_params: {model: openai/test, api_base: https://extra.example/v1}\n"
+        "  - model_name: extra\n    litellm_params:\n"
+        "      model: openai/test\n      api_base: https://second.example/v1\n"
+        "      allowed_openai_params: [unknown_control]\n"
+    )
+    monkeypatch.setattr(Config, "_instance", None)
+    monkeypatch.setattr("sys.argv", ["check_tool_deps", "--routes"])
+    monkeypatch.setenv("LITELLM_CONFIG", str(routes))
+    monkeypatch.setenv("LITELLM_MODEL", "primary")
+    monkeypatch.setenv(selection, "extra")
+    assert main() == 1

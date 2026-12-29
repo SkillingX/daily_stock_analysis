@@ -664,7 +664,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch("src.llm.native_transport.native_completion", completion_sentinel):
+        ), patch("src.llm.native_transport.native_completion_text", completion_sentinel):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
@@ -699,7 +699,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch("src.llm.native_transport.native_completion", completion_sentinel):
+        ), patch("src.llm.native_transport.native_completion_text", completion_sentinel):
             client = self._client()
             accepted = client.post(
                 "/api/v1/alphasift/screen/tasks",
@@ -763,7 +763,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
             with _frozen_clock_patch(), patch(
                 "src.services.screening.service._fetch_snapshot_frame",
                 return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-            ), patch("src.llm.native_transport.native_completion", completion_sentinel):
+            ), patch("src.llm.native_transport.native_completion_text", completion_sentinel):
                 client = self._client()
                 sync_response = client.post(
                     "/api/v1/alphasift/screen",
@@ -806,7 +806,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch("src.llm.native_transport.native_completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion_text", MagicMock()):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
@@ -843,7 +843,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch("src.llm.native_transport.native_completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion_text", MagicMock()):
             response = self._client().post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 5, "engine": "builtin"},
@@ -872,7 +872,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(rows),
-        ), patch("src.llm.native_transport.native_completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion_text", MagicMock()):
             sync = client.post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
@@ -919,7 +919,7 @@ class BuiltinScreeningEndToEndApiTestCase(unittest.TestCase):
         with _frozen_clock_patch(), patch(
             "src.services.screening.service._fetch_snapshot_frame",
             return_value=pd.DataFrame(_EASTMONEY_FIXTURE_ROWS),
-        ), patch("src.llm.native_transport.native_completion", MagicMock()):
+        ), patch("src.llm.native_transport.native_completion_text", MagicMock()):
             sync = client.post(
                 "/api/v1/alphasift/screen",
                 json={"market": "cn", "strategy": "dual_low", "max_results": 10, "engine": "builtin"},
