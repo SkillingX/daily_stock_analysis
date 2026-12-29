@@ -3043,27 +3043,41 @@ with run.bind():
     assert state["count"] == 2 * len(samples)
 
 
-@pytest.mark.parametrize("before_send", [True, False])
+@pytest.mark.parametrize("stage", ["blocked", "run", "probe", "headers"])
 def test_analysis_cancel_during_connection_or_headers(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]], before_send: bool
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], stage: str
 ) -> None:
     base, state = provider
-    state["script"] = [] if before_send else [{"mode": "drip_headers", "for_seconds": 5}]
+    state["script"] = [] if stage != "headers" else [{"mode": "drip_headers", "for_seconds": 5}]
     result = run_native(tmp_path, base, """
 import socket, threading
-before_send = BEFORE_SEND
+from src.llm.native_transport import stream_stop_probe_scope
+stage = STAGE
+before_send = stage != "headers"
+disconnected = threading.Event()
 entered, release = threading.Event(), threading.Event()
 real = socket.getaddrinfo
 def delayed(host, port, *args, **kwargs):
     if host == "127.0.0.1":
         entered.set()
-        assert release.wait(6)
+        if stage == "blocked":
+            assert release.wait(6)
+        else:
+            # Connect within the same consumer poll that saw a live request.
+            time.sleep(0.07)
+            if stage == "probe":
+                disconnected.set()
+            else:
+                run.stop("cancelled")
+            time.sleep(0.05)
     return real(host, port, *args, **kwargs)
 run = ResearchRun(15)
 analyzer = GeminiAnalyzer()
 if before_send:
     socket.getaddrinfo = delayed
 def cancel():
+    if stage in ("run", "probe"):
+        return
     if before_send:
         assert entered.wait(4)
     else:
@@ -3075,7 +3089,7 @@ def cancel():
 worker = threading.Thread(target=cancel)
 worker.start()
 try:
-    with run.bind():
+    with run.bind(), stream_stop_probe_scope(disconnected.is_set):
         analyzer._call_litellm("hello", {"timeout_seconds": 5}, stream=True)
 except Exception:
     assert len(run.attempts) == 1
@@ -3088,15 +3102,16 @@ else:
 finally:
     release.set()
     worker.join()
+    socket.getaddrinfo = real
 for t in threading.enumerate():
     if t.name == "native-transport-pump":
         t.join(3)
         assert not t.is_alive()
 with ResearchRun(10).bind():
     assert analyzer.generate_text("permit") == '{"status":"ok"}'
-""".replace("BEFORE_SEND", str(before_send)))
+""".replace("STAGE", repr(stage)))
     assert result.returncode == 0, result.stderr
-    assert state["count"] == (1 if before_send else 2)
+    assert state["count"] == (2 if stage == "headers" else 1)
     assert state["requests"][-1]["body"]["messages"][-1]["content"] == "permit"
 
 

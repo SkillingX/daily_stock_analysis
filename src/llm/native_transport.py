@@ -11,7 +11,7 @@ import logging
 import socket
 import threading
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
@@ -572,7 +572,17 @@ def _unblock_response_reader(response: httpx.Response) -> None:
 class _ResponsePump:
     """消费线程按绝对预算读取上游解析结果，取消时先关闭连接再释放名额。"""
 
-    def __init__(self, client: httpx.Client, run: Callable[[], None]) -> None:
+    def __init__(
+        self, client: httpx.Client, run: Callable[[], None],
+        deadline: float | None, first: float | None,
+    ) -> None:
+        # Read live run/probe state from the caller even between consumer polls.
+        self._owner = copy_context()
+        self._send_deadline = deadline
+        self._send_phase = "response_total"
+        if first is not None and (deadline is None or first < deadline):
+            self._send_deadline = first
+            self._send_phase = "first_response"
         self.latest: dict[str, Any] | None = None
         self.done = False
         self._response: httpx.Response | None = None
@@ -604,6 +614,15 @@ class _ResponsePump:
             if self._stop.is_set():
                 self._shutdown_wire_stream()
                 raise _SendFencedAfterStop()
+            stopped = self._owner.run(_current_run_stop)
+            if stopped is not None:
+                self._shutdown_wire_stream()
+                raise stopped
+            if self._send_deadline is not None and monotonic() >= self._send_deadline:
+                self._shutdown_wire_stream()
+                raise NativeTimeoutError(
+                    "Model deadline expired before send", timeout_phase=self._send_phase,
+                )
         elif name.endswith(".send_request_headers.complete"):
             # A cancellation snapshot can be published before response headers arrive.
             _mark_attempt_outbound(self._attempt)

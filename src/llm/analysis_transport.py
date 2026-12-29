@@ -108,12 +108,17 @@ def _usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 class _AnalysisPump(local._ResponsePump):
-    def __init__(self, entry: types.DeploymentSpec, kwargs: dict[str, Any]) -> None:
+    """Run one admitted upstream request and capture usage before normalization."""
+
+    def __init__(
+        self, entry: types.DeploymentSpec, kwargs: dict[str, Any],
+        deadline: float | None, first: float | None,
+    ) -> None:
         self.entry = entry
         self.kwargs = kwargs
         self.status = 0
         client = httpx.Client(event_hooks={"request": [self._trace], "response": [self._received]})
-        super().__init__(client, self._pump)
+        super().__init__(client, self._pump, deadline, first)
 
     def _trace(self, request: httpx.Request) -> None:
         request.extensions["trace"] = self._trace_send_milestone
@@ -249,7 +254,7 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
     local._install_sensitive_url_filter()
     deadline = monotonic() + kwargs["timeout"] if kwargs.get("timeout") else None
     first = monotonic() + windows[0] if windows else None
-    pump = _AnalysisPump(entry, kwargs)
+    pump = _AnalysisPump(entry, kwargs, deadline, first)
     handed_off = False
     try:
         response = pump.wait_for_headers(
@@ -278,6 +283,24 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
             pump._client.close()
 
 
+def _deployment_id(entry: types.DeploymentSpec, params: Mapping[str, Any]) -> str:
+    # No credentials or signed URLs in the cache key. Separate JSON and SSE.
+    identity = json.dumps(
+        [
+            entry.wire_model,
+            entry.endpoint_url,
+            entry.api_key,
+            entry.extra_headers,
+            bool(params.get("stream")),
+            entry.extra_body,
+            entry.request_defaults,
+            params.get("extra_body"),
+        ],
+        sort_keys=True,
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def dispatch_analysis(
     plan: local.NativePlan,
     kwargs: dict[str, Any],
@@ -297,21 +320,7 @@ def dispatch_analysis(
         pending = None
         entry = entries[index]
         model = entry.wire_model
-        # No credentials or signed URLs in the cache key. Separate JSON and SSE.
-        identity = json.dumps(
-            [
-                entry.wire_model,
-                entry.endpoint_url,
-                entry.api_key,
-                entry.extra_headers,
-                bool(params.get("stream")),
-                entry.extra_body,
-                entry.request_defaults,
-                params.get("extra_body"),
-            ],
-            sort_keys=True,
-        )
-        scope = {"deployment_id": hashlib.sha256(identity.encode()).hexdigest()}
+        scope = {"deployment_id": _deployment_id(entry, params)}
         if messages_for_deployment is not None:
             params["messages"] = messages_for_deployment(scope["deployment_id"])
         cached = get_cached_litellm_generation_param_recovery(model, request_overrides=scope)
