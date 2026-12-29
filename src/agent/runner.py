@@ -805,6 +805,8 @@ def run_agent_loop(
                     for tc in response.tool_calls
                 ],
             }
+            if getattr(response, "deployment_scope", None):
+                assistant_msg["_dsa_deployment"] = response.deployment_scope
             if response.reasoning_content is not None:
                 assistant_msg["reasoning_content"] = response.reasoning_content
             if response.provider_blocks:

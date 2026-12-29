@@ -1231,3 +1231,125 @@ def test_bad_tool_identity_is_not_executable_or_replayed(native_env, second_id: 
     assert response.provider == "error"
     assert not response.tool_calls
     assert len(state["requests"]) == 1
+
+
+def test_agent_text_uses_deployed_gpt_policy(native_env) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.llm_model_list[0]["litellm_params"]["model"] = "openai/gpt-6.3-astra"
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]},
+    ], "done": False}]
+    result = LLMToolAdapter(config).call_text([{"role": "user", "content": "hi"}], max_tokens=128)
+    assert result.content == "answer"
+    [request] = state["requests"]
+    assert request["body"]["max_completion_tokens"] == 128
+    assert "temperature" not in request["body"]
+    assert "max_tokens" not in request["body"]
+
+
+def _run_tools(config: Any, executed: list[str], history: list[dict[str, Any]]) -> Any:
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.agent.runner import run_agent_loop
+    from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolRegistry
+
+    registry = ToolRegistry()
+
+    def lookup(stock_code: str) -> str:
+        executed.append(stock_code)
+        return "sample data"
+
+    registry.register(ToolDefinition("get_stock_backtest_summary", "sample", [
+        ToolParameter("stock_code", "string", "stock")
+    ], lookup))
+    return run_agent_loop(
+        messages=history + [{"role": "user", "content": "查询"}],
+        tool_registry=registry, llm_adapter=LLMToolAdapter(config),
+        max_steps=3, max_wall_clock_seconds=10,
+    )
+
+
+@pytest.mark.parametrize("invalid", [None, False, "0", -1, "duplicate", "arguments", "empty", "length"])
+def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object) -> None:
+    env, state = native_env
+    frames = _tool_frames()
+    calls = frames[1]["choices"][0]["delta"]["tool_calls"]
+    if invalid == "duplicate":
+        calls.append({**calls[0], "index": 1, "function": {"name": "other", "arguments": "{}"}})
+    elif invalid == "arguments":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = ""
+    elif invalid == "empty":
+        del frames[2:4]
+    elif invalid == "length":
+        frames[4]["choices"][0]["finish_reason"] = "length"
+    elif invalid is None:
+        calls[0].pop("index")
+    else:
+        calls[0]["index"] = invalid
+    state["script_queue"] = [{"frames": frames}]
+    executed: list[str] = []
+    result = _run_tools(env["config"], executed, [])
+    assert not result.success
+    assert executed == []
+    assert state["count"] == 1
+
+
+@pytest.mark.parametrize("route", ["same", "model", "account"])
+def test_runner_preserves_only_paired_tool_history(native_env, route: str) -> None:
+    env, state = native_env
+    config = env["config"]
+    frames = _tool_frames()
+    frames[1]["choices"][0]["delta"]["tool_calls"][0]["extra_content"] = {"opaque": "private"}
+    if route == "same":
+        frames[1]["choices"][0]["delta"]["tool_calls"].append({
+            "index": 1, "id": "second", "type": "function",
+            "function": {"name": "get_stock_backtest_summary", "arguments": '{"stock_code":"'},
+        })
+        frames[2]["choices"][0]["delta"]["tool_calls"].insert(0, {
+            "index": 1, "function": {"arguments": '600001"}'},
+        })
+    if route == "account":
+        backup = config.llm_model_list[1]
+        backup["model_name"] = config.agent_litellm_model
+        backup["litellm_params"].update(model=config.agent_litellm_model, api_key="fixture-second", api_base=env["base"])
+        config.litellm_fallback_models = []
+    state["script_queue"] = [{"frames": frames}]
+    if route != "same":
+        state["script_queue"].append({"frames": [{"choices": [{"delta": {"role": "assistant"}}]}], "done": False})
+    state["script_queue"].append({"frames": [{"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]}]})
+    executed: list[str] = []
+    old = {"_trace_provider": "openai", "_trace_model": "openai/older"}
+    result = _run_tools(config, executed, [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old", "name": "echo", "arguments": {}}], **old},
+        {"role": "tool", "tool_call_id": "old", "content": "private", **old},
+        {"role": "tool", "tool_call_id": "orphan", "content": "orphan"},
+    ])
+    assert result.success, result.error
+    assert sorted(executed) == (["600001", "600002"] if route == "same" else ["600002"])
+    assert state["count"] == (2 if route == "same" else 3)
+    sent = state["requests"][-1]["body"]["messages"]
+    [assistant] = [m for m in sent if m["role"] == "assistant"]
+    ids = [tc["id"] for tc in assistant["tool_calls"]]
+    assert ids == (["call_native_1", "second"] if route == "same" else ["call_native_1"])
+    assert sorted(m["tool_call_id"] for m in sent if m["role"] == "tool") == ids
+    assert assistant.get("reasoning_content") == ("  先想  " if route == "same" else None)
+    assert assistant["tool_calls"][0].get("extra_content") == ({"opaque": "private"} if route == "same" else None)
+    assert "_dsa_deployment" not in json.dumps(sent)
+    if route == "account":
+        assert state["requests"][-1]["auth"] == "Bearer fixture-second"
+
+
+def test_invalid_sibling_blocks_the_whole_agent_alias(native_env) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.litellm_fallback_models = []
+    sibling = config.llm_model_list[1]
+    sibling["model_name"] = config.agent_litellm_model
+    sibling["litellm_params"]["unsupported_fixture"] = True
+    result = LLMToolAdapter(config).call_text([{"role": "user", "content": "test"}])
+    assert result.provider == "error"
+    assert state["count"] == 0

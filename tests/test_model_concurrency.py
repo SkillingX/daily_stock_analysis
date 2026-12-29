@@ -85,6 +85,13 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     state["requests"].append(
                         {"marker": marker, "stream": bool(request.get("stream"))})
             try:
+                if state.get("corrected_usage") and self.path.startswith("/reject/"):
+                    body = b'{"error":{"message":"unavailable"},"choices":[{"usage":{"total_tokens":7}}]}'
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 time.sleep(0.2)
                 hold_deadline = time.monotonic() + state.get("hold_seconds", 8)
                 while state.get("hold_models") and time.monotonic() < hold_deadline:
@@ -127,6 +134,10 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                          "model": "fixture", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
                     sse({"id": "fixture", "object": "chat.completion.chunk", "created": 0,
                          "model": "fixture", "choices": [], "usage": usage})
+                    if state.get("corrected_usage"):
+                        sse({"choices": [{"index": 0, "delta": {}, "usage": {
+                            "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+                        }}]})
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     # Observe actual peer close; a first chunk alone is not end-of-stream.

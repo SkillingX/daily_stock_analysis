@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 问股与投研 Agent 切换模型或账号时保留配对工具结果、隔离私有字段，非法工具分片不执行、不重放（#207）。
 - [改进] 普通个股分析和共用文本生成入口沿用固定版本的上游模型请求与解码，保留逐请求审计、账号隔离和备用授权，参数纠正仅在当前部署生效（#205）。
 - [改进] 深度投研首屏补充判断依据与后续观察，维度子报告及基本面、财务和板块专项使用更直接的研究表述，并明确增速差的方向与单位（#201）。
 - [修复] 调度派生的 Serenity 产业链报告不再被模型拒绝工具参数：`analyze_capacity_outlook` 的 `benchmark_utilization` 参数类型从非法的 `float` 改为标准 `number`，工具其余契约不变。

@@ -1,4 +1,4 @@
-"""Ordinary analysis: one upstream HTTP execution per local admission.
+"""One upstream HTTP execution per local admission.
 
 Upstream owns the protocol. We observe raw usage before normalization and
 retain the existing send fence, read deadlines, audit and delivery semantics.
@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from src.core.research_run import ResearchStopped
 from src.llm import native_engine, native_transport as local, native_types as types
 from src.llm.concurrency import limited_completion
 from src.llm.generation_params import (
@@ -121,6 +122,23 @@ class _AnalysisPump(local._PumpedByteStream):
             observed = _usage(raw)
             if observed is not None:
                 self.latest = observed
+            # The upstream parser fills missing indices and coerces them to int.
+            # A malformed fragment is already delivery, even on the first frame.
+            for choice in raw.get("choices") or []:
+                delta = choice.get("delta") if isinstance(choice, Mapping) else None
+                fragments = delta.get("tool_calls") if isinstance(delta, Mapping) else None
+                if fragments is None:
+                    continue
+                if not isinstance(fragments, list) or any(
+                    not isinstance(part, Mapping)
+                    or type(part.get("index")) is not int
+                    or part["index"] < 0
+                    for part in fragments
+                ):
+                    raise local.NativePartialDeliveryError(
+                        "Invalid tool fragment index", delivered_chars=0,
+                        delivered_tool_calls=True, cause="invalid_payload",
+                    )
             local._raise_if_quota(200, raw)
             # Usage is accounted from provider fields only. Avoid synthesized totals.
             packet = parse_chat_completion_stream_chunk(
@@ -261,6 +279,7 @@ def dispatch_analysis(
     stream_windows: tuple[float, float] | None = None,
     stream_consumer: Callable[[Any], Any] | None = None,
     after_validation: list[Callable[[], None]] | None = None,
+    messages_for_deployment: Callable[[str], list[dict[str, Any]]] | None = None,
 ) -> Any:
     """Validate the whole alias before the first request. Learn only on complete consumption."""
     entries = resolve_analysis_deployments(plan)
@@ -275,6 +294,7 @@ def dispatch_analysis(
         # No credentials or signed URLs in the cache key. Separate JSON and SSE.
         identity = json.dumps(
             [
+                entry.wire_model,
                 entry.endpoint_url,
                 entry.api_key,
                 entry.extra_headers,
@@ -286,6 +306,8 @@ def dispatch_analysis(
             sort_keys=True,
         )
         scope = {"deployment_id": hashlib.sha256(identity.encode()).hexdigest()}
+        if messages_for_deployment is not None:
+            params["messages"] = messages_for_deployment(scope["deployment_id"])
         cached = get_cached_litellm_generation_param_recovery(model, request_overrides=scope)
         if cached:
             params = apply_litellm_param_recovery(params, cached)
@@ -325,7 +347,7 @@ def dispatch_analysis(
         assert stream_consumer is not None
         try:
             return stream_consumer(stream)
-        except local.NativePartialDeliveryError:
+        except (local.NativePartialDeliveryError, ResearchStopped):
             raise
         except Exception as exc:
             if stream.delivered_chars or stream.delivered_tool_calls:
