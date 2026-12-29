@@ -3101,9 +3101,8 @@ class GeminiAnalyzer:
 
                 if stream and native_call_deadline is not None:
                     # A rejected JSON response may leave no stream to query for remaining time.
-                    remaining_budget = native_call_deadline - time.monotonic()
-                    if remaining_budget <= 0:
-                        raise NativeTransportError("No budget for non-stream fallback", failoverable=False)
+                    # Preserve admission's queue_timeout audit on exhausted budgets.
+                    remaining_budget = max(0.0, native_call_deadline - time.monotonic())
                     call_kwargs["timeout"] = min(call_kwargs["timeout"], remaining_budget)
                 response = self._dispatch_litellm_completion(
                     model, call_kwargs, config=config, after_validation=after_validation,
