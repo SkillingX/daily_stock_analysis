@@ -15,7 +15,7 @@ from typing import Any
 
 
 @pytest.mark.parametrize("effort, finish", [("high", "stop"), (None, "stop"), ("high", "length")])
-def test_configured_reasoning_and_tool_history_reach_provider(tmp_path: Path, effort: str | None, finish: str) -> None:
+def test_probe_sends_configured_effort_and_tool_pairs_without_unscoped_reasoning(tmp_path: Path, effort: str | None, finish: str) -> None:
     requests: list[dict[str, Any]] = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -58,8 +58,14 @@ def test_configured_reasoning_and_tool_history_reach_provider(tmp_path: Path, ef
         assert requests[0].get('stream') is True
         assert requests[0].get('stream_options',{}).get('include_usage') is True
         assert requests[0].get('reasoning_effort')==effort
-        assert requests[0]['messages'][1]['reasoning_content']=='opaque protocol fixture'
-        assert requests[0]['messages'][2]['tool_call_id']=='call-1'
+        # Imported OpenAI history has no verified account provenance.
+        _, assistant, result_message = requests[0]['messages']
+        assert 'reasoning_content' not in assistant
+        assert 'opaque protocol fixture' not in json.dumps(requests[0])
+        [call] = assistant['tool_calls']
+        assert call['id'] == result_message['tool_call_id'] == 'call-1'
+        assert call['function'] == {'name': 'facts', 'arguments': '{}'}
+        assert json.loads(result_message['content']) == {'available': False}
         assert 'fixture-secret' not in result.stdout+result.stderr
     finally:
         server.shutdown()
