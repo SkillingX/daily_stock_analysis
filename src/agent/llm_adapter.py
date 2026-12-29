@@ -323,6 +323,10 @@ def _refine_parse_error(error: BaseException) -> None:
 _NON_STREAM_USAGE = object()
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON number in tool arguments: {value}")
+
+
 def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
     """Join fragmented Chat Completions tool arguments by their wire index."""
     content: List[str] = []
@@ -923,7 +927,7 @@ class LLMToolAdapter:
                 raw_arguments = tc.function.arguments or ""
                 if raw_arguments.strip():
                     try:
-                        args: Dict[str, Any] = json.loads(raw_arguments)
+                        args: Dict[str, Any] = json.loads(raw_arguments, parse_constant=_reject_json_constant)
                     except json.JSONDecodeError as exc:
                         raise ValueError(
                             f"model returned malformed tool arguments for "

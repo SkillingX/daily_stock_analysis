@@ -1271,7 +1271,10 @@ def _run_tools(config: Any, executed: list[str], history: list[dict[str, Any]]) 
     )
 
 
-@pytest.mark.parametrize("invalid", [None, False, "0", -1, "duplicate", "arguments", "empty", "length"])
+@pytest.mark.parametrize("invalid", [
+    None, False, "0", -1, "duplicate", "arguments", "empty", "length",
+    "function", "nonfinite", "choice", "text_choice",
+])
 def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object) -> None:
     env, state = native_env
     frames = _tool_frames()
@@ -1280,6 +1283,14 @@ def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object)
         calls.append({**calls[0], "index": 1, "function": {"name": "other", "arguments": "{}"}})
     elif invalid == "arguments":
         frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = ""
+    elif invalid == "function":
+        calls.append({"index": 0, "function": "invalid"})
+    elif invalid == "nonfinite":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '_code":NaN}'
+    elif invalid == "text_choice":
+        frames[0]["choices"][0].update(index="invalid", delta={"content": "partial"})
+    elif invalid == "choice":
+        frames[1]["choices"][0]["index"] = "invalid"
     elif invalid == "empty":
         del frames[2:4]
     elif invalid == "length":

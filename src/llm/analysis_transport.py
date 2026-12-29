@@ -124,26 +124,39 @@ class _AnalysisPump(local._PumpedByteStream):
                 self.latest = observed
             # The upstream parser fills missing indices and coerces them to int.
             # A malformed fragment is already delivery, even on the first frame.
+            has_tools = False
             for choice in raw.get("choices") or []:
                 delta = choice.get("delta") if isinstance(choice, Mapping) else None
                 fragments = delta.get("tool_calls") if isinstance(delta, Mapping) else None
                 if fragments is None:
                     continue
+                has_tools |= bool(fragments)
                 if not isinstance(fragments, list) or any(
                     not isinstance(part, Mapping)
                     or type(part.get("index")) is not int
                     or part["index"] < 0
+                    or (part.get("function") is not None and not isinstance(part["function"], Mapping))
                     for part in fragments
                 ):
                     raise local.NativePartialDeliveryError(
-                        "Invalid tool fragment index", delivered_chars=0,
+                        "Invalid tool fragment", delivered_chars=0,
                         delivered_tool_calls=True, cause="invalid_payload",
                     )
-            local._raise_if_quota(200, raw)
-            # Usage is accounted from provider fields only. Avoid synthesized totals.
-            packet = parse_chat_completion_stream_chunk(
-                {**raw, "usage": None}, default_model=entry.wire_model, provider=entry.provider, secrets=secrets
-            )
+            try:
+                local._raise_if_quota(200, raw)
+                # Usage is accounted from provider fields only. Avoid synthesized totals.
+                packet = parse_chat_completion_stream_chunk(
+                    {**raw, "usage": None}, default_model=entry.wire_model, provider=entry.provider, secrets=secrets
+                )
+            except Exception as exc:
+                # A parser error must not erase delivery in this very frame.
+                delivered = len(local.extract_stream_text(raw))
+                if not delivered and not has_tools:
+                    raise
+                raise local.NativePartialDeliveryError(
+                    "Invalid stream frame after delivery", delivered_chars=delivered,
+                    delivered_tool_calls=has_tools, cause="invalid_payload",
+                ) from exc
             if packet is not None:
                 yield packet
         self.done = state.saw_done
