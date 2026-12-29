@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -144,3 +145,28 @@ def test_workflow_baseline_rejects_incomplete_agent_route() -> None:
         {"model_name": "research", "litellm_params": {"model": "openai/broken"}},
     ])
     assert not real_provider_preflight(config)[0]
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+@pytest.mark.parametrize("setting", ["VISION_MODEL", "OPENAI_VISION_MODEL"])
+def test_vision_preflight_cannot_borrow_quota_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str,
+) -> None:
+    from scripts.check_tool_deps import main
+    from src.config import Config
+    from src.services.image_stock_extractor import _call_litellm_vision
+
+    for alias, variable in (("primary", "LITELLM_CONFIG"), ("reserve", "LLM_QUOTA_FALLBACK_CONFIG")):
+        path = tmp_path / f"{alias}.yaml"
+        path.write_text(
+            f"model_list:\n  - model_name: {alias}\n    litellm_params:\n"
+            f"      model: openai/chat\n      api_base: https://{alias}.example/v1\n      api_key: fixture-key\n"
+        )
+        monkeypatch.setenv(variable, str(path))
+    monkeypatch.setattr(Config, "_instance", None)
+    monkeypatch.setattr("sys.argv", ["check_tool_deps", "--routes"])
+    monkeypatch.setenv("LITELLM_MODEL", "primary")
+    monkeypatch.setenv(setting, "reserve")
+    with pytest.raises(ValueError, match="No supported native vision deployment"):
+        _call_litellm_vision("fixture", "image/png")
+    assert main() == 1

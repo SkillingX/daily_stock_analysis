@@ -73,13 +73,14 @@ def main() -> int:
                 print(f"{role}: configured model YAML did not load", file=sys.stderr)
                 return 1
             models = [config.litellm_model, *config.litellm_fallback_models]
+            if role == "API":
+                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model or ""])
+            routes = [(model, config) for model in models if model]
             if config.quota_fallback_deployment:
-                models.append(config.quota_fallback_deployment["model_name"])
-            extra = [config.agent_litellm_model, config.vision_model or config.openai_vision_model] if role == "API" else []
-            for model in models + extra:
-                if not model:
-                    continue
-                plan = resolve_opted_in_native_plan(model, model_attempt_config(config, model))
+                reserve = config.quota_fallback_deployment["model_name"]
+                routes.append((reserve, model_attempt_config(config, reserve)))
+            for model, route_config in routes:
+                plan = resolve_opted_in_native_plan(model, route_config)
                 if not analysis_plan_ready(plan):
                     print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
                     return 1
