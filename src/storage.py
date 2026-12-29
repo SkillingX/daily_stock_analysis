@@ -5769,6 +5769,19 @@ def get_db() -> DatabaseManager:
     return DatabaseManager.get_instance()
 
 
+def has_persisted_history_ref(refs: List[Tuple[str, str]]) -> bool:
+    """复核至少一个 (stock_code, query_id) 已持久化（双列精确查询）。
+
+    run_full_analysis 的 refs 取自 pipeline 内存结果，history 写入失败（返回
+    0）时仍非空，不得作为成功依据；查询异常交由外层任务守卫记 failed 并释放锁。
+    """
+    db = get_db()
+    return any(
+        db.search_analysis_history(stock_code=stock_code, query_id=query_id, limit=1)
+        for stock_code, query_id in refs
+    )
+
+
 def persist_llm_usage(
     usage: Dict[str, Any],
     model: str,

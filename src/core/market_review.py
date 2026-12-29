@@ -276,8 +276,9 @@ def run_market_review(
                     filepath,
                 )
 
+            history_id = None
             if persist_history:
-                _persist_market_review_history(
+                history_id = _persist_market_review_history(
                     review_report=review_report,
                     markdown_report=markdown_report,
                     region=persist_region,
@@ -364,6 +365,9 @@ def run_market_review(
                     attempts=0,
                 )
             
+            # Preserve notification delivery, but never mark an unrecorded task successful.
+            if persist_history and trigger_source in {"api", "schedule"} and not history_id:
+                return None
             if return_structured:
                 return MarketReviewRunResult(
                     report=review_report,

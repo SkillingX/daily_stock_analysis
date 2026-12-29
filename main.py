@@ -1547,7 +1547,11 @@ def main() -> int:
                         from src.scheduler import stop_requested
 
                         if analysis_run:
+                            from src.storage import has_persisted_history_ref
+
                             _, analyzed_history_refs = analysis_run
+                            if not stop_requested() and not has_persisted_history_ref(analyzed_history_refs):
+                                raise RuntimeError("run_full_analysis 未产出可回读的股票报告")
                             spawned = 0
                             for code, history_query_id in analyzed_history_refs:
                                 # issue #66：每次后台报告衍生前都检查停止意图；
@@ -1679,7 +1683,7 @@ def main() -> int:
                         notifier, analyzer, search_service = (
                             build_market_review_runtime(runtime_config)
                         )
-                        _run_market_review_with_shared_lock(
+                        review = _run_market_review_with_shared_lock(
                             runtime_config,
                             run_market_review,
                             notifier=notifier,
@@ -1687,7 +1691,10 @@ def main() -> int:
                             search_service=search_service,
                             send_notification=not args.no_notify,
                             merge_notification=False,
+                            trigger_source="schedule",
                         )
+                        if not review:
+                            raise RuntimeError("大盘复盘未返回可持久化报告")
                         task_repo.save(
                             task_name="market_review",
                             scheduled_at=scheduled_at,

@@ -1328,6 +1328,8 @@ assert result["capability_results"]["stream"]["status"] == "passed", result
     assert result.returncode == 0, result.stdout + result.stderr
     assert_native_active(result)
     assert observed["count"] == 2  # 基础探测 + stream 能力探测，都走原生边界
+    assert not observed["requests"][0]["body"].get("stream")
+    assert observed["requests"][1]["body"]["stream_options"] == {"include_usage": True}
     for request in observed["requests"]:
         assert request["path"] == "/v1/chat/completions"
         assert request["headers"]["Authorization"] == "Bearer k-native"
@@ -3054,3 +3056,295 @@ with ResearchRun(10).bind():
     assert result.returncode == 0, result.stderr
     assert state["count"] == (1 if before_send else 2)
     assert state["requests"][-1]["body"]["messages"][-1]["content"] == "permit"
+
+
+def test_channel_probe_corrects_stream_once_without_learning_from_early_close(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    rejection = {"mode": "status", "code": 400, "payload": {
+        "error": {"message": "Unsupported parameter: include_usage is not supported"}
+    }}
+    state["script"] = [{}, rejection, {
+        "mode": "sse_then_drip", "frames": [_content_frame("OK")],
+    }, {}, rejection, rejection]
+    result = run_native(tmp_path, base, '''
+from src.services.system_config_service import SystemConfigService
+for expected in ("passed", "failed"):
+    start = time.monotonic()
+    result = SystemConfigService().test_llm_channel(
+        name="fixture", protocol="openai", base_url=base, api_key="k-native",
+        models=["fixture"], capability_checks=["stream"], timeout_seconds=10,
+    )
+    assert result["success"] and result["capability_results"]["stream"]["status"] == expected, result
+    assert time.monotonic() - start < 5
+''')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [r["body"].get("stream_options") for r in state["requests"]] == [
+        None, {"include_usage": True}, None,
+    ] * 2
+
+
+@pytest.mark.parametrize(("mode", "save"), [("schedule", True), ("schedule", False), ("api", True), ("api", False), ("cli", True)])
+def test_scheduled_market_review_requires_readable_history(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], mode: str, save: bool,
+) -> None:
+    base, state = provider
+    state["script"] = [{"content": '{"selected":[2]}'}]
+    from tests.test_scheduler_llm_routing import write_kimi_profile
+
+    scheduled = mode == "schedule"
+    profile = tmp_path / "scheduler.yaml"
+    write_kimi_profile(profile, base, "daily")
+    result = run_native(tmp_path, base, f'''
+from unittest.mock import patch
+import main, os, sqlite3
+from src.market_analyzer import MarketAnalyzer, MarketOverview
+from src.storage import DatabaseManager
+MarketAnalyzer.get_market_overview = lambda self: MarketOverview(date="2026-01-05")
+MarketAnalyzer.search_market_news = lambda self: [{{"title":"first news"}}, {{"title":"selected news"}}]
+if not {save}:
+    DatabaseManager.save_analysis_history = lambda *args, **kwargs: 0
+if {mode == "api"}:
+    from api.v1.endpoints.schedule import trigger_task
+    from src.config import get_config
+    from src.services.task_queue import get_task_queue
+    queue = get_task_queue()
+    task_id = trigger_task(None, "market_review", get_config()).task_id
+    for _ in range(300):
+        task = queue.get_task(task_id)
+        if task.status.value in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    assert task.status.value == ({"'completed'" if save else "'failed'"}), task
+else:
+    mode = ["--schedule", "--no-run-immediately"] if {scheduled} else ["--market-review"]
+    sys.argv = ["main.py", *mode, "--force-run", "--no-notify"]
+    with patch("main._setup_bootstrap_logging"), patch("main._setup_runtime_logging"), patch("src.scheduler.run_with_schedule") as run:
+        assert main.main() == 0
+    if {scheduled}:
+        tasks = run.call_args.kwargs["daily_tasks"]
+        next(t["task"] for t in tasks if t["name"] == "market_review")()
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+assert db.execute("SELECT total_tokens FROM llm_usage WHERE call_type='market_review'").fetchall() == [(18,)]
+if {mode != "cli"}:
+    status = db.execute("SELECT status FROM scheduled_task_log WHERE task_name='market_review' ORDER BY id DESC").fetchone()
+    assert status == ({"'success'" if save else "'failed'"},), status
+reports = db.execute("SELECT raw_result FROM analysis_history").fetchall()
+if {save}:
+    assert len(reports) == 1 and 'selected news' in reports[0][0], reports
+else:
+    assert not reports
+''', extra_env={
+        "SCHEDULER_LITELLM_CONFIG": str(profile), "FIXTURE_KEY": "daily-fixture",
+        "MARKET_REVIEW_TIME": "18:30", "MARKET_REVIEW_REGION": "cn",
+        "REPORT_DIR": str(tmp_path), "SEARXNG_PUBLIC_INSTANCES_ENABLED": "false",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = "/v1/daily/v1/chat/completions" if scheduled else "/v1/chat/completions"
+    assert [req["path"] for req in state["requests"]] == [expected]
+    body = state["requests"][0]["body"]
+    assert not body.get("stream")
+    assert body["model"] == ("k3.1-pro" if scheduled else "fixture")
+    assert body.get("reasoning_effort") == ("low" if scheduled else None)
+
+
+@pytest.mark.parametrize("primary", ["kimi-k3.1-pro", "MiniMax-M4", "gpt-6.3-astra", "MiniMax-M3.1-Flash", "kimi-k2.6"])
+def test_analysis_mixed_alias_uses_actual_target_parameters(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], primary: str,
+) -> None:
+    base, state = provider
+    state["script"] = [{"mode": "status", "code": 503}, {"content": "backup"}]
+    result = run_native(tmp_path, base, '''
+assert GeminiAnalyzer().generate_text("fixture", max_tokens=512, temperature=0.23) == "backup"
+''', deployments=[
+        {"model_name": "openai/fixture", "model": "openai/" + model,
+         "api_base": base + "/" + path, "api_key": "fixture-key", "temperature": 0.41}
+        for path, model in (("first", primary), ("second", "other"))
+    ])
+    assert result.returncode == 0, result.stderr
+    first, second = [r["body"] for r in state["requests"]]
+    assert first["model"] == primary and second["model"] == "other"
+    if primary == "gpt-6.3-astra":
+        assert first["max_completion_tokens"] == 512 and "max_tokens" not in first
+    if primary == "MiniMax-M3.1-Flash":
+        assert "thinking" not in first and "reasoning_effort" not in first
+    elif primary == "kimi-k2.6":
+        assert first["temperature"] == 1
+    else:
+        assert "temperature" not in first
+    assert second["temperature"] == 0.23 and second["max_tokens"] == 512
+    assert "thinking" not in second and "reasoning_effort" not in second
+
+
+def test_channel_save_reload_and_capabilities_share_the_same_account(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    state["script"] = [
+        {"sleep": 1.5, "content": "previous"}, {}, {},
+        {"mode": "status", "code": 200, "payload": {"choices": [{
+            "index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [{
+                "type": "function", "id": "probe",
+                "function": {"name": "dsa_probe_echo", "arguments": '{"text":"ok"}'},
+            }]},
+        }]}},
+        {"mode": "sse", "frames": [_content_frame("OK")]}, {}, {"content": "current"},
+    ]
+    result = run_native(tmp_path, base, '''
+from concurrent.futures import ThreadPoolExecutor
+from src.services.system_config_service import SystemConfigService
+service = SystemConfigService()
+def save(label):
+    values = dict(LLM_CHANNELS="demo", LLM_DEMO_PROTOCOL="openai", LLM_DEMO_MODELS="MiniMax-M3.1-Flash",
+                  LLM_DEMO_BASE_URL=base+"/"+label, LLM_DEMO_API_KEY="key-"+label,
+                  LITELLM_MODEL="openai/MiniMax-M3.1-Flash", LLM_DEMO_EXTRA_HEADERS=json.dumps({"X-Fixture-Account":label}))
+    items = [{"key":k,"value":v} for k,v in values.items()]
+    check = service.validate(items)
+    assert check["valid"], check
+    result = service.update(service.get_config(False)["config_version"], items)
+    assert result["success"] and result["reload_triggered"], result
+save("previous")
+with ThreadPoolExecutor(1) as executor:
+    previous = executor.submit(GeminiAnalyzer().generate_text, "old")
+    for _ in range(100):
+        if json.load(urllib.request.urlopen(base, timeout=1))["active"]:
+            break
+        time.sleep(0.02)
+    assert not previous.done()
+    save("current")
+    assert previous.result() == "previous"
+result = service.test_llm_channel(name="demo", protocol="openai", base_url=base+"/current",
+    api_key="key-current", models=["MiniMax-M3.1-Flash"], capability_checks=["json","tools","stream","vision"])
+assert result["success"] and all(item["status"] == "passed" for item in result["capability_results"].values()), result
+assert GeminiAnalyzer().generate_text("new") == "current"
+''', extra_env={"LITELLM_CONFIG": "", "LITELLM_MODEL": "", "MINIMAX_REASONING_EFFORT": "high"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    requests = state["requests"]
+    assert len(requests) == 7
+    for index, req in enumerate(requests):
+        account = "previous" if not index else "current"
+        assert req["path"] == f"/v1/{account}/chat/completions"
+        assert req["auth_values"] == ["Bearer key-" + account]
+        assert {k.lower(): v for k, v in req["headers"].items()}["x-fixture-account"] == account
+        body = req["body"]
+        assert body["model"] == "MiniMax-M3.1-Flash" and body["reasoning_effort"] == "high"
+        assert body["thinking"] == {"type": "adaptive"}
+        assert bool(body.get("stream")) == (index == 4)
+    assert requests[2]["body"]["response_format"]["type"] == "json_object"
+    assert requests[3]["body"]["tool_choice"]["function"]["name"] == "dsa_probe_echo"
+    assert requests[5]["body"]["messages"][0]["content"][1]["type"] == "image_url"
+
+
+@pytest.mark.parametrize("invalid", [{"unexpected_parameter": "true"}, {"api_key": "os.environ/ABSENT_FIXTURE_KEY"}])
+def test_settings_preflight_blocks_invalid_selected_yaml_group(
+    invalid: dict[str, str], tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    result = run_native(tmp_path, base, '''
+import os
+from src.services.system_config_service import SystemConfigService, ConfigValidationError
+service = SystemConfigService()
+items = [{"key":"LITELLM_CONFIG","value":os.environ["LITELLM_CONFIG"]},
+         {"key":"LITELLM_MODEL","value":"openai/fixture"}]
+assert service.get_setup_status()["checks"][0]["status"] == "needs_action"
+probe = service.test_llm_channel(name="fixture", protocol="openai", base_url=base, api_key="fixture-key",
+                                 models=["fixture"])
+assert not probe["success"] and probe["error_code"] == "unsupported_transport", probe
+check = service.validate(items)
+assert not check["valid"] and any(i["code"]=="unsupported_transport" for i in check["issues"]), check
+try:
+    service.update(service.get_config(False)["config_version"], items)
+except ConfigValidationError:
+    pass
+else:
+    raise AssertionError("invalid group accepted")
+''', deployments=[
+        {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key"},
+        {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key", **invalid},
+    ])
+    assert result.returncode == 0, result.stderr
+    assert not state["requests"]
+
+
+def test_channel_probe_matches_yaml_only_for_exact_target_and_never_uses_reserve(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    reserve = tmp_path / "reserve.yaml"
+    reserve.write_text(
+        "model_list:\n  - model_name: reserve\n    litellm_params:\n"
+        f"      model: openai/alternate\n      api_base: {base}/reserve\n      api_key: reserve-key\n"
+    )
+    state["script"] = [{}, {}, {}, {"mode": "status", "code": 429}]
+    result = run_native(tmp_path, base, '''
+from src.services.system_config_service import SystemConfigService
+service = SystemConfigService()
+for url, key in [(base,"fixture-key"), (base+"/other","fixture-key"), (base,"new-key")]:
+    result = service.test_llm_channel(name="fixture", protocol="openai", base_url=url, api_key=key, models=["k3.1-pro"])
+    assert result["success"], result
+result = service.test_llm_channel(name="fixture", protocol="openai", base_url=base, api_key="fixture-key",
+                                  models=["k3.1-pro"], capability_checks=["json"])
+assert not result["success"] and result["details"]["reason"] == "rate_limit", result
+assert result["capability_results"]["json"]["status"] == "skipped"
+''', deployments=[{
+        "model_name": "openai/k3.1-pro", "api_base": base, "api_key": "fixture-key",
+        "allowed_openai_params": "[reasoning_effort]", "reasoning_effort": "low",
+        "extra_headers": "{X-Fixture-Account: original}",
+    }], extra_env={"LITELLM_MODEL": "openai/k3.1-pro", "LLM_QUOTA_FALLBACK_CONFIG": str(reserve)})
+    assert result.returncode == 0, result.stderr
+    requests = state["requests"]
+    assert [r["body"].get("reasoning_effort") for r in requests] == ["low", None, None, "low"]
+    assert [any(k.lower() == "x-fixture-account" for k in r["headers"]) for r in requests] == [True, False, False, True]
+
+
+def test_saved_probe_preserves_mixed_group_policy_and_requires_visible_stream_content(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    state["script"] = [{}, {"mode": "sse", "frames": [_content_frame("   "), _finish_frame()]}]
+    result = run_native(tmp_path, base, '''
+from src.services.system_config_service import SystemConfigService
+result = SystemConfigService().test_llm_channel(
+    name="fixture", protocol="openai", base_url=base, api_key="fixture-key",
+    models=["MiniMax-M3.1-Flash"], capability_checks=["stream"],
+)
+assert result["success"] and result["capability_results"]["stream"]["status"] == "failed", result
+''', deployments=[
+        {"model_name": "openai/MiniMax-M3.1-Flash", "api_base": base, "api_key": "fixture-key"},
+        {"model_name": "openai/MiniMax-M3.1-Flash", "model": "openai/other",
+         "api_base": base + "/other", "api_key": "other-key"},
+    ])
+    assert result.returncode == 0, result.stderr
+    assert [r["path"] for r in state["requests"]] == ["/v1/chat/completions"] * 2
+    assert all("thinking" not in r["body"] for r in state["requests"])
+
+
+@pytest.mark.parametrize("fallback", [None, ""])
+def test_yaml_role_quota_isolation_and_no_implicit_fallback(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], fallback: str | None,
+) -> None:
+    base, state = provider
+    env = {}
+    for setting, role in (("LLM_QUOTA_FALLBACK_CONFIG", "api-reserve"),
+                          ("SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG", "daily-reserve")):
+        path = tmp_path / (role + ".yaml")
+        path.write_text(
+            f"model_list:\n  - model_name: {role}\n    litellm_params:\n"
+            f"      model: openai/{role}\n      api_base: {base}/{role}\n      api_key: {role}-key\n"
+        )
+        env[setting] = str(path)
+    if fallback is not None:
+        env["LITELLM_FALLBACK_MODELS"] = fallback
+    state["script"] = [{"mode": "status", "code": 429}, {"mode": "status", "code": 429}] * 2
+    result = run_native(tmp_path, base, '''
+from src.config import Config
+assert GeminiAnalyzer().generate_text("manual") is None
+Config.reload_for_scheduler()
+assert GeminiAnalyzer().generate_text("scheduled") is None
+''', deployments=[
+        {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key"},
+        {"model_name": "openai/unapproved", "api_base": base + "/other", "api_key": "other-key"},
+    ], extra_env=env)
+    assert result.returncode == 0, result.stderr
+    assert [r["body"]["model"] for r in state["requests"]] == ["fixture", "api-reserve", "fixture", "daily-reserve"]

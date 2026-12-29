@@ -1911,6 +1911,11 @@ class Config:
                     "Invalid SCHEDULER_LITELLM_CONFIG: model_name, model, api_base "
                     "and a resolved api_key are required"
                 ) from None
+            from src.llm.analysis_transport import analysis_plan_ready
+            from src.llm.native_transport import resolve_native_plan
+
+            if not analysis_plan_ready(resolve_native_plan(deployment.model_name, llm_model_list)):
+                raise ValueError("SCHEDULER_LITELLM_CONFIG requires a supported OpenAI-compatible deployment")
             litellm_model = deployment.model_name
             litellm_fallback_models = []
 
@@ -1979,6 +1984,7 @@ class Config:
         quota_path = os.getenv(quota_key, "").strip()
         quota_fallback_deployment = None
         if quota_path:
+            from src.llm.analysis_transport import analysis_plan_ready
             from src.llm.native_transport import resolve_native_plan
 
             backups = cls._parse_litellm_yaml(quota_path)
@@ -1993,7 +1999,7 @@ class Config:
                         *get_configured_llm_models(llm_model_list)}
             if quota_fallback_model in reserved or quota_fallback_model.startswith("__legacy_"):
                 raise ValueError(f"{quota_key} needs a distinct backup alias")
-            if resolve_native_plan(quota_fallback_model, backups) is None:
+            if not analysis_plan_ready(resolve_native_plan(quota_fallback_model, backups)):
                 raise ValueError(f"{quota_key} requires an OpenAI-compatible deployment")
             quota_fallback_deployment = backups[0]
 
