@@ -76,7 +76,11 @@ def _prepare(
     data = dict(kwargs, _dsa_disable_env_expansion=True)
     if stream:
         data.setdefault("stream_options", {"include_usage": True})
-    return _prepare_protocol_request(entry, messages, stream, data)
+    prepared = _prepare_protocol_request(entry, messages, stream, data)
+    if not stream:
+        # Existing non-streaming clients (including vision) omit the flag entirely.
+        prepared[2].pop("stream", None)
+    return prepared
 
 
 def _usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -108,9 +112,11 @@ class _AnalysisPump(local._PumpedByteStream):
     def _parse(
         self, entry: types.DeploymentSpec, raw: Mapping[str, Any], secrets: Iterable[str]
     ) -> types.NativeCompletionResponse:
-        local._raise_if_quota(200, dict(raw))
         self.latest = _usage(raw)
-        return parse_openai_response(entry, {**raw, "usage": None}, secrets)
+        # In-band failures reach the audit writer through the exception body.
+        payload = {**raw, "usage": self.latest if raw.get("error") else None}
+        local._raise_if_quota(200, payload)
+        return parse_openai_response(entry, payload, secrets)
 
     def _frames(
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]

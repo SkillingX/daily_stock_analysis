@@ -1,6 +1,6 @@
 # 原生模型传输与升级
 
-普通分析、大盘复盘和 Agent 工具及纯文本调用共用上游 HTTPX 发送和解码。图片识股、热点摘要、渠道测试等独立入口仍沿用原实现。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
+普通分析、大盘复盘、Agent 工具及纯文本调用共用上游 HTTPX 发送和解码。产业链提取、研究评分直调、图片识股、热点摘要和候选重排也使用同一引擎。渠道测试仍沿用原实现。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
 
 ## 普通分析的上游边界
 
@@ -40,6 +40,18 @@
 - 一个别名下的部署须全部兼容。其他原生协议和缺失地址的部署不自动猜测端点。先向服务商确认兼容地址和协议，再使用设置页测试。未提供兼容接口时请保留上版环境。Gemini 暂不支持。
 - `LLM_NATIVE_TRANSPORT` 旧值不再切换实现。渠道测试兼容旧客户端的 `transport=litellm`，实际路由返回 `native`，无法接管的草稿返回 `unsupported_transport`，不会发送请求。
 - 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，主配置仍为单部署，不继承 API 常规备用列表。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。
+
+## 专项与直接调用
+
+| 入口 | 发送与结果处理 |
+| --- | --- |
+| 产业链基础提取、研究评分 | `SupplyChainDataService` 基础提取和 `ResearchScoringService` 的基本面、年报提取经 `native_completion_text` 发送非流式请求。前两者用于报告，年报方法保留独立调用。按剩余预算允许一次限额备用。 |
+| 产业链工具、板块综合、评分 Agent | 六个产业链深度工具和板块综合复用 `LLMToolAdapter.call_text`。板块没有合格事实时跳过，模型故障保留事实并披露缺口，程序错误上抛。评分服务的产业链与价值 Agent 分别消费结构化意见，单项失败不覆盖已有结果。未新增评分任务。 |
+| 图片识股、热点摘要、候选重排 | 三者均通过非流式文本入口发送，不使用专用限额备用。图片保留 MIME 和原始字节，热点失败返回本地摘要，重排失败保留规则顺序。读取历史不重跑模型。 |
+
+非流式请求遇到 HTTP 200 错误响应时，优先从顶层 `usage` 读取用量，缺失时读取 `choices[0].usage`。失败和备用请求分别记账。
+
+上述直接调用和结果消费由 #208 覆盖，Agent 的文本与工具发送由 #207 覆盖。休眠的主观评分服务仅保留既有入口。深研关联专项遵循[固定版本约定](adr/0004-deep-research-specialty-report-versions.md)，版本缺失不跳到新报告。可用 `python -m pytest tests/test_report_native_direct_calls.py tests/test_specialty_model_consumers.py tests/test_screening_rerank.py tests/test_issue124_specialty_e2e.py tests/test_issue125_specialty_e2e.py` 验证。
 
 ## 限额备用模型
 

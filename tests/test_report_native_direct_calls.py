@@ -1,17 +1,7 @@
 # -*- coding: utf-8 -*-
-"""issue #186 报告直调点迁移原生传输。
+"""报告、图片、热点直调回环，核对实际请求、预算、降级与逐请求用量。"""
 
-覆盖既有 ``limited_completion(litellm.completion)`` 直调点（产业链数据 C
-链路、ResearchScoringService 两处提取）：原生 opt-in 下请求必须真实到达
-回环网关（路径/wire model/凭据可见），legacy 关闭时走既有 LiteLLM 路径
-行为不变；无调用预算的原生直调受配置每调用硬上限约束——停滞供应商不得
-无限占用并发名额；原生请求与 Agent/分析路径共享同一份生成/MiniMax 准备
-（wire 模型解析、thinking/effort、已学习的参数恢复缓存）。
-LLMSubjectiveScoringService 为无生产调用方的休眠异步服务，保持既有
-LiteLLM 路径不变（排队取消桥接 deferred，见 docs/llm-native-transport.md）。
-全部用回环 ThreadingHTTPServer 供应商，不 mock 传输/账本/名额层，无真实计费。
-"""
-
+import asyncio
 import json
 import os
 import threading
@@ -79,6 +69,9 @@ def gateway() -> Iterator[dict[str, Any]]:
                         self.wfile.write(b": keep-alive\n\n")
                         self.wfile.flush()
                     return
+                usage = {} if state.get("omit_usage") else {
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+                }
                 payload = json.dumps(
                     {
                         "id": "gateway-fixture",
@@ -92,11 +85,7 @@ def gateway() -> Iterator[dict[str, Any]]:
                                 "finish_reason": "stop",
                             }
                         ],
-                        "usage": {
-                            "prompt_tokens": 5,
-                            "completion_tokens": 7,
-                            "total_tokens": 12,
-                        },
+                        **usage,
                     }
                 ).encode()
                 self.send_response(200)
@@ -577,11 +566,6 @@ def test_research_scoring_extract_channel_alias_without_env_model(
 
 
 # ---------------------------------------------------------------------------
-# LLMSubjectiveScoringService（异步入口）。
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # 独立 Scheduler 热身 Serenity 执行器的路由重载（issue #186 验收项）。
 # ---------------------------------------------------------------------------
 
@@ -651,3 +635,98 @@ def test_specialty_executor_caches_follow_config_identity(
     assert dr_adapter_second is not dr_adapter_first
     assert dr_second.llm_adapter._config is reloaded
     assert dr_adapter_second._config is reloaded
+
+
+def test_research_scoring_uses_deployment_generation_policy(
+    tmp_path: Path, gateway: dict[str, Any], config_guard: None
+) -> None:
+    from src.services.research_scoring_service import ResearchScoringService
+
+    gateway["content"] = '{"chain_position":"上游"}'
+    _install_config(tmp_path, gateway["base"], native=True, alias="research", wire_model="openai/gpt-6.3")
+    result = ResearchScoringService().extract_supply_chain_from_llm("600002", "样本", "基本面文本" * 10)
+    assert result == {"chain_position": "上游"}
+    (request,) = gateway["requests"]
+    assert request["body"]["model"] == "gpt-6.3"
+    assert request["body"]["max_completion_tokens"] == 500
+    assert "temperature" not in request["body"]
+
+
+def test_vision_preserves_image_and_uses_deployment_policy(
+    tmp_path: Path, gateway: dict[str, Any], config_guard: None
+) -> None:
+    from src.services.image_stock_extractor import extract_stock_codes_from_image
+
+    gateway["content"] = '["600519"]'
+    _install_config(tmp_path, gateway["base"], native=True, alias="vision", wire_model="openai/gpt-6.3")
+    items, raw = extract_stock_codes_from_image(b"\xff\xd8\xff" + bytes(18), "image/jpeg")
+    assert items == [("600519", None, "medium")]
+    assert raw == gateway["content"]
+    (request,) = gateway["requests"]
+    assert request["authorization"] == "Bearer fixture-direct-key"
+    body = request["body"]
+    assert body["model"] == "gpt-6.3"
+    assert body["max_completion_tokens"] == 1024
+    assert "stream" not in body and "stream_options" not in body
+    assert body["messages"][0]["content"][1]["image_url"]["url"] == "data:image/jpeg;base64,/9j/" + "A" * 24
+
+
+def test_hotspot_uses_wire_model_instead_of_alias_for_reasoning(
+    tmp_path: Path, gateway: dict[str, Any], config_guard: None
+) -> None:
+    from src.services.alphasift_service import _summarize_hotspot_news_event
+
+    gateway["content"] = "材料订单增长。"
+    config = _install_config(
+        tmp_path, gateway["base"], native=True, alias="openai/MiniMax-M3.1-Flash", wire_model="openai/local-probe"
+    )
+    result = _summarize_hotspot_news_event(topic="材料", title="订单", snippet="材料订单增长", config=config)
+    assert result == (gateway["content"], "model")
+    (request,) = gateway["requests"]
+    assert request["body"]["model"] == "local-probe"
+    assert "thinking" not in request["body"]
+    assert "reasoning_effort" not in request["body"]
+
+
+@pytest.mark.parametrize("entry", ["annual_report", "llm", "subjective", "vision", "hotspot"])
+def test_direct_quota_scope_and_missing_usage(
+    entry: str, tmp_path: Path, gateway: dict[str, Any], config_guard: None
+) -> None:
+    from src.core.research_run import ResearchRun
+    from src.services.alphasift_service import _summarize_hotspot_news_event
+    from src.services.image_stock_extractor import extract_stock_codes_from_image
+    from src.services.llm_subjective_service import LLMSubjectiveScoringService
+    from src.services.research_scoring_service import ResearchScoringService
+
+    gateway.update(limit_primary=True, omit_usage=True, content='{"sentiment":"positive","chain_position":"上游"}')
+    config = _install_config(tmp_path, gateway["base"], native=True)
+    config.quota_fallback_deployment = {
+        "model_name": "reserve",
+        "litellm_params": {"model": "openai/alternate", "api_base": gateway["base"], "api_key": "alt-key"},
+    }
+    run = ResearchRun(30)
+    with run.bind():
+        if entry == "vision":
+            with pytest.raises(ValueError, match="Vision API 调用失败"):
+                extract_stock_codes_from_image(b"\xff\xd8\xff" + bytes(18), "image/jpeg")
+        elif entry == "hotspot":
+            text, source = _summarize_hotspot_news_event(topic="材料", title="订单", snippet="材料订单增长", config=config)
+            assert source == "local" and text
+        elif entry == "subjective":
+            sentiment = asyncio.run(LLMSubjectiveScoringService().infer_sentiment(news_summary="订单增长"))
+            assert sentiment["sentiment"] == "positive"
+        else:
+            service = ResearchScoringService()
+            extract = (service.extract_supply_chain_from_annual_report if entry == "annual_report"
+                       else service.extract_supply_chain_from_llm)
+            assert extract("600519", "样本", "基本面文本" * 30)["chain_position"] == "上游"
+
+    models = [request["body"]["model"] for request in gateway["requests"]]
+    assert len(run.attempts) == len(models)
+    assert run.attempts[0].status == "rejected"
+    if entry in ("vision", "hotspot"):
+        assert models == ["local-probe"] * (3 if entry == "vision" else 1)
+    else:
+        assert models == ["local-probe", "alternate"]
+        assert gateway["requests"][1]["authorization"] == "Bearer alt-key"
+        assert run.attempts[1].status == "ok" and run.attempts[1].usage_presence == "absent"

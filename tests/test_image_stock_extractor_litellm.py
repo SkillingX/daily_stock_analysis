@@ -132,7 +132,7 @@ class TestCallLitellmVision:
     def test_calls_native_with_image(self):
         cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan",
+             patch("src.llm.analysis_transport.dispatch_analysis",
                    return_value=_llm_response('["600519"]')) as mock_comp:
             result = _call_litellm_vision("base64data", "image/jpeg")
             assert result == '["600519"]'
@@ -148,7 +148,7 @@ class TestCallLitellmVision:
             openai_base_url="https://aihubmix.com/v1",
         )
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan",
+             patch("src.llm.analysis_transport.dispatch_analysis",
                    return_value=_llm_response('["600519"]', model="openai/gpt-4o-mini")) as mock_comp:
             _call_litellm_vision("b64", "image/jpeg")
             deployment = mock_comp.call_args.args[0].deployments[0]
@@ -171,7 +171,7 @@ class TestCallLitellmVision:
         cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         empty_resp = _llm_response(choices=[])
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan",
+             patch("src.llm.analysis_transport.dispatch_analysis",
                    return_value=empty_resp):
             with pytest.raises(ValueError, match="returned empty response"):
                 _call_litellm_vision("b64", "image/jpeg")
@@ -259,7 +259,7 @@ class TestExtractStockCodesFromImage:
         cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan",
+             patch("src.llm.analysis_transport.dispatch_analysis",
                    return_value=_llm_response('["600519", "300750"]')):
             items, raw = extract_stock_codes_from_image(jpeg, "image/jpeg")
             codes = [i[0] for i in items]
@@ -285,7 +285,7 @@ class TestExtractStockCodesFromImage:
         cfg = _cfg(openai_vision_model="openai/fixture", openai_api_keys=[_OPENAI_KEY], openai_base_url="https://example.test/v1")
         jpeg = _make_jpeg_bytes()
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan",
+             patch("src.llm.analysis_transport.dispatch_analysis",
                    side_effect=RuntimeError("network down")):
             with pytest.raises(ValueError, match="Vision API 调用失败"):
                 extract_stock_codes_from_image(jpeg, "image/jpeg")
