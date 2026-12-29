@@ -39,6 +39,8 @@
 | 产业链工具、板块综合、评分 Agent | 六个产业链深度工具和板块综合复用 `LLMToolAdapter.call_text`。板块没有合格事实时跳过，模型故障保留事实并披露缺口，程序错误上抛。评分服务的产业链与价值 Agent 分别消费结构化意见，单项失败不覆盖已有结果。未新增评分任务。 |
 | 图片识股、热点摘要、候选重排 | 三者均通过非流式文本入口发送，不使用专用限额备用。图片保留 MIME 和原始字节，热点失败返回本地摘要，重排失败保留规则顺序。读取历史不重跑模型。 |
 
+非流式请求遇到 HTTP 200 错误响应时，优先从顶层 `usage` 读取用量，缺失时读取 `choices[0].usage`。失败和备用请求分别记账。
+
 上述直接调用和结果消费由 #208 覆盖，Agent 的文本与工具发送由 #207 覆盖。休眠的主观评分服务仅保留既有入口。深研关联专项遵循[固定版本约定](adr/0004-deep-research-specialty-report-versions.md)，版本缺失不跳到新报告。可用 `python -m pytest tests/test_report_native_direct_calls.py tests/test_specialty_model_consumers.py tests/test_screening_rerank.py tests/test_issue124_specialty_e2e.py tests/test_issue125_specialty_e2e.py` 验证。
 
 ## 限额备用模型

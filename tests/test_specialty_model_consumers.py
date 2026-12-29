@@ -101,3 +101,40 @@ assert failure["status"] == "model_error" and failure["gaps"] and not failure["c
     assert result.returncode == 0, result.stdout + result.stderr
     assert state["count"] == 2
     assert all(r["body"]["stream"] and r["auth_values"] == ["Bearer fixture-key"] for r in state["requests"])
+
+
+@pytest.mark.parametrize("quota", [True, False])
+def test_scoring_audits_in_band_error_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], quota: bool
+) -> None:
+    base, state = provider
+    backup = tmp_path / "backup.yaml"
+    backup.write_text(
+        "model_list:\n  - model_name: reserve\n    litellm_params:\n"
+        f"      model: openai/alternate\n      api_base: {base}/reserve\n      api_key: reserve-key\n"
+    )
+    usage = {"total_tokens": 7}
+    payload = (
+        {"error": {"code": "insufficient_quota"}, "choices": [{"usage": usage}]}
+        if quota else {"error": {"code": "unavailable"}, "usage": usage}
+    )
+    state["script"] = [
+        {"mode": "status", "code": 200, "payload": payload},
+        {"content": '{"chain_position":"上游"}', "usage": {"total_tokens": 5}},
+    ]
+    result = loopback.run_native(tmp_path, base, f"""
+import sqlite3
+from src.config import get_config
+from src.services.research_scoring_service import ResearchScoringService
+run = ResearchRun(30)
+with run.bind():
+    result = ResearchScoringService().extract_supply_chain_from_llm("600519", "样本", "基本面文本" * 30)
+assert result == ({{"chain_position": "上游"}} if {quota} else {{}}), result
+expected = [7, 5] if {quota} else [7]
+assert [a.usage_provided for a in run.attempts] == [{{"total_tokens": n}} for n in expected], run.attempts
+with sqlite3.connect(get_config().database_path) as db:
+    rows = db.execute("SELECT id, total_tokens FROM llm_usage ORDER BY id").fetchall()
+assert rows == [(a.usage_record_id, n) for a, n in zip(run.attempts, expected)], rows
+""", extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(backup)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [r["body"]["model"] for r in state["requests"]] == (["fixture", "alternate"] if quota else ["fixture"])
