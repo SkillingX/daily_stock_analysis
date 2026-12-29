@@ -45,7 +45,6 @@ from src.config import (
 from src.llm.generation_params import (
     apply_minimax_reasoning_params,
 )
-from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.usage import (
     attach_message_hmacs,
     extract_usage_payload,
@@ -2910,25 +2909,16 @@ class GeminiAnalyzer:
                                 progress_callback=stream_progress_callback,
                             )
 
-                        _stream_text, _stream_usage = (
-                            call_litellm_with_param_recovery(
-                                lambda kwargs: self._dispatch_litellm_completion(
-                                    model,
-                                    kwargs,
-                                    config=config,
-                                    stream_consumer=_consume_native_stream,
-                                    after_validation=after_validation,
-                                    stream_windows=(
-                                        float(config.llm_stream_first_chunk_timeout),
-                                        float(config.llm_stream_idle_chunk_timeout),
-                                    ),
-                                ),
-                                model=model,
-                                call_kwargs={**call_kwargs, "stream": True},
-                                model_list=recovery_model_list,
-                                cache_recovery=False,
-                                logger=logger,
-                            )
+                        _stream_text, _stream_usage = self._dispatch_litellm_completion(
+                            model,
+                            {**call_kwargs, "stream": True},
+                            config=config,
+                            stream_consumer=_consume_native_stream,
+                            after_validation=after_validation,
+                            stream_windows=(
+                                float(config.llm_stream_first_chunk_timeout),
+                                float(config.llm_stream_idle_chunk_timeout),
+                            ),
                         )
                     except (ResearchStopped, NativeStreamStopRequested):
                         raise
@@ -3109,17 +3099,8 @@ class GeminiAnalyzer:
                         learn()
                     return _stream_text, model, _stream_usage
 
-                response = call_litellm_with_param_recovery(
-                    lambda kwargs: self._dispatch_litellm_completion(
-                        model,
-                        kwargs,
-                        config=config,
-                        after_validation=after_validation,
-                    ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    logger=logger,
+                response = self._dispatch_litellm_completion(
+                    model, call_kwargs, config=config, after_validation=after_validation,
                 )
 
                 content = self._extract_completion_text(response)

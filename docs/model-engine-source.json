@@ -95,7 +95,6 @@
     "src/llm/analysis_transport.py": "Deployment checks, response evidence and dispatch",
     "src/llm/attempt.py": "Per-request ledger",
     "src/llm/concurrency.py": "Admission and cancellation",
-    "src/llm/errors.py": "Business error classification",
     "src/llm/generation_params.py": "Local parameter compatibility",
     "src/llm/native_transport.py": "Local call contract",
     "src/llm/usage.py": "Usage attribution"

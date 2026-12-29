@@ -60,8 +60,6 @@ class NativeTimeoutError(NativeTransportError, TimeoutError):
 class NativeHTTPError(NativeTransportError):
     """携带 HTTP 状态与响应体（供既有错误体用量提取复用）的状态错误。"""
 
-    recovery_handled: bool = False
-
     def __init__(
         self,
         message: str,
@@ -347,6 +345,7 @@ def resolve_opted_in_native_plan(
         and getattr(config, "openai_api_keys", None)
         and getattr(config, "openai_base_url", None)
         and not _resolve_litellm_model_list_entries(model, model_list)
+        and not _resolve_litellm_model_list_entries("__legacy_openai__", model_list)
     ):
         from src.config import Config
 

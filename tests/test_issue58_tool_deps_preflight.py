@@ -133,3 +133,14 @@ def test_routes_validate_every_selected_deployment(
     monkeypatch.setenv("LITELLM_MODEL", "primary")
     monkeypatch.setenv(selection, "extra")
     assert main() == 1
+
+
+def test_workflow_baseline_rejects_incomplete_agent_route() -> None:
+    from scripts.model_workflow_baseline import real_provider_preflight
+    from src.config import Config
+
+    config = Config(agent_litellm_model="research", llm_model_list=[
+        {"model_name": "research", "litellm_params": {"model": "openai/chat", "api_base": "https://test.example/v1"}},
+        {"model_name": "research", "litellm_params": {"model": "openai/broken"}},
+    ])
+    assert not real_provider_preflight(config)[0]

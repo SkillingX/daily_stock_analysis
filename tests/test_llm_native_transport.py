@@ -3396,3 +3396,53 @@ def test_no_standalone_model_sender_or_request_builder() -> None:
 
     assert not hasattr(native_transport, "native_completion")
     assert not hasattr(native_transport, "build_chat_completions_request")
+
+
+def test_analysis_recovery_stays_with_legacy_account(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, observed = provider
+    observed["script"] = [
+        {"mode": "status", "code": 400, "payload": {"error": {"message": "Unsupported parameter: temperature"}}},
+        {}, {}, {"mode": "status", "code": 503}, {},
+    ]
+    result = run_native(tmp_path, base, """
+from src.config import get_config
+config = get_config()
+config.llm_model_list = [
+    {"model_name": "__legacy_openai__", "litellm_params": {
+        "model": "__legacy_openai__", "api_key": label, "api_base": base + "/" + label,
+        "extra_headers": {"X-Fixture-Account": label},
+    }} for label in ("strict", "flex")
+]
+analyzer = GeminiAnalyzer(config=config)
+for _ in range(3):
+    assert analyzer.generate_text("fixture", temperature=0.2)
+""", legacy=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    requests = observed["requests"]
+    assert [r["body"].get("temperature") for r in requests] == [0.2, None, None, None, 0.2]
+    for request, label in zip(requests, ["strict"] * 4 + ["flex"], strict=True):
+        assert request["path"] == f"/v1/{label}/chat/completions"
+        assert request["body"]["model"] == "fixture"
+        assert request["headers"]["X-Fixture-Account"] == label
+        assert request["auth_values"] == ["Bearer " + label]
+
+
+def test_recovery_spends_only_remaining_budget(provider: tuple[str, dict[str, Any]]) -> None:
+    from src.llm.analysis_transport import dispatch_analysis
+    from src.llm.native_transport import NativeDeployment, NativePlan, NativeTimeoutError
+
+    base, state = provider
+    state["script"] = [
+        {"mode": "status", "sleep": 0.5, "code": 400,
+         "payload": {"error": {"message": "Unsupported parameter: temperature"}}},
+        {"sleep": 0.7},
+    ]
+    deployment = NativeDeployment(alias="fixture", wire_model="fixture", api_base=base, api_key="fixture")
+    with pytest.raises(NativeTimeoutError):
+        dispatch_analysis(
+            NativePlan(deployment.alias, (deployment,)),
+            {"messages": [{"role": "user", "content": "test"}], "temperature": 0.5, "timeout": 1.0},
+        )
+    assert [r["body"].get("temperature") for r in state["requests"]] == [0.5, None]

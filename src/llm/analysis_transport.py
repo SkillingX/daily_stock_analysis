@@ -229,14 +229,12 @@ class _AnalysisPump(local._ResponsePump):
                 if isinstance(exc, types.NativeTimeoutError):
                     raise local.NativeTimeoutError("Model timeout", timeout_phase="response_total") from exc
                 cls = local.NativeAuthenticationError if self.status == 401 else local.NativeHTTPStatusError
-                failure = cls(
+                raise cls(
                     f"Model request failed (HTTP {self.status})",
                     status_code=self.status,
                     body=body,
                     failoverable=self.status not in local._NO_FAILOVER_STATUSES,
-                )
-                failure.recovery_handled = True
-                raise failure from exc
+                ) from exc
         except BaseException as exc:
             self._offer(("error", exc))
         finally:

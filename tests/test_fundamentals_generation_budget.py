@@ -19,7 +19,7 @@ from src.agent.llm_adapter import LLMResponse, LLMToolAdapter
 from src.agent.runner import RunLoopResult
 from src.agent.tools.registry import ToolRegistry
 from src.config import Config
-from src.llm.errors import call_litellm_with_param_recovery
+from src.llm.upstream_errors import call_litellm_with_param_recovery
 from tests.test_fundamentals_data_quality import financial_sources  # noqa: F401
 
 
@@ -85,7 +85,8 @@ def test_json_repair_uses_original_deadline(exploration: None, monkeypatch: pyte
 
 def test_param_recovery_subtracts_elapsed_time(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = iter([100.0, 100.4])
-    monkeypatch.setattr('src.llm.errors.monotonic', lambda: next(clock))
+    from types import SimpleNamespace
+    monkeypatch.setattr('src.llm.upstream_errors.time', SimpleNamespace(monotonic=lambda: next(clock)))
     timeouts: list[float] = []
     def call(kwargs: dict[str, Any]) -> str:
         timeouts.append(kwargs['timeout'])

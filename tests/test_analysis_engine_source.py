@@ -22,7 +22,7 @@ def test_analysis_engine_blob(path: str) -> None:
 def test_sync_scope_excludes_local_and_selective_code() -> None:
     protected = set(MANIFEST["local"]) | set(MANIFEST["selective"])
     assert not protected.intersection(FILES)
-    assert {"src/llm/errors.py", "src/llm/generation_params.py"} <= protected
+    assert {"src/llm/analysis_transport.py", "src/llm/generation_params.py"} <= protected
     assert "src/agent/llm_adapter.py" in MANIFEST["selective"]
     assert {p.relative_to(ROOT).as_posix() for p in (ROOT / "src/llm").glob("*.py")} <= protected | set(FILES)
     for path in protected:

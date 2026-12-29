@@ -51,10 +51,9 @@ Replaying from a snapshot (no .git required):
     # any endpoint or research starts.
 
 Real provider (explicit opt-in via --provider real; no extra env gate):
-    - before any run it only checks that a channel/key is CONFIGURED for the
-      effective primary model (presence check, explicitly NOT credential
-      validation; credentials come only from the authorized process env or
-      ENV_FILE — this entry never searches anywhere else);
+    - validate the Agent primary, fallback and reserve deployments locally.
+      This does not validate credentials or contact providers. Configuration
+      comes from the authorized process environment or ENV_FILE.
     - if the real calls actually fail, the failures are recorded and the
       process exits 3: a written JSON file is never itself presented as
       successful real evidence.
@@ -834,25 +833,28 @@ def derive_effective_controls(config: Any) -> dict[str, Any]:
         "derived_request_controls": kwargs,
         "minimax_reasoning_effort_config": effort,
         "minimax_effort_applies_only_to": "minimax-m3.1-flash wire models; not sent otherwise",
-        "derivation": "adapter's own generation-param helpers; real wire not introspected "
+        "derivation": "Agent inputs before per-deployment policy and correction. Real wire not introspected "
                       "(fixture runs record wire-observed controls per sample)",
     }
 
 
 def real_provider_preflight(config: Any) -> tuple[bool, str]:
-    """Presence check only — a configured channel/key, never credential validation."""
-    from src.config import get_api_keys_for_model, get_configured_llm_models, get_effective_agent_primary_model
+    """Validate all eligible Agent routes locally, without exercising credentials."""
+    from src.config import get_effective_agent_models_to_try, model_attempt_config
+    from src.llm.analysis_transport import analysis_plan_ready
+    from src.llm.native_transport import resolve_opted_in_native_plan
 
-    model = get_effective_agent_primary_model(config)
-    if not model:
+    if config.litellm_config_path and config.llm_models_source != "litellm_config":
+        return False, "configured model YAML did not load"
+    models = get_effective_agent_models_to_try(config)
+    if not models:
         return False, "no effective primary model is configured in the allowed environment"
-    channels = set(get_configured_llm_models(getattr(config, "llm_model_list", []) or []))
-    if model not in channels and not get_api_keys_for_model(model, config):
-        return False, (f"no channel and no API key is configured for effective primary model "
-                       f"{model!r}; supply configuration via the authorized process env or "
-                       f"ENV_FILE (this entry never searches for credentials)")
-    return True, (f"model {model!r} resolves to a configured channel/key (presence check only, "
-                  "not credential validation; actual call failures are recorded and fail the run)")
+    if config.quota_fallback_deployment:
+        models.append(config.quota_fallback_deployment["model_name"])
+    for model in models:
+        if not analysis_plan_ready(resolve_opted_in_native_plan(model, model_attempt_config(config, model))):
+            return False, f"unsupported deployment for {model!r}"
+    return True, "Agent routes validated locally. Credentials and provider availability remain unverified."
 
 
 # ---------------------------------------------------------------------------

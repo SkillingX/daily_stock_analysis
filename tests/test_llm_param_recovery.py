@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for LiteLLM generation-parameter recovery."""
 
-from src.llm.errors import (
+from src.llm.upstream_errors import (
     call_litellm_with_param_recovery,
     classify_litellm_generation_param_error,
 )
