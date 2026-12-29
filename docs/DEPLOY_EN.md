@@ -2,6 +2,37 @@
 
 This document explains how to deploy the AI Stock Analysis System to a server.
 
+## Model engine upgrades and rollback
+
+The [source manifest](model-engine-source.json) pins the ZhuLinsen revision. Individual analysis, market reviews, channel probes, Agent turns, research, report extraction, image recognition, summaries and reranking use one engine for HTTP, JSON and SSE. Search, market data, notifications and schedules remain independent. See the [entry points and regression suites](llm-native-transport.md) in Chinese.
+
+Keep existing `LITELLM_CONFIG`, `litellm_params`, channel names and legacy keys. Use explicit OpenAI-compatible Chat Completions endpoints. `LLM_NATIVE_TRANSPORT` no longer selects a different implementation. Do not install the LiteLLM SDK. The API handles manual jobs. Scheduled processes can select a dedicated deployment via `SCHEDULER_LITELLM_CONFIG`. [Role-specific fallback settings](LLM_CONFIG_GUIDE_EN.md) remain separate.
+
+Run in a clean worktree with the previous and candidate Git objects available. Set `NEW` to the full candidate SHA. The diff commands require jq.
+
+```bash
+M=docs/model-engine-source.json
+OLD=$(jq -r .commit "$M")
+python -m pytest tests/test_analysis_engine_source.py
+git diff -M --name-status "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
+git diff "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
+```
+
+Stop on drift, unexplained dependencies, deletions, renames or interface changes. Stage only mapped files in a temporary directory. Verify each source object against `git rev-parse "$NEW:$source"`. Review the four documented type adjustments, the selective Agent history changes and locally maintained files separately. Refresh the manifest and rerun its checks, type checks and business tests. Repeating the same revision should leave no diff.
+
+In an isolated installation, use the private configuration for route validation. Run the frozen workflow with an empty environment file and no inherited provider credentials.
+
+```bash
+python scripts/check_tool_deps.py --routes
+ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture --runs 1 --label new --expect-commit "$(git rev-parse HEAD)"
+```
+
+Preflight checks every selected deployment, including Agent and vision routes. Vision cannot borrow a quota reserve with the same alias. Compare `model_transport.loopback_requests`, `ledger_outbound` and `ledger_transport_observed` per sample. Check `effective_request_controls.wire_observed_loopback` for actual payload controls. Derived controls precede deployment policy. Inspect degraded dimensions even when the command succeeds. Use separate source trees for comparisons. Labels only identify runs.
+
+Each retry uses the remaining budget and creates its own attempt. Once output or a tool fragment arrives, the call cannot be replayed. Tool history keeps matched pairs and drops account-specific fields when their origin is unknown or changes. Reported zero usage, missing fields and inferred totals remain distinct. Loopback results cannot validate live terminal frames, usage, tools or report quality. Verify live channels only with separate authorization.
+
+For rollback restore the previous engine, application, manifest, dependencies, configuration and Web build together. Keep the database, reports and caches written by the candidate. Recheck usage, history, pinned linked reports, exports and schedule times. Cache hits should generate no new requests.
+
 ## Deployment Options Comparison
 
 | Option | Pros | Cons | Recommended For |
