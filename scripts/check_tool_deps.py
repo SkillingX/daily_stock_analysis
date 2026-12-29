@@ -63,8 +63,9 @@ def main() -> int:
     args = parser.parse_args()
     report = preflight()
     if args.routes:
-        from src.config import Config
-        from src.llm.native_transport import resolve_opted_in_native_plan
+        from src.config import Config, model_attempt_config
+        from src.llm.analysis_transport import resolve_analysis_deployments
+        from src.llm.native_transport import NativeTransportError, resolve_opted_in_native_plan
 
         for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
             config = load()
@@ -72,10 +73,19 @@ def main() -> int:
                 print(f"{role}: configured model YAML did not load", file=sys.stderr)
                 return 1
             models = [config.litellm_model, *config.litellm_fallback_models]
-            if role == "API":
-                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model])
-            for model in models:
-                if model and resolve_opted_in_native_plan(model, config) is None:
+            if config.quota_fallback_deployment:
+                models.append(config.quota_fallback_deployment["model_name"])
+            extra = [config.agent_litellm_model, config.vision_model or config.openai_vision_model] if role == "API" else []
+            for model in models + extra:
+                if not model:
+                    continue
+                plan = resolve_opted_in_native_plan(model, model_attempt_config(config, model))
+                if plan is not None and model in models:
+                    try:
+                        resolve_analysis_deployments(plan)
+                    except (NativeTransportError, ValueError):
+                        plan = None
+                if plan is None:
                     print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
                     return 1
     if args.json:

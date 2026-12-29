@@ -86,6 +86,8 @@ class NativeTimeoutError(NativeTransportError, TimeoutError):
 class NativeHTTPError(NativeTransportError):
     """携带 HTTP 状态与响应体（供既有错误体用量提取复用）的状态错误。"""
 
+    recovery_handled: bool = False
+
     def __init__(
         self,
         message: str,
@@ -896,7 +898,7 @@ class _PumpedByteStream:
         self,
         *,
         client: httpx.Client,
-        request: httpx.Request,
+        request: httpx.Request | None,
         body_read_cap: float | None = None,
     ) -> None:
         self._response: httpx.Response | None = None
@@ -910,7 +912,8 @@ class _PumpedByteStream:
         # 写出→出站事实；TCP/TLS 完成→可 shutdown 的底层流（header
         # 等待期收尾用）。回调只记录事实，不落任何日志/请求内容
         # （请求可能携带凭据）。
-        request.extensions["trace"] = self._trace_send_milestone
+        if request is not None:
+            request.extensions["trace"] = self._trace_send_milestone
         self._queue: Queue[Any] = Queue(maxsize=512)
         self._stop = threading.Event()
         self._joined = False
@@ -964,6 +967,7 @@ class _PumpedByteStream:
             # 作用域（新线程不继承调用方 context）。
             redact_token = _native_send_redact.set(True)
             try:
+                assert self._request is not None
                 self._response = self._client.send(self._request, stream=True)
             finally:
                 _native_send_redact.reset(redact_token)
@@ -1569,6 +1573,7 @@ def dispatch_native_plan(
     *,
     stream_windows: tuple[float, float] | None = None,
     stream_consumer: Callable[[Any], Any] | None = None,
+    send: Callable[[int, dict[str, Any]], Any] | None = None,
 ) -> Any:
     """按配置次序尝试部署；每个物理请求一个审计事实，预算跨尝试共享。
 
@@ -1610,6 +1615,8 @@ def dispatch_native_plan(
                     timeout_phase="call_budget",
                 )
             attempt_kwargs["timeout"] = remaining
+        if send is not None:
+            return send(index, attempt_kwargs)
         from functools import partial
 
         from src.llm.concurrency import limited_completion

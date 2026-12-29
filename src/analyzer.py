@@ -20,12 +20,13 @@ from typing import Optional, Dict, Any, List, Tuple, Callable, cast
 
 from json_repair import repair_json
 
+from src.core.research_run import ResearchStopped
 from src.llm.native_transport import (
+    NativeStreamStopRequested,
     NativePartialDeliveryError,
     NativeRateLimitError,
     NativeStreamIncompleteError,
     NativeTransportError,
-    dispatch_native_plan,
     extract_stream_text,
 )
 from src.agent.llm_adapter import (
@@ -2595,6 +2596,7 @@ class GeminiAnalyzer:
         config: Config,
         stream_consumer: Optional[Callable[[Any], Any]] = None,
         stream_windows: Optional[Tuple[float, float]] = None,
+        after_validation: Optional[List[Callable[[], None]]] = None,
     ) -> Any:
         """Use the same deployment and reasoning parameters for JSON and SSE."""
         wire_models = resolve_fallback_litellm_wire_models(model, config.llm_model_list)
@@ -2605,14 +2607,12 @@ class GeminiAnalyzer:
         )
         native_plan = self._resolve_native_transport_plan(model, config)
         if native_plan is not None:
-            if stream_consumer is not None:
-                return dispatch_native_plan(
-                    native_plan,
-                    effective_kwargs,
-                    stream_windows=stream_windows,
-                    stream_consumer=stream_consumer,
-                )
-            return dispatch_native_plan(native_plan, effective_kwargs)
+            from src.llm.analysis_transport import dispatch_analysis
+
+            return dispatch_analysis(
+                native_plan, effective_kwargs, stream_windows=stream_windows, stream_consumer=stream_consumer,
+                after_validation=after_validation,
+            )
         raise ValueError(f"No supported native deployment for {model}")
 
     def _normalize_usage(
@@ -2804,12 +2804,7 @@ class GeminiAnalyzer:
         stream_progress_callback: Optional[Callable[[int], None]] = None,
         response_validator: Optional[Callable[[str], None]] = None,
     ) -> Tuple[str, str, Dict[str, Any]]:
-        """Call LLM via litellm with fallback across configured models.
-
-        When channels/YAML are configured, every model goes through the Router
-        (which handles per-model key selection, load balancing, and retries).
-        In legacy mode, the primary model may use the Router while fallback
-        models fall back to direct litellm.completion().
+        """Run analysis with authorized deployments sharing one request budget.
 
         Args:
             prompt: User prompt text.
@@ -2859,6 +2854,7 @@ class GeminiAnalyzer:
         base_config = config
         for index, model in enumerate(models_to_try):
             config = model_attempt_config(base_config, model)
+            stream_box: Dict[str, Any] = {}
             recovery_model_list = config.llm_model_list
             usage_model, usage_provider = resolved_model_provider_identity(
                 model, recovery_model_list
@@ -2889,6 +2885,9 @@ class GeminiAnalyzer:
                     requested_temperature,
                     model_list=recovery_model_list,
                 )
+                # Preserve the caller temperature for a mixed alias whose first target omits it.
+                if len(resolve_fallback_litellm_wire_models(model, recovery_model_list)) > 1:
+                    call_kwargs["_dsa_requested_temperature"] = requested_temperature
                 if native_call_deadline is not None:
                     # 单一预算所有者：本别名（含其部署与恢复尝试）只拿剩余值。
                     remaining_budget = native_call_deadline - time.monotonic()
@@ -2902,9 +2901,8 @@ class GeminiAnalyzer:
 
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
-                # 流引用统一经 box 供失败分支的预算收缩读取（原生派发与
-                # legacy 直调两个分支都登记，失败时可能尚未绑定）。
-                stream_box: Dict[str, Any] = {}
+                # 参数纠正只在业务校验通过后写入缓存。
+                after_validation: List[Callable[[], None]] = []
 
                 if stream:
                     try:
@@ -2927,6 +2925,7 @@ class GeminiAnalyzer:
                                     kwargs,
                                     config=config,
                                     stream_consumer=_consume_native_stream,
+                                    after_validation=after_validation,
                                     stream_windows=(
                                         float(config.llm_stream_first_chunk_timeout),
                                         float(config.llm_stream_idle_chunk_timeout),
@@ -2939,6 +2938,8 @@ class GeminiAnalyzer:
                                 logger=logger,
                             )
                         )
+                    except (ResearchStopped, NativeStreamStopRequested):
+                        raise
                     except NativePartialDeliveryError:
                         # 已交付有意义内容后的结构化部分交付终局：零回退零
                         # 重放（部署/别名/非流式都不再重发同一请求），交付
@@ -3112,6 +3113,8 @@ class GeminiAnalyzer:
                     last_usage = _stream_usage
                     if response_validator is not None:
                         response_validator(_stream_text)
+                    for learn in after_validation:
+                        learn()
                     return _stream_text, model, _stream_usage
 
                 response = call_litellm_with_param_recovery(
@@ -3119,6 +3122,7 @@ class GeminiAnalyzer:
                         model,
                         kwargs,
                         config=config,
+                        after_validation=after_validation,
                     ),
                     model=model,
                     call_kwargs=call_kwargs,
@@ -3139,9 +3143,14 @@ class GeminiAnalyzer:
                     last_usage = usage
                     if response_validator is not None:
                         response_validator(content)
+                    for learn in after_validation:
+                        learn()
                     return (content, model, usage)
                 raise ValueError("LLM returned empty response")
 
+            except (ResearchStopped, NativeStreamStopRequested) as exc:
+                last_error = exc
+                break
             except NativePartialDeliveryError:
                 # 部分交付终局穿越别名循环：已交付有意义内容的回合不可被
                 # 下一别名（或非流式重试）当作可重放。
@@ -3153,6 +3162,8 @@ class GeminiAnalyzer:
             except Exception as e:
                 logger.warning(f"[NativeTransport] {model} failed: {e}")
                 last_error = e
+                if stream and stream_box.get("stream") is not None and stream_box["stream"].delivered_chars:
+                    break
                 continue
 
         raise _AllModelsFailedError(

@@ -87,6 +87,10 @@ def test_preflight_checks_effective_vision_and_never_overrides_broken_yaml(tmp_p
     monkeypatch.setenv("OPENAI_API_BASE", "https://vision.example/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-only")
     assert main() == 0
+    from src.llm.analysis_transport import resolve_analysis_deployments
+
+    primary = resolve_opted_in_native_plan("primary", Config.get_instance())
+    assert not resolve_analysis_deployments(primary)[0].api_key
     plan = resolve_opted_in_native_plan("openai/vision", Config.get_instance())
     assert plan.deployments[0].api_base == "https://vision.example/v1"
     yaml.write_text(yaml.read_text() + "  - model_name: openai/vision\n    litellm_params:\n"

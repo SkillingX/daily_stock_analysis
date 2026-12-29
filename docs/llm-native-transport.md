@@ -1,6 +1,28 @@
 # 原生模型传输与升级
 
-普通分析、大盘复盘、投研与专项、问股工具、图片识股、热点摘要、候选重排和渠道测试使用同一套 HTTPX/SSE 请求。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
+普通分析和大盘复盘通过 GeminiAnalyzer 共用上游 HTTPX 发送和解码。问股工具、图片识股、热点摘要、渠道测试等独立入口仍沿用原实现。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
+
+## 普通分析的上游边界
+
+[来源清单](model-engine-source.json)固定 [ZhuLinsen 主分支快照](https://github.com/ZhuLinsen/daily_stock_analysis/tree/f697714e94d5c9715a06282d2960ef4da29dd4ae)。用独立远端 `zhulinsen/main` 跟踪原作者，保留已有 `origin` 和 `upstream`。不合并整条主分支。清单按本地路径记录源路径和 Git blob。上游 errors 和 generation_params 在本地加 `upstream_` 前缀，原模块保留旧导入、Kimi 温度及 MiniMax 推理规则。
+
+- `src/llm/analysis_transport.py` 从本地已授权部署组逐项调用上游解析器，核对协议、地址、模型和凭据。显式配置的无密钥 YAML 网关不借用环境密钥，引用缺失的密钥则拒绝该组。预检命令为 `python scripts/check_tool_deps.py --routes`，不会向模型发送请求。
+- 上游构造请求、发送 HTTP、解码 JSON 和 SSE。本地调用固定版本的 `_prepare_protocol_request` 复用部署参数规则，升级时检查此内部接口。每次只传入一个候选、独立客户端和零次池内重试。本地控制取消、共享预算、备用授权和逐请求审计。流式默认请求 `include_usage`，按最后一次实报记账，保留部分字段和明确零值。
+- 参数明确被拒且更正会改变实际请求体时，当前部署可再试一次。流式需完整消费、正常 stop 并通过调用方校验才学习。按端点、凭据、附加头、请求模式及部署参数隔离进程内缓存。已交付正文或工具片段后不重放。
+- 新增云认证依赖只装入 CI 类型检查环境，未启用新供应商。回滚时恢复迁移前的代码及对应依赖，沿用原配置和历史库，无需数据迁移。
+
+### 同步与类型差异
+
+17 个文件中 13 个与来源字节一致。以下 4 个在清单中另记 `local_blob`，没有关闭类型检查。可用 `git diff <blob> <local_blob>` 查看已入库的对象差异；工作区尚未提交时，用 `git show <commit>:<source> | diff -u - <本地路径>`。
+
+| 文件 | 本地最小差异 |
+| --- | --- |
+| anthropic_transport.py | 工具块列表中的赋值表达式使用独立变量，避免沿用前一个非空字典的类型 |
+| native_resolve.py | 推断函数返回类型包含原有的 None，调用方继续过滤空结果 |
+| openai_transport.py | 两处先读取 extra_body 再判断 Mapping，让检查器识别同一个值 |
+| vertex_auth.py | 文件路径先初始化为空，验证存在后使用 |
+
+后续同步先核对上游提交与源对象，优先移除上游已解决的差异，再更新清单。离线运行 `python -m pytest tests/test_analysis_engine_source.py tests/test_llm_native_transport.py` 核对本地对象和回环行为，同时运行 Pyright、mypy。回环验证不代表真实供应商已开通或线上已切换。
 
 ## 配置与迁移
 

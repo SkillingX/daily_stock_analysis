@@ -65,7 +65,7 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
             headers = {
                 key: value
                 for key, value in self.headers.items()
-                if key.lower() in {"authorization", "x-api-key", "content-type", "accept"}
+                if key.lower() in {"authorization", "x-api-key", "content-type", "accept", "cookie", "host"}
                 or key.lower().startswith("x-fixture")
             }
             # 重复同名 header 原样收集：Authorization 双发回归需要看到两笔。
@@ -106,6 +106,10 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     if isinstance(payload, (dict, str)):
                         payload = json.dumps(payload).encode()
                     self.send_response(int(behavior.get("code", 500)))
+                    if behavior.get("location"):
+                        self.send_header("Location", behavior["location"])
+                    if behavior.get("cookie"):
+                        self.send_header("Set-Cookie", "account=A; Path=/")
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
@@ -188,9 +192,10 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    payload = sse_bytes(behavior["frames"], done=behavior.get("done", True))
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
+                    frames = behavior["frames"]
+                    if behavior.get("conditional_usage") and not request.get("stream_options", {}).get("include_usage"):
+                        frames = [frame for frame in frames if "usage" not in frame]
+                    payload = sse_bytes(frames, done=behavior.get("done", True))
                     self.wfile.write(payload)
                     return
                 if mode == "sse_then_drip":
@@ -2713,3 +2718,339 @@ assert resolve_opted_in_native_plan(cfg.vision_model, cfg).deployments[0].api_ba
 ''', legacy=True, extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(backup), "VISION_MODEL": "openai/vision"})
     assert result.returncode == 0, result.stdout + result.stderr
     assert observed["count"] == 0
+
+
+def test_analysis_recovery_stays_on_deployment_and_learns_after_stop(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    refuse = {"mode": "status", "code": 400, "payload": {"error": {"message": "Unsupported parameter: include_usage"}}}
+    success = {"mode": "sse", "frames": [_content_frame("a" * 300), _finish_frame(), _usage_frame()]}
+    truncated = {**success, "frames": [_content_frame("b" * 300), _finish_frame("length")]}
+    busy = {"mode": "status", "code": 503, "cookie": True}
+    # A is down. Only B may retry, and only a complete second stream can teach B.
+    state["script"] = [busy, refuse, truncated, busy, refuse, success, busy, success]
+    result = run_native(tmp_path, base, """
+run = ResearchRun(45)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    for _ in range(3):
+        analyzer._call_litellm("prompt", {}, stream=True)
+assert len(run.attempts) == 8 and all(a.outbound for a in run.attempts)
+""", deployments=[
+        {"model_name": "openai/fixture", "api_base": base + "/" + d, "api_key": "fake-" + d}
+        for d in ("A", "B")
+    ])
+    assert result.returncode == 0, result.stderr
+    requests = state["requests"]
+    assert [r["path"] for r in requests] == [f"/v1/{d}/chat/completions" for d in "ABBABBAB"]
+    assert [bool(r["body"].get("stream_options", {}).get("include_usage")) for r in requests] == [
+        True, True, False, True, True, False, True, False,
+    ]
+    for req, account in zip(requests, "ABBABBAB"):
+        assert req["auth_values"] == ["Bearer fake-" + account]
+        assert "cookie" not in {k.lower() for k in req["headers"]}
+
+
+def test_analysis_gpt_report_history_and_quota_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    reserve = tmp_path / "reserve.yaml"
+    reserve.write_text(json.dumps({"model_list": [{"model_name": "reserve", "litellm_params": {
+        "model": "openai/gpt-6.3-astra", "api_base": base + "/reserve", "api_key": "fake-reserve",
+    }}]}))
+    report = json.dumps(_ORDINARY_REPORT_PAYLOAD, ensure_ascii=False)
+    state["script"] = [
+        {"mode": "status", "code": 429, "payload": {
+            "error": {"message": "unsupported parameter temperature"}, "choices": [{"usage": {"total_tokens": 7}}],
+        }},
+        {"mode": "sse", "conditional_usage": True, "frames": [
+            _content_frame(report), _finish_frame(), _usage_frame({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
+        ]},
+    ] * 2
+    result = run_native(tmp_path, base, """
+import os, sqlite3
+from src.storage import DatabaseManager
+db = DatabaseManager.get_instance()
+analyzer = GeminiAnalyzer()
+for index in range(2):
+    run = ResearchRun(60)
+    with run.bind():
+        report = analyzer.analyze({"code":"600002", "stock_name":"离线样本"}, news_context=None)
+        assert report.success, report.error_message
+    key = f"offline-{index}"
+    record = db.save_analysis_history(report, key, "full", None)
+    assert record and db.get_analysis_history_by_id(record).query_id == key
+    assert [a.usage_provided["total_tokens"] for a in run.attempts] == [7, 5]
+    with sqlite3.connect(os.environ["DATABASE_PATH"]) as conn:
+        rows = conn.execute("SELECT id, total_tokens FROM llm_usage ORDER BY id").fetchall()
+    assert len(rows) == (index + 1) * 2
+    assert rows[-2:] == [(a.usage_record_id, a.usage_provided["total_tokens"]) for a in run.attempts]
+""", extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(reserve)})
+    assert result.returncode == 0, result.stderr
+    assert [r["body"]["model"] for r in state["requests"]] == ["fixture", "gpt-6.3-astra"] * 2
+    for req in state["requests"][1::2]:
+        body = req["body"]
+        assert "temperature" not in body and "max_tokens" not in body
+        assert body["max_completion_tokens"] > 0 and body["stream_options"]["include_usage"]
+
+
+@pytest.mark.parametrize("status,error,backup", [
+    (401, {"type": "rate_limit_exceeded"}, False),
+    (403, {"code": "insufficient_quota"}, True),
+    (200, {"message": "too many requests"}, False),
+    (200, {"code": "insufficient_quota"}, True),
+])
+def test_analysis_quota_uses_wire_status_and_code(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], status: int, error: dict[str, str], backup: bool
+) -> None:
+    base, state = provider
+    reserve = tmp_path / "reserve.yaml"
+    reserve.write_text(json.dumps({"model_list": [{"model_name": "reserve", "litellm_params": {
+        "model": "openai/other", "api_base": base + "/reserve", "api_key": "fake-reserve",
+    }}]}))
+    state["script"] = [{"mode": "status", "code": status, "payload": {"error": error}},
+                       {"mode": "sse", "frames": [_content_frame("a" * 300), _finish_frame(), _usage_frame()]}]
+    if status == 200:
+        state["script"][0] = {"mode": "sse", "frames": [{"error": error}]}
+    result = run_native(tmp_path, base, f"""
+from src.analyzer import _AllModelsFailedError
+try:
+    GeminiAnalyzer()._call_litellm("prompt", {{}}, stream=True)
+except _AllModelsFailedError:
+    assert not {backup}
+else:
+    assert {backup}
+""", extra_env={"LLM_QUOTA_FALLBACK_CONFIG": str(reserve)})
+    assert result.returncode == 0, result.stderr
+    # A zero-delivery stream failure permits the existing same-account JSON fallback.
+    expected = ["fixture", "other"] if backup else (["fixture", "fixture"] if status == 200 else ["fixture"])
+    assert [r["body"]["model"] for r in state["requests"]] == expected
+
+
+def test_analysis_never_replays_delivered_short_text_or_tools(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    state["script"] = [
+        {"mode": "sse", "frames": [_content_frame("short"), _finish_frame()]},
+        {"mode": "sse", "frames": [_tool_call_frame(), _finish_frame("tool_calls")]},
+    ]
+    result = run_native(tmp_path, base, """
+from src.llm.native_transport import NativePartialDeliveryError
+for _ in range(2):
+    try:
+        GeminiAnalyzer()._call_litellm("hello", {}, stream=True)
+    except NativePartialDeliveryError:
+        continue
+    raise AssertionError("partial response accepted")
+""")
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 2
+
+
+def test_analysis_recovery_early_close_and_invalid_report_do_not_teach(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    reject = {"mode": "status", "code": 400, "payload": {"error": {"message": "unsupported parameter stream_options"}}}
+    reply = _content_frame("a" * 300)
+    reply["choices"][0]["finish_reason"] = "stop"
+    ok = {"mode": "sse", "frames": [reply, _usage_frame()]}
+    state["script"] = [reject, ok, reject, ok, ok]
+    result = run_native(tmp_path, base, """
+from src.analyzer import _AllModelsFailedError
+analyzer = GeminiAnalyzer()
+analyzer._dispatch_litellm_completion("openai/fixture", {"model": "openai/fixture", "messages": [],
+    "stream": True, "timeout": 4}, config=analyzer._get_runtime_config(), stream_consumer=next)
+try:
+    analyzer._call_litellm("hello", {}, stream=True, response_validator=analyzer._validate_json_response)
+except _AllModelsFailedError:
+    pass
+else:
+    raise AssertionError("invalid report accepted")
+analyzer._call_litellm("hello", {}, stream=True)
+""")
+    assert result.returncode == 0, result.stderr
+    assert ["stream_options" in r["body"] for r in state["requests"]] == [True, False, True, False, True]
+
+
+def test_analysis_prechecks_every_deployment_before_dispatch(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    result = run_native(tmp_path, base, """
+from src.llm.native_transport import resolve_native_plan, NativeProviderError
+from src.llm.analysis_transport import dispatch_analysis
+p = {"model":"openai/fixture","api_key":"fixture","api_base":base}
+for key, override in [("default_headers", {"Authorization":"unexpected"}), ("headers", {"X-Key":"bad"}),
+                      ("extra_body", {"model":"other"}), ("extra_body", {"stream": False})]:
+    entries = [{"model_name":"demo","litellm_params":item} for item in (p, {**p, key:override})]
+    try:
+        dispatch_analysis(resolve_native_plan("demo",entries), {"messages":[],"timeout":3})
+    except NativeProviderError:
+        continue
+    raise AssertionError(key)
+""")
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 0
+
+
+@pytest.mark.parametrize("different_host", [False, True])
+def test_analysis_authorized_order_and_headers(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], different_host: bool
+) -> None:
+    base, state = provider
+    other = base.replace("127.0.0.1", "localhost") if different_host else base
+    state["script"] = [
+        {"mode": "status", "code": code, "cookie": True} for code in (503, 429, 503)
+    ] + [{"mode": "sse", "frames": [_content_frame("a" * 300), _finish_frame()]}]
+    result = run_native(tmp_path, base, """
+analyzer = GeminiAnalyzer()
+cfg = analyzer._get_runtime_config()
+def entry(label, alias, url):
+    return {"model_name": alias, "litellm_params": {"model": "openai/fixture", "api_base": url + "/" + label,
+        "api_key": "fake-" + label, "extra_headers": {"X-Fixture-Account": label}}}
+cfg.llm_model_list = [entry("A","openai/fixture",base), entry("C","openai/fixture",sys.argv[1].replace(
+    "127.0.0.1", "localhost") if __DIFFERENT__ else base), entry("B","backup",base), entry("X","forbidden",base)]
+cfg.litellm_fallback_models = ["backup"]
+cfg.quota_fallback_deployment = entry("R","reserve",base)
+run = ResearchRun(30)
+with run.bind():
+    analyzer._call_litellm("prompt", {}, stream=True)
+assert len(run.attempts) == 4
+""".replace("__DIFFERENT__", str(different_host)))
+    assert result.returncode == 0, result.stderr
+    assert [req["path"] for req in state["requests"]] == [f"/v1/{x}/chat/completions" for x in "ACRB"]
+    for req, label in zip(state["requests"], "ACRB"):
+        headers = {key.lower(): value for key, value in req["headers"].items()}
+        assert headers["host"] == (other if label == "C" else base).split("/")[2]
+        assert req["auth_values"] == ["Bearer fake-" + label]
+        assert headers["x-fixture-account"] == label and "cookie" not in headers
+
+
+def test_analysis_redirect_no_replay(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
+    base, state = provider
+    state["script"] = [{"mode": "status", "code": 307, "location": base + "/forbidden"}]
+    result = run_native(tmp_path, base, """
+from src.analyzer import _AllModelsFailedError
+try:
+    GeminiAnalyzer()._call_litellm("hello", {}, stream=True)
+except _AllModelsFailedError:
+    pass
+else:
+    raise AssertionError("redirect accepted")
+""")
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 1
+
+
+def test_analysis_does_not_retry_an_already_omitted_parameter(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    state["script"] = [{"mode": "status", "code": 400, "payload": {
+        "error": {"message": "unsupported parameter: temperature"},
+    }}]
+    result = run_native(tmp_path, base, """
+from src.analyzer import _AllModelsFailedError
+try:
+    GeminiAnalyzer()._call_litellm("hello", {}, stream=True)
+except _AllModelsFailedError:
+    pass
+else:
+    raise AssertionError("400 accepted")
+""", deployments=[{"model_name": "openai/gpt-6.3-astra", "api_base": base, "api_key": "fake"}],
+        extra_env={"LITELLM_MODEL": "openai/gpt-6.3-astra"})
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 1
+    assert "temperature" not in state["requests"][0]["body"]
+
+
+def test_analysis_raw_usage_stream_and_json(tmp_path: Path, provider: tuple[str, dict[str, Any]]) -> None:
+    base, state = provider
+    samples = [None, {}, {"total_tokens": 0}, {"prompt_tokens": 3}, {"prompt_tokens": 3, "completion_tokens": 2},
+               {"total_tokens": True}, {"total_tokens": 1.5}, {"total_tokens": 2**80}]
+    for usage in samples:
+        frames = [_content_frame("a" * 300), _finish_frame()]
+        if usage is not None:
+            frames += [_usage_frame(), {"choices": [{"index": 0, "delta": {}, "usage": usage}]}]
+        state["script"].extend([{"mode": "sse", "frames": frames}, {"usage": usage}])
+    result = run_native(tmp_path, base, """
+from src.llm.usage import normalize_litellm_usage
+analyzer = GeminiAnalyzer()
+run = ResearchRun(60)
+with run.bind():
+    for expected in SAMPLES:
+        for stream in (True, False):
+            analyzer._call_litellm("hello", {}, stream=stream)
+            a = run.attempts[-1]
+            if expected is None:
+                assert not a.usage_provided
+                continue
+            assert a.usage_presence == "provided", a.usage_presence
+            total = expected.get("total_tokens", 0)
+            assert a.usage_provided == (expected if type(total) is int else {}), a.usage_provided
+            if type(total) is not int or total > 2**63:
+                assert normalize_litellm_usage(a.usage_provided, model="fixture")["normalized_total_tokens"] is None
+""".replace("SAMPLES", repr(samples)))
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 2 * len(samples)
+
+
+@pytest.mark.parametrize("before_send", [True, False])
+def test_analysis_cancel_during_connection_or_headers(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], before_send: bool
+) -> None:
+    base, state = provider
+    state["script"] = [] if before_send else [{"mode": "drip_headers", "for_seconds": 5}]
+    result = run_native(tmp_path, base, """
+import socket, threading
+before_send = BEFORE_SEND
+entered, release = threading.Event(), threading.Event()
+real = socket.getaddrinfo
+def delayed(host, port, *args, **kwargs):
+    if host == "127.0.0.1":
+        entered.set()
+        assert release.wait(6)
+    return real(host, port, *args, **kwargs)
+run = ResearchRun(15)
+analyzer = GeminiAnalyzer()
+if before_send:
+    socket.getaddrinfo = delayed
+def cancel():
+    if before_send:
+        assert entered.wait(4)
+    else:
+        deadline = time.monotonic() + 4
+        while not json.load(urllib.request.urlopen(base + "/state"))["count"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    run.stop("cancelled")
+worker = threading.Thread(target=cancel)
+worker.start()
+try:
+    with run.bind():
+        analyzer._call_litellm("hello", {"timeout_seconds": 5}, stream=True)
+except Exception:
+    assert len(run.attempts) == 1
+    a = run.attempts[0]
+    assert a.outbound == (not before_send), a.status
+    assert a.usage_record_id is None
+    assert a.status == ("stopped_pre_outbound" if before_send else "cancelled_in_flight"), a.status
+else:
+    raise AssertionError("cancel ignored")
+finally:
+    release.set()
+    worker.join()
+for t in threading.enumerate():
+    if t.name == "native-transport-pump":
+        t.join(3)
+        assert not t.is_alive()
+with ResearchRun(10).bind():
+    assert analyzer.generate_text("permit") == '{"status":"ok"}'
+""".replace("BEFORE_SEND", str(before_send)))
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == (1 if before_send else 2)
+    assert state["requests"][-1]["body"]["messages"][-1]["content"] == "permit"
