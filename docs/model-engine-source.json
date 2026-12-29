@@ -74,5 +74,38 @@
       "source": "src/core/stock_execution_context.py",
       "blob": "5147596b5d18e47a088577e0ab5772be4411f142"
     }
-  }
+  },
+  "selective": {
+    "src/agent/llm_adapter.py": {
+      "source": "src/agent/llm_adapter.py",
+      "blob": "109ffc57981b02814bd223fc92e055f1c8361305",
+      "lines": [
+        1176,
+        1309
+      ],
+      "scope": "Pair adjacent tool results by ID and isolate older turns. Keep local deployment checks, stream validation and execution.",
+      "tests": [
+        "tests/test_agent_native_transport.py",
+        "tests/test_agent_stream_lifecycle.py"
+      ]
+    }
+  },
+  "local": {
+    "src/llm/__init__.py": "Lightweight package entry",
+    "src/llm/analysis_transport.py": "Deployment checks, response evidence and dispatch",
+    "src/llm/attempt.py": "Per-request ledger",
+    "src/llm/concurrency.py": "Admission and cancellation",
+    "src/llm/errors.py": "Business error classification",
+    "src/llm/generation_params.py": "Local parameter compatibility",
+    "src/llm/native_transport.py": "Local call contract",
+    "src/llm/usage.py": "Usage attribution"
+  },
+  "tests": [
+    "tests/test_analysis_engine_source.py",
+    "tests/test_llm_native_transport.py",
+    "tests/test_model_attempt_ledger.py",
+    "tests/test_model_concurrency.py",
+    "tests/test_llm_usage.py",
+    "tests/test_report_usage_attribution.py"
+  ]
 }
