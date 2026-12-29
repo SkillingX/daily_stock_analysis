@@ -231,6 +231,9 @@ class _AnalysisPump(local._ResponsePump):
                 if body and (usage := _usage(body)) is not None:
                     body = {**body, "usage": usage}
                 local._raise_if_quota(self.status, body)
+                if self.status == 200 and exc.error_code == "non_sse_json_response":
+                    # The engine consumed the response without delivering any delta.
+                    raise local.NativeStreamIncompleteError("Expected SSE, received JSON") from exc
                 if isinstance(exc, types.NativeTimeoutError):
                     raise local.NativeTimeoutError("Model timeout", timeout_phase="response_total") from exc
                 cls = local.NativeAuthenticationError if self.status == 401 else local.NativeHTTPStatusError

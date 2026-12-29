@@ -131,7 +131,7 @@ class NativePartialDeliveryError(NativeProviderError):
 
 
 class NativeStreamIncompleteError(NativeProviderError):
-    """纯元数据流干净结束：零交付（无文本、无工具 delta）且无终结帧。
+    """流式响应仅含元数据或返回 JSON，未交付文本、工具增量或终结帧。
 
     与 :class:`NativePartialDeliveryError` 互斥：本类只描述零交付——失败
     部署的元数据帧不构成任何可重放内容，``failoverable=True``，经

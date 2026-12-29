@@ -3493,3 +3493,19 @@ for url in ("", base):
 ''')
     assert result.returncode == 0, result.stderr
     assert [{k.lower(): v for k, v in r["headers"].items()}.get("x-fixture-account") for r in state["requests"]] == ["b", None]
+
+
+def test_analysis_json_instead_of_stream_falls_back_once_without_delivery(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    base, state = provider
+    state["script"] = [{"content": "wrong protocol"}, {"content": "accepted"}]
+    result = run_native(tmp_path, base, """
+run = ResearchRun(15)
+with run.bind():
+    text, _, _ = GeminiAnalyzer()._call_litellm("hello", {"timeout_seconds": 5}, stream=True)
+    assert text == "accepted", text
+    assert [a.outbound for a in run.attempts] == [True, True]
+""")
+    assert result.returncode == 0, result.stderr
+    assert [r["body"].get("stream") for r in state["requests"]] == [True, None]
