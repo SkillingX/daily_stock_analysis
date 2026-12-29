@@ -1711,14 +1711,16 @@ deployment = NativeDeployment(
     api_base=base,
     api_key="direct-key",
 )
-from src.llm.analysis_transport import dispatch_analysis
-stream = dispatch_analysis(
-    NativePlan(deployment.alias, (deployment,)), dict(
+from src.llm.analysis_transport import _send, resolve_analysis_deployments
+[entry] = resolve_analysis_deployments(NativePlan(deployment.alias, (deployment,)))
+stream = _send(
+    entry,
     messages=[{"role": "user", "content": "hi"}],
     max_tokens=32,
     stream=True,
     timeout=10.0,
-))
+)
+assert stream._attempt is None
 first = next(iter(stream))
 assert first["choices"][0]["delta"]["content"] == "DIRECT-VISIBLE", first
 try:
