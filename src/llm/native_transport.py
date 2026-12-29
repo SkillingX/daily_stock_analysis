@@ -1658,32 +1658,11 @@ def native_completion_text(
     call_kwargs: dict[str, Any],
     *,
     config: "Config",
-    logger: Any | None = None,
     allow_quota_backup: bool = False,
 ) -> str:
-    """非流式原生请求的共享文本 shim（issue #186）。
-
-    产业链/研究评分等既有 ``limited_completion(litellm.completion)``
-    直调点在原生 opt-in 下的统一出口：经 :func:`dispatch_native_plan`
-    发送一次物理请求（admission、逐请求审计与预算语义与 #183 完全一致），
-    再按响应字典契约提取首个 choice 的文本内容。``config`` 是调用方解析
-    别名/计划时所用的同一份快照，贯穿预算、MiniMax effort、生成参数与
-    恢复缓存键——别名解析与实际发送之间即使发生设置保存也不错配。请求
-    准备与 Agent/分析路径同源：按计划部署的 wire 模型做 MiniMax
-    thinking/effort 整形，生成参数（温度指令 + 已学习的参数恢复缓存）由
-    :func:`apply_litellm_generation_params` 统一套用；生成参数被网关拒绝
-    时经 :func:`call_litellm_with_param_recovery` 按共享恢复机制重试一次
-    并按 ``config.llm_model_list`` 键记忆。调用方未给显式正 ``timeout``
-    时套用配置的 ``llm_stream_response_timeout`` 每调用硬上限，避免无界
-    请求占住并发名额；显式预算原样保留。
-    返回空字符串表示响应无文本内容（与既有 ``content or ""`` 语义一致），
-    结构失败原样抛出，由调用方既有异常分支兜底。
-    """
-    from src.llm.errors import call_litellm_with_param_recovery
-    from src.llm.generation_params import (
-        apply_litellm_generation_params,
-        apply_minimax_reasoning_params,
-    )
+    """共享报告、摘要和重排的非流式文本出口。仅显式授权的请求允许一次限额备用。"""
+    from src.llm.analysis_transport import dispatch_analysis
+    from src.llm.generation_params import apply_minimax_reasoning_params
 
     effective_kwargs = dict(call_kwargs)
     timeout = effective_kwargs.get("timeout")
@@ -1693,10 +1672,6 @@ def native_completion_text(
         # LiteLLM 路径自身有默认请求超时）。显式正预算原样保留；该值经
         # dispatch 的共享预算传导到参数恢复重试与备用部署。
         effective_kwargs["timeout"] = float(config.llm_stream_response_timeout)
-    # 共享既有 Agent/分析路径的 MiniMax/generation 准备：整形对象是别名
-    # 解析出的各部署 wire 模型（entry_params.model 自带 provider 限定，
-    # 别名本身不含模型名——直传会漏掉匹配）；生成参数随后统一套用，
-    # 进程内已学习的参数恢复经此读取，重复提取不再重发已知被拒参数。
     wire_models = [
         str(deployment.entry_params.get("model") or deployment.wire_model)
         for deployment in plan.deployments
@@ -1704,22 +1679,9 @@ def native_completion_text(
     effective_kwargs = apply_minimax_reasoning_params(
         effective_kwargs, wire_models, config.minimax_reasoning_effort
     )
-    effective_kwargs = apply_litellm_generation_params(
-        effective_kwargs,
-        plan.alias,
-        effective_kwargs.get("temperature"),
-        model_list=config.llm_model_list,
-    )
     started_at = monotonic()
     try:
-        payload = call_litellm_with_param_recovery(
-            lambda kwargs: dispatch_native_plan(plan, kwargs),
-            model=plan.alias,
-            call_kwargs=effective_kwargs,
-            model_list=config.llm_model_list,
-            logger=logger,
-            log_label="[NativeTransport]",
-        )
+        payload = dispatch_analysis(plan, effective_kwargs)
     except NativeRateLimitError:
         backup = getattr(config, "quota_fallback_deployment", None)
         if not allow_quota_backup or not isinstance(backup, dict) or backup["model_name"] == plan.alias:
@@ -1734,7 +1696,7 @@ def native_completion_text(
 
         return native_completion_text(
             reserve, dict(call_kwargs, model=reserve.alias, timeout=remaining),
-            config=model_attempt_config(config, reserve.alias), logger=logger,
+            config=model_attempt_config(config, reserve.alias),
         )
     choices = payload.get("choices") if isinstance(payload, dict) else None
     if choices and isinstance(choices[0], dict):

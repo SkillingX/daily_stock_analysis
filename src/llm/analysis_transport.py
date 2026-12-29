@@ -75,7 +75,11 @@ def _prepare(
     data = dict(kwargs, _dsa_disable_env_expansion=True)
     if stream:
         data.setdefault("stream_options", {"include_usage": True})
-    return _prepare_protocol_request(entry, messages, stream, data)
+    prepared = _prepare_protocol_request(entry, messages, stream, data)
+    if not stream:
+        # Existing non-streaming clients (including vision) omit the flag entirely.
+        prepared[2].pop("stream", None)
+    return prepared
 
 
 def _usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:

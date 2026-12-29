@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - [改进] 普通个股分析和共用文本生成入口沿用固定版本的上游模型请求与解码，保留逐请求审计、账号隔离和备用授权，参数纠正仅在当前部署生效（#205）。
+- [改进] 产业链提取、研究评分直调、图片识股、热点摘要与候选重排共用上游模型引擎，按实际部署处理生成参数，保留各入口的限额备用权限和失败处理（#208）。
 - [改进] 深度投研首屏补充判断依据与后续观察，维度子报告及基本面、财务和板块专项使用更直接的研究表述，并明确增速差的方向与单位（#201）。
 - [修复] 调度派生的 Serenity 产业链报告不再被模型拒绝工具参数：`analyze_capacity_outlook` 的 `benchmark_utilization` 参数类型从非法的 `float` 改为标准 `number`，工具其余契约不变。
 - [修复] 调度状态/日志 API 不再对同一轮任务同时显示 running 与终态：已被终态覆盖的 running 开始行在排序与分页前排除，终态与历史记录原样保留，见 `docs/scheduled-watchlist-user-guide.md` §4.4。

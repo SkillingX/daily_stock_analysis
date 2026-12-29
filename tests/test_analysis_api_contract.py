@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 try:
     from api.app import create_app
@@ -2917,7 +2917,7 @@ class ImageStockExtractorContractTestCase(unittest.TestCase):
                      openai_base_url="https://example.test/v1")
         response = {"choices": [{"message": {"content": '["600519"]'}}]}
         with patch("src.services.image_stock_extractor.get_config", return_value=cfg), \
-             patch("src.services.image_stock_extractor.dispatch_native_plan", return_value=response) as mock_completion:
+             patch("src.llm.analysis_transport.dispatch_analysis", return_value=response) as mock_completion:
             result = _call_litellm_vision("base64data", "image/jpeg")
 
         self.assertEqual(result, '["600519"]')
