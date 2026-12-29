@@ -145,7 +145,7 @@ def _run_market_review_background(
     lock_token: Optional[_MarketReviewExecutionLock] = None,
     config: Optional[Config] = None,
     query_id: Optional[str] = None,
-) -> None:
+) -> dict[str, Any]:
     """Run market review after the API response has been accepted."""
     from src.core.market_review import run_market_review
 
@@ -178,16 +178,11 @@ def _run_market_review_background(
         if not report:
             raise RuntimeError("大盘复盘未返回可持久化报告")
         if hasattr(report, "report"):
-            return cast(
-                None,
-                {
-                    "result": cast(Any, report).report,
-                    "market_review_payload": getattr(
-                        report, "market_review_payload", None
-                    ),
-                },
-            )
-        return cast(None, {"result": report})
+            return {
+                "result": cast(Any, report).report,
+                "market_review_payload": getattr(report, "market_review_payload", None),
+            }
+        return {"result": report}
     finally:
         _release_market_review_lock(lock_token)
 

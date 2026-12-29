@@ -3085,14 +3085,15 @@ for expected in ("passed", "failed"):
     ] * 2
 
 
-@pytest.mark.parametrize(("scheduled", "save"), [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize(("mode", "save"), [("schedule", True), ("schedule", False), ("api", True), ("api", False), ("cli", True)])
 def test_scheduled_market_review_requires_readable_history(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]], scheduled: bool, save: bool,
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], mode: str, save: bool,
 ) -> None:
     base, state = provider
     state["script"] = [{"content": '{"selected":[2]}'}]
     from tests.test_scheduler_llm_routing import write_kimi_profile
 
+    scheduled = mode == "schedule"
     profile = tmp_path / "scheduler.yaml"
     write_kimi_profile(profile, base, "daily")
     result = run_native(tmp_path, base, f'''
@@ -3104,16 +3105,29 @@ MarketAnalyzer.get_market_overview = lambda self: MarketOverview(date="2026-01-0
 MarketAnalyzer.search_market_news = lambda self: [{{"title":"first news"}}, {{"title":"selected news"}}]
 if not {save}:
     DatabaseManager.save_analysis_history = lambda *args, **kwargs: 0
-mode = ["--schedule", "--no-run-immediately"] if {scheduled} else ["--market-review"]
-sys.argv = ["main.py", *mode, "--force-run", "--no-notify"]
-with patch("main._setup_bootstrap_logging"), patch("main._setup_runtime_logging"), patch("src.scheduler.run_with_schedule") as run:
-    assert main.main() == 0
-if {scheduled}:
-    tasks = run.call_args.kwargs["daily_tasks"]
-    next(t["task"] for t in tasks if t["name"] == "market_review")()
+if {mode == "api"}:
+    from api.v1.endpoints.schedule import trigger_task
+    from src.config import get_config
+    from src.services.task_queue import get_task_queue
+    queue = get_task_queue()
+    task_id = trigger_task(None, "market_review", get_config()).task_id
+    for _ in range(300):
+        task = queue.get_task(task_id)
+        if task.status.value in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    assert task.status.value == ({"'completed'" if save else "'failed'"}), task
+else:
+    mode = ["--schedule", "--no-run-immediately"] if {scheduled} else ["--market-review"]
+    sys.argv = ["main.py", *mode, "--force-run", "--no-notify"]
+    with patch("main._setup_bootstrap_logging"), patch("main._setup_runtime_logging"), patch("src.scheduler.run_with_schedule") as run:
+        assert main.main() == 0
+    if {scheduled}:
+        tasks = run.call_args.kwargs["daily_tasks"]
+        next(t["task"] for t in tasks if t["name"] == "market_review")()
 db = sqlite3.connect(os.environ["DATABASE_PATH"])
 assert db.execute("SELECT total_tokens FROM llm_usage WHERE call_type='market_review'").fetchall() == [(18,)]
-if {scheduled}:
+if {mode != "cli"}:
     status = db.execute("SELECT status FROM scheduled_task_log WHERE task_name='market_review' ORDER BY id DESC").fetchone()
     assert status == ({"'success'" if save else "'failed'"},), status
 reports = db.execute("SELECT raw_result FROM analysis_history").fetchall()
@@ -3222,8 +3236,9 @@ assert GeminiAnalyzer().generate_text("new") == "current"
     assert requests[5]["body"]["messages"][0]["content"][1]["type"] == "image_url"
 
 
+@pytest.mark.parametrize("invalid", [{"unexpected_parameter": "true"}, {"api_key": "os.environ/ABSENT_FIXTURE_KEY"}])
 def test_settings_preflight_blocks_invalid_selected_yaml_group(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    invalid: dict[str, str], tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:
     base, state = provider
     result = run_native(tmp_path, base, '''
@@ -3246,7 +3261,7 @@ else:
     raise AssertionError("invalid group accepted")
 ''', deployments=[
         {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key"},
-        {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key", "unexpected_parameter": "true"},
+        {"model_name": "openai/fixture", "api_base": base, "api_key": "fixture-key", **invalid},
     ])
     assert result.returncode == 0, result.stderr
     assert not state["requests"]

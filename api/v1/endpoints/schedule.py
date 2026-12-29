@@ -23,7 +23,7 @@ from api.v1.schemas.schedule import (
 from src.config import Config
 from src.repositories.scheduled_task_log_repo import ScheduledTaskLogRepository
 from src.services.task_queue import get_task_queue
-from src.storage import get_db
+from src.storage import has_persisted_history_ref
 
 if TYPE_CHECKING:
     from src.core.scheduled_task_lock import TaskLockToken
@@ -231,19 +231,6 @@ def _build_default_args() -> argparse.Namespace:
     )
 
 
-def _has_persisted_history_ref(refs: List[Tuple[str, str]]) -> bool:
-    """复核至少一个 (stock_code, query_id) 已持久化（双列精确查询）。
-
-    run_full_analysis 的 refs 取自 pipeline 内存结果，history 写入失败（返回
-    0）时仍非空，不得作为成功依据；查询异常交由外层任务守卫记 failed 并释放锁。
-    """
-    db = get_db()
-    return any(
-        db.search_analysis_history(stock_code=stock_code, query_id=query_id, limit=1)
-        for stock_code, query_id in refs
-    )
-
-
 def _run_watchlist_task(
     config: Config,
 ) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
@@ -293,7 +280,7 @@ def _run_watchlist_background(
                 if analysis_run is None
                 else "run_full_analysis 未产出任何股票报告（详见运行日志）"
             )
-        if not _has_persisted_history_ref(analysis_run[1]):
+        if not has_persisted_history_ref(analysis_run[1]):
             raise RuntimeError(
                 "run_full_analysis 返回的股票报告均未持久化到分析历史（详见运行日志）"
             )
@@ -323,7 +310,7 @@ def _run_watchlist_background(
 
 def _run_market_review_background_logged(
     config: Config, lock_token: Any, query_id: str
-) -> None:
+) -> dict[str, Any]:
     """Run market review in the background with task-log bookkeeping.
 
     Reuses analysis.py's ``_run_market_review_background`` (which releases the
@@ -341,7 +328,7 @@ def _run_market_review_background_logged(
         started_at=scheduled_at,
     )
     try:
-        _run_market_review_background(
+        result = _run_market_review_background(
             send_notification=True,
             override_region=None,
             lock_token=lock_token,
@@ -355,6 +342,7 @@ def _run_market_review_background_logged(
             started_at=scheduled_at,
             finished_at=datetime.now(),
         )
+        return result
     except Exception as exc:
         logger.exception("Manual trigger failed for market_review: %s", exc)
         task_repo.save(
@@ -364,3 +352,4 @@ def _run_market_review_background_logged(
             started_at=scheduled_at,
             detail={"error": str(exc)},
         )
+        raise

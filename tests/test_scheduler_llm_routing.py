@@ -641,6 +641,10 @@ assert entries[0]["run_immediately"] is False
 # 任务前重载：改写专用 YAML 端点后，回调内的 reload 必须生效。
 yaml_path = Path(os.environ["ENV_FILE"]).with_name("scheduler.yaml")
 yaml_path.write_text(yaml_path.read_text().replace("/scheduler/v1", "/scheduler-reloaded/v1"))
+save_loss = os.getenv("FIXTURE_SAVE_LOSS") == "true"
+if save_loss:
+    from src.storage import DatabaseManager
+    DatabaseManager.save_analysis_history = lambda self, *args, **kwargs: 0
 entries[0]["task"]()
 
 db = sqlite3.connect(os.environ["DATABASE_PATH"])
@@ -648,7 +652,7 @@ status = db.execute(
     "SELECT status FROM scheduled_task_log WHERE task_name = 'watchlist_analysis' "
     "ORDER BY id DESC LIMIT 1"
 ).fetchone()
-assert status and status[0] == "success", status
+assert status and status[0] == ("failed" if save_loss else "success"), status
 usage = db.execute(
     "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis' ORDER BY id"
 ).fetchall()
@@ -659,6 +663,9 @@ assert usage == expected, usage
 rows = db.execute(
     "SELECT code, raw_result, query_id FROM analysis_history WHERE code = '600519'"
 ).fetchall()
+if save_loss:
+    assert not rows and not serenity_calls
+    sys.exit(0)
 assert len(rows) == 1 and "候选联动的本机验收报告" in rows[0][1], rows
 assert get_config().litellm_model == "openai/kimi-coding-plan"
 
@@ -670,9 +677,9 @@ assert serenity_calls == [
 '''
 
 
-@pytest.mark.parametrize("quota", [False, True])
+@pytest.mark.parametrize(("quota", "save_loss"), [(False, False), (True, False), (False, True)])
 def test_scheduler_registered_callback_runs_batch_through_reload(
-    quota: bool,
+    quota: bool, save_loss: bool,
     tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
 ) -> None:
     """真实注册回调（issue #184）：Kimi 套餐形状专用 YAML 在任务前重载后生效，
@@ -687,6 +694,9 @@ def test_scheduler_registered_callback_runs_batch_through_reload(
         state["quota"] = True
         with env_file.open("a") as f:
             f.write(f"\nSCHEDULER_LLM_QUOTA_FALLBACK_CONFIG={tmp_path / 'api.yaml'}\n")
+    if save_loss:
+        with env_file.open("a") as f:
+            f.write("\nFIXTURE_SAVE_LOSS=true\n")
     result = run_process(env_file, _SCHEDULER_CALLBACK_BATCH_SCRIPT, timeout=240)
     assert result.returncode == 0, result.stdout + result.stderr
     wire = state["requests"]

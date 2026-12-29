@@ -1547,7 +1547,11 @@ def main() -> int:
                         from src.scheduler import stop_requested
 
                         if analysis_run:
+                            from src.storage import has_persisted_history_ref
+
                             _, analyzed_history_refs = analysis_run
+                            if not stop_requested() and not has_persisted_history_ref(analyzed_history_refs):
+                                raise RuntimeError("run_full_analysis 未产出可回读的股票报告")
                             spawned = 0
                             for code, history_query_id in analyzed_history_refs:
                                 # issue #66：每次后台报告衍生前都检查停止意图；

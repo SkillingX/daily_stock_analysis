@@ -479,6 +479,8 @@ def bounded_analyze(self, code, report_type, **kwargs):
     )
     result.success = True
     result.query_id = f"q-{code}"
+    from src.storage import get_db
+    assert get_db().save_analysis_history(result, result.query_id, "detailed", None)
     return result
 
 

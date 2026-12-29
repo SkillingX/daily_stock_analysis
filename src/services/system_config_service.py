@@ -1063,23 +1063,30 @@ class SystemConfigService:
             entries = Config._channels_to_model_list([
                 channel for channel in config.llm_channels if channel["name"] == channel_name.lower()
             ])
-        saved = resolve_native_plan(resolved_model, entries)
         native_deployment = build_draft_native_deployment(
             model=resolved_model,
             base_url=base_url,
             api_key=selected_api_key,
         )
         wire_models = [resolved_model]
-        if saved and selected_api_key:
-            for candidate in saved.deployments:
+        if selected_api_key:
+            from src.llm.generation_params import _resolve_litellm_model_list_entries
+
+            # Match before group resolution. A missing sibling credential makes
+            # the entire plan unavailable, not a new draft of the surviving row.
+            group = _resolve_litellm_model_list_entries(resolved_model, entries)
+            for index, row in enumerate(group):
+                params = row.get("litellm_params") or {}
                 if (
-                    candidate.wire_model == native_deployment.wire_model
-                    and candidate.api_base == native_deployment.api_base
-                    and candidate.api_key == selected_api_key
+                    str(params.get("model") or "").strip() == resolved_model
+                    and str(params.get("api_base") or "").strip() == native_deployment.api_base
+                    and str(params.get("api_key") or "") == selected_api_key
                 ):
-                    if not analysis_plan_ready(saved):
+                    saved = resolve_native_plan(resolved_model, group)
+                    if not saved or not analysis_plan_ready(saved):
                         native_reason = "Invalid deployment in the configured model group"
-                    native_deployment = candidate
+                        break
+                    native_deployment = saved.deployments[index]
                     wire_models = ["openai/" + d.wire_model for d in saved.deployments]
                     break
 
