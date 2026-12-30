@@ -32,16 +32,21 @@ MiniMax 搜索仍由搜索服务调用。行情、通知、任务时间不受引
 
 回环验证用 `python -m pytest tests/test_agent_native_transport.py tests/test_agent_stream_lifecycle.py tests/test_deep_research_lifecycle.py tests/test_report_usage_attribution.py`。
 
-### 同步与类型差异
+### 同步与本地差异
 
-17 个文件中 13 个与来源字节一致。以下 4 个在清单中另记 `local_blob`，没有关闭类型检查。可用 `git diff <blob> <local_blob>` 查看已入库的对象差异；工作区尚未提交时，用 `git show <commit>:<source> | diff -u - <本地路径>`。
+17 个文件中 12 个与来源字节一致。以下 5 个在清单中另记 `local_blob`，没有关闭类型检查。可用 `git diff <blob> <local_blob>` 查看已入库的对象差异；工作区尚未提交时，用 `git show <commit>:<source> | diff -u - <本地路径>`。
 
 | 文件 | 本地最小差异 |
 | --- | --- |
 | anthropic_transport.py | 工具块列表中的赋值表达式使用独立变量，避免沿用前一个非空字典的类型 |
+| native_engine.py | 唯一行为差异。流式请求收到 HTTP 200 普通 JSON 时，声明或探测到的 JSON 沿用非流式 32 MiB 上限，超限拒绝，HTTP 错误和 HTML 仍限 64 KiB。从已解码对象提取白名单用量，随协议错误交给现有审计入口，不保留响应预览 |
 | native_resolve.py | 推断函数返回类型包含原有的 None，调用方继续过滤空结果 |
 | openai_transport.py | 两处先读取 extra_body 再判断 Mapping，让检查器识别同一个值 |
 | vertex_auth.py | 文件路径先初始化为空，验证存在后使用 |
+
+普通 JSON 不作为流式交付。首笔失败请求优先记顶层 `usage`，缺少对象时读取 `choices[0].usage`。普通分析在剩余预算内回退时单独记账。例如首笔上报 7、回退上报 5，两个尝试分别关联 7 和 5 的审计行。无法转换为整数的明细不影响其他有效计数。显式 0 保留，缺报或无有效计数时归一化总量为 NULL。
+
+上游能传递等价证据后，移除 `native_engine.py` 本地差异及其清单中的 `local_blob` 和 `scope`，更新来源测试中的差异列表，复跑 `test_analysis_json_instead_of_stream_falls_back_once_without_delivery`。如需提前撤销，整体回退本次用量修复提交，无需改库，首笔用量将重新缺失。
 
 后续同步先核对上游提交与源对象，优先移除上游已解决的差异，再更新清单。离线运行 `python -m pytest tests/test_analysis_engine_source.py tests/test_llm_native_transport.py` 核对本地对象和回环行为，同时运行 Pyright、mypy。回环验证不代表真实供应商已开通或线上已切换。
 
@@ -54,7 +59,7 @@ git diff -M --name-status "$OLD" "$NEW" -- src/llm src/core/stock_execution_cont
 git diff "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
 ```
 
-检查新增导入、依赖声明、接口及增删改名，未解释的差异先停止。仅在临时目录按 `files` 映射从 `git show "$NEW:$source"` 取源文件，逐项核对 `git rev-parse "$NEW:$source"`，重审类型差异，再与工作树比较。禁止整目录覆盖。`selective` 只手工复核移植片段，`local` 由本项目维护。同步更新清单的提交、源对象、本地差异及片段出处，重跑清单中的测试、类型检查和业务验收。同版重跑应无差异。
+检查新增导入、依赖声明、接口及增删改名，未解释的差异先停止。仅在临时目录按 `files` 映射从 `git show "$NEW:$source"` 取源文件，逐项核对 `git rev-parse "$NEW:$source"`，重审四处类型调整和一处用量审计差异，再与工作树比较。禁止整目录覆盖。`selective` 只手工复核移植片段，`local` 由本项目维护。同步更新清单的提交、源对象、本地差异及片段出处，重跑清单中的测试、类型检查和业务验收。同版重跑应无差异。
 
 ## 配置与迁移
 

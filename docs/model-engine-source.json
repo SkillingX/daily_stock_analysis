@@ -8,7 +8,9 @@
     },
     "src/llm/native_engine.py": {
       "source": "src/llm/native_engine.py",
-      "blob": "92466e39810c976322976273fb2e0827f3e8bf5a"
+      "blob": "92466e39810c976322976273fb2e0827f3e8bf5a",
+      "local_blob": "5cfc93d78c97715a74a43b9ab21e2f356b14b9ae",
+      "scope": "Read declared or detected non-SSE JSON within the non-stream response limit and carry only allow-listed usage on the protocol error."
     },
     "src/llm/native_pool.py": {
       "source": "src/llm/native_pool.py",

@@ -64,6 +64,7 @@ from src.llm.native_types import (
     looks_like_html,
     sanitize_error_message,
 )
+from src.llm.usage import raw_chat_usage, sanitized_provider_usage
 
 logger = logging.getLogger(__name__)
 
@@ -1347,11 +1348,13 @@ def _open_stream_attempt(
                     )
                 return None, in_band_err
 
+        # Local audit: carry only reported counts from this already decoded response.
+        usage = raw_chat_usage(parsed_obj) if isinstance(parsed_obj, Mapping) else None
         raise NativeBadRequestError(
             f"Streaming endpoint returned {content_type_label or 'JSON'} instead of text/event-stream",
             status_code=resp.status_code,
             provider=entry.provider,
-            body=json_text[:512],
+            body={"usage": sanitized_provider_usage(usage)} if usage is not None else None,
             secrets=secrets,
             error_code="non_sse_json_response",
         )
@@ -1472,8 +1475,8 @@ def _open_stream_attempt(
                 cancel_check=cancel_check,
                 provider=entry.provider,
                 secrets=secrets,
-                max_bytes=_MAX_ERROR_BODY_BYTES,
-                raise_on_limit=False,
+                max_bytes=_MAX_NON_STREAM_BODY_BYTES,
+                raise_on_limit=True,
             )
             json_text = raw_json.decode("utf-8-sig", errors="replace")
         except httpx.TimeoutException as exc:
@@ -1552,8 +1555,8 @@ def _open_stream_attempt(
                         cancel_check=cancel_check,
                         provider=entry.provider,
                         secrets=secrets,
-                        max_bytes=_MAX_ERROR_BODY_BYTES,
-                        raise_on_limit=False,
+                        max_bytes=_MAX_NON_STREAM_BODY_BYTES,
+                        raise_on_limit=True,
                         initial_chunk=combined_lead,
                     )
                     json_text = raw_json.decode("utf-8-sig", errors="replace")

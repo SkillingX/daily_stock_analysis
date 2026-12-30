@@ -140,8 +140,11 @@ class NativeStreamIncompleteError(NativeProviderError):
     预算内同模型非流式安全回退；Agent 保持既有终结证据失败终局。
     """
 
-    def __init__(self, message: str, *, failoverable: bool = True) -> None:
+    def __init__(
+        self, message: str, *, failoverable: bool = True, body: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(message, failoverable=failoverable)
+        self.body = body
         # 消费阶段事实：该错误由流消费边界产生（区别于预流出站失败），
         # 调用方据此裁定部署机会用尽后的安全回退路径。
         self.stream_phase = "consumed"

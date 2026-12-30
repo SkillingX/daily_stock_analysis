@@ -29,6 +29,7 @@ from src.llm.openai_transport import parse_chat_completion_stream_chunk, parse_o
 from src.llm.sse import SSEStreamState, iter_sse_json_events
 from src.llm.transport import _prepare_protocol_request
 from src.llm.upstream_errors import classify_litellm_generation_param_error
+from src.llm.usage import raw_chat_usage
 
 
 def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
@@ -98,15 +99,6 @@ def _prepare(
     return prepared
 
 
-def _usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
-    value = raw.get("usage")
-    choices = raw.get("choices")
-    if not isinstance(value, Mapping) and choices and isinstance(choices[0], Mapping):
-        value = choices[0].get("usage")
-    # Publish presence + sanitized fields atomically under the existing attempt lock.
-    return dict(value) if isinstance(value, Mapping) else None
-
-
 class _AnalysisPump(local._ResponsePump):
     """Run one admitted upstream request and capture usage before normalization."""
 
@@ -130,7 +122,7 @@ class _AnalysisPump(local._ResponsePump):
     def _parse(
         self, entry: types.DeploymentSpec, raw: Mapping[str, Any], secrets: Iterable[str]
     ) -> types.NativeCompletionResponse:
-        self.latest = _usage(raw)
+        self.latest = raw_chat_usage(raw)
         # In-band failures reach the audit writer through the exception body.
         payload = {**raw, "usage": self.latest if raw.get("error") else None}
         local._raise_if_quota(200, payload)
@@ -143,7 +135,7 @@ class _AnalysisPump(local._ResponsePump):
         for _, raw in iter_sse_json_events(
             parts, state=state, provider=entry.provider, secrets=secrets, cancel_check=cancel
         ):
-            observed = _usage(raw)
+            observed = raw_chat_usage(raw)
             if observed is not None:
                 self.latest = observed
             # The upstream parser fills missing indices and coerces them to int.
@@ -228,12 +220,12 @@ class _AnalysisPump(local._ResponsePump):
                 self._execute()
             except types.NativeAPIError as exc:
                 body = exc.body if isinstance(exc.body, dict) else None
-                if body and (usage := _usage(body)) is not None:
+                if body and (usage := raw_chat_usage(body)) is not None:
                     body = {**body, "usage": usage}
                 local._raise_if_quota(self.status, body)
                 if self.status == 200 and exc.error_code == "non_sse_json_response":
                     # The engine consumed the response without delivering any delta.
-                    raise local.NativeStreamIncompleteError("Expected SSE, received JSON") from exc
+                    raise local.NativeStreamIncompleteError("Expected SSE, received JSON", body=body) from exc
                 if isinstance(exc, types.NativeTimeoutError):
                     raise local.NativeTimeoutError("Model timeout", timeout_phase="response_total") from exc
                 cls = local.NativeAuthenticationError if self.status == 401 else local.NativeHTTPStatusError

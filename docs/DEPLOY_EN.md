@@ -8,6 +8,10 @@ The [source manifest](model-engine-source.json) pins the ZhuLinsen revision. Ind
 
 Keep existing `LITELLM_CONFIG`, `litellm_params`, channel names and legacy keys. Use explicit OpenAI-compatible Chat Completions endpoints. `LLM_NATIVE_TRANSPORT` no longer selects a different implementation. Do not install the LiteLLM SDK. The API handles manual jobs. Scheduled processes can select a dedicated deployment via `SCHEDULER_LITELLM_CONFIG`. [Role-specific fallback settings](LLM_CONFIG_GUIDE_EN.md) remain separate.
 
+When a streaming request returns ordinary HTTP 200 JSON, the engine passes only allow-listed usage counts from the decoded object to the protocol error. Declared and detected JSON share the 32 MiB non-stream response limit. Oversized bodies are rejected. HTTP errors and HTML retain their 64 KiB cap. Invalid numeric strings in usage details do not discard valid totals. Top-level `usage` takes precedence over `choices[0].usage`. The failed attempt and any fallback have separate audit rows. An explicit zero is preserved. Missing or unusable counts leave the normalized total NULL.
+
+Once upstream carries equivalent evidence, drop the engine patch and its `local_blob` and `scope`, update the source test and rerun `test_analysis_json_instead_of_stream_falls_back_once_without_delivery`. Reverting the entire accounting fix earlier restores the missing first count and requires no schema change.
+
 Run in a clean worktree with the previous and candidate Git objects available. Set `NEW` to the full candidate SHA. The diff commands require jq.
 
 ```bash
@@ -18,7 +22,7 @@ git diff -M --name-status "$OLD" "$NEW" -- src/llm src/core/stock_execution_cont
 git diff "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
 ```
 
-Stop on drift, unexplained dependencies, deletions, renames or interface changes. Stage only mapped files in a temporary directory. Verify each source object against `git rev-parse "$NEW:$source"`. Review the four documented type adjustments, the selective Agent history changes and locally maintained files separately. Refresh the manifest and rerun its checks, type checks and business tests. Repeating the same revision should leave no diff.
+Stop on drift, unexplained dependencies, deletions, renames or interface changes. Stage only mapped files in a temporary directory. Verify each source object against `git rev-parse "$NEW:$source"`. Review the four documented type adjustments, the usage change in `native_engine.py`, the selective Agent history changes and locally maintained files separately. Refresh the manifest and rerun its checks, type checks and business tests. Repeating the same revision should leave no diff.
 
 In an isolated installation, use the private configuration for route validation. Run the frozen workflow with an empty environment file and no inherited provider credentials.
 

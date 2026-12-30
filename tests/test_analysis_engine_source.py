@@ -1,4 +1,4 @@
-"""Check the recorded upstream copy offline, including the four documented type deltas."""
+"""Check the recorded upstream copy offline, including four type adjustments and one audit change."""
 
 import hashlib
 import json
@@ -17,6 +17,13 @@ def test_analysis_engine_blob(path: str) -> None:
     content = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
     header = f"blob {len(content)}\0".encode("ascii")
     assert hashlib.sha1(header + content, usedforsecurity=False).hexdigest() == entry.get("local_blob", entry["blob"])
+
+
+def test_documented_local_deltas() -> None:
+    assert {path for path, entry in FILES.items() if "local_blob" in entry} == {
+        "src/llm/anthropic_transport.py", "src/llm/native_resolve.py", "src/llm/openai_transport.py",
+        "src/llm/vertex_auth.py", "src/llm/native_engine.py",
+    }
 
 
 def test_sync_scope_excludes_local_and_selective_code() -> None:

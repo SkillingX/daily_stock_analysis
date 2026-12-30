@@ -110,7 +110,8 @@ def provider() -> Iterator[tuple[str, dict[str, Any]]]:
                         self.send_header("Location", behavior["location"])
                     if behavior.get("cookie"):
                         self.send_header("Set-Cookie", "account=A; Path=/")
-                    self.send_header("Content-Type", "application/json")
+                    if content_type := behavior.get("content_type", "application/json"):
+                        self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
@@ -3495,17 +3496,52 @@ for url in ("", base):
     assert [{k.lower(): v for k, v in r["headers"].items()}.get("x-fixture-account") for r in state["requests"]] == ["b", None]
 
 
+@pytest.mark.parametrize(("location", "content_type", "reported", "expected"), [
+    ("top", "application/json", 7, 7),
+    ("choice", "text/plain", 7, 7),
+    ("choice", None, 7, 7),
+    ("top", "application/json", 0, 0),
+    ("choice", "application/json", True, None),
+    ("missing", "application/json", None, None),
+])
 def test_analysis_json_instead_of_stream_falls_back_once_without_delivery(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], location: str,
+    content_type: str | None, reported: int | None, expected: int | None,
 ) -> None:
     base, state = provider
-    state["script"] = [{"content": "wrong protocol"}, {"content": "accepted"}]
+    choice: dict[str, Any] = {"message": {"role": "assistant", "content": "private-response" + "x" * 70000}}
+    payload: dict[str, Any] = {"choices": [choice]}
+    if location != "missing":
+        if location == "top":
+            choice["usage"] = {"total_tokens": 99}
+        (payload if location == "top" else choice)["usage"] = {
+            "total_tokens": reported,
+            "extra": "private-usage",
+            "prompt_tokens_details": {"cached_tokens": "²" if location == "top" else "5" * 5000},
+        }
+    state["script"] = [
+        {"mode": "status", "code": 200, "payload": payload, "content_type": content_type},
+        {"content": "accepted", "usage": {"total_tokens": 5}},
+    ]
     result = run_native(tmp_path, base, """
+import os, sqlite3
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope
 run = ResearchRun(15)
-with run.bind():
+with run.bind(), attempt_scope(ENTRY_ANALYSIS, "protocol_replay"):
     text, _, _ = GeminiAnalyzer()._call_litellm("hello", {"timeout_seconds": 5}, stream=True)
-    assert text == "accepted", text
-    assert [a.outbound for a in run.attempts] == [True, True]
-""")
+assert text == "accepted", text
+first, second = run.attempts
+assert first.outbound and second.outbound and first.attempt_id != second.attempt_id
+assert (first.status, second.status) == ("provider_error", "ok")
+expected = EXPECTED
+assert first.usage_provided == ({} if expected is None else {"total_tokens": expected}), first
+assert second.usage_provided == {"total_tokens": 5}
+with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+    rows = db.execute("SELECT id, total_tokens, normalized_total_tokens, provider_usage_json FROM llm_usage ORDER BY id").fetchall()
+assert [r[:3] for r in rows] == [(first.usage_record_id, expected or 0, expected), (second.usage_record_id, 5, 5)], rows
+assert "private-" not in repr(rows)
+""".replace("EXPECTED", repr(expected)))
     assert result.returncode == 0, result.stderr
+    assert "private-" not in result.stdout + result.stderr
+    assert "int()" not in result.stderr
     assert [r["body"].get("stream") for r in state["requests"]] == [True, None]

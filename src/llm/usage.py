@@ -138,6 +138,15 @@ def _exceeds_storable_range(value: Optional[int]) -> bool:
     return value is not None and value > _MAX_STORABLE_TOKEN_COUNT
 
 
+def raw_chat_usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Prefer top-level usage, falling back to the first Chat Completions choice."""
+    value = raw.get("usage")
+    choices = raw.get("choices")
+    if not isinstance(value, Mapping) and isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        value = choices[0].get("usage")
+    return dict(value) if isinstance(value, Mapping) else None
+
+
 def sanitized_provider_usage(usage: Mapping[str, Any]) -> Dict[str, Any]:
     """Public allow-listed view of a provider-reported usage payload."""
     sanitized = _sanitize_raw_usage(dict(usage))
@@ -752,7 +761,11 @@ def _as_int(value: Any) -> Optional[int]:
     if isinstance(value, str):
         text = value.strip()
         if text and (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
-            return int(text)
+            try:
+                return int(text)
+            except ValueError:
+                # Non-decimal digits or strings exceeding Python's integer conversion limit.
+                return None
     return None
 
 
