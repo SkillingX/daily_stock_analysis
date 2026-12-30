@@ -11,7 +11,10 @@ import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.config import Config
 
 import httpx
 
@@ -25,7 +28,7 @@ from src.llm.generation_params import (
     remember_litellm_generation_param_recovery,
 )
 from src.llm.native_resolve import ALLOWED_REQUEST_DEFAULT_KEYS, resolve_deployment
-from src.llm.openai_transport import parse_chat_completion_stream_chunk, parse_openai_response
+from src.llm.openai_transport import iter_openai_stream_chunks, parse_chat_completion_stream_chunk, parse_openai_response
 from src.llm.sse import SSEStreamState, iter_sse_json_events
 from src.llm.transport import _prepare_protocol_request
 from src.llm.upstream_errors import classify_litellm_generation_param_error
@@ -86,14 +89,101 @@ def analysis_plan_ready(plan: local.NativePlan | None) -> bool:
         return False
 
 
+def _research_entry(config: Config) -> types.DeploymentSpec:
+    """Use one explicit deployment. Never inherit routing, recovery or request overrides."""
+    invalid = ValueError("Invalid DEEP_RESEARCH_LITELLM_CONFIG deployment")
+    deployments = config.research_deployments
+    if not deployments or len(deployments) != 1:
+        raise invalid
+    item = deployments[0]
+    if set(item) != {"model_name", "litellm_params"}:
+        raise invalid
+    params = item["litellm_params"]
+    if set(params) - {"model", "api_base", "api_key", "api_surface", "reasoning_effort", "store"}:
+        raise invalid
+    effort = params.get("reasoning_effort", "medium")
+    if (params.get("api_surface") != "responses" or effort not in ("medium", "high")
+            or params.get("store", False) is not False):
+        raise invalid
+    alias, model, base, key = item["model_name"], params.get("model"), params.get("api_base"), params.get("api_key")
+    for value in (alias, model, base, key):
+        if (not isinstance(value, str) or not value or not value.isascii() or not value.isprintable()
+                or " " in value or value.startswith(("os.environ/", "$"))):
+            raise invalid
+    if not model.startswith("openai/") or not all(model.split("/")):
+        raise invalid
+    try:
+        url = httpx.URL(base)
+        path = url.path.lower().rstrip("/")
+        if (url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment
+                or any(c in base for c in "%?#\\") or "//" in path or "/chat/completions" in path
+                or "/responses" in path.removesuffix("/responses")):
+            raise invalid
+        entry = resolve_deployment(model, alias=alias, params={
+            **params, "reasoning_effort": effort, "_dsa_disable_env_expansion": True,
+        })
+    except (httpx.InvalidURL, ValueError, types.NativeAPIError):
+        raise invalid from None
+    if (isinstance(entry, types.Unsupported) or entry.protocol != "openai_responses"
+            or entry.api_key != key or entry.wire_model != model.removeprefix("openai/")
+            or entry.endpoint_url != base.rstrip("/").removesuffix("/responses") + "/responses"):
+        raise invalid
+    return entry
+
+
+def preflight_research_text(config: Config) -> str:
+    """Exercise the same request builder offline. Return only the effective effort."""
+    entry = _research_entry(config)
+    body = _prepare(entry, [{"role": "user", "content": "probe"}], True, {"max_output_tokens": 1})[2]
+    return str(body["reasoning"]["effort"])
+
+
+def generate_research_text(config: Config, prompt: str, *, max_output_tokens: int) -> str:
+    """Generate text in one admitted stream without global candidates or parameter retries."""
+    from src.llm.attempt import ENTRY_NARRATE, attempt_scope_if_unbound
+
+    if (not isinstance(prompt, str) or not prompt.strip()
+            or type(max_output_tokens) is not int or max_output_tokens <= 0):
+        raise ValueError("Expected text and a positive output budget")
+    entry = _research_entry(config)
+    with attempt_scope_if_unbound(ENTRY_NARRATE, "research_text"):
+        stream = limited_completion(
+            partial(_send, entry), model=entry.alias, messages=[{"role": "user", "content": prompt}],
+            max_output_tokens=max_output_tokens, stream=True, timeout=config.llm_stream_response_timeout,
+            _native_stream_windows=(config.llm_stream_first_chunk_timeout, config.llm_stream_idle_chunk_timeout),
+        )
+        try:
+            parts: list[str] = []
+            for chunk in stream:
+                parts.append(local.extract_stream_text(chunk))
+                if stream.finish_reason and (stream.finish_reason != "stop" or not any(p.strip() for p in parts)):
+                    if stream.delivered_chars or stream.delivered_tool_calls:
+                        raise local.NativePartialDeliveryError(
+                            "Incomplete research text", delivered_chars=stream.delivered_chars,
+                            delivered_tool_calls=stream.delivered_tool_calls, cause="invalid_payload",
+                        )
+                    raise local.NativeStreamIncompleteError("Empty research text", failoverable=False)
+            return "".join(parts)
+        finally:
+            stream.close()
+
+
 def _prepare(
     entry: types.DeploymentSpec, messages: list[dict[str, Any]], stream: bool, kwargs: Mapping[str, Any]
 ) -> types.PreparedRequest:
     # Keep the pinned deployment policy (including YAML defaults) in one place.
     data = dict(kwargs, _dsa_disable_env_expansion=True)
-    if stream:
+    if stream and entry.protocol == "openai_chat":
         data.setdefault("stream_options", {"include_usage": True})
     prepared = _prepare_protocol_request(entry, messages, stream, data)
+    if entry.protocol == "openai_responses":
+        body = prepared[2]
+        if (body.get("reasoning") != {"effort": entry.request_defaults.get("reasoning_effort")}
+                or body.get("stream") is not True or body.get("store") is not False
+                or body.get("max_output_tokens") != kwargs["max_output_tokens"]
+                or body.get("model") != entry.wire_model or not body.get("input")
+                or body.keys() - {"model", "input", "stream", "store", "max_output_tokens", "reasoning", "include"}):
+            raise ValueError("Invalid Responses request")
     if not stream:
         # Existing non-streaming clients (including vision) omit the flag entirely.
         prepared[2].pop("stream", None)
@@ -137,6 +227,28 @@ class _AnalysisPump(local._ResponsePump):
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]
     ) -> Iterator[types.NativeStreamChunk]:
         """Capture reported usage and reject malformed tool delivery before normalization."""
+        if entry.protocol == "openai_responses":
+            # Upstream normalizes totals and discards usage on failure. Observe each
+            # event before handing it back to the unmodified protocol decoder.
+            def observed_events() -> Iterator[bytes]:
+                for name, event in iter_sse_json_events(
+                    parts, provider=entry.provider, secrets=secrets, cancel_check=cancel
+                ):
+                    response = event.get("response")
+                    for source in (event, response):
+                        if isinstance(source, Mapping) and isinstance(source.get("usage"), dict):
+                            self.latest = source["usage"]
+                    kind = event.get("type") or name
+                    if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
+                        raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
+                    if kind == "response.completed" and isinstance(response, Mapping) and (
+                        response.get("status") not in (None, "completed", "incomplete") or response.get("error")
+                    ):
+                        raise local.NativeProviderError("Conflicting Responses terminal", failoverable=False)
+                    yield f"event: {name}\ndata: {json.dumps(event)}\n\n".encode()
+
+            yield from iter_openai_stream_chunks(entry, observed_events(), secrets, cancel)
+            return
         state = SSEStreamState()
         for _, raw in iter_sse_json_events(
             parts, state=state, provider=entry.provider, secrets=secrets, cancel_check=cancel
@@ -229,6 +341,10 @@ class _AnalysisPump(local._ResponsePump):
                 body = exc.body if isinstance(exc.body, dict) else None
                 if body and (usage := raw_chat_usage(body)) is not None:
                     body = {**body, "usage": usage}
+                if self.entry.protocol == "openai_responses" and self.status == 200:
+                    if isinstance(exc, types.NativeRateLimitError):
+                        raise local.NativeRateLimitError("Responses rate limited", status_code=200) from exc
+                    raise local.NativeStreamIncompleteError("Responses stream failed", body=body) from exc
                 local._raise_if_quota(self.status, body)
                 if self.status == 200 and exc.error_code == "non_sse_json_response":
                     # The engine consumed the response without delivering any delta.

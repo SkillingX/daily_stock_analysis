@@ -139,3 +139,19 @@ ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture 
 核对输出的源码身份和工作区差异。逐样本对照 `model_transport.loopback_requests`、`ledger_outbound`、`ledger_transport_observed` 与 `effective_request_controls.wire_observed_loopback`。后者是实际收包，`config.effective_controls` 只推导部署策略应用前的参数。缺关键事实的样本允许部分完成，必须复核降级原因。旧版需在其独立源码树重跑，`--label old` 只改变标签。预检和回环都无法验证真实供应商的结束帧、用量、工具或报告质量。
 
 回滚同时恢复上版引擎、业务代码、来源清单、依赖、配置和 Web 产物。保留候选写入后的库、报告及缓存，复核用量页面、历史报告、专项固定版本、导出和计划时间，并确认缓存命中没有新增模型请求。
+
+## 独立验证 Responses 文本
+
+可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。仅供下述文本入口使用，未接入业务报告、工具或调度进程。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
+
+1. 在隔离环境中设置示例引用的 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。地址使用渠道 API 根路径（如 `https://example.org/v1`）或完整的 `/responses` 端点，不含查询、片段、用户信息或 Chat 路径。模型名首个 `openai/` 是协议前缀，其余部分原样发送。示例实际发送 `openai/gpt-6-luna`，请按渠道调整。
+2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。配置错误时专用入口拒绝发送。
+3. 运行 `python scripts/check_tool_deps.py --routes --json`，检查所有已配置路由和 `research_responses` 档位。离线预检不验证权限、额度或网络。
+4. 只有在允许计费且已设置独立 `DATABASE_PATH` 时才执行下面的真实请求。沿用流式超时与并发限制，单次发送，不做参数纠正、重试或切换。深研按实际收到的用量写入 `llm_usage`，包括失败时已收到的实报。缺报不补零入库。HTTP 200 后仍可能出现流内失败，限流证据不能定位具体故障层。
+
+```python
+from src.config import Config
+from src.llm.analysis_transport import generate_research_text
+
+print(generate_research_text(Config.get_instance(), "Reply only OK", max_output_tokens=1024))
+```

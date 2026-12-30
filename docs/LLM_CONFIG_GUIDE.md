@@ -6,6 +6,8 @@
 
 Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指定独立的[限额备用模型](llm-native-transport.md#限额备用模型)，默认关闭。
 
+可选的 `DEEP_RESEARCH_LITELLM_CONFIG` 仅用于[独立验证 Responses 文本](llm-native-transport.md#独立验证-responses-文本)，不切换报告。
+
 ## 快速配置
 
 使用同一 OpenAI 兼容服务提供的地址、密钥和模型。将下例中的地址和模型替换为实际值。系统会拼接 /chat/completions，仅填写密钥不会自动选择官方端点。

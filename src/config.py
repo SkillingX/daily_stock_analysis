@@ -1104,6 +1104,8 @@ class Config:
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
     litellm_config_path: Optional[str] = None
+    # None: disabled. Empty: explicitly configured but unreadable, never fall back.
+    research_deployments: Optional[List[Dict[str, Any]]] = field(default=None, repr=False)
     # Kept for callers reading the effective transport.
     llm_native_transport: str = "native"
     # Internal metadata: which config layer actually produced llm_model_list
@@ -2196,6 +2198,11 @@ class Config:
             quota_fallback_deployment=quota_fallback_deployment,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
+            research_deployments=(
+                cls._parse_litellm_yaml(research_path, dedicated=True)
+                if not scheduler and (research_path := os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip())
+                else None
+            ),
             llm_native_transport=llm_native_transport,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,
@@ -2878,7 +2885,9 @@ class Config:
         )
 
     @classmethod
-    def _parse_litellm_yaml(cls, config_path: str, *, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    def _parse_litellm_yaml(
+        cls, config_path: str, *, env: Optional[Dict[str, str]] = None, dedicated: bool = False
+    ) -> List[Dict[str, Any]]:
         """Read model_list from a compatible YAML file. Router settings are ignored.
 
         Supports the ``os.environ/VAR_NAME`` syntax for secret references.
@@ -2898,7 +2907,7 @@ class Config:
         path = Path(config_path)
         if not path.is_absolute():
             path = Path(__file__).parent.parent / path
-        if not path.exists():
+        if not dedicated and not path.exists():
             _logger.warning(f"LITELLM_CONFIG file not found: {path}")
             return []
 
@@ -2906,9 +2915,12 @@ class Config:
             with open(path, encoding="utf-8") as f:
                 yaml_config = yaml.safe_load(f) or {}
         except Exception as e:
-            _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
+            if not dedicated:
+                _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
             return []
 
+        if not isinstance(yaml_config, dict) or (dedicated and set(yaml_config) != {"model_list"}):
+            return []
         model_list = yaml_config.get("model_list", [])
         if not isinstance(model_list, list):
             _logger.warning("LITELLM_CONFIG: model_list must be a list")
@@ -2916,6 +2928,8 @@ class Config:
 
         # Resolve os.environ/ references in string params
         for entry in model_list:
+            if not isinstance(entry, dict) or not isinstance(entry.get("litellm_params", {}), dict):
+                return []
             params = entry.get("litellm_params", {})
             for key in list(params.keys()):
                 val = params.get(key)

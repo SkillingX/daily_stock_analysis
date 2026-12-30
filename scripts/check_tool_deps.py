@@ -64,11 +64,17 @@ def main() -> int:
     report = preflight()
     if args.routes:
         from src.config import Config, model_attempt_config
-        from src.llm.analysis_transport import analysis_plan_ready
+        from src.llm.analysis_transport import analysis_plan_ready, preflight_research_text
         from src.llm.native_transport import resolve_opted_in_native_plan
 
         for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
             config = load()
+            if config.research_deployments is not None:
+                try:
+                    report["research_responses"] = preflight_research_text(config)
+                except ValueError:
+                    print("Invalid DEEP_RESEARCH_LITELLM_CONFIG", file=sys.stderr)
+                    return 1
             if config.litellm_config_path and config.llm_models_source != "litellm_config":
                 print(f"{role}: configured model YAML did not load", file=sys.stderr)
                 return 1
@@ -91,6 +97,8 @@ def main() -> int:
             status = check["status"]
             suffix = "" if status == "ok" else f" — {check['error']}"
             print(f"  [{status}] {check['check']}{suffix}")
+        if "research_responses" in report:
+            print(f"  research responses: {report['research_responses']} (offline)")
         print(f"  versions: {report['versions']}")
         print(f"  preflight: {report['status']}")
     return 0 if report["status"] == "ok" else 1

@@ -4,6 +4,8 @@
 
 For separate API and Scheduler processes, `SCHEDULER_LITELLM_CONFIG` selects a dedicated single-deployment YAML for scheduled model calls, while the API retains its regular model configuration. The Scheduler ignores the regular API fallback list and rejects invalid dedicated configuration. Set `LLM_QUOTA_FALLBACK_CONFIG` for API/CLI or `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` for scheduled reports to opt in to a separate single-deployment YAML with a distinct alias. HTTP 429 or explicit quota errors before content or tool delivery allow one switch within the original time budget. Both options default to off. See [process model routing](./scheduler-model-routing.md) (Chinese) for configuration, restart, manual-trigger behavior, verification, and rollback.
 
+Optional `DEEP_RESEARCH_LITELLM_CONFIG` selects one [Responses text deployment](examples/litellm_deep_research.example.yaml) for isolated verification only. Set the referenced GPT base URL and key. Run `python scripts/check_tool_deps.py --routes` offline. The default effort is `medium`, with `high` available after reloading the YAML. Reports and scheduler routing are unchanged. Unset the path and reload to disable.
+
 ## Quick start
 
 Set the gateway URL, key and model from the same OpenAI-compatible service. Replace the example URL and model below. The server appends /chat/completions. A key alone does not select a public endpoint.

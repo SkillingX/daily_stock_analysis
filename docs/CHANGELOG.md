@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 增加深研专用 Responses 流式文本验证入口，支持离线预检、medium / high 和逐请求计量，现有报告路由不变。
+
 - [修复] 图片识股按每次实际模型请求记录用量，重试分别计量，未出站不记账。用量页新增图片识股分类。
 
 - [修复] 普通分析按 LLM_STREAM_MIN_RESPONSE_CHARS 检查流式正文长度，默认 200 字符。已交付的短响应不重放。同步更新中英文模型指南、YAML 模板和超时说明。
