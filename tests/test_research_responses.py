@@ -256,18 +256,25 @@ def test_stopped_before_send(route: Route) -> None:
 
 def test_routes_cli(route: Route, tmp_path: Path) -> None:
     """Run the actual offline CLI against a valid and a broken deployment."""
+    import os
     import subprocess
     import sys
 
     load, state = route
     load(reasoning_effort="high")
     cmd = [sys.executable, "scripts/check_tool_deps.py", "--routes", "--json"]
-    valid = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    # --routes checks every configured role. Only pass the fixture's routes to
+    # the subprocess, even when the invoking shell has a separate model setup.
+    env = {key: os.environ[key] for key in (
+        "PATH", "HOME", "LANG", "TMPDIR", "ENV_FILE", "DATABASE_PATH",
+        "DEEP_RESEARCH_LITELLM_CONFIG", "TEST_RESEARCH_KEY",
+    ) if key in os.environ}
+    valid = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=45)
     assert valid.returncode == 0
     assert json.loads(valid.stdout)["research_responses"] == "high"
     assert "test-key" not in valid.stdout + valid.stderr
     (tmp_path / "dedicated.yaml").write_text("model_list: [test-key")
-    bad = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    bad = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=45)
     assert bad.returncode != 0 and "DEEP_RESEARCH_LITELLM_CONFIG" in bad.stderr
     assert "test-key" not in bad.stdout + bad.stderr
     assert state["count"] == 0
