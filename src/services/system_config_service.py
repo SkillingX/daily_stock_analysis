@@ -46,7 +46,6 @@ from src.core.config_registry import (
     get_field_definition,
     get_registered_field_keys,
 )
-from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.generation_params import (
     apply_litellm_generation_params,
     apply_minimax_reasoning_params,
@@ -1045,14 +1044,58 @@ class SystemConfigService:
         ]
         selected_api_key = api_keys[0] if api_keys else ""
 
+        from src.llm.analysis_transport import analysis_plan_ready, dispatch_analysis
         from src.llm.native_transport import (
+            NativePlan,
             build_draft_native_deployment,
             native_draft_block_reason,
+            resolve_native_plan,
         )
 
         native_reason = native_draft_block_reason(
             model=resolved_model, base_url=base_url
         )
+        # A changed URL or key is a new account. Never borrow credentials
+        # or private headers from a saved channel for that draft.
+        config = Config.get_instance()
+        entries = config.llm_model_list
+        if config.llm_channels:
+            # Keep every sibling for alias preflight. Only match the named
+            # channel when deciding whether this draft owns the saved headers.
+            entries = [
+                {**entry, "channel_name": channel["name"]}
+                for channel in config.llm_channels
+                for entry in Config._channels_to_model_list([channel])
+            ]
+        native_deployment = build_draft_native_deployment(
+            model=resolved_model,
+            base_url=base_url,
+            api_key=selected_api_key,
+        )
+        wire_models = [resolved_model]
+        if selected_api_key:
+            from src.llm.generation_params import _resolve_litellm_model_list_entries
+
+            # Match before group resolution. A missing sibling credential makes
+            # the entire plan unavailable, not a new draft of the surviving row.
+            group = _resolve_litellm_model_list_entries(resolved_model, entries)
+            for index, row in enumerate(group):
+                if config.llm_channels and row["channel_name"] != channel_name.lower():
+                    continue
+                params = row.get("litellm_params") or {}
+                if (
+                    str(params.get("model") or "").strip() == resolved_model
+                    and str(params.get("api_base") or "").strip() == native_deployment.api_base
+                    and str(params.get("api_key") or "") == selected_api_key
+                ):
+                    saved = resolve_native_plan(resolved_model, group)
+                    if not saved or not analysis_plan_ready(saved):
+                        native_reason = "Invalid deployment in the configured model group"
+                        break
+                    native_deployment = saved.deployments[index]
+                    wire_models = ["openai/" + d.wire_model for d in saved.deployments]
+                    break
+
         if native_reason is not None:
             return self._build_llm_channel_result(
                 success=False,
@@ -1078,12 +1121,6 @@ class SystemConfigService:
                     "Skipped because the base channel test did not pass",
                 ),
             )
-        native_deployment = build_draft_native_deployment(
-            model=resolved_model,
-            base_url=base_url,
-            api_key=selected_api_key,
-        )
-
         call_kwargs: Dict[str, Any] = {
             "model": resolved_model,
             "messages": [{"role": "user", "content": "Reply with OK"}],
@@ -1097,31 +1134,19 @@ class SystemConfigService:
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             resolved_model,
-            self._get_runtime_llm_temperature(),
-        )
-        call_kwargs = apply_minimax_reasoning_params(
-            call_kwargs,
-            [resolved_model],
-            Config.get_instance().minimax_reasoning_effort,
+            config.llm_temperature,
         )
 
         try:
-            from functools import partial
-
-            from src.llm.concurrency import limited_completion
-            from src.llm.native_transport import native_completion
+            # A draft authorizes this endpoint only, including capability probes.
+            plan = NativePlan(alias=resolved_model, deployments=(native_deployment,))
 
             def _dispatch(kwargs: Dict[str, Any]) -> Any:
-                return limited_completion(partial(native_completion, native_deployment), **kwargs)
+                params = apply_minimax_reasoning_params(kwargs, wire_models, config.minimax_reasoning_effort)
+                return dispatch_analysis(plan, params)
 
             started_at = time.perf_counter()
-            response = call_litellm_with_param_recovery(
-                _dispatch,
-                model=resolved_model,
-                call_kwargs=call_kwargs,
-                logger=logger,
-                log_label="[LLM channel test]",
-            )
+            response = _dispatch(call_kwargs)
             latency_ms = int((time.perf_counter() - started_at) * 1000)
             content, parse_error_code, parse_error, parse_reason = (
                 self._extract_llm_completion_content(response)
@@ -1455,7 +1480,7 @@ class SystemConfigService:
             )
             for index, chunk in enumerate(stream):
                 content = cls._extract_llm_stream_chunk_content(chunk)
-                if content:
+                if content.strip():
                     latency_ms = int((time.perf_counter() - started_at) * 1000)
                     return cls._build_llm_capability_result(
                         capability="stream",
@@ -1589,11 +1614,6 @@ class SystemConfigService:
             call_kwargs,
             resolved_model,
             0.0,
-        )
-        call_kwargs = apply_minimax_reasoning_params(
-            call_kwargs,
-            [resolved_model],
-            Config.get_instance().minimax_reasoning_effort,
         )
         return call_kwargs
 
@@ -3116,6 +3136,7 @@ class SystemConfigService:
         self, values: Dict[str, str]
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Check the same deployments as runtime without installing a new singleton."""
+        from src.llm.analysis_transport import analysis_plan_ready
         from src.llm.native_transport import resolve_opted_in_native_plan
 
         path = values.get("LITELLM_CONFIG", "").strip()
@@ -3136,7 +3157,7 @@ class SystemConfigService:
         snapshot = Config(llm_model_list=entries, openai_api_keys=keys, openai_base_url=base)
 
         def check(alias: str, key: str, label: str, category: str) -> Dict[str, Any]:
-            if alias and (not path or entries) and resolve_opted_in_native_plan(alias, snapshot):
+            if alias and (not path or entries) and analysis_plan_ready(resolve_opted_in_native_plan(alias, snapshot)):
                 return self._setup_check(key, label, category, True, "configured", f"已配置模型 {alias}")
             return self._setup_check(
                 key, label, category, True, "needs_action", f"模型 {alias or '未配置'} 缺少可用部署",
@@ -3361,15 +3382,6 @@ class SystemConfigService:
         if not SystemConfigService._is_safe_base_url(models_url):
             raise ValueError("LLM channel models URL points to a restricted address")
         return models_url
-
-    @staticmethod
-    def _get_runtime_llm_temperature() -> float:
-        """Return the current configured LLM temperature for ad-hoc channel tests."""
-        config = Config._load_from_env()
-        try:
-            return float(getattr(config, "llm_temperature", 0.7))
-        except (TypeError, ValueError):
-            return 0.7
 
     @classmethod
     def _build_llm_channel_result(
@@ -3653,6 +3665,12 @@ class SystemConfigService:
 
     @staticmethod
     def _classify_llm_exception(exc: Exception) -> _LLMDiagnostic:
+        from src.llm.native_transport import NativeRateLimitError
+
+        if isinstance(exc, NativeRateLimitError):
+            error = (exc.body or {}).get("error")
+            codes = " ".join(str(error.get(k, "")) for k in ("code", "type")) if isinstance(error, dict) else ""
+            return SystemConfigService._classify_llm_http_error(exc.status_code, codes.replace("_", " "))
         exc_name = type(exc).__name__.lower()
         text = str(exc).lower()
         if (
@@ -4159,40 +4177,12 @@ class SystemConfigService:
         return models, declared - seen
 
     @staticmethod
-    def _resolve_llm_settings_models(
-        effective_map: Dict[str, str]
-    ) -> Tuple[str, List[str], Set[str]]:
-        """Resolve the authoritative selectable-model source for settings views.
-
-        A usable LiteLLM YAML wins and env channels are skipped entirely;
-        otherwise env channels supply the available list plus the models
-        declared by enabled channels that are missing credentials. Returns
-        ``(source, models, declared_unavailable)`` with source ``"yaml"``,
-        ``"channel"`` or ``""``.
-        """
-        yaml_models = SystemConfigService._collect_yaml_models_from_map(effective_map)
-        if yaml_models:
-            return "yaml", yaml_models, set()
-        models, declared = SystemConfigService._collect_llm_channel_model_availability(
-            effective_map
-        )
-        return ("channel" if models else ""), models, declared
-
-    @staticmethod
     def _uses_litellm_yaml(effective_map: Dict[str, str]) -> bool:
         """Return True when a valid LiteLLM YAML config takes precedence over channels."""
         config_path = (effective_map.get("LITELLM_CONFIG") or "").strip()
         if not config_path:
             return False
         return bool(Config._parse_litellm_yaml(config_path))
-
-    @staticmethod
-    def _collect_yaml_models_from_map(effective_map: Dict[str, str]) -> List[str]:
-        """Collect declared router model names from LiteLLM YAML config."""
-        config_path = (effective_map.get("LITELLM_CONFIG") or "").strip()
-        if not config_path:
-            return []
-        return get_configured_llm_models(Config._parse_litellm_yaml(config_path))
 
     @staticmethod
     def _has_legacy_key_for_provider(
@@ -4324,9 +4314,14 @@ class SystemConfigService:
         """Validate selected primary/fallback/vision models against configured channels."""
         issues: List[Dict[str, Any]] = []
 
-        _source, available_models, declared_unavailable = (
-            SystemConfigService._resolve_llm_settings_models(effective_map)
-        )
+        path = (effective_map.get("LITELLM_CONFIG") or "").strip()
+        entries = Config._parse_litellm_yaml(path, env=effective_map) if path else []
+        available_models = get_configured_llm_models(entries)
+        declared_unavailable: Set[str] = set()
+        if not available_models:
+            available_models, declared_unavailable = (
+                SystemConfigService._collect_llm_channel_model_availability(effective_map)
+            )
         available_model_set = set(available_models)
         if not available_model_set:
             raw_channels = (effective_map.get("LLM_CHANNELS") or "").strip()
@@ -4534,6 +4529,22 @@ class SystemConfigService:
                     "actual": vision_model,
                 }
             )
+
+        if entries:
+            from src.llm.analysis_transport import analysis_plan_ready
+            from src.llm.native_transport import resolve_native_plan
+
+            selected = [primary_model or available_models[0], configured_agent_model, *fallback_models, vision_model]
+            for alias in dict.fromkeys(selected):
+                if alias in available_model_set and not analysis_plan_ready(resolve_native_plan(alias, entries)):
+                    issues.append({
+                        "key": "LITELLM_CONFIG",
+                        "code": "unsupported_transport",
+                        "message": f"Model {alias} requires a supported OpenAI-compatible deployment.",
+                        "severity": "warning" if alias == vision_model and alias not in selected[:-1] else "error",
+                        "expected": "valid model, parameters, credentials and api_base",
+                        "actual": alias,
+                    })
 
         return issues
 

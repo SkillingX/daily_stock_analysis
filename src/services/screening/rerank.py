@@ -254,7 +254,6 @@ def _send_rerank_content(
                 "max_tokens": max_tokens,
             },
             config=config,
-            logger=logger,
         )
 
 

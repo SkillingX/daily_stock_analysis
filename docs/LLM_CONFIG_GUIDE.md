@@ -282,7 +282,7 @@ GLM-5.3 原生支持 1M 上下文，模型 ID 使用 `glm-5.3`，无需 `[1m]` �
 
 复用 [GLM YAML 示例](examples/litellm_glm.example.yaml)：在根 `.env` 设置 `LITELLM_CONFIG=docs/examples/litellm_glm.example.yaml`、`LITELLM_MODEL=openai/glm-5.3`，将 `AGENT_LITELLM_MODEL` 留空以继承；密钥继续放在被忽略的 `.env` 的 `LLM_ZHIPU_API_KEY` 或进程环境中。已有进程环境优先；YAML 的模型列表优先于渠道配置。不要把真实密钥复制到 YAML。重启现有后端以清除缓存的 Agent adapter；Web 渠道编辑不会覆盖该 YAML 的模型级参数。
 
-用 `python scripts/probe_agent_model.py <request.json> --timeout 120` 可将私有的 OpenAI 格式 `messages/tools` 请求重放到当前配置模型。工具历史保留 reasoning_content 和关联 ID，脚本不执行工具，不写业务数据库，只输出耗时、结束原因、长度及 JSON 对象解析状态；会消耗模型额度。请求中的 model 等顶层字段不覆盖运行配置。不上传带凭据或私人内容的原始请求。退出 0 表示 stop 且正文为 JSON 对象，不代表内容事实正确或整份报告完成；超时、截断、仅工具调用或非法 JSON 均退出非零。
+用 `python scripts/probe_agent_model.py <request.json> --timeout 120` 可将私有的 OpenAI 格式 `messages/tools` 请求重放到当前配置模型。导入的标准工具历史保留配对的调用和结果 ID。由于无法核实来源账号，探针会过滤历史中的 `reasoning_content`。配置的 `reasoning_effort` 仍按目标部署生效。脚本不执行工具，不写业务数据库，只输出耗时、结束原因、长度及 JSON 对象解析状态。本次请求会消耗模型额度。请求中的 model 等顶层字段不覆盖运行配置。不上传带凭据或私人内容的原始请求。退出 0 表示 stop 且正文为 JSON 对象，不代表内容事实正确或整份报告完成；超时、截断、仅工具调用或非法 JSON 均退出非零。
 
 ### LLM 流式护栏与深研模型响应生命周期
 

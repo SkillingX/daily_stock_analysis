@@ -522,7 +522,7 @@ def adopt_raw_stream_usage(
     with attempt.persist_lock:
         if attempt.usage_presence != "unset":
             return
-        if not raw_usage:
+        if raw_usage is None:  # An explicit empty object carries no counts but was observed.
             attempt.usage_presence = "absent"
             return
         attempt.usage_presence = "provided"

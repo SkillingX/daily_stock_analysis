@@ -15,19 +15,16 @@ import json
 import logging
 import re
 import time
-from typing import Any, List, Optional, Tuple, cast
+from typing import List, Optional, Tuple
 
-from src.config import get_config
-from src.llm.errors import call_litellm_with_param_recovery
-from src.llm.generation_params import apply_minimax_reasoning_params
+from src.config import Config, get_config
 from src.llm.native_transport import (
-    dispatch_native_plan,
+    native_completion_text,
     resolve_opted_in_native_plan,
 )
 
 logger = logging.getLogger(__name__)
 
-# 图像识股入口的一次性「保持 LiteLLM」标签集合（原生传输 opt-in 共用判定）。
 _vision_native_labels_seen: set[str] = set()
 
 
@@ -207,9 +204,9 @@ def _parse_items_from_text(text: str) -> List[Tuple[str, Optional[str], str]]:
     return [(c, None, "medium") for c in codes]
 
 
-def _resolve_vision_model() -> str:
+def _resolve_vision_model(config: Config | None = None) -> str:
     """Determine the litellm model to use for vision."""
-    cfg = get_config()
+    cfg = config or get_config()
     # Prefer explicit vision model, then OPENAI_VISION_MODEL alias, then primary litellm model
     model = (
         cfg.vision_model or cfg.openai_vision_model or cfg.litellm_model or ""
@@ -233,7 +230,7 @@ def _call_litellm_vision(
 ) -> str:
     """Extract stock codes from an image using OpenAI-compatible vision."""
     cfg = get_config()
-    model = _resolve_vision_model()
+    model = _resolve_vision_model(cfg)
     if not model:
         raise ValueError("未配置 Vision API。请设置 LITELLM_MODEL 或相关 API Key。")
 
@@ -248,40 +245,26 @@ def _call_litellm_vision(
         }
     ]
 
-    # 原生传输 opt-in（LLM_NATIVE_TRANSPORT=native）先于 legacy 凭据解析：
-    # 已验证形态（openai 兼容 + 显式 api_base）的视觉模型经共享原生边界
-    # 直连，api_base/api_key/extra_headers 由部署自带——YAML/Channels 的
-    # Vision 专用部署不要求 legacy env key，也不套用 legacy aihubmix 头。
+    # 视觉部署自带凭据，不借用其他模型的密钥和附加头。
     native_plan = resolve_opted_in_native_plan(
         model, cfg, labels_seen=_vision_native_labels_seen
     )
-    if native_plan is not None:
-        call_kwargs: dict[str, Any] = {
+    if native_plan is None:
+        raise ValueError(f"No supported native vision deployment for {model}")
+
+    content = native_completion_text(
+        native_plan,
+        {
             "model": model,
             "messages": base_messages,
             "max_tokens": 1024,
             "timeout": VISION_API_TIMEOUT,
-        }
-        call_kwargs = apply_minimax_reasoning_params(
-            call_kwargs,
-            [model],
-            cfg.minimax_reasoning_effort,
-        )
-        payload = call_litellm_with_param_recovery(
-            lambda kwargs: dispatch_native_plan(native_plan, kwargs),
-            model=model,
-            call_kwargs=call_kwargs,
-            logger=logger,
-            log_label="[NativeTransport]",
-        )
-        native_choices = payload.get("choices") if isinstance(payload, dict) else None
-        if native_choices and isinstance(native_choices[0], dict):
-            native_content = (native_choices[0].get("message") or {}).get("content")
-            if native_content:
-                return cast(str, native_content)
+        },
+        config=cfg,
+    )
+    if not content:
         raise ValueError("Native vision returned empty response")
-
-    raise ValueError(f"No supported native vision deployment for {model}")
+    return content
 
 
 def extract_stock_codes_from_image(

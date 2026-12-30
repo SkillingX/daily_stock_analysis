@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -87,6 +88,10 @@ def test_preflight_checks_effective_vision_and_never_overrides_broken_yaml(tmp_p
     monkeypatch.setenv("OPENAI_API_BASE", "https://vision.example/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-only")
     assert main() == 0
+    from src.llm.analysis_transport import resolve_analysis_deployments
+
+    primary = resolve_opted_in_native_plan("primary", Config.get_instance())
+    assert not resolve_analysis_deployments(primary)[0].api_key
     plan = resolve_opted_in_native_plan("openai/vision", Config.get_instance())
     assert plan.deployments[0].api_base == "https://vision.example/v1"
     yaml.write_text(yaml.read_text() + "  - model_name: openai/vision\n    litellm_params:\n"
@@ -104,3 +109,64 @@ def test_aihubmix_key_never_inherits_legacy_api_base(monkeypatch):
     monkeypatch.setenv("OPENAI_API_BASE", "https://other.example/v1")
     config = Config._load_from_env()
     assert config.openai_base_url == "https://aihubmix.com/v1"
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+@pytest.mark.parametrize("selection", ["AGENT_LITELLM_MODEL", "VISION_MODEL"])
+def test_routes_validate_every_selected_deployment(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    from scripts.check_tool_deps import main
+    from src.config import Config
+
+    routes = tmp_path / "routes.yaml"
+    routes.write_text(
+        "model_list:\n"
+        "  - model_name: primary\n    litellm_params: {model: openai/chat, api_base: https://primary.example/v1}\n"
+        "  - model_name: extra\n    litellm_params: {model: openai/test, api_base: https://extra.example/v1}\n"
+        "  - model_name: extra\n    litellm_params:\n"
+        "      model: openai/test\n      api_base: https://second.example/v1\n"
+        "      allowed_openai_params: [unknown_control]\n"
+    )
+    monkeypatch.setattr(Config, "_instance", None)
+    monkeypatch.setattr("sys.argv", ["check_tool_deps", "--routes"])
+    monkeypatch.setenv("LITELLM_CONFIG", str(routes))
+    monkeypatch.setenv("LITELLM_MODEL", "primary")
+    monkeypatch.setenv(selection, "extra")
+    assert main() == 1
+
+
+def test_workflow_baseline_rejects_incomplete_agent_route() -> None:
+    from scripts.model_workflow_baseline import real_provider_preflight
+    from src.config import Config
+
+    config = Config(agent_litellm_model="research", llm_model_list=[
+        {"model_name": "research", "litellm_params": {"model": "openai/chat", "api_base": "https://test.example/v1"}},
+        {"model_name": "research", "litellm_params": {"model": "openai/broken"}},
+    ])
+    assert not real_provider_preflight(config)[0]
+
+
+@patch.dict(os.environ, {"ENV_FILE": os.devnull}, clear=True)
+@pytest.mark.parametrize("setting", ["VISION_MODEL", "OPENAI_VISION_MODEL"])
+def test_vision_preflight_cannot_borrow_quota_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str,
+) -> None:
+    from scripts.check_tool_deps import main
+    from src.config import Config
+    from src.services.image_stock_extractor import _call_litellm_vision
+
+    for alias, variable in (("primary", "LITELLM_CONFIG"), ("reserve", "LLM_QUOTA_FALLBACK_CONFIG")):
+        path = tmp_path / f"{alias}.yaml"
+        path.write_text(
+            f"model_list:\n  - model_name: {alias}\n    litellm_params:\n"
+            f"      model: openai/chat\n      api_base: https://{alias}.example/v1\n      api_key: fixture-key\n"
+        )
+        monkeypatch.setenv(variable, str(path))
+    monkeypatch.setattr(Config, "_instance", None)
+    monkeypatch.setattr("sys.argv", ["check_tool_deps", "--routes"])
+    monkeypatch.setenv("LITELLM_MODEL", "primary")
+    monkeypatch.setenv(setting, "reserve")
+    with pytest.raises(ValueError, match="No supported native vision deployment"):
+        _call_litellm_vision("fixture", "image/png")
+    assert main() == 1

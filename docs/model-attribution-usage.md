@@ -9,7 +9,7 @@
 
 ## 模型尝试账本（ModelAttempt）
 
-每次真实准入尝试（`src/llm/concurrency.py` 的 `limited_completion` / `limited_acompletion`）在当前 `ResearchRun` 上记录一条 `ModelAttempt`（`src/llm/attempt.py`）。尝试在进入传输时即入账本（状态 `in_flight`，出站尚无证据），响应或失败在**同一对象**上覆盖更新，因此取消时的 partial_ready 快照已经可见在途尝试，而不会被"尚未返回"误记为成功。`outbound` 只由传输层证据置位：本地校验失败（请求从未交给传输层）保持 `False`，实际出站数不虚增。
+每次真实准入尝试（`src/llm/concurrency.py` 的 `limited_completion`）在当前 `ResearchRun` 上记录一条 `ModelAttempt`（`src/llm/attempt.py`）。尝试在进入传输时即入账本（状态 `in_flight`，出站尚无证据），响应或失败在**同一对象**上覆盖更新，因此取消时的 partial_ready 快照已经可见在途尝试，而不会被"尚未返回"误记为成功。`outbound` 只由传输层证据置位：本地校验失败（请求从未交给传输层）保持 `False`，实际出站数不虚增。
 
 | 字段 | 语义 |
 | --- | --- |
@@ -17,8 +17,8 @@
 | `entry` / `purpose` | 业务入口与目的（见下表） |
 | `dim` | 归因维度（来自 `research_dimension`） |
 | `target_model` | 调用方配置的目标模型 |
-| `wire_model` | 实际出站模型；来源与优先级见下节「wire_model 归因」。未出站或 Router 未选择时为 `None`（未知），不伪造、不用配置 `target_model` 补造 |
-| `outbound` | 请求真实交给供应商传输层：per-call logger_fn 的 pre_api_call 事件（请求交给 SDK 传输层的交界，在途快照此时即可见出站）或 post_call/返回响应对象（携带原始用量证据）。本地校验失败（从未交给 SDK，如未选 provider）不触发这些事件，为 `False`——准入不等于出站 |
+| `wire_model` | 实际出站模型；来源与优先级见下节「wire_model 归因」。未选择部署时为 `None`（未知），不伪造、不用配置 `target_model` 补造 |
+| `outbound` | HTTPX 记录到请求头写完时置位。在途快照可见。排队、准入、连接建立和本地校验都不能证明已经出站 |
 | `transport_observed` | 同上传输证据口径；不由异常类名推断 |
 | `status` | 终态（见下表） |
 | `usage_presence` | `provided` / `absent` / `unset`：归一化前的供应商 usage 存在性 |
@@ -45,9 +45,9 @@
 | `ok` | 供应商正常返回 | 是 |
 | `truncated` | 返回但 `finish_reason` 为 `length`/`content_filter` | 是 |
 | `parse_error` | 返回后解析失败（`_parse_litellm_response` 抛错） | 是 |
-| `timeout` | 实际请求/读取超时 | 是 |
+| `timeout` | 实际请求/读取超时 | 见 `outbound` |
 | `rejected` | 供应商拒绝（限流/鉴权/权限） | 是 |
-| `provider_error` | 其他供应商/传输错误（含 LiteLLM 本地校验失败，此时 `outbound=False`；流中途读失败经 LiteLLM 包装为 ServiceUnavailableError 族亦归此） | 见 `outbound` |
+| `provider_error` | 其他供应商或传输错误。若在本地校验阶段失败则未出站 | 见 `outbound` |
 | `cancelled_in_flight` | 已出站后运行被取消，响应仍返回并保留 usage | 是 |
 | `queue_timeout` | 等待名额超时，从未出站 | 否 |
 | `stopped_pre_outbound` | 出站前因取消或预算终止 | 否 |
@@ -56,44 +56,35 @@
 
 ### wire_model 归因来源与优先级
 
-`wire_model` 是该尝试实际写到线路上的模型，按以下优先级归因：
-
-1. **pre_api_call 观察（权威）**：per-call `logger_fn` 的 `pre_api_call` 事件携带 `additional_args.complete_input_dict`，其中 `model` 是 Router 选定部署后真正交给传输层的出站模型。传输层只读这个非空字符串标量（不读 prompt、正文、headers 或其他字段），事件触发即写入尝试——因此 429、读取超时、连接失败等无响应路径同样保留实际出站模型，在途快照与失败终态均可见；同一尝试内的再次出站以最后一次实际载荷为准。
-2. **响应对象回退（best-effort）**：没有观察到有效非空出站 `model` 时（包括 observer 未触发，或 `pre_api_call` 已触发但载荷缺失/无有效 `model`），才沿用返回对象上的 `model` 字段；它可能是响应别名。
-3. **未知（`None`）**：请求从未交给传输层（`queue_timeout`、`stopped_pre_outbound`、LiteLLM 本地校验失败）保持 `None`，不从配置 `target_model` 补成实际出站。
-
-已观察到的请求模型不被后续响应对象、流 chunk 或失败终态覆盖成响应别名或 `None`；供应商在响应体中回显与请求不同的模型名按响应别名处理，不替换请求模型。配置的 `target_model` 与实际出站 `wire_model` 是两个字段，互不伪装。
+`target_model` 是配置的别名。`wire_model` 取获准部署的实际请求模型，在发送前写入，响应中的别名不会覆盖。连接失败时也可能已经选好模型，因此统计物理请求必须同时核对 `outbound`。
 
 ## usage 存在性取证（确认零 vs 缺失）
 
-LiteLLM 会把供应商未返回的 usage 合成为全零 `Usage` 对象，归一化后两者不可区分。本链路通过 **per-call `logger_fn`**（LiteLLM `post_call` 在响应转换前传入 `original_response`）在归一化前提取 usage 子对象（白名单过滤，不读 prompt、正文或 headers）：
+在上游标准化前读取同一个 JSON 或 SSE 事件，顶层 `usage` 优先，`choices[0].usage` 兜底。失败请求同样提取错误响应体中的用量。只持久化白名单计数字段，不保存完整响应。流终结时采纳最后一次观测，早关和中断时保留已报值。
 
-- 供应商显式返回全零 → `usage_presence="provided"`、`usage_provided` 为全零 → **确认零消耗**（`completeness` 计入 known）。
-- 供应商未返回 usage → `usage_presence="absent"` → **未知**，不冒充确认零。
-- 观测未覆盖的路径（无 observer 证据但有响应对象）退回非零信号判定，保持旧行为。
-- 闭包绑定 attempt 可变对象，跨 LiteLLM Router 的 `copy_context` 隔离稳定可见；不注册全局回调、不新增配置。
-
-错误响应 usage 恢复：LiteLLM 对 4xx 抛异常时原始 httpx 响应体可能已被消费，但其公开的 `APIStatusError.body` 字典保留了解析后的供应商响应（含 usage）；`_extract_error_response_usage` 优先读 `.body` 的 usage 子对象（白名单过滤），4xx 响应本身即传输证据，usage 恢复并入账。
+- 实报全零记 `provided`，各字段为零。缺失字段不补零。
+- 完整响应未报告用量记 `absent`。没有可靠观测的路径可以保留 `unset`。
+- 输入与输出都已知时可推算合计。实际报告了哪些字段以 `usage_provided` 为准。
 
 ## 完整性语义
 
 `summarize_attempts`（报告归集）：
 
-- `known.input_tokens/output_tokens/total_tokens` 只合计供应商确实提供的字段（`normalize_litellm_usage` 的 `normalized_*`，`None` 即未知）。
+- `known.input_tokens/output_tokens/total_tokens` 合计归一化后已知的字段（`normalize_litellm_usage` 的 `normalized_*`，`None` 即未知）。
 - `unknown_fields.*` 计数未知字段；`completeness` 按逐字段判定：`complete`（三个核心字段全部已知）/ `partial`（至少一个字段确认且至少一个未知）/ `unknown`（无任何确认 usage）/ `no_outbound`。
 - 部分字段 usage（如仅 `prompt_tokens`）是 `partial`；缺可选 reasoning/cache 明细不把已知输入/输出/总量降为未知；推理与缓存明细是输入/输出的组成部分，不重复叠加进总量。
 - 旧数值接口兼容：`DualTrackResult.total_tokens` 与报告元数据 `total_tokens` 列保持"已知合计"语义；完整性通过追加的 `model_usage` 字段表达。
 
 ## 逐次审计与账本的关系（不双计）
 
-- `llm_usage` 表的持久化点移入传输层尝试生命周期（`limited_completion` / `limited_acompletion` 内）：每次物理尝试（含参数恢复与备用模型的每次、解析失败/截断/传输异常但供应商已返回 usage 的失败）恰好写一行（`call_type=entry`），模型名沿用请求模型名与历史行一致，usage 先经既有归一化器（供应商缺失字段保持 NULL）。同一尝试的 `usage_record_id` 幂等一次；出站前终止或无 usage 不写行、不伪造行 ID，也不会把上一个成功尝试的 usage 重绑到新尝试。无 entry 的调用点（问股等）保持原状。
-- `record_llm_usage` / `persist_llm_usage` 返回已提交行 ID；attempt 账本记录 `usage_record_id`，报告 sidecar 通过行 ID 与既有逐次表精确对账，不扩表、不回填、不双账本。写入失败或无 usage 不返回伪造 ID。
+- `llm_usage` 表的持久化点移入传输层尝试生命周期（`limited_completion` 内）：每次物理尝试（含参数恢复与备用模型的每次、解析失败/截断/传输异常但供应商已返回 usage 的失败）恰好写一行（`call_type=entry`），模型名沿用请求模型名与历史行一致，usage 先经既有归一化器（供应商缺失字段保持 NULL）。同一尝试的 `usage_record_id` 幂等一次；深研出站前终止或无 usage 不写行、不伪造行 ID，也不会把上一个成功尝试的 usage 重绑到新尝试。无 entry 的调用点（问股等）保持原状。
+- `record_llm_usage` / `persist_llm_usage` 返回已提交行 ID；attempt 账本记录 `usage_record_id`，报告 sidecar 通过行 ID 与既有逐次表精确对账，不扩表、不回填、不双账本。写入失败不返回伪造 ID。个股分析和大盘复盘按原入口规则另记已出站但用量未知的审计行。
 - 出站前终止（等待超时/取消/预算）不写审计行，不伪装真实调用。
 
 ## 流式与结构化解析的终态
 
-- 流式响应到达时尝试保持 `in_flight`（未消费的流不是成功）；自然耗尽（StopIteration）在同一尝试上落 `ok` 并释放许可；流中尾部携带的 usage chunk 被采纳（确认零/部分字段同样区分）。
-- 流中途读失败由 LiteLLM 包装为 `MidStreamFallbackError`（ServiceUnavailableError 族），按 `provider_error` 记终态，保留出站事实。对端提前关闭连接在 SSE 语义上等同提前 EOF，LiteLLM 视为正常耗尽（`ok`、chunk 较少）；该限制如实记录。调用方在自然完成前显式 `close()` 记 `truncated`（输出未完整消费，不是成功），取消与截断终态优先级不被覆盖，close 异常路径仍释放许可。
+- 收到流对象后仍处于 `in_flight`。自然耗尽时先核对取消，再核对截断和终结证据。缺终结帧、`length`、`content_filter` 或提前关闭不能记为成功。即使已见 `[DONE]`，Agent 仍需检查供应商结束原因与工具参数。
+- 交付正文或工具片段后中断不重放。关闭失败也要释放并发名额。回环入口见[传输与记账](llm-native-transport.md#传输与记账)。
 - 业务层结构化解析失败（研究员 JSON 提取、六维补充评分、经理终稿三波）归因到刚返回的同一尝试（`parse_error`），截断与取消终态优先级不被覆盖，已返回 usage 不丢。
 
 ## 报告产物、取消时序与读取归属
@@ -109,7 +100,7 @@ LiteLLM 会把供应商未返回的 usage 合成为全零 `Usage` 对象，归�
 
 ## 基线与对照入口
 
-`scripts/model_workflow_baseline.py`（阶段一由第二施工者收敛，见其交付说明）在本地回环供应商 + 冻结样本上重跑旧流程编排，输出版本、事实身份、规则输入、模型/推理强度、维度选择、缓存条件、逐次尝试、重复查询与模型占用；产物默认写 `.claude/reviews/stage1-baseline/`（非入库证据）。本地回环仅作计量 dry-run；真实质量与性能对照由维护者在同模型/推理强度/证据/缓存/并发条件下交错旧新各三次执行。
+[工作流基线](llm-native-transport.md#离线预检与工作流基线)在本地回环供应商和冻结样本上运行当前源码树的编排，输出版本、事实身份、规则输入、模型/推理强度、维度选择、缓存条件、逐次尝试、重复查询与模型占用；产物默认写 `.claude/reviews/stage1-baseline/`（非入库证据）。本地回环仅作计量 dry-run；真实质量与性能对照由维护者在同模型/推理强度/证据/缓存/并发条件下交错旧新各三次执行。
 
 ## #161 离线单轮与共享流式预检（2026-12-16）
 

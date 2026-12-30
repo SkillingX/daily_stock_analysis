@@ -1,0 +1,112 @@
+{
+  "repository": "https://github.com/ZhuLinsen/daily_stock_analysis",
+  "commit": "f697714e94d5c9715a06282d2960ef4da29dd4ae",
+  "files": {
+    "src/llm/transport.py": {
+      "source": "src/llm/transport.py",
+      "blob": "f9f5dcdc2e007f899dcd523e3dda0243814a7488"
+    },
+    "src/llm/native_engine.py": {
+      "source": "src/llm/native_engine.py",
+      "blob": "92466e39810c976322976273fb2e0827f3e8bf5a",
+      "local_blob": "ff8621039452ac10dede4ae74342c623bff213c7",
+      "scope": "Apply the non-stream limit to declared or detected HTTP 200 non-SSE JSON and declared HTTP error JSON. Carry allow-listed usage and pass compact large-error fields to the upstream classifier."
+    },
+    "src/llm/native_pool.py": {
+      "source": "src/llm/native_pool.py",
+      "blob": "b202e66bd4dbf8f538c2e7b1baea4d32c1dd83b0"
+    },
+    "src/llm/native_resolve.py": {
+      "source": "src/llm/native_resolve.py",
+      "blob": "1681ae0fad1903ccdf8cce74cf85a20f15557e19",
+      "local_blob": "029be2c92be04fb1d18d88a420254efc3f006551"
+    },
+    "src/llm/native_types.py": {
+      "source": "src/llm/native_types.py",
+      "blob": "8a3cb912c805fe8fab442dfaee76dcf2277bd64c"
+    },
+    "src/llm/sse.py": {
+      "source": "src/llm/sse.py",
+      "blob": "200a770ee5d7785494bcb905d929d17dcd675141"
+    },
+    "src/llm/upstream_generation_params.py": {
+      "source": "src/llm/generation_params.py",
+      "blob": "63e92ab2cdc3d34c8d26cd0602b3a85671aceec3"
+    },
+    "src/llm/upstream_errors.py": {
+      "source": "src/llm/errors.py",
+      "blob": "b919e8743f331a42896d5b50bbc632483a017d31"
+    },
+    "src/llm/openai_transport.py": {
+      "source": "src/llm/openai_transport.py",
+      "blob": "9ad0a547abfa65cab6d4c7d5179742004a5a8ffa",
+      "local_blob": "09a13cd57151d6f25515755b00c46aa4272b6dde"
+    },
+    "src/llm/anthropic_transport.py": {
+      "source": "src/llm/anthropic_transport.py",
+      "blob": "79f5e9f5f843bff662c2e45eeb96a3166420aa8c",
+      "local_blob": "c087927239e80607ec2ba47642cf34eaed88c8cb"
+    },
+    "src/llm/gemini_transport.py": {
+      "source": "src/llm/gemini_transport.py",
+      "blob": "1418e04216648ff8ef0a8dfc468193f87f83b146"
+    },
+    "src/llm/bedrock_auth.py": {
+      "source": "src/llm/bedrock_auth.py",
+      "blob": "ac409fba012f24f0a98c7fe12145f67f97d38180"
+    },
+    "src/llm/bedrock_wire.py": {
+      "source": "src/llm/bedrock_wire.py",
+      "blob": "039584e9430f81c894a5e8c85f8f4a62a7efe502"
+    },
+    "src/llm/azure_auth.py": {
+      "source": "src/llm/azure_auth.py",
+      "blob": "ed44577217b3a28a5ba68fbfc202d56fe5dac152"
+    },
+    "src/llm/vertex_auth.py": {
+      "source": "src/llm/vertex_auth.py",
+      "blob": "f05b67d2b15af48ff8084ab5e4fabc701729f405",
+      "local_blob": "97ba122fc4abda8e5f5a968b19a8cd3a04cc007a"
+    },
+    "src/llm/response_content.py": {
+      "source": "src/llm/response_content.py",
+      "blob": "cdab112ba11c1703bbe4c626d223658bd9fb674b"
+    },
+    "src/core/stock_execution_context.py": {
+      "source": "src/core/stock_execution_context.py",
+      "blob": "5147596b5d18e47a088577e0ab5772be4411f142"
+    }
+  },
+  "selective": {
+    "src/agent/llm_adapter.py": {
+      "source": "src/agent/llm_adapter.py",
+      "blob": "109ffc57981b02814bd223fc92e055f1c8361305",
+      "lines": [
+        1176,
+        1309
+      ],
+      "scope": "Pair adjacent tool results by ID and isolate older turns. Keep local deployment checks, stream validation and execution.",
+      "tests": [
+        "tests/test_agent_native_transport.py",
+        "tests/test_agent_stream_lifecycle.py"
+      ]
+    }
+  },
+  "local": {
+    "src/llm/__init__.py": "Lightweight package entry",
+    "src/llm/analysis_transport.py": "Deployment checks, response evidence and dispatch",
+    "src/llm/attempt.py": "Per-request ledger",
+    "src/llm/concurrency.py": "Admission and cancellation",
+    "src/llm/generation_params.py": "Local parameter compatibility",
+    "src/llm/native_transport.py": "Local call contract",
+    "src/llm/usage.py": "Usage attribution"
+  },
+  "tests": [
+    "tests/test_analysis_engine_source.py",
+    "tests/test_llm_native_transport.py",
+    "tests/test_model_attempt_ledger.py",
+    "tests/test_model_concurrency.py",
+    "tests/test_llm_usage.py",
+    "tests/test_report_usage_attribution.py"
+  ]
+}

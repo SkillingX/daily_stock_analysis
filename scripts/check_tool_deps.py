@@ -63,7 +63,8 @@ def main() -> int:
     args = parser.parse_args()
     report = preflight()
     if args.routes:
-        from src.config import Config
+        from src.config import Config, model_attempt_config
+        from src.llm.analysis_transport import analysis_plan_ready
         from src.llm.native_transport import resolve_opted_in_native_plan
 
         for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
@@ -73,9 +74,14 @@ def main() -> int:
                 return 1
             models = [config.litellm_model, *config.litellm_fallback_models]
             if role == "API":
-                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model])
-            for model in models:
-                if model and resolve_opted_in_native_plan(model, config) is None:
+                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model or ""])
+            routes = [(model, config) for model in models if model]
+            if config.quota_fallback_deployment:
+                reserve = config.quota_fallback_deployment["model_name"]
+                routes.append((reserve, model_attempt_config(config, reserve)))
+            for model, route_config in routes:
+                plan = resolve_opted_in_native_plan(model, route_config)
+                if not analysis_plan_ready(plan):
                     print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
                     return 1
     if args.json:

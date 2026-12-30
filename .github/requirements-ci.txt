@@ -20,3 +20,9 @@ types-pytz
 types-PyYAML
 types-setuptools
 pandas-stubs
+
+# Resolve lazy optional provider imports when checking the pinned transport.
+# These are CI-only; no cloud credentials or runtime providers are enabled.
+azure-identity
+google-auth
+botocore>=1.39

@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
-from functools import partial
-from src.llm.native_transport import native_completion, build_draft_native_deployment
+from src.llm.analysis_transport import dispatch_analysis
+from src.llm.native_transport import NativePlan, build_draft_native_deployment
 
 from src.llm.attempt import (
     ENTRY_AGENT,
@@ -354,9 +354,12 @@ def test_reasoning_and_cache_details_are_not_double_counted(ledger_env: tuple[An
     assert provided["completion_tokens_details"]["reasoning_tokens"] == 3
 
 
-def _fixture_completion(base_url: str):
+def _fixture_stream(base_url: str, timeout: int) -> Any:
     deployment = build_draft_native_deployment(model="openai/fixture", base_url=base_url, api_key="fixture-key")
-    return partial(native_completion, deployment)
+    return dispatch_analysis(
+        NativePlan(deployment.alias, (deployment,)),
+        dict(model=deployment.alias, messages=_messages(), timeout=timeout, stream=True),
+    )
 
 
 def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, dict[str, Any]]) -> None:
@@ -372,7 +375,6 @@ def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, di
     state["mode"] = "detail_usage"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     config = Config._instance
     assert config is not None
@@ -380,11 +382,7 @@ def test_sync_stream_detail_usage_keeps_nested_actuals(ledger_env: tuple[Any, di
     run = ResearchRun(30)
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "sync-details"):
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-                stream_options={"include_usage": True},
-            )
+            stream = _fixture_stream(base_url, timeout=15)
             consumed = list(stream)
     assert consumed
     [attempt] = run.attempts
@@ -610,20 +608,23 @@ def test_two_runs_never_cross_account(ledger_env: tuple[Any, dict[str, Any]]) ->
 
 
 def test_local_validation_failure_is_not_transport_observed(ledger_env: tuple[Any, dict[str, Any]]) -> None:
-    """A LiteLLM local rejection (no HTTP sent) is not real outbound.
+    """A local rejection (no HTTP sent) is not real outbound.
 
     Admission is not outbound: a local preflight failure never reached the
     transport layer, so the actual-outbound count must stay zero.
     """
     adapter, state = ledger_env
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     deployment = build_draft_native_deployment(model="openai/fixture", base_url="", api_key="fixture")
     run = ResearchRun(30)
     with run.bind(), attempt_scope(ENTRY_AGENT, "step1"), pytest.raises(ValueError, match="api_base"):
-        concurrency.limited_completion(partial(native_completion, deployment),
-                                       model="openai/fixture", messages=_messages(), timeout=2)
+        from src.llm.concurrency import limited_completion
+
+        limited_completion(
+            lambda **options: dispatch_analysis(NativePlan(deployment.alias, (deployment,)), options),
+            model=deployment.alias, messages=_messages(), timeout=2,
+        )
     [attempt] = run.attempts
     assert not attempt.outbound and not attempt.transport_observed
     assert attempt.status == STATUS_PROVIDER_ERROR
@@ -660,7 +661,6 @@ def test_stream_success_releases_permit_and_records_usage_unknown(ledger_env: tu
     state["mode"] = "stream_ok"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     config = Config._instance
     assert config is not None
@@ -668,10 +668,7 @@ def test_stream_success_releases_permit_and_records_usage_unknown(ledger_env: tu
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             base_url = Config._instance.llm_model_list[0]["litellm_params"]["api_base"]
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-            )
+            stream = _fixture_stream(base_url, timeout=15)
             consumed = [chunk for chunk in stream]
         assert consumed
         state["mode"] = "default"
@@ -703,16 +700,12 @@ def test_stream_abort_keeps_terminal_state(ledger_env: tuple[Any, dict[str, Any]
     state["mode"] = "stream_fail"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     run = ResearchRun(30)
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
             base_url = Config._instance.llm_model_list[0]["litellm_params"]["api_base"]
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=3, stream=True, api_key="fixture-key", api_base=base_url,
-            )
+            stream = _fixture_stream(base_url, timeout=3)
             try:
                 for _chunk in stream:
                     pass
@@ -830,7 +823,6 @@ def test_explicit_early_close_is_truncated_not_ok(ledger_env: tuple[Any, dict[st
     state["mode"] = "stream_ok"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
     from src.llm.attempt import STATUS_TRUNCATED as TRUNCATED
 
     config = Config._instance
@@ -839,10 +831,7 @@ def test_explicit_early_close_is_truncated_not_ok(ledger_env: tuple[Any, dict[st
     run = ResearchRun(30)
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-            )
+            stream = _fixture_stream(base_url, timeout=15)
             first = next(iter(stream))
             assert first is not None
             stream.close()  # caller aborts before [DONE]
@@ -863,7 +852,6 @@ def test_stream_tail_usage_persists_after_scope_exit(ledger_env: tuple[Any, dict
     state["mode"] = "stream_tail_usage"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     config = Config._instance
     assert config is not None
@@ -872,11 +860,7 @@ def test_stream_tail_usage_persists_after_scope_exit(ledger_env: tuple[Any, dict
     stream = None
     with run.bind():
         with attempt_scope(ENTRY_NARRATE, "data"):
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-                stream_options={"include_usage": True},
-            )
+            stream = _fixture_stream(base_url, timeout=15)
     # Scope exited; only now does the caller consume the stream.
     consumed = [chunk for chunk in stream]
     state["mode"] = "default"
@@ -901,7 +885,6 @@ def test_stream_tail_presence_from_raw_sse(ledger_env: tuple[Any, dict[str, Any]
     adapter, state = ledger_env
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     config = Config._instance
     assert config is not None
@@ -913,11 +896,7 @@ def test_stream_tail_presence_from_raw_sse(ledger_env: tuple[Any, dict[str, Any]
         stream = None
         with run.bind():
             with attempt_scope(ENTRY_AGENT, "step1"):
-                stream = concurrency.limited_completion(
-                    _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                    timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-                    stream_options={"include_usage": True},
-                )
+                stream = _fixture_stream(base_url, timeout=15)
         assert list(stream)
         state["mode"] = "default"
         return run.attempts[0]
@@ -941,7 +920,6 @@ def test_stream_close_exception_still_releases_permit(ledger_env: tuple[Any, dic
     state["mode"] = "stream_ok"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
 
     config = Config._instance
     assert config is not None
@@ -949,10 +927,7 @@ def test_stream_close_exception_still_releases_permit(ledger_env: tuple[Any, dic
     run = ResearchRun(30)
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-            )
+            stream = _fixture_stream(base_url, timeout=15)
             first = next(iter(stream))
             assert first is not None
             # The stream is still open (not exhausted); the underlying close
@@ -984,7 +959,6 @@ def test_cancel_stream_after_owning_run_context_exits(ledger_env: tuple[Any, dic
     state["mode"] = "stream_ok"
     from src.config import Config
     from src.core.research_run import ResearchRun
-    from src.llm import concurrency
     from src.llm.attempt import STATUS_CANCELLED_IN_FLIGHT as CANCELLED
 
     config = Config._instance
@@ -994,10 +968,7 @@ def test_cancel_stream_after_owning_run_context_exits(ledger_env: tuple[Any, dic
     stream = None
     with run.bind():
         with attempt_scope(ENTRY_AGENT, "step1"):
-            stream = concurrency.limited_completion(
-                _fixture_completion(base_url), model="openai/fixture", messages=_messages(),
-                timeout=15, stream=True, api_key="fixture-key", api_base=base_url,
-            )
+            stream = _fixture_stream(base_url, timeout=15)
             first = next(iter(stream))
             assert first is not None
     # Both scopes exited; cancel, then finish consuming.

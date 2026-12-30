@@ -25,7 +25,6 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
-from src.llm.generation_params import apply_minimax_reasoning_params
 from src.llm.native_transport import (
     native_completion_text,
     resolve_opted_in_native_plan,
@@ -649,23 +648,19 @@ def _summarize_hotspot_news_event_with_llm(
         "不要输出完整报道、股票价格流水、免责声明或投资建议。\n\n"
         f"题材：{topic}\n新闻：{text}"
     )
-    call_kwargs = apply_minimax_reasoning_params(
-        {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.2,
-            "max_tokens": 120,
-            "timeout": 8,
-        },
-        [model],
-        config.minimax_reasoning_effort,
-    )
+    call_kwargs = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是A股题材事件摘要助手，只输出一句短摘要。",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 120,
+        "timeout": 8,
+    }
     try:
         if native_plan is not None:
             from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
@@ -677,7 +672,6 @@ def _summarize_hotspot_news_event_with_llm(
                     native_plan,
                     call_kwargs,
                     config=config,
-                    logger=logger,
                 )
             return _clean_hotspot_llm_summary(content)
         return ""

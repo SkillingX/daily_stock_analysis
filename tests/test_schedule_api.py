@@ -161,7 +161,7 @@ class ScheduleTriggerEndpointTestCase(unittest.TestCase):
         self.assertEqual(resp.status_code, 409)
 
     @patch("api.v1.endpoints.schedule._run_watchlist_task")
-    @patch("api.v1.endpoints.schedule.get_db")
+    @patch("src.storage.get_db")
     @patch("api.v1.endpoints.schedule.ScheduledTaskLogRepository")
     @patch("src.core.scheduled_task_lock.release_task_lock")
     def test_watchlist_background_wrapper_writes_task_log(
@@ -188,7 +188,7 @@ class ScheduleTriggerEndpointTestCase(unittest.TestCase):
         self.assertEqual(result, run_result)
 
     @patch("api.v1.endpoints.schedule._run_watchlist_task")
-    @patch("api.v1.endpoints.schedule.get_db")
+    @patch("src.storage.get_db")
     @patch("api.v1.endpoints.schedule.ScheduledTaskLogRepository")
     @patch("src.core.scheduled_task_lock.release_task_lock")
     def test_watchlist_background_wrapper_fails_when_refs_not_persisted(
