@@ -3170,6 +3170,61 @@ with ResearchRun(10).bind():
     assert state["requests"][-1]["body"]["messages"][-1]["content"] == "permit"
 
 
+def test_close_interrupts_waiting_consumer_without_deadline_or_replay(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]],
+) -> None:
+    base, state = provider
+    state["script"] = [
+        {"mode": "status", "code": 400, "payload": {"error": {"message": "Unsupported parameter: include_usage"}}},
+        {"mode": "drip_raw"},
+        {"mode": "sse", "frames": [_content_frame("ok"), _finish_frame()]},
+    ]
+    result = run_native(tmp_path, base, """
+import threading
+from src.config import get_config
+from src.llm import concurrency
+from src.llm.analysis_transport import dispatch_analysis
+from src.llm.native_transport import NativeStreamStopRequested, resolve_native_plan, stream_stop_probe_scope
+
+plan = resolve_native_plan("openai/fixture", get_config().llm_model_list)
+kwargs = {"stream": True, "messages": [{"role": "user", "content": "close"}]}
+waiting = threading.Event()
+streams = []
+errors = []
+
+def consume(stream):
+    streams.append(stream)
+    # Observe the first poll inside next() without requesting cancellation.
+    with stream_stop_probe_scope(lambda: waiting.set() or False):
+        return next(stream)
+
+def request():
+    try:
+        dispatch_analysis(plan, kwargs, stream_consumer=consume)
+    except Exception as exc:
+        errors.append(exc)
+
+worker = threading.Thread(target=request, daemon=True)
+worker.start()
+assert waiting.wait(3), errors
+assert streams[0].remaining_timeout is None
+streams[0].close()
+worker.join(1)
+assert not worker.is_alive(), "close left the consumer waiting"
+assert len(errors) == 1 and isinstance(errors[0], NativeStreamStopRequested), errors
+assert not streams[0].consumed and concurrency._in_flight == 0
+assert dispatch_analysis(plan, kwargs, stream_consumer=list)
+""", deployments=[
+        {"model_name": "openai/fixture", "api_base": base + "/" + name, "api_key": "fixture"}
+        for name in ("A", "B")
+    ])
+    assert result.returncode == 0, result.stderr
+    assert [r["path"] for r in state["requests"]] == ["/v1/A/chat/completions"] * 3
+    assert [r["body"].get("stream_options") for r in state["requests"]] == [
+        {"include_usage": True}, None, {"include_usage": True},
+    ]
+
+
 def test_channel_probe_corrects_stream_once_without_learning_from_early_close(
     tmp_path: Path, provider: tuple[str, dict[str, Any]]
 ) -> None:

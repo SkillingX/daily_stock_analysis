@@ -655,7 +655,8 @@ class _ResponsePump:
         ``idle_chunk``，overall 绑定时 ``response_total``）。泵的传输层
         ReadTimeout 也在同一供应器上如实归属，不会越过消费者窗口先触发。
         """
-        while True:
+        # 跨线程 close 会停止泵投递，不能再依赖队列中的终结事件。
+        while not self._stop.is_set():
             if check_stop:
                 run_stop = _current_run_stop()
                 if run_stop is not None:
@@ -687,6 +688,8 @@ class _ResponsePump:
                 )
             except Empty:
                 continue
+            if self._stop.is_set():
+                break
             if kind == "error":
                 if window is not None and isinstance(payload, httpx.TimeoutException):
                     raise NativeTimeoutError(
@@ -697,6 +700,7 @@ class _ResponsePump:
                     ) from payload
                 raise payload
             yield kind, payload
+        raise NativeStreamStopRequested("native stream closed during read")
 
     def wait_for_headers(
         self,
