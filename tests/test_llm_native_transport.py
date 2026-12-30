@@ -2764,11 +2764,14 @@ assert resolve_opted_in_native_plan(cfg.vision_model, cfg).deployments[0].api_ba
     assert observed["count"] == 0
 
 
+@pytest.mark.parametrize("status,padding", [(400, 0), (400, 70000), (422, 70000)])
 def test_analysis_recovery_stays_on_deployment_and_learns_after_stop(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], status: int, padding: int,
 ) -> None:
     base, state = provider
-    refuse = {"mode": "status", "code": 400, "payload": {"error": {"message": "Unsupported parameter: include_usage"}}}
+    refuse = {"mode": "status", "code": status, "payload": {
+        "pad": "x" * padding, "error": {"message": "Unsupported parameter: include_usage"},
+    }}
     success = {"mode": "sse", "frames": [_content_frame("a" * 300), _finish_frame(), _usage_frame()]}
     truncated = {**success, "frames": [_content_frame("b" * 300), _finish_frame("length")]}
     busy = {"mode": "status", "code": 503, "cookie": True}
@@ -2840,21 +2843,73 @@ for index in range(2):
         assert body["max_completion_tokens"] > 0 and body["stream_options"]["include_usage"]
 
 
-@pytest.mark.parametrize("status,error,backup", [
-    (401, {"type": "rate_limit_exceeded"}, False),
-    (403, {"code": "insufficient_quota"}, True),
-    (200, {"message": "too many requests"}, False),
-    (200, {"code": "insufficient_quota"}, True),
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("content_type,case,expected", [
+    ("application/json", "top", 7),
+    ("application/problem+json; charset=utf-8", "choice", 7),
+    ("text/html", "top", None),
+    ("text/plain", "top", None),
+    ("application/json", "oversized", None),
+    ("application/json", "invalid", None),
+])
+def test_analysis_long_http_error_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], stream: bool, content_type: str, case: str,
+    expected: int | None,
+) -> None:
+    base, state = provider
+    usage = {"usage": {"total_tokens": 7}}
+    payload: dict[str, Any] = {
+        "padding": "x" * 70000, "error": {"message": "private-detail unsupported parameter temperature"},
+    }
+    payload.update({"choices": [usage]} if case == "choice" else usage)
+    # Valid even at the truncation boundary. An oversized JSON must be rejected, never parsed as a prefix.
+    body = json.dumps(payload).encode()
+    if case == "oversized":
+        body = body.ljust(32 * 1024 * 1024 + 1)
+    elif case == "invalid":
+        body = json.dumps(usage).encode().ljust(64 * 1024) + b"invalid"
+    state["script"] = [
+        {"mode": "status", "code": 429, "content_type": content_type, "payload": body},
+        {"mode": "sse", "frames": [_content_frame("a" * 330), _finish_frame(), _usage_frame({"total_tokens": 5})]}
+        if stream else {"content": "accepted", "usage": {"total_tokens": 5}},
+    ]
+    result = run_native(tmp_path, base, f"""
+import os, sqlite3
+from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope
+run = ResearchRun(15)
+with run.bind(), attempt_scope(ENTRY_ANALYSIS, 'protocol_replay'):
+    GeminiAnalyzer()._call_litellm("hello", {{}}, stream={stream})
+assert [a.status for a in run.attempts] == ["rejected", "ok"]
+with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+    rows = db.execute("SELECT id, normalized_total_tokens FROM llm_usage ORDER BY id").fetchall()
+assert rows == [(run.attempts[0].usage_record_id, {expected}), (run.attempts[1].usage_record_id, 5)], rows
+""", deployments=[
+        {"model_name": "openai/fixture", "api_base": base + path, "api_key": "test"} for path in ("/a", "/b")
+    ])
+    assert result.returncode == 0, result.stderr
+    assert "private-detail" not in result.stdout + result.stderr
+    assert [r["path"] for r in state["requests"]] == ["/v1/a/chat/completions", "/v1/b/chat/completions"]
+
+
+@pytest.mark.parametrize("status,error,backup,padding", [
+    (401, {"type": "rate_limit_exceeded"}, False, 0),
+    (403, {"code": "insufficient_quota"}, True, 0),
+    (401, {"type": "rate_limit_exceeded"}, False, 70000),
+    (403, {"code": "insufficient_quota"}, True, 70000),
+    (403, {"message": "insufficient_quota, too many requests"}, False, 70000),
+    (200, {"message": "too many requests"}, False, 0),
+    (200, {"code": "insufficient_quota"}, True, 0),
 ])
 def test_analysis_quota_uses_wire_status_and_code(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]], status: int, error: dict[str, str], backup: bool
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], status: int, error: dict[str, str],
+    backup: bool, padding: int,
 ) -> None:
     base, state = provider
     reserve = tmp_path / "reserve.yaml"
     reserve.write_text(json.dumps({"model_list": [{"model_name": "reserve", "litellm_params": {
         "model": "openai/other", "api_base": base + "/reserve", "api_key": "fake-reserve",
     }}]}))
-    state["script"] = [{"mode": "status", "code": status, "payload": {"error": error}},
+    state["script"] = [{"mode": "status", "code": status, "payload": {"pad": "x" * padding, "error": error}},
                        {"mode": "sse", "frames": [_content_frame("a" * 300), _finish_frame(), _usage_frame()]}]
     if status == 200:
         state["script"][0] = {"mode": "sse", "frames": [{"error": error}]}

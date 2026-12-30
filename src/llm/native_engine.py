@@ -448,6 +448,38 @@ def _read_response_bounded(
     )
 
 
+def _http_error_text(raw: bytes, status: int) -> str:
+    if len(raw) <= _MAX_ERROR_BODY_BYTES:
+        return raw.decode("utf-8-sig", errors="replace")
+
+    # The classifier can echo the entire document. Decode a large JSON body
+    # once and pass only a compact envelope through its normal redaction path.
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        # Preserve the previous bounded preview for mislabeled WAF pages.
+        preview = raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8-sig", errors="replace")
+        return preview if looks_like_html(preview, ignore_content_type=True) else ""
+    if not isinstance(data, dict):
+        return ""
+    envelope: Dict[str, Any] = {}
+    error = data.get("error")
+    if isinstance(error, dict):
+        keys = ("code", "type", "param", "message", "status") if status in (400, 403, 422) else ("code", "type")
+        envelope["error"] = {
+            key: value for key in keys
+            if isinstance((value := error.get(key)), (str, int)) and len(str(value)) <= 512
+        }
+    elif status in (400, 403, 422):
+        message = error or data.get("message")
+        if isinstance(message, str) and len(message) <= 512:
+            envelope["error"] = message
+    usage = raw_chat_usage(data)
+    if usage is not None:
+        envelope["usage"] = sanitized_provider_usage(usage)
+    return json.dumps(envelope)
+
+
 def _select_next_candidate(
     *,
     attempt_idx: int,
@@ -783,6 +815,7 @@ def execute_pooled_completion(
                         )
 
                     if status_code >= 400:
+                        is_json_error = _is_json_content_type(content_type)
                         raw_err_bytes = _read_response_bounded(
                             resp,
                             deadline=deadline,
@@ -790,13 +823,12 @@ def execute_pooled_completion(
                             cancel_check=cancel_check,
                             provider=entry.provider,
                             secrets=secrets,
-                            max_bytes=_MAX_ERROR_BODY_BYTES,
-                            raise_on_limit=False,
+                            max_bytes=_MAX_NON_STREAM_BODY_BYTES if is_json_error else _MAX_ERROR_BODY_BYTES,
+                            raise_on_limit=is_json_error,
                         )
-                        body_text = raw_err_bytes.decode("utf-8-sig", errors="replace")
                         err = classify_http_error(
                             status_code,
-                            body_text,
+                            _http_error_text(raw_err_bytes, status_code),
                             provider=entry.provider,
                             secrets=secrets,
                             headers=resp_headers,
@@ -1376,6 +1408,7 @@ def _open_stream_attempt(
     # Handle HTTP >=400 with bounded deadline-checked body read and guaranteed cleanup (P5, P1-4a, P1-6).
     if resp.status_code >= 400:
         try:
+            is_json_error = _is_json_content_type(resp.headers.get("content-type", ""))
             raw_err = _read_response_bounded(
                 resp,
                 deadline=deadline,
@@ -1383,10 +1416,9 @@ def _open_stream_attempt(
                 cancel_check=cancel_check,
                 provider=entry.provider,
                 secrets=secrets,
-                max_bytes=_MAX_ERROR_BODY_BYTES,
-                raise_on_limit=False,
+                max_bytes=_MAX_NON_STREAM_BODY_BYTES if is_json_error else _MAX_ERROR_BODY_BYTES,
+                raise_on_limit=is_json_error,
             )
-            body_text = raw_err.decode("utf-8-sig", errors="replace")
             retry_after = parse_retry_after(resp.headers.get("retry-after"), now_wall=now_wall)
             resp_headers = resp.headers
         except httpx.TimeoutException as exc:
@@ -1412,7 +1444,7 @@ def _open_stream_attempt(
 
         err = classify_http_error(
             resp.status_code,
-            body_text,
+            _http_error_text(raw_err, resp.status_code),
             provider=entry.provider,
             secrets=secrets,
             headers=resp_headers,
