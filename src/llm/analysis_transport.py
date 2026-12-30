@@ -154,7 +154,7 @@ def _research_stream(
         partial(_send, entry), model=entry.alias, messages=messages, tools=tools,
         max_output_tokens=max_output_tokens, stream=True, timeout=limit if timeout is None else min(limit, timeout),
         _native_stream_windows=(config.llm_stream_first_chunk_timeout, config.llm_stream_idle_chunk_timeout),
-        _observe_response=observe,
+        _observe_response=observe, _agent_call_budget=timeout is not None and timeout < limit,
     )
 
 
@@ -378,7 +378,9 @@ class _AnalysisPump(local._ResponsePump):
                 body = exc.body if isinstance(exc.body, dict) else None
                 if body and (usage := raw_chat_usage(body)) is not None:
                     body = {**body, "usage": usage}
-                if self.entry.protocol == "openai_responses" and self.status == 200:
+                # A reader timeout after HTTP 200 still belongs to the active deadline.
+                if (self.entry.protocol == "openai_responses" and self.status == 200
+                        and not isinstance(exc, types.NativeTimeoutError)):
                     if isinstance(exc, types.NativeRateLimitError):
                         raise local.NativeRateLimitError("Responses rate limited", status_code=200) from exc
                     raise local.NativeStreamIncompleteError("Responses stream failed", body=body) from exc

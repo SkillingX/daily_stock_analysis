@@ -4,6 +4,8 @@
 `LITELLM_CONFIG` / `LLM_CHANNELS` / legacy 模型配置，Scheduler 可单独指定模型 YAML。
 本机 API 可保留 GLM 等开发配置，线上 API 可继续使用 MiniMax。
 
+启用双轨专用 `DEEP_RESEARCH_LITELLM_CONFIG` 时也须分别启动 API 与 Scheduler。同进程启动会被拒绝，防止调度重载清空 API 的专用部署。调度进程不加载该部署。
+
 ## 配置
 
 在项目根目录私有 `.env`（或当前 `ENV_FILE`）中新增：

@@ -180,6 +180,14 @@ class TestDegradedNoteSanitize:
 
 
 class TestExtractJson:
+    def test_one_extra_closing_brace(self) -> None:
+        """Keep literal braces inside JSON strings and require a complete outer object."""
+        obj = {"section_narratives": {"business": '引用 "}" 后还有正文 {样本}'}}
+        text = json.dumps(obj, ensure_ascii=False)
+        assert _extract_json(text + "}") == obj
+        for invalid in (text[:-1], text + "}}", text + "{}", text + " extra }", text + "} extra"):
+            assert _extract_json(invalid) == {}
+
     def test_think_block_stripped(self):
         out = _extract_json("<think>推理</think>\n{\"a\": 1}")
         assert out == {"a": 1}

@@ -4,7 +4,7 @@
 3 波 LLM 调用，数字全部来自 dims 事实注入（与 narrate 同套路，禁止改数字）：
     波 A：标题定调 + 内容概括 + 全部节标题（短输出）
     波 B：主干四节叙事（投资判断 / 盘面解读 / 三种世界观 / 估值锚）
-    波 C：七维度节叙事（业务/消息/资金/技术/情绪/中美/股权）
+    波 C：维度节叙事（业务/消息/情绪/中美）
 
 任一波失败仅该波降级：标题回退规则句、叙事回退研究员原文，报告永远能出。
 """
@@ -1432,8 +1432,12 @@ def _extract_json(text: str) -> Dict[str, Any]:
     if start < 0 or end <= start:
         return {}
     try:
-        parsed = json.loads(text[start : end + 1])
+        parsed, stop = json.JSONDecoder().raw_decode(text, start)
     except ValueError:
+        return {}
+    # Keep the existing prose wrapper rule. Luna also emitted a complete
+    # standalone object followed by exactly one extra closing brace.
+    if stop != end + 1 and not (start == 0 and text[stop:].strip() == "}"):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -1839,6 +1843,7 @@ def generate_manager_writeup(
     guardrail_events: List[Any],
 ) -> Dict[str, Any]:
     """生成基金经理终稿；任何一波失败只降级该波，整体不抛异常。"""
+    from src.llm.attempt import refine_attempt_parse_error
     out: Dict[str, Any] = {
         "title_angle": "",
         "executive_summary": "",
@@ -1919,6 +1924,8 @@ def generate_manager_writeup(
                 if t:
                     out["section_titles"][k] = t
         out["dim_verdicts"] = _clean_dim_verdicts(parsed.get("dim_verdicts"))
+        if parsed and not any(out.values()):
+            refine_attempt_parse_error()
     except Exception as exc:  # noqa: BLE001 - 单波失败只降级
         logger.warning("[DualTrack] 经理终稿波A失败: %s", exc)
 
@@ -1958,6 +1965,10 @@ def generate_manager_writeup(
         out["risk_matrix"] = _clean_risk_matrix(parsed.get("risk_matrix"))
         out["money_paths"] = _clean_money_paths(parsed.get("money_paths"))
         out["scenario_triggers"] = _clean_scenario_triggers(parsed.get("scenario_triggers"))
+        if parsed and not any(out[k] for k in (
+            "section_narratives", "thesis_points", "risk_matrix", "money_paths", "scenario_triggers",
+        )):
+            refine_attempt_parse_error()
     except Exception as exc:  # noqa: BLE001
         logger.warning("[DualTrack] 经理终稿波B失败: %s", exc)
 
@@ -1978,6 +1989,8 @@ def generate_manager_writeup(
                 n = _clean_narrative(narratives.get(k))
                 if len(n) >= 30:
                     out["section_narratives"][k] = n
+        if parsed and not any(k in out["section_narratives"] for k in MANAGER_DIM_SECTION_KEYS):
+            refine_attempt_parse_error()
     except Exception as exc:  # noqa: BLE001
         logger.warning("[DualTrack] 经理终稿波C失败: %s", exc)
 

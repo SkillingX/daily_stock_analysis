@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -46,6 +47,7 @@ from src.services.deep_research_service import (
     deep_research_service,
     get_deep_research_dir,
     normalize_a_share,
+    snapshot_report_config,
 )
 from src.services.report_filename import format_stock_report_pdf_filename
 from src.services.task_queue import try_submit_long_task
@@ -149,6 +151,13 @@ def _resolve_safe_path(path_str: str) -> Optional[Path]:
 
 
 def _require_agent(config) -> None:
+    if getattr(config, "deep_research_engine", None) == "dual_track":
+        if getattr(config, "research_deployments", None) is not None:
+            if not config._agent_mode_explicit:
+                return
+        elif os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip():
+            # A scheduler reload must never turn a declared API route into ordinary Chat.
+            raise HTTPException(status_code=503, detail="Reload DEEP_RESEARCH_LITELLM_CONFIG in a separate API process")
     if not config.is_agent_available():
         raise HTTPException(status_code=400, detail="Agent mode is not enabled")
 
@@ -224,6 +233,7 @@ async def generate_stream(request: DeepResearchRequest) -> StreamingResponse:
             raise HTTPException(status_code=409, detail=f"{code}的报告正在生成或收尾，请稍后到历史记录查看。")
         if run_id in _RUNS:
             raise HTTPException(status_code=409, detail="本次运行已提交，请勿重复生成。")
+        record.control.report_config = snapshot_report_config(config)
         _RUNS[run_id] = record
         _IN_FLIGHT_REQUESTS[code] = run_id
 
@@ -253,6 +263,8 @@ async def generate_stream(request: DeepResearchRequest) -> StreamingResponse:
             )
             if record.terminal is None:
                 progress({"type": "done", **result})
+        except DeepResearchInputError as exc:
+            progress({"type": "error", "message": str(exc)})
         except ResearchStopped:
             # The interrupted-result path folds completed evidence into a
             # normal return; reaching this handler means that fold itself could
@@ -315,6 +327,8 @@ async def generate_stream(request: DeepResearchRequest) -> StreamingResponse:
             if refreshed is not None:
                 terminal["model_usage"] = refreshed
         with _RUNS_LOCK:
+            # Retained cancellation receipts need no model credentials.
+            record.control.report_config = None
             record.cleaned.set()
             if _IN_FLIGHT_REQUESTS.get(code) == run_id:
                 _IN_FLIGHT_REQUESTS.pop(code)

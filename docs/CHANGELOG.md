@@ -9,9 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- [改进] 深研探索 Agent 支持隔离验证 Responses 工具续轮，按调用编号配对结果，加密推理项仅在任务内存中回传，业务报告路由不变。
-
-- [新功能] 增加深研专用 Responses 流式文本验证入口，支持离线预检、medium / high 和逐请求计量，现有报告路由不变。
+- [修复] 深研经理终稿可识别完整 JSON 对象末尾多出的单个右花括号，保留有效正文和原请求用量。
+- [新功能] 双轨深研可用 DEEP_RESEARCH_LITELLM_CONFIG 指定独立 Responses 部署，默认 medium。探索工具、文本与终稿共用任务快照，按部署隔离生成缓存，历史报告保留逐笔用量。
 
 - [修复] 图片识股按每次实际模型请求记录用量，重试分别计量，未出站不记账。用量页新增图片识股分类。
 

@@ -598,8 +598,11 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         if run is not None:
             from src.config import get_config
 
-            response_cap = get_config().llm_stream_response_timeout
-            if agent_budget and remaining is not None and remaining < response_cap:
+            config = run.report_config if run.model_scope and run.report_config else get_config()
+            response_cap = config.llm_stream_response_timeout
+            if run.model_scope and deadline == run.deadline:
+                budget_phase = "report_budget"
+            elif agent_budget and remaining is not None and remaining < response_cap:
                 budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
             kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
         release = _start_request(slots, kwargs, started, attempt)

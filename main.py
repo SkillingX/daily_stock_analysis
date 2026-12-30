@@ -1228,10 +1228,12 @@ def main() -> int:
     if (
         start_serve and not args.serve_only
         and (args.schedule or config.schedule_enabled)
-        and os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip()
+        and (os.getenv("SCHEDULER_LITELLM_CONFIG", "").strip()
+             or (config.deep_research_engine == "dual_track"
+                 and os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip()))
     ):
         logger.error(
-            "SCHEDULER_LITELLM_CONFIG requires separate API and Scheduler processes; "
+            "SCHEDULER_LITELLM_CONFIG or DEEP_RESEARCH_LITELLM_CONFIG requires separate API and Scheduler processes; "
             "use --serve-only and --schedule in separate processes"
         )
         return 1

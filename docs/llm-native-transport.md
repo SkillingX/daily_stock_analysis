@@ -13,7 +13,7 @@
 - 工具分片可省略类型或使用 `function`。参数必须是 JSON 对象，非有限数值（含指数溢出）或非法工具类型会使整轮工具调用失败。Agent 收到非法类型、空白、错误或取消结束原因时，即使已有正文也判为失败，已交付后不重放。工具只接受 `stop`、`tool_calls` 或旧版 `function_call` 成功终态。流式响应一旦报告 `length` 或 `content_filter`，后续成功帧不能清除截断状态，仍接收用量修正。
 - 新增云认证依赖只装入 CI 类型检查环境，未启用新供应商。回滚时恢复迁移前的代码及对应依赖，沿用原配置和历史库，无需数据迁移。
 
-业务推理请求经 `dispatch_analysis` 进入同一引擎。独立 Responses 文本验证直接复用其单次准入和发送层，跳过 Chat 的纠参及备用逻辑。入口清单按业务验收分组。
+业务推理请求经 `dispatch_analysis` 进入同一引擎。双轨专用 Responses 直接复用其单次准入和发送层，跳过 Chat 的纠参及备用逻辑。入口清单按业务验收分组。
 
 | 入口 | 调用与授权 | 交叉核对 |
 | --- | --- | --- |
@@ -140,9 +140,9 @@ ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture 
 
 回滚同时恢复上版引擎、业务代码、来源清单、依赖、配置和 Web 产物。保留候选写入后的库、报告及缓存，复核用量页面、历史报告、专项固定版本、导出和计划时间，并确认缓存命中没有新增模型请求。
 
-## 独立验证 Responses 文本
+## 双轨深研 Responses
 
-可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。仅供独立文本和探索工具验证使用，未切换业务报告或调度进程。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
+可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。显式设置后，`DEEP_RESEARCH_ENGINE=dual_track` 的新任务使用这一部署。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
 
 1. 在隔离环境中设置示例引用的 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。地址使用渠道 API 根路径（如 `https://example.org/v1`）或完整的 `/responses` 端点，不含查询、片段、用户信息或 Chat 路径。模型名首个 `openai/` 是协议前缀，其余部分原样发送。示例实际发送 `openai/gpt-6-luna`，请按渠道调整。
 2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。禁止重复键。配置错误时专用入口拒绝发送，也会阻断使用 `--routes` 的部署预检。
@@ -156,9 +156,17 @@ from src.llm.analysis_transport import generate_research_text
 print(generate_research_text(Config.get_instance(), "Reply only OK", max_output_tokens=1024))
 ```
 
+### 生成、回读与升级
+
+升级前检查运行环境中是否已设置本变量。此前只用于隔离验证的文件现在会影响正式双轨生成。希望保留原路径时先移除该变量。启用时 API 与 Scheduler 必须[分进程启动](scheduler-model-routing.md)，避免调度重载替换 API 配置。完成离线预检后重载 API 进程，按需使用独立测试库，切勿把测试凭据提交到仓库。`AGENT_MODE=false` 的显式关停仍然生效。仅配置专用部署不会启用问股等其他 Agent。
+
+- 通过 `POST /api/v1/deep-research/generate/stream` 受理时固定本次配置，先检查部署再读取缓存。完整、快速及自选模式按原范围执行。探索、无工具解读、补充评分、终读与经理三波在满足各自条件时共用本次部署。每个探索维度独立管理对话。当前技术、资金用无工具单轮解读。数据透视直接使用规则叙述，历史已有叙述时也不额外请求。补充评分只填缺项，证据不全时终读和经理终稿沿用模板。专用调用默认最多 8192 个输出 Token（包括推理），保留请求时限、总预算和收尾预留。模型截断或失败不能作为完整解读。
+- 角色、协议、模型、地址、账号和档位隔离日缓存与模型生成维度。原始数据快照仍可复用。`force_refresh=true` 沿用强刷规则。同股运行中或重复运行 ID 仍返回 409。旧引擎、独立专项、普通分析、问股、搜索、图片、调度不继承专用配置。完整报告关联的基本面、财务和板块专项按原授权与固定版本规则独立处理。
+- 在 Web 历史或 `GET /api/v1/deep-research/reports/{report_id}` 回读，核对 Markdown 与 `/dims`。专用报告的 `model_usage.route` 给出协议、模型和档位，`attempt_records` 可按 `usage_record_id` 对账，缺报不会伪造记录。命中日缓存时 `cache_hit=true`，用量归属原始 `origin_run_id`，本次没有新增模型出站。取消、部分报告或历史缺少来源时，不从当前环境推断历史档位。移除配置并重载不会改写已存报告。
+
 ### 受控验证探索工具
 
-仅在隔离任务内创建 `ResponsesExploration(config, max_output_tokens=...)` 并显式传给深研 `_run_explore`。每个任务单独创建，结束即释放，禁止放入共享适配器缓存。不会因声明 YAML 自动启用。工具仍由探索维度的注册表筛选，最终收尾和禁止取数的追问不提供工具。不要在 YAML 中定义工具。
+独立验收可在隔离任务内创建 `ResponsesExploration(config, max_output_tokens=...)` 并显式传给深研 `_run_explore`。每个任务单独创建，结束即释放，禁止放入共享适配器缓存。工具仍由探索维度的注册表筛选，最终收尾和禁止取数的追问不提供工具。不要在 YAML 中定义工具。
 
 复用现有 Agent 循环、历史转换、上游流解码及无状态请求构造。执行之前整批检查工具名、参数、调用编号及重复操作。按编号配对执行结果，按供应商输出位置恢复加密推理项。密文只在同一任务、消息列表和授权部署内回传，不进入公开消息、报告或用量记录。中途失败、截断和限流不自动重放。
 

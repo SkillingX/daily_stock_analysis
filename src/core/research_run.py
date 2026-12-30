@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from src.config import Config
     from src.llm.attempt import ModelAttempt
 
 _T = TypeVar("_T")
@@ -263,6 +264,10 @@ class ResearchRun:
     # Model attempt ledger (issue #55): one entry per admission attempt.
     # Appends survive finish/cancel so a late in-flight usage stays recorded.
     attempts: list[ModelAttempt] = field(default_factory=list, repr=False)
+    report_config: Config | None = field(default=None, repr=False)
+    model_scope: str = field(default="", repr=False)
+    model_route: dict[str, str] = field(default_factory=dict)
+    report_cache_key: str = field(default="", repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _pending: set[Future[Any]] = field(default_factory=set, repr=False)
     _on_clean: Callable[[], None] | None = field(default=None, repr=False)

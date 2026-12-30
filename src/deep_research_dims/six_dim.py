@@ -223,8 +223,9 @@ def _scoring_timeout() -> float:
     from src.config import get_config
     from src.core.research_run import current_research
 
-    cap = float(get_config().llm_stream_response_timeout)
     run = current_research.get()
+    config = run.report_config if run and run.model_scope and run.report_config else get_config()
+    cap = float(config.llm_stream_response_timeout)
     if run is not None:
         return min(cap, run.remaining())
     return cap

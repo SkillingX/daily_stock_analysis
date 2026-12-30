@@ -232,3 +232,28 @@ class ResponsesExploration(LLMToolAdapter):
         except (ValueError, TypeError, KeyError):
             refine_attempt_parse_error()
             return LLMResponse(provider="error", content="Invalid Responses tool or text output")
+
+
+class ReportResponses:
+    """Pinned dual-track deployment. Only individual exploration loops own private history."""
+
+    def __init__(self, config: Config) -> None:
+        from src.llm.analysis_transport import _deployment_id, preflight_research_text
+
+        effort = preflight_research_text(config)
+        entry = _research_entry(config)
+        self._config = config
+        self.scope = "dual_responses_" + _deployment_id(entry, {"stream": True})
+        self.route = {"api_surface": "responses", "model": entry.wire_model, "reasoning_effort": effort}
+
+    def new_exploration(self, max_output_tokens: int = 8192) -> ResponsesExploration:
+        """Give each parallel dimension a separate conversation and tool ledger."""
+        return ResponsesExploration(self._config, max_output_tokens=max_output_tokens)
+
+    def call_text(
+        self, messages: list[dict[str, Any]], *, temperature: float | None = None,
+        timeout: float | None = None, max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """One independent text round. Responses reasoning does not use Chat sampling settings."""
+        adapter = self.new_exploration() if max_tokens is None else self.new_exploration(max_tokens)
+        return adapter.call_with_tools(messages, [], timeout=timeout)

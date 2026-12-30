@@ -280,11 +280,14 @@ else:
     assert paths == []
 
 
+@pytest.mark.parametrize("profile", ["scheduler", "research"])
 def test_shared_process_is_rejected_before_http_server_start(
-    tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]],
+    profile: str, tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]],
 ) -> None:
     base, _paths, _state = model_server
     env_file = write_config(tmp_path, base)
+    if profile == "research":
+        env_file.write_text(env_file.read_text().replace("SCHEDULER_LITELLM_CONFIG=", "DEEP_RESEARCH_LITELLM_CONFIG="))
     result = run_process(env_file, '''
 import sys
 from unittest.mock import patch
