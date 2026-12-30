@@ -8,6 +8,7 @@ interface consumed by the AgentExecutor via native Chat Completions.
 
 import json
 import logging
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -38,7 +39,6 @@ from src.agent.provider_trace import (
 from src.core.research_run import ResearchStopped, current_research
 from src.llm.analysis_transport import dispatch_analysis
 from src.llm.generation_params import (
-    apply_litellm_generation_params,
     apply_minimax_reasoning_params,
     resolve_litellm_wire_model,
 )
@@ -323,8 +323,12 @@ def _refine_parse_error(error: BaseException) -> None:
 _NON_STREAM_USAGE = object()
 
 
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON number in tool arguments: {value}")
+def _finite_tool_number(value: str) -> float:
+    """Reject explicit non-finite constants and overflow in JSON exponents."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number in tool arguments")
+    return number
 
 
 def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
@@ -332,10 +336,16 @@ def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
     content: List[str] = []
     reasoning: List[str] = []
     calls: Dict[int, SimpleNamespace] = {}
+    finish_reasons: set[str] = set()
     for chunk in chunks:
         choices = chunk.get("choices") or []
         if not choices:
             continue
+        reason = choices[0].get("finish_reason")
+        if reason is not None:
+            if not isinstance(reason, str) or reason.strip().lower() in {"", "error", "failed", "cancelled", "canceled"}:
+                raise ValueError("invalid or failed agent completion")
+            finish_reasons.add(reason)
         delta = choices[0].get("delta") or {}
         content.append(delta.get("content") or "")
         reasoning.append(delta.get("reasoning_content") or "")
@@ -361,6 +371,9 @@ def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
                 if not isinstance(argument_part, str):
                     raise ValueError("invalid tool argument fragment")
                 call.function.arguments += argument_part
+    # Keep provider-specific text endings, but execute tools only on recognized completions.
+    if calls and not finish_reasons <= {"stop", "tool_calls", "function_call", "length", "content_filter"}:
+        raise ValueError("unknown tool finish reason")
     if any(not isinstance(call.id, str) or not call.id.strip() or not call.function.name.strip()
            or not call.function.arguments.strip() for call in calls.values()):
         raise ValueError("incomplete tool call")
@@ -389,7 +402,6 @@ def _collect_native_stream(
     上抛——重试决策属于 :meth:`LLMToolAdapter.call_completion`。
     """
     chunks: List[Any] = []
-    finish: Optional[str] = None
     raw_usage: Optional[Dict[str, Any]] = None
     try:
         for chunk in stream:
@@ -399,11 +411,6 @@ def _collect_native_stream(
             usage = chunk.get("usage")
             if isinstance(usage, Mapping):
                 raw_usage = dict(usage)
-            choices = chunk.get("choices") or []
-            if choices and isinstance(choices[0], Mapping):
-                chunk_finish = choices[0].get("finish_reason")
-                if chunk_finish:
-                    finish = str(chunk_finish)
     except Exception as exc:
         if isinstance(exc, ResearchStopped):
             raise
@@ -414,7 +421,7 @@ def _collect_native_stream(
                 run.reason_text, stop_reason=run.stop_reason or "report_budget"
             ) from None
         raise
-    return chunks, finish, raw_usage
+    return chunks, stream.finish_reason, raw_usage
 
 
 def _meaningful_stream_delivery(stream: Any) -> bool:
@@ -694,6 +701,8 @@ class LLMToolAdapter:
             "model": model,
             "stream": True,
             "stream_options": {"include_usage": True},
+            # Fixed/omitted temperatures are applied per wire deployment.
+            "temperature": self._get_temperature() if temperature is None else float(temperature),
         }
         if max_tokens is not None:
             call_kwargs["max_tokens"] = max_tokens
@@ -714,12 +723,6 @@ class LLMToolAdapter:
             call_kwargs,
             wire_models,
             self._config.minimax_reasoning_effort,
-        )
-        call_kwargs = apply_litellm_generation_params(
-            call_kwargs,
-            model,
-            self._get_temperature() if temperature is None else temperature,
-            model_list=recovery_model_list,
         )
         native_plan = resolve_opted_in_native_plan(
             model, config, labels_seen=self._native_plan_labels_seen
@@ -927,7 +930,9 @@ class LLMToolAdapter:
                 raw_arguments = tc.function.arguments or ""
                 if raw_arguments.strip():
                     try:
-                        args: Dict[str, Any] = json.loads(raw_arguments, parse_constant=_reject_json_constant)
+                        args: Dict[str, Any] = json.loads(
+                            raw_arguments, parse_float=_finite_tool_number, parse_constant=_finite_tool_number
+                        )
                     except json.JSONDecodeError as exc:
                         raise ValueError(
                             f"model returned malformed tool arguments for "

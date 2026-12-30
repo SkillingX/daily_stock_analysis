@@ -33,6 +33,7 @@ from src.llm.usage import raw_chat_usage
 
 
 def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
+    """Require upstream resolution to preserve the authorized route and credentials."""
     target = local.build_chat_completions_url(d.api_base)
     params = dict(d.entry_params)
     # Only extra_headers was authorized by the local configuration loader.
@@ -131,6 +132,7 @@ class _AnalysisPump(local._ResponsePump):
     def _frames(
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]
     ) -> Iterator[types.NativeStreamChunk]:
+        """Capture reported usage and reject malformed tool delivery before normalization."""
         state = SSEStreamState()
         for _, raw in iter_sse_json_events(
             parts, state=state, provider=entry.provider, secrets=secrets, cancel_check=cancel
@@ -151,6 +153,7 @@ class _AnalysisPump(local._ResponsePump):
                     not isinstance(part, Mapping)
                     or type(part.get("index")) is not int
                     or part["index"] < 0
+                    or part.get("type") not in (None, "function")
                     or (part.get("function") is not None and not isinstance(part["function"], Mapping))
                     for part in fragments
                 ):
@@ -375,7 +378,7 @@ def dispatch_analysis(
     if pending:
         model, scope, fix, reply = pending
         if kwargs.get("stream"):
-            complete = stream_consumer is not None and reply.consumed and reply._finish == "stop"
+            complete = stream_consumer is not None and reply.consumed and reply.finish_reason == "stop"
         else:
             choices = reply.get("choices") or []
             complete = bool(

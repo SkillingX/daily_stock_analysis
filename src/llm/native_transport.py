@@ -896,7 +896,7 @@ class NativeStreamIterator:
         self._delivered_chars = 0
         self._delivered_tool_calls = False
         self._usage: dict[str, Any] | None = None
-        self._finish: str | None = None
+        self.finish_reason: str | None = None
         self._terminal_seen = False
         self._exhausted = False
         self.consumed = False
@@ -1040,12 +1040,13 @@ class NativeStreamIterator:
             chunk["usage"] = dict(raw_usage)
         if choices and isinstance(choices[0], Mapping):
             finish = choices[0].get("finish_reason")
-            if finish:
-                self._finish = str(finish)
+            # 后续结束帧不能清除已观测的截断，仍继续消费用量修正。
+            if finish and self.finish_reason not in {"length", "content_filter"}:
+                self.finish_reason = str(finish)
                 self._terminal_seen = True
                 # 观测事实先写 attempt：截断优先级由 _LimitedStream 裁定。
                 if self._attempt is not None:
-                    self._attempt.finish_reason = str(finish)
+                    self._attempt.finish_reason = self.finish_reason
             delta = choices[0].get("delta")
             self._delivered_chars += len(extract_stream_text(chunk))
             tool_deltas = delta.get("tool_calls") if isinstance(delta, Mapping) else None

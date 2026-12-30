@@ -1742,17 +1742,16 @@ except NativePartialDeliveryError as exc:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("late_stop", [False, True])
 def test_finish_length_natural_end_marks_truncated_not_ok(
-    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], late_stop: bool
 ) -> None:
     """finish_reason=length 的自然完成是供应商截断，不是 ok。"""
     base, observed = provider
-    observed["script"] = [
-        {
-            "mode": "sse",
-            "frames": [_content_frame("_" + "文" * 250), _finish_frame("length"), _usage_frame()],
-        }
-    ]
+    frames = [_content_frame("_" + "文" * 250), _finish_frame("length")]
+    if late_stop:
+        frames.append(_finish_frame("stop"))
+    observed["script"] = [{"mode": "sse", "frames": [*frames, _usage_frame()]}]
     result = run_native(
         tmp_path,
         base,

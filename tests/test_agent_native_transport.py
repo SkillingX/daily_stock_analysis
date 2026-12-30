@@ -1190,6 +1190,29 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
         primary.server_close()
 
 
+@pytest.mark.parametrize(("first", "expected"), [("kimi-k3.1-pro", None), ("kimi-k2.6", 1.0)])
+def test_agent_restores_requested_temperature_after_alias_failover(
+    native_env: tuple[dict[str, Any], dict[str, Any]], first: str, expected: float | None,
+) -> None:
+    """The first deployment's fixed or omitted temperature must not leak to the second."""
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.litellm_fallback_models = []
+    for row, model in zip(config.llm_model_list, (first, "other")):
+        row["model_name"] = config.agent_litellm_model
+        row["litellm_params"].update(model=f"openai/{model}", temperature=0.41)
+    state["script_queue"] = [{"frames": [{"choices": []}], "done": False}, {"frames": _tool_frames()}]
+    response = LLMToolAdapter(config).call_completion(
+        [{"role": "user", "content": "hi"}], tools=[], temperature=0.23,
+    )
+    assert response.provider != "error"
+    primary, backup = [request["body"] for request in state["requests"]]
+    assert (primary["model"], primary.get("temperature")) == (first, expected)
+    assert (backup["model"], backup["temperature"]) == ("other", 0.23)
+
+
 @pytest.mark.parametrize(("wire", "expected"), [
     ("kimi-k2.6", 1.0),
     ("kimi-k3.1-pro", None),
@@ -1272,8 +1295,8 @@ def _run_tools(config: Any, executed: list[str], history: list[dict[str, Any]]) 
 
 
 @pytest.mark.parametrize("invalid", [
-    None, False, "0", -1, "duplicate", "arguments", "empty", "length",
-    "function", "nonfinite", "choice", "text_choice",
+    None, False, "0", -1, "duplicate", "arguments", "empty", "length", "length_then_success", "filter_then_success",
+    "function", "nonfinite", "overflow", "type", "finish", "error_finish", "unknown_finish", "choice", "text_choice",
 ])
 def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object) -> None:
     env, state = native_env
@@ -1283,8 +1306,16 @@ def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object)
         calls.append({**calls[0], "index": 1, "function": {"name": "other", "arguments": "{}"}})
     elif invalid == "arguments":
         frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = ""
+    elif invalid == "type":
+        calls[0]["type"] = "invalid"
+    elif invalid == "unknown_finish":
+        frames[4]["choices"][0]["finish_reason"] = "unknown"
+    elif invalid in ("finish", "error_finish"):
+        frames[4]["choices"][0]["finish_reason"] = True if invalid == "finish" else "error"
     elif invalid == "function":
         calls.append({"index": 0, "function": "invalid"})
+    elif invalid == "overflow":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '_code":1e999}'
     elif invalid == "nonfinite":
         frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '_code":NaN}'
     elif invalid == "text_choice":
@@ -1293,6 +1324,9 @@ def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object)
         frames[1]["choices"][0]["index"] = "invalid"
     elif invalid == "empty":
         del frames[2:4]
+    elif invalid in ("length_then_success", "filter_then_success"):
+        reason = "length" if invalid == "length_then_success" else "content_filter"
+        frames.insert(4, {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
     elif invalid == "length":
         frames[4]["choices"][0]["finish_reason"] = "length"
     elif invalid is None:
@@ -1304,6 +1338,20 @@ def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object)
     result = _run_tools(env["config"], executed, [])
     assert not result.success
     assert executed == []
+    assert state["count"] == 1
+
+
+@pytest.mark.parametrize("reason", [True, "error", "failed", "cancelled", "canceled", " "])
+def test_agent_rejects_error_after_text_without_replay(
+    native_env: tuple[dict[str, Any], dict[str, Any]], reason: object,
+) -> None:
+    """Delivered text cannot turn an invalid or failed completion into a successful answer."""
+    env, state = native_env
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"delta": {"content": "partial"}, "finish_reason": reason}]},
+    ]}]
+    result = _run_tools(env["config"], [], [])
+    assert not result.success
     assert state["count"] == 1
 
 
