@@ -737,12 +737,14 @@ class _ResponsePump:
                     self._client.close()
                 except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
                     pass
+        # shutdown 后让阻塞的 recv 先返回。macOS 上抢先 close 可能使
+        # 读线程错过唤醒，直到 socket 读超时才退出。
+        self._thread.join(timeout=0.5)
         try:
             if self._response is not None:
                 self._response.close()
         except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
             pass
-        self._thread.join(timeout=0.5)
 
     def _shutdown_wire_stream(self) -> None:
         """shutdown send 在途连接的底层 socket（唤醒阻塞的 header 读）。"""
@@ -885,6 +887,7 @@ class NativeStreamIterator:
         idle_chunk_timeout: float | None = None,
     ) -> None:
         self._pump = pump
+        self._shutdown_lock = threading.Lock()
         self._client = client
         self._attempt = attempt
         self._deadline = deadline
@@ -1055,10 +1058,12 @@ class NativeStreamIterator:
         return chunk
 
     def _shutdown_transport(self) -> None:
-        try:
-            self._pump.stop()
-        finally:
-            self._client.close()
+        # 并发 close 不得在另一线程等待泵退出时提前关闭连接池。
+        with self._shutdown_lock:
+            try:
+                self._pump.stop()
+            finally:
+                self._client.close()
 
     def close(self) -> None:
         """早关：终结状态由外层 ``_LimitedStream`` 裁定；采纳观测并释放传输。"""

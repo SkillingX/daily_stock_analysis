@@ -1083,6 +1083,22 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
     header_sent: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _stop_after_outbound(native_env, header_sent, monkeypatch)
+
+
+def test_native_request_stop_with_paused_reader(
+    native_env: tuple[dict[str, Any], dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stop_after_outbound(native_env, True, monkeypatch, pause_reader=True)
+
+
+def _stop_after_outbound(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+    header_sent: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pause_reader: bool = False,
+) -> None:
     """请求级停止（无 run 上下文）且物理出站已成：账本落 cancelled_in_flight。
 
     同一静默 header 夹具参数化两种真实形态：响应 header 未到（header 等
@@ -1102,11 +1118,44 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
     answers: list[Any] = []
     attempts: list[Any] = []
 
+    requests: list[str] = []
+    reader_open: list[bool] = []
+    if pause_reader:
+        # 模拟 shutdown 唤醒后读线程尚未重新获得调度。真实 recv 和 join
+        # 均照常执行，核对调用方等待回收时没有抢先关闭仍在读取的 fd。
+        reading = threading.Event()
+        joining = threading.Event()
+        headers = bytearray()
+        recv = socket_module.socket.recv
+        join = threading.Thread.join
+
+        def observed_recv(sock: socket.socket, *args: Any) -> bytes:
+            if threading.current_thread().name != "native-transport-pump":
+                return recv(sock, *args)
+            if not headers.endswith(b"\r\n\r\n"):
+                data = recv(sock, *args)
+                headers.extend(data)
+                return data
+            reading.set()
+            try:
+                return recv(sock, *args)
+            finally:
+                reader_open.append(joining.wait(1) and sock.fileno() >= 0)
+
+        def observed_join(thread: threading.Thread, timeout: float | None = None) -> None:
+            if thread.name == "native-transport-pump":
+                joining.set()
+            join(thread, timeout)
+
+        monkeypatch.setattr(socket_module.socket, "recv", observed_recv)
+        monkeypatch.setattr(threading.Thread, "join", observed_join)
+
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             pass
 
         def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            requests.append(self.path)
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if header_sent:
                 self.send_response(200)
@@ -1168,6 +1217,8 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
         if header_sent:
             # 确定性握手：流消费已真实进入 __next__ 后再置停止。
             assert next_entered.wait(3)
+        if pause_reader:
+            assert reading.wait(3)
         stopped.set()
         worker.join(timeout=2)
         live_pumps = [
@@ -1184,6 +1235,9 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
             [thread.name for thread in live_pumps],
             drained.is_set(),
         )
+        assert len(requests) == 1 and state["count"] == 0
+        if pause_reader:
+            assert reader_open == [True]
     finally:
         latch.set()
         primary.shutdown()
