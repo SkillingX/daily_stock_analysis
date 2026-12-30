@@ -141,20 +141,32 @@ def preflight_research_text(config: Config) -> str:
     return str(body["reasoning"]["effort"])
 
 
+def _research_stream(
+    config: Config, entry: types.DeploymentSpec, messages: list[dict[str, Any]], max_output_tokens: int,
+    *, tools: list[dict[str, Any]] | None = None, timeout: float | None = None,
+    observe: Callable[[dict[str, Any], str], None] | None = None,
+) -> Any:
+    """Admit one Responses round with the caller's remaining budget."""
+    if type(max_output_tokens) is not int or max_output_tokens <= 0:
+        raise ValueError("Expected a positive output budget")
+    limit = config.llm_stream_response_timeout
+    return limited_completion(
+        partial(_send, entry), model=entry.alias, messages=messages, tools=tools,
+        max_output_tokens=max_output_tokens, stream=True, timeout=limit if timeout is None else min(limit, timeout),
+        _native_stream_windows=(config.llm_stream_first_chunk_timeout, config.llm_stream_idle_chunk_timeout),
+        _observe_response=observe,
+    )
+
+
 def generate_research_text(config: Config, prompt: str, *, max_output_tokens: int) -> str:
     """Generate text in one admitted stream without global candidates or parameter retries."""
     from src.llm.attempt import ENTRY_NARRATE, attempt_scope_if_unbound
 
-    if (not isinstance(prompt, str) or not prompt.strip()
-            or type(max_output_tokens) is not int or max_output_tokens <= 0):
-        raise ValueError("Expected text and a positive output budget")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Expected research text")
     entry = _research_entry(config)
     with attempt_scope_if_unbound(ENTRY_NARRATE, "research_text"):
-        stream = limited_completion(
-            partial(_send, entry), model=entry.alias, messages=[{"role": "user", "content": prompt}],
-            max_output_tokens=max_output_tokens, stream=True, timeout=config.llm_stream_response_timeout,
-            _native_stream_windows=(config.llm_stream_first_chunk_timeout, config.llm_stream_idle_chunk_timeout),
-        )
+        stream = _research_stream(config, entry, [{"role": "user", "content": prompt}], max_output_tokens)
         try:
             parts: list[str] = []
             for chunk in stream:
@@ -181,11 +193,14 @@ def _prepare(
     prepared = _prepare_protocol_request(entry, messages, stream, data)
     if entry.protocol == "openai_responses":
         body = prepared[2]
+        allowed = [tool["function"] for tool in kwargs.get("tools") or []]
         if (body.get("reasoning") != {"effort": entry.request_defaults.get("reasoning_effort")}
                 or body.get("stream") is not True or body.get("store") is not False
                 or body.get("max_output_tokens") != kwargs["max_output_tokens"]
                 or body.get("model") != entry.wire_model or not body.get("input")
-                or body.keys() - {"model", "input", "stream", "store", "max_output_tokens", "reasoning", "include"}):
+                or (body.get("tools") or []) != [dict(fn, type="function") for fn in allowed]
+                or body.keys() - {"model", "input", "stream", "store", "max_output_tokens", "reasoning",
+                                  "include", "tools", "instructions"}):
             raise ValueError("Invalid Responses request")
     if not stream:
         # Existing non-streaming clients (including vision) omit the flag entirely.
@@ -201,6 +216,7 @@ class _AnalysisPump(local._ResponsePump):
         deadline: float | None, first: float | None,
     ) -> None:
         self.entry = entry
+        self.observe = kwargs.pop("_observe_response", None)
         self.kwargs = kwargs
         self.status = 0
         client = httpx.Client(event_hooks={"request": [self._trace], "response": [self._received]})
@@ -238,6 +254,8 @@ class _AnalysisPump(local._ResponsePump):
                     snapshot[key] = value
                 self.latest = snapshot
         kind = event.get("type") or name
+        if self.observe is not None:
+            self.observe(event, kind)
         if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
             raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
         if kind == "response.completed" and isinstance(response, Mapping) and (

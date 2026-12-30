@@ -142,7 +142,7 @@ ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture 
 
 ## 独立验证 Responses 文本
 
-可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。仅供下述文本入口使用，未接入业务报告、工具或调度进程。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
+可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。仅供独立文本和探索工具验证使用，未切换业务报告或调度进程。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
 
 1. 在隔离环境中设置示例引用的 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。地址使用渠道 API 根路径（如 `https://example.org/v1`）或完整的 `/responses` 端点，不含查询、片段、用户信息或 Chat 路径。模型名首个 `openai/` 是协议前缀，其余部分原样发送。示例实际发送 `openai/gpt-6-luna`，请按渠道调整。
 2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。禁止重复键。配置错误时专用入口拒绝发送，也会阻断使用 `--routes` 的部署预检。
@@ -155,3 +155,11 @@ from src.llm.analysis_transport import generate_research_text
 
 print(generate_research_text(Config.get_instance(), "Reply only OK", max_output_tokens=1024))
 ```
+
+### 受控验证探索工具
+
+仅在隔离任务内创建 `ResponsesExploration(config, max_output_tokens=...)` 并显式传给深研 `_run_explore`。每个任务单独创建，结束即释放，禁止放入共享适配器缓存。不会因声明 YAML 自动启用。工具仍由探索维度的注册表筛选，最终收尾和禁止取数的追问不提供工具。不要在 YAML 中定义工具。
+
+复用现有 Agent 循环、历史转换、上游流解码及无状态请求构造。执行之前整批检查工具名、参数、调用编号及重复操作。按编号配对执行结果，按供应商输出位置恢复加密推理项。密文只在同一任务、消息列表和授权部署内回传，不进入公开消息、报告或用量记录。中途失败、截断和限流不自动重放。
+
+离线运行 `python -m pytest tests/test_research_response_tools.py tests/test_research_responses.py`。真实验证另需计费授权和隔离数据库。按 [#214 冻结样本](https://github.com/SkillingX/daily_stock_analysis/issues/214) 分别核对两档的四次请求、两次工具执行、续轮回传顺序与逐笔实报。只记录加密项数量和内存比对结果。

@@ -6,7 +6,7 @@
 
 Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指定独立的[限额备用模型](llm-native-transport.md#限额备用模型)，默认关闭。
 
-可选的 `DEEP_RESEARCH_LITELLM_CONFIG` 仅用于[独立验证 Responses 文本](llm-native-transport.md#独立验证-responses-文本)，不切换报告。
+可选的 `DEEP_RESEARCH_LITELLM_CONFIG` 仅用于[独立验证 Responses 文本及探索工具](llm-native-transport.md#独立验证-responses-文本)，不切换报告。
 
 ## 快速配置
 
