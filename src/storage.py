@@ -1261,7 +1261,7 @@ class AgentProviderTurn(Base):
 
 
 class LLMUsage(Base):
-    """One row per litellm.completion() call — token-usage audit log."""
+    """Token usage and attribution for a model request attempt."""
 
     __tablename__ = "llm_usage"
 

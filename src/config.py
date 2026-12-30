@@ -701,7 +701,7 @@ def normalize_llm_channel_model(
         # The model already has a slash, e.g. 'deepseek-ai/DeepSeek-V3'.
         # Check if the prefix is a known LiteLLM provider; if so, keep it.
         # Otherwise (e.g. HuggingFace-style IDs on SiliconFlow), prepend
-        # the resolved protocol so LiteLLM routes via the correct handler.
+        # the resolved protocol to preserve the configured provider namespace.
         raw_prefix, remainder = normalized_model.split("/", 1)
         prefix = raw_prefix.lower()
         canonical_prefix = canonicalize_llm_channel_protocol(prefix)
@@ -730,7 +730,7 @@ def normalize_llm_channel_model(
             return normalized_model
         if canonical_prefix in known_providers:
             return f"{canonical_prefix}/{remainder}"
-        # Not a real provider prefix — add one so LiteLLM routes correctly.
+        # Not a real provider prefix — add the resolved namespace.
         if resolved_protocol:
             return f"{resolved_protocol}/{normalized_model}"
         return normalized_model
@@ -778,7 +778,7 @@ def resolve_litellm_thinking_enabled(
     model_list: Optional[List[Dict[str, Any]]] = None,
     request_overrides: Optional[Dict[str, Any]] = None,
 ) -> Optional[bool]:
-    """Resolve whether the outgoing LiteLLM request explicitly enables thinking."""
+    """Resolve whether the outgoing model request explicitly enables thinking."""
     return llm_generation_params.resolve_litellm_thinking_enabled(
         model,
         model_list=model_list,
@@ -802,9 +802,7 @@ def get_fixed_litellm_temperature(
 def get_first_chunk_timeout() -> float:
     """Return the first-chunk timeout in seconds for streamed LLM calls.
 
-    P0-2 fix: when a stream fails to deliver its first chunk within this
-    window we treat the response as a "fake SSE" and fall back to a
-    non-stream retry (which guarantees usage capture).
+    Response headers and the first chunk share this window.
     """
     try:
         config = get_config()
@@ -824,19 +822,6 @@ def get_idle_chunk_timeout() -> float:
         return float(config.llm_stream_idle_chunk_timeout)
     except Exception:
         return 30.0
-
-
-def get_min_response_chars() -> int:
-    """Return the minimum plausible response size for a streamed LLM call.
-
-    P0-2 fix: responses shorter than this are treated as a "fake success"
-    and trigger a non-stream retry.
-    """
-    try:
-        config = get_config()
-        return int(config.llm_stream_min_response_chars)
-    except Exception:
-        return 200
 
 
 def get_stream_response_timeout() -> float:
@@ -860,7 +845,7 @@ def normalize_litellm_temperature(
     model_list: Optional[List[Dict[str, Any]]] = None,
     request_overrides: Optional[Dict[str, Any]] = None,
 ) -> float:
-    """Normalize temperature before sending a LiteLLM request."""
+    """Normalize temperature before sending a model request."""
     return llm_generation_params.normalize_litellm_temperature(
         model,
         temperature,
@@ -1128,7 +1113,7 @@ class Config:
     # Raw channel names requested through LLM_CHANNELS, including channels that
     # were skipped during parsing because required channel fields were missing.
     llm_channel_names: List[str] = field(default_factory=list)
-    # Pre-built LiteLLM Router model_list (populated from channels, YAML, or legacy keys)
+    # Pre-built model_list (populated from channels, YAML, or legacy keys)
     llm_model_list: List[Dict[str, Any]] = field(default_factory=list)
 
     # Multi-key support: each list is parsed from *_API_KEYS (comma-separated) with single-key fallback
@@ -1359,12 +1344,10 @@ class Config:
     )
     report_history_compare_n: int = 0  # History comparison count (0 = disabled)
 
-    # LLM stream safety rails (P0-2 fix). When a streamed LLM response fails
-    # to deliver a chunk within these windows, the consumer raises and the
-    # caller falls back to a non-stream retry (which guarantees usage capture).
+    # Recovery is conditional on the remaining budget and absence of delivered content.
     llm_stream_first_chunk_timeout: float = 10.0  # seconds before first chunk
     llm_stream_idle_chunk_timeout: float = 30.0  # seconds between chunks
-    llm_stream_min_response_chars: int = 200  # short responses are "fake SSE"
+    llm_stream_min_response_chars: int = 200  # trimmed Analyzer stream text
     llm_stream_response_timeout: float = 90.0  # hard cap per LLM call
 
     # PushPlus 推送配置
@@ -2896,7 +2879,7 @@ class Config:
 
     @classmethod
     def _parse_litellm_yaml(cls, config_path: str, *, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
-        """Parse a standard LiteLLM config YAML file into Router model_list.
+        """Read model_list from a compatible YAML file. Router settings are ignored.
 
         Supports the ``os.environ/VAR_NAME`` syntax for secret references.
         Returns an empty list on any error (logged, never raises).
@@ -3036,7 +3019,7 @@ class Config:
     def _channels_to_model_list(
         cls, channels: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Convert parsed LLM channels to LiteLLM Router model_list format.
+        """Convert parsed LLM channels to model_list format.
 
         Mapping follows:
         - LiteLLM providers: https://docs.litellm.ai/docs/providers
@@ -3610,8 +3593,7 @@ class Config:
 
         # --- LLM availability ---
         # llm_model_list is populated for YAML / channels / managed legacy keys.
-        # Other LiteLLM-native providers (for example cohere/*) run through the
-        # direct litellm env path and therefore do not populate llm_model_list.
+        # Legacy direct-env names remain valid settings. Dispatch still requires a supported deployment.
         has_direct_env_model = bool(self.litellm_model) and _uses_direct_env_provider(
             self.litellm_model
         )
@@ -4055,7 +4037,7 @@ class Config:
     def _native_vision_credentials_present(self) -> bool:
         """原生接管已覆盖生效 Vision 别名时不发 legacy 缺钥告警。
 
-        仅在 ``LLM_NATIVE_TRANSPORT=native`` 且生效 Vision 别名可被原生
+        仅在生效 Vision 别名可被原生
         完全接管时成立：凭据以部署声明为准（部署 ``api_key`` 或显式
         ``authorization`` 附加头）。判定走共享 ``resolve_native_plan``，
         不在此重复路由规则；不可接管（含缺 key 的部署）时保持既有缺钥
@@ -4116,9 +4098,7 @@ def get_config() -> Config:
 def get_api_keys_for_model(model: str, config: Config) -> List[str]:
     """Return explicitly managed API keys for a litellm model (legacy path only).
 
-    When llm_model_list is populated (channels / YAML), the Router handles key
-    selection, so this function is not needed.  Kept for backward compat when
-    no Router is built and a direct litellm.completion() call is needed.
+    YAML and channel deployments resolve credentials from their own entries.
     """
     provider = _get_litellm_provider(model)
     if provider in {"gemini", "vertex_ai"}:

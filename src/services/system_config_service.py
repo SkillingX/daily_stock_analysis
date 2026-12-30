@@ -3805,7 +3805,7 @@ class SystemConfigService:
             )
 
         def _field(obj: Any, key: str) -> Any:
-            # LiteLLM SDK 对象响应与原生传输的 dict 响应共用同一解释。
+            # 对象和字典形式的响应共用同一解释。
             if isinstance(obj, dict):
                 return obj.get(key)
             return getattr(obj, key, None)

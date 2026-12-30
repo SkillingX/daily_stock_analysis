@@ -117,7 +117,7 @@ def write_config(tmp_path: Path, base: str) -> Path:
 
 
 def write_kimi_profile(path: Path, base: str, segment: str) -> None:
-    """docs/examples/litellm_kimi_code.example.yaml 的配置形状（端点指向本机 fixture）。"""
+    """旧 Kimi 专用 YAML 带参数白名单的兼容形态，端点指向本机 fixture。"""
     path.write_text(
         "model_list:\n"
         "  - model_name: openai/kimi-coding-plan\n"
@@ -711,3 +711,18 @@ def test_scheduler_registered_callback_runs_batch_through_reload(
         assert paths == ["/scheduler-reloaded/v1/chat/completions", "/api/v1/chat/completions"]
     else:
         assert paths == ["/scheduler-reloaded/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("filename", ["litellm_config.example.yaml", "litellm_kimi_code.example.yaml"])
+def test_documented_model_deployments_pass_offline_preflight(filename: str) -> None:
+    from src.config import Config
+    from src.llm.analysis_transport import analysis_plan_ready
+    from src.llm.native_transport import resolve_native_plan
+
+    path = Path(__file__).resolve().parents[1] / "docs" / "examples" / filename
+    entries = Config._parse_litellm_yaml(
+        str(path), env={"LITELLM_API_KEY": _FIXTURE_KEY, "LLM_KIMI_API_KEY": _FIXTURE_KEY}
+    )
+    assert entries
+    for entry in entries:
+        assert analysis_plan_ready(resolve_native_plan(entry["model_name"], entries))

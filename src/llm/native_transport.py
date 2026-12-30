@@ -318,7 +318,7 @@ def native_draft_block_reason(*, model: str, base_url: str) -> str | None:
 
 
 def native_kept_reason(model: str, model_list: Any | None) -> str:
-    """`LLM_NATIVE_TRANSPORT=native` 下别名拒绝请求 的明确原因。"""
+    """说明模型别名无法解析为原生部署的原因。"""
     entries = [
         entry
         for entry in model_list or []
@@ -363,7 +363,7 @@ def resolve_opted_in_native_plan(
         if labels_seen is not None:
             labels_seen.add(model)
         logger.warning(
-            "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s has no "
+            "[NativeTransport] Model %s has no "
             "supported deployment: %s",
             model,
             reason,

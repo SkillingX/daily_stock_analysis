@@ -69,11 +69,7 @@ OpenAIError → APIConnectionError → __cause__ TypeError）；上限只防伪�
 def _find_program_error(exc: BaseException) -> Optional[BaseException]:
     """在真实异常**对象链**上定位底层程序契约错误（TypeError/AssertionError）。
 
-    仅 opt-in（``propagate_program_errors=True``）路径调用：SDK（LiteLLM/
-    OpenAI）会把 httpx 终端程序错误包装成 InternalServerError 等远端异常，
-    外层 isinstance 挡不住——真实对象仍记录在 ``__cause__``/``__context__``
-    与 SDK 保留的 ``original_exception`` 属性上（root 实录链：
-    ``InternalServerError.__context__.__context__.__cause__`` 是原 TypeError）。
+    仅在 ``propagate_program_errors=True`` 时检查被传输层包装的异常。
 
     - 只对真实异常对象做 ``isinstance`` 检查，不匹配错误文本/类名子串：
       远端 HTTP500/JSON 消息提到「TypeError」但链上无真实对象时不误判。
@@ -450,12 +446,8 @@ class LLMToolAdapter:
         """Bind a request-scoped stop probe for in-flight streams.
 
         问股 SSE 端点在生成器关闭（客户端断开）时置位共享标志并绑定到此
-        适配器实例；探针经 :func:`stream_stop_probe_scope` 绑定到派发边界
-        （原生与 LiteLLM 路径共用）：原生流在共享泵的有界取块轮询上及时
-        收尾——物理连接关闭、名额归还、不产生任何回退出站；两条路径的
-        准入排队轮询读同一停止事实——排队等待期间断开的请求同样零出站
-        及时终局。探针同时在模型回退循环的每个别名派发前核对：请求已关闭
-        时，即使下一个配置的是 LiteLLM 协议别名也不得再出站。只作用于本次
+        适配器实例。派发、准入排队、流读取和备用切换共用停止探针，
+        客户端断开后关闭连接、归还名额并停止后续出站。只作用于本次
         请求新建的适配器实例，不进入全局状态。
         """
         self._stream_stop_check = check
@@ -541,7 +533,7 @@ class LLMToolAdapter:
         为 True 时，fallback 循环内出现的 ``TypeError``/``AssertionError`` 不再
         被吞成 ``provider="error"`` 响应，而是原样 re-raise——调用方（如板块
         研判）必须显式区分「已识别模型/传输失败」与「程序契约错误」，后者不得
-        伪装成数据缺失或模型失败。真实 SDK（LiteLLM）会把 httpx 终端程序错误
+        伪装成数据缺失或模型失败。传输层可能把底层程序错误
         包装成 InternalServerError 等远端异常：此时对真实异常对象链（``__cause__``
         /``__context__``/``original_exception``，有界环安全遍历）定位底层
         TypeError/AssertionError 对象并 re-raise 原对象；只查对象不匹配错误
@@ -563,9 +555,7 @@ class LLMToolAdapter:
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
             if self._request_stop_requested():
-                # 请求级停止跨别名生效：绑定探针的请求（问股 SSE 客户端断
-                # 开）在任何后续配置模型——包括 LiteLLM 协议的备用别名——
-                # 上不得再产生任何物理出站；重试与退避同样被拦下。
+                # 客户端断开后不再向后续别名派发。
                 logger.info(
                     "Agent LLM stream stop requested before %s; ending call "
                     "without further dispatch",
@@ -599,12 +589,7 @@ class LLMToolAdapter:
                     last_error = e
                     break
                 if propagate_program_errors:
-                    # Opt-in（默认 False）：SDK 包装链上的真实程序契约错误
-                    # （TypeError/AssertionError 对象，含 LiteLLM
-                    # InternalServerError 等远端异常壳内经 __cause__/
-                    # __context__/original_exception 保留的底层对象）保留
-                    # 原样身份上抛，不进入「All LLM models failed」聚合，
-                    # 不伪装 provider=error。仅查真实异常对象链（不匹配
+                    # 保留异常对象身份，只查真实异常链（不匹配
                     # 错误文本）；链上无真实对象（真远端失败）走既有分支。
                     underlying = _find_program_error(e)
                     if underlying is not None:
@@ -979,11 +964,7 @@ class LLMToolAdapter:
         if stream_raw_usage is _NON_STREAM_USAGE:
             usage_payload = extract_usage_payload(response)
         else:
-            # Streamed responses: only the usage keys observed on the raw
-            # provider chunks count. LiteLLM fills an aggregated stream
-            # response with synthesized estimates when the provider sent no
-            # tail, and those must never pass as provider actuals — absent
-            # provider usage stays unknown.
+            # Only raw provider chunks can establish reported stream usage.
             usage_payload = stream_raw_usage or None
         if usage_payload:
             usage = normalize_litellm_usage(

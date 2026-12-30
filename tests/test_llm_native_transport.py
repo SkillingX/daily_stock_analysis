@@ -302,7 +302,7 @@ def run_native(
     """无菌环境子进程：真实 Config/Analyzer/账本/名额 + 回环供应商。
 
     默认写单部署 YAML（与生效配置同形）；``legacy=True`` 时改用 legacy
-    环境模式（无 LITELLM_CONFIG），用于验证原生拒绝接管的渠道保持 LiteLLM。
+    环境模式（无 LITELLM_CONFIG），用于验证旧环境变量入口下的部署解析。
     """
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TMPDIR")}
     env.update(
@@ -354,7 +354,7 @@ def run_native(
 
 
 def assert_native_active(result: subprocess.CompletedProcess[str]) -> None:
-    """原生用例守卫：原生解析失败会打保持 LiteLLM 的明确标签。"""
+    """防止重新引入已退役的发送路径。"""
     assert "keeps the LiteLLM path" not in (result.stdout + result.stderr), (
         result.stdout + result.stderr
     )
@@ -363,8 +363,7 @@ def assert_native_active(result: subprocess.CompletedProcess[str]) -> None:
 def attempt_rows(result: subprocess.CompletedProcess[str]) -> list[dict[str, Any]]:
     """子进程打印的 JSON 行：run.attempts 的关键字段。
 
-    同时守卫原生激活：原生解析失败会打保持 LiteLLM 的明确标签，用例必须
-    在该标签缺席时才允许读取账本断言。
+    检查账本前先排除旧传输路径重新启用的迹象。
     """
     lines = [line for line in result.stdout.splitlines() if line.startswith("ATTEMPTS:")]
     assert lines, f"missing ATTEMPTS line; stdout={result.stdout!r} stderr={result.stderr!r}"
@@ -1192,7 +1191,7 @@ with run.bind():
 
 
 # ---------------------------------------------------------------------------
-# 协议边界：默认关闭基线；不受支持渠道保持 LiteLLM 并明确标注。
+# 协议边界：默认使用原生传输，不支持的部署不出站。
 # ---------------------------------------------------------------------------
 
 
@@ -1460,7 +1459,7 @@ def test_resolver_scopes_native_to_verified_shape() -> None:
         {"model": "fixture", "api_base": "https://x", "api_key": "k"},  # 裸模型
     ):
         assert native_block_reason(params) is not None, params
-    # 混合别名：任一部署不可接管 → 整个别名保持 LiteLLM。
+    # 混合别名中任一部署不兼容，整个别名不可用。
     mixed = _deployment_entries([
         {
             "model_name": "alias",
@@ -2980,6 +2979,33 @@ else:
     # A zero-delivery stream failure permits the existing same-account JSON fallback.
     expected = ["fixture", "other"] if backup else (["fixture", "fixture"] if status == 200 else ["fixture"])
     assert [r["body"]["model"] for r in state["requests"]] == expected
+
+
+@pytest.mark.parametrize("minimum", [100, 250])
+def test_analysis_stream_uses_configured_minimum_without_replay(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]], minimum: int
+) -> None:
+    base, state = provider
+    state["script"] = [
+        {"mode": "sse", "frames": [_content_frame("x" * size), _finish_frame()]}
+        for size in (minimum, minimum - 1)
+    ]
+    result = run_native(tmp_path, base, """
+from src.llm.native_transport import NativePartialDeliveryError
+import os
+minimum = int(os.environ["LLM_STREAM_MIN_RESPONSE_CHARS"])
+analyzer = GeminiAnalyzer()
+text, _, _ = analyzer._call_litellm("hello", {}, stream=True)
+assert text == "x" * minimum
+try:
+    analyzer._call_litellm("hello", {}, stream=True)
+except NativePartialDeliveryError:
+    pass
+else:
+    raise AssertionError("short response accepted")
+""", extra_env={"LLM_STREAM_MIN_RESPONSE_CHARS": str(minimum)})
+    assert result.returncode == 0, result.stderr
+    assert state["count"] == 2
 
 
 def test_analysis_never_replays_delivered_short_text_or_tools(

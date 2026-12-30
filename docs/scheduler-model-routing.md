@@ -13,6 +13,8 @@ LLM_KIMI_API_KEY=填写Kimi_Code控制台创建的套餐Key
 SCHEDULER_LITELLM_CONFIG=docs/examples/litellm_kimi_code.example.yaml
 ```
 
+旧模板中的 `allowed_openai_params: ["reasoning_effort"]` 可以保留。新模板直接设置 `reasoning_effort`。若自定义白名单排除了该字段，删除白名单会改变请求。
+
 密钥不进入 YAML。示例 YAML 使用 `https://api.kimi.com/coding/v1`、
 模型 ID `k3.1-pro` 和 `low` 推理强度。K3.1 Pro 只支持 `low`、`high`、`max`；
 Kimi 将第三方请求的 `medium` 映射为 `high`。按账号地域和模型权益修改 YAML；
