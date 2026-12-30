@@ -2,6 +2,9 @@
 
 import json
 import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,8 +13,12 @@ from tests.test_llm_native_transport import provider as provider
 from tests.test_report_native_direct_calls import config_guard as config_guard
 
 
+Route = tuple[Callable[..., Config], dict[str, Any]]
+
+
 @pytest.fixture
-def route(provider, tmp_path, monkeypatch, config_guard):
+def route(provider: tuple[str, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_guard: None) -> Route:
+    """Load an isolated YAML via the normal configuration and database path."""
     base, state = provider
     path = tmp_path / "dedicated.yaml"
     params = dict(model="openai/openai/test", api_key="os.environ/TEST_RESEARCH_KEY",
@@ -23,7 +30,8 @@ def route(provider, tmp_path, monkeypatch, config_guard):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
 
-    def load(**overrides):
+    def load(**overrides: Any) -> Config:
+        """Reload a fresh deployment snapshot."""
         path.write_text(json.dumps({"model_list": [
             {"model_name": "dedicated", "litellm_params": {**params, **overrides}}
         ]}))
@@ -39,7 +47,8 @@ USAGE = {"input_tokens": 5, "output_tokens": 3, "input_tokens_details": {"cached
 
 
 @pytest.mark.parametrize("effort", ["medium", "high"])
-def test_wire_and_usage(route, effort, tmp_path):
+def test_wire_and_usage(route: Route, effort: str, tmp_path: Path) -> None:
+    """Check actual HTTP requests and provider counters."""
     from src.llm.analysis_transport import generate_research_text, preflight_research_text
     from src.llm.attempt import last_attempt
 
@@ -66,14 +75,15 @@ def test_wire_and_usage(route, effort, tmp_path):
         assert db.execute("SELECT prompt_tokens, completion_tokens FROM llm_usage").fetchall() == [(5, 3)]
 
 
-def test_no_overrides_or_global_routes(route, tmp_path, monkeypatch):
+def test_no_overrides_or_global_routes(route: Route, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail before dispatch and keep the ordinary candidates unchanged."""
     from src.llm.analysis_transport import generate_research_text, preflight_research_text
 
     load, state = route
     for overrides in [
         dict(api_key="os.environ/MISSING_RESEARCH_TEST"), dict(api_surface="chat"),
         dict(api_base="https://example.org/v1/chat/completions"), dict(api_base="https://x/responses/responses"),
-        dict(api_base="https://x?q=secret"), dict(api_base="invalid"), dict(model="openai/"),
+        dict(api_base="https://x?q=secret"), dict(api_base="invalid"), dict(model="openai/"), dict(model="openai/${MODEL}"),
         dict(reasoning_effort="none"), dict(store=True), dict(extra_body={"input": "replace"}),
         dict(allowed_openai_params=["temperature"]), dict(temperature=1), dict(max_output_tokens=2),
         dict(tools=[]), dict(stream=False), dict(base_url="https://example.org"),
@@ -106,7 +116,8 @@ def test_no_overrides_or_global_routes(route, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["failed", "partial", "incomplete", "drop", "http", "invalid", "empty"])
-def test_error_receipts(route, case, tmp_path):
+def test_error_receipts(route: Route, case: str, tmp_path: Path) -> None:
+    """Verify failure accounting and zero retries after delivery."""
     from src.llm import native_transport as local
     from src.llm.analysis_transport import generate_research_text
     from src.llm.attempt import last_attempt
@@ -146,7 +157,8 @@ def test_error_receipts(route, case, tmp_path):
 
 
 @pytest.mark.parametrize("stop", [True, False])
-def test_stalled_stream_releases_slot(route, stop, monkeypatch):
+def test_stalled_stream_releases_slot(route: Route, stop: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prove cancellation and timeout both return capacity."""
     import threading
     from src.llm import concurrency, native_transport as local
     from src.llm.analysis_transport import generate_research_text
@@ -166,7 +178,8 @@ def test_stalled_stream_releases_slot(route, stop, monkeypatch):
     assert last_attempt.get().usage_record_id is None
 
 
-def test_no_reported_usage(route):
+def test_no_reported_usage(route: Route) -> None:
+    """Do not invent a usage record when the provider omitted it."""
     from src.llm.analysis_transport import generate_research_text
     from src.llm.attempt import last_attempt
 
@@ -175,3 +188,86 @@ def test_no_reported_usage(route):
     assert generate_research_text(load(), "question", max_output_tokens=16) == "hello"
     assert last_attempt.get().usage_presence == "absent"
     assert last_attempt.get().usage_record_id is None
+
+
+def test_ambiguous_yaml_and_endpoints(route: Route, tmp_path: Path) -> None:
+    """Reject conflicting configuration without changing the ordinary YAML loader."""
+    from src.llm.analysis_transport import preflight_research_text
+
+    load, state = route
+    for suffix in ("messages", "completions", "chat", "../responses", "responses/responses"):
+        with pytest.raises(ValueError):
+            preflight_research_text(load(api_base=f"https://example.org/v1/{suffix}"))
+    load()
+    path = tmp_path / "dedicated.yaml"
+    path.write_text(path.read_text().replace('"model":', '"api_base":"https://other.example/v1","model":'))
+    with pytest.raises(ValueError):
+        preflight_research_text(Config._load_from_env())
+    path.write_text("model_list: [null]")
+    with pytest.raises(AttributeError):
+        Config._parse_litellm_yaml(str(path))
+    assert state["count"] == 0
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_split_usage(route: Route, failed: bool, tmp_path: Path) -> None:
+    """Partial receipts complement each other and an empty terminal cannot erase earlier counts."""
+    from src.llm.analysis_transport import generate_research_text
+    from src.llm.attempt import last_attempt
+    from src.llm.native_transport import NativeTransportError
+
+    load, state = route
+    state["script"].append(dict(mode="sse_then_drop", frames=[
+        DELTA, {"usage": {"input_tokens": 7}},
+        {"usage": {"output_tokens": 2}, "response": {"usage": {"output_tokens": 9}}},
+        {"type": "response.failed" if failed else "response.completed", "response": {"usage": {}}},
+    ]))
+    config = load()
+    if failed:
+        with pytest.raises(NativeTransportError):
+            generate_research_text(config, "question", max_output_tokens=32)
+    else:
+        assert generate_research_text(config, "question", max_output_tokens=32) == "hello"
+    expected = {"input_tokens": 7, "output_tokens": 2}
+    assert last_attempt.get().usage_provided == expected
+    with sqlite3.connect(tmp_path / "test.db") as db:
+        row, = db.execute("SELECT provider_usage_json FROM llm_usage").fetchall()
+        assert json.loads(row[0]) == expected
+
+
+def test_stopped_before_send(route: Route) -> None:
+    """An attempt stopped before admission has neither a request nor a usage record."""
+    from src.llm import native_transport as local
+    from src.llm.analysis_transport import generate_research_text
+    from src.llm.attempt import ModelAttempt, attempt_collector
+
+    load, state = route
+    attempts: list[ModelAttempt] = []
+    token = attempt_collector.set(attempts)
+    try:
+        with local.stream_stop_probe_scope(lambda: True), pytest.raises(local.NativeStreamStopRequested):
+            generate_research_text(load(), "question", max_output_tokens=16)
+    finally:
+        attempt_collector.reset(token)
+    attempt, = attempts
+    assert not attempt.outbound and attempt.usage_record_id is None
+    assert state["count"] == 0
+
+
+def test_routes_cli(route: Route, tmp_path: Path) -> None:
+    """Run the actual offline CLI against a valid and a broken deployment."""
+    import subprocess
+    import sys
+
+    load, state = route
+    load(reasoning_effort="high")
+    cmd = [sys.executable, "scripts/check_tool_deps.py", "--routes", "--json"]
+    valid = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    assert valid.returncode == 0
+    assert json.loads(valid.stdout)["research_responses"] == "high"
+    assert "test-key" not in valid.stdout + valid.stderr
+    (tmp_path / "dedicated.yaml").write_text("model_list: [test-key")
+    bad = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    assert bad.returncode != 0 and "DEEP_RESEARCH_LITELLM_CONFIG" in bad.stderr
+    assert "test-key" not in bad.stdout + bad.stderr
+    assert state["count"] == 0

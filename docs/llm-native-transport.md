@@ -13,7 +13,7 @@
 - 工具分片可省略类型或使用 `function`。参数必须是 JSON 对象，非有限数值（含指数溢出）或非法工具类型会使整轮工具调用失败。Agent 收到非法类型、空白、错误或取消结束原因时，即使已有正文也判为失败，已交付后不重放。工具只接受 `stop`、`tool_calls` 或旧版 `function_call` 成功终态。流式响应一旦报告 `length` 或 `content_filter`，后续成功帧不能清除截断状态，仍接收用量修正。
 - 新增云认证依赖只装入 CI 类型检查环境，未启用新供应商。回滚时恢复迁移前的代码及对应依赖，沿用原配置和历史库，无需数据迁移。
 
-所有推理请求经 `dispatch_analysis` 进入同一引擎。入口清单按业务验收分组。
+业务推理请求经 `dispatch_analysis` 进入同一引擎。独立 Responses 文本验证直接复用其单次准入和发送层，跳过 Chat 的纠参及备用逻辑。入口清单按业务验收分组。
 
 | 入口 | 调用与授权 | 交叉核对 |
 | --- | --- | --- |
@@ -145,9 +145,9 @@ ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture 
 可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。仅供下述文本入口使用，未接入业务报告、工具或调度进程。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
 
 1. 在隔离环境中设置示例引用的 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。地址使用渠道 API 根路径（如 `https://example.org/v1`）或完整的 `/responses` 端点，不含查询、片段、用户信息或 Chat 路径。模型名首个 `openai/` 是协议前缀，其余部分原样发送。示例实际发送 `openai/gpt-6-luna`，请按渠道调整。
-2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。配置错误时专用入口拒绝发送。
+2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。禁止重复键。配置错误时专用入口拒绝发送，也会阻断使用 `--routes` 的部署预检。
 3. 运行 `python scripts/check_tool_deps.py --routes --json`，检查所有已配置路由和 `research_responses` 档位。离线预检不验证权限、额度或网络。
-4. 只有在允许计费且已设置独立 `DATABASE_PATH` 时才执行下面的真实请求。沿用流式超时与并发限制，单次发送，不做参数纠正、重试或切换。深研按实际收到的用量写入 `llm_usage`，包括失败时已收到的实报。缺报不补零入库。HTTP 200 后仍可能出现流内失败，限流证据不能定位具体故障层。
+4. 只有在允许计费且已设置独立 `DATABASE_PATH` 时才执行下面的真实请求。沿用流式超时与并发限制，单次发送，不做参数纠正、重试或切换。深研按实际收到的用量写入 `llm_usage`，包括失败时已收到的实报。按字段保留最近实报，同一事件顶层优先于 `response.usage`，空对象不清除已知值。缺报不补零入库。HTTP 200 后仍可能出现流内失败，限流证据不能定位具体故障层。
 
 ```python
 from src.config import Config

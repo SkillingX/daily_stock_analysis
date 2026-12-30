@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from src.config import Config
@@ -29,10 +30,10 @@ from src.llm.generation_params import (
 )
 from src.llm.native_resolve import ALLOWED_REQUEST_DEFAULT_KEYS, resolve_deployment
 from src.llm.openai_transport import iter_openai_stream_chunks, parse_chat_completion_stream_chunk, parse_openai_response
-from src.llm.sse import SSEStreamState, iter_sse_json_events
+from src.llm.sse import SSEStreamState, iter_sse_events, iter_sse_json_events
 from src.llm.transport import _prepare_protocol_request
 from src.llm.upstream_errors import classify_litellm_generation_param_error
-from src.llm.usage import raw_chat_usage
+from src.llm.usage import raw_chat_usage, sanitized_provider_usage
 
 
 def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
@@ -110,14 +111,16 @@ def _research_entry(config: Config) -> types.DeploymentSpec:
         if (not isinstance(value, str) or not value or not value.isascii() or not value.isprintable()
                 or " " in value or value.startswith(("os.environ/", "$"))):
             raise invalid
-    if not model.startswith("openai/") or not all(model.split("/")):
+    if not model.startswith("openai/") or not all(model.split("/")) or any(c in model for c in "$?#{}"):
         raise invalid
     try:
-        url = httpx.URL(base)
-        path = url.path.lower().rstrip("/")
-        if (url.scheme not in ("http", "https") or not url.host or url.userinfo or url.query or url.fragment
-                or any(c in base for c in "%?#\\") or "//" in path or "/chat/completions" in path
-                or "/responses" in path.removesuffix("/responses")):
+        url = urlsplit(base)
+        path = url.path.rstrip("/")
+        if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0 or url.username is not None
+                or any(c in base for c in "%?#\\") or "//" in url.path
+                or set(path.lower().split("/")) & {".", "..", "chat", "messages", "completions"}
+                or "/responses" in path.removesuffix("/responses").lower()
+                or httpx.URL(base).path.rstrip("/") != path):
             raise invalid
         entry = resolve_deployment(model, alias=alias, params={
             **params, "reasoning_effort": effort, "_dsa_disable_env_expansion": True,
@@ -223,6 +226,25 @@ class _AnalysisPump(local._ResponsePump):
             # Conversion errors may echo the provider's raw field in logs.
             raise local.NativeProviderError("Invalid non-stream response field", failoverable=False) from None
 
+    def _observe_response(self, event: dict[str, Any], name: str) -> None:
+        """Keep raw counters by field, preferring top-level values within one event."""
+        response = event.get("response")
+        for source in (response, event):
+            if isinstance(source, Mapping) and isinstance(source.get("usage"), dict):
+                snapshot = dict(self.latest or {})
+                for key, value in sanitized_provider_usage(source["usage"]).items():
+                    if isinstance(value, dict):
+                        value = {**snapshot.get(key, {}), **value}
+                    snapshot[key] = value
+                self.latest = snapshot
+        kind = event.get("type") or name
+        if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
+            raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
+        if kind == "response.completed" and isinstance(response, Mapping) and (
+            response.get("status") not in (None, "completed", "incomplete") or response.get("error")
+        ):
+            raise local.NativeProviderError("Conflicting Responses terminal", failoverable=False)
+
     def _frames(
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]
     ) -> Iterator[types.NativeStreamChunk]:
@@ -231,21 +253,18 @@ class _AnalysisPump(local._ResponsePump):
             # Upstream normalizes totals and discards usage on failure. Observe each
             # event before handing it back to the unmodified protocol decoder.
             def observed_events() -> Iterator[bytes]:
-                for name, event in iter_sse_json_events(
-                    parts, provider=entry.provider, secrets=secrets, cancel_check=cancel
-                ):
-                    response = event.get("response")
-                    for source in (event, response):
-                        if isinstance(source, Mapping) and isinstance(source.get("usage"), dict):
-                            self.latest = source["usage"]
-                    kind = event.get("type") or name
-                    if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
-                        raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
-                    if kind == "response.completed" and isinstance(response, Mapping) and (
-                        response.get("status") not in (None, "completed", "incomplete") or response.get("error")
-                    ):
-                        raise local.NativeProviderError("Conflicting Responses terminal", failoverable=False)
-                    yield f"event: {name}\ndata: {json.dumps(event)}\n\n".encode()
+                """Preserve the provider's data lines and stop observing at the decoder's terminal."""
+                for frame in iter_sse_events(parts, cancel_check=cancel):
+                    raw = frame.data.strip()
+                    if raw and raw != "[DONE]":
+                        try:
+                            event = json.loads(raw)
+                        except ValueError:
+                            raise local.NativeProviderError("Invalid Responses event", failoverable=False) from None
+                        if isinstance(event, dict):
+                            self._observe_response(event, frame.event)
+                    data = frame.data.replace("\n", "\ndata: ")
+                    yield f"event: {frame.event}\ndata: {data}\n\n".encode()
 
             yield from iter_openai_stream_chunks(entry, observed_events(), secrets, cancel)
             return

@@ -2913,13 +2913,26 @@ class Config:
 
         try:
             with open(path, encoding="utf-8") as f:
-                yaml_config = yaml.safe_load(f) or {}
+                if dedicated:
+                    class UniqueLoader(yaml.SafeLoader):
+                        """Reject ambiguous route declarations before YAML discards earlier keys."""
+
+                        def construct_mapping(self, node: Any, deep: bool = False) -> Dict[Any, Any]:
+                            """Check the flattened mapping, including merged keys."""
+                            mapping = super().construct_mapping(node, deep)
+                            if len(mapping) != len(node.value):
+                                raise ValueError("Duplicate deployment key")
+                            return mapping
+
+                    yaml_config = yaml.load(f, Loader=UniqueLoader)
+                else:
+                    yaml_config = yaml.safe_load(f) or {}
         except Exception as e:
             if not dedicated:
                 _logger.warning(f"Failed to parse LITELLM_CONFIG: {e}")
             return []
 
-        if not isinstance(yaml_config, dict) or (dedicated and set(yaml_config) != {"model_list"}):
+        if dedicated and (not isinstance(yaml_config, dict) or set(yaml_config) != {"model_list"}):
             return []
         model_list = yaml_config.get("model_list", [])
         if not isinstance(model_list, list):
@@ -2928,7 +2941,7 @@ class Config:
 
         # Resolve os.environ/ references in string params
         for entry in model_list:
-            if not isinstance(entry, dict) or not isinstance(entry.get("litellm_params", {}), dict):
+            if dedicated and (not isinstance(entry, dict) or not isinstance(entry.get("litellm_params", {}), dict)):
                 return []
             params = entry.get("litellm_params", {})
             for key in list(params.keys()):
