@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 图片识股按每次实际模型请求记录用量，重试分别计量，未出站不记账。用量页新增图片识股分类。
+
 - [修复] 普通分析按 LLM_STREAM_MIN_RESPONSE_CHARS 检查流式正文长度，默认 200 字符。已交付的短响应不重放。同步更新中英文模型指南、YAML 模板和超时说明。
 
 - [修复] 非流式模型响应解析失败时仍记录供应商实报用量，保留失败状态，避免大盘复盘将已知用量记为未知（#205、#206）。

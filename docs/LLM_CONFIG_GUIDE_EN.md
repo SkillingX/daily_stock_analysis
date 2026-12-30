@@ -175,7 +175,9 @@ For example, if you set `LLM_CHANNELS=primary,deepseek` in GitHub Actions, also 
 
 ## Advanced Feature: Vision Model Config
 
-Certain specific features in our system (like uploading a stock chart screenshot to extract the stock code) require models capable of computer vision. You need to assign a dedicated vision model in your `.env`.
+Standalone image extraction appears under `vision` in usage reports. Each outbound attempt, including retries, has its own record. Missing usage leaves normalized counts unset. Local validation failures do not create a row.
+
+Image extraction uses `VISION_MODEL`, then `OPENAI_VISION_MODEL`, then the primary model. A dedicated override is optional when the primary model supports image input.
 
 ```env
 # Specify your dedicated vision model name

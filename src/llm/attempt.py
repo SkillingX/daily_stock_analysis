@@ -55,6 +55,7 @@ ENTRY_MARKET_REVIEW = "market_review"
 # requests, each keeping its own audit row — attributed outside the
 # ordinary-report and market-review ledgers.
 ENTRY_SCREEN_RERANK = "screen_rerank"
+ENTRY_VISION = "vision"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.

@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +73,8 @@ def gateway() -> Iterator[dict[str, Any]]:
                 usage = {} if state.get("omit_usage") else {
                     "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
                 }
+                if state.get("zero_usage"):
+                    usage = {"usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
                 payload = json.dumps(
                     {
                         "id": "gateway-fixture",
@@ -503,8 +506,6 @@ def test_direct_calls_write_report_stock_usage_audit_rows(
     )
 
     assert len(gateway["requests"]) == 2
-    import sqlite3
-
     with sqlite3.connect(config.database_path) as connection:
         rows = connection.execute(
             "SELECT call_type, stock_code, total_tokens FROM llm_usage "
@@ -652,14 +653,29 @@ def test_research_scoring_uses_deployment_generation_policy(
     assert "temperature" not in request["body"]
 
 
+@pytest.mark.parametrize("total", [12, 0])
 def test_vision_preserves_image_and_uses_deployment_policy(
-    tmp_path: Path, gateway: dict[str, Any], config_guard: None
+    total: int, tmp_path: Path, gateway: dict[str, Any], config_guard: None
 ) -> None:
+    from src.core.research_run import ResearchRun
     from src.services.image_stock_extractor import extract_stock_codes_from_image
 
     gateway["content"] = '["600519"]'
-    _install_config(tmp_path, gateway["base"], native=True, alias="vision", wire_model="openai/gpt-6.3")
-    items, raw = extract_stock_codes_from_image(b"\xff\xd8\xff" + bytes(18), "image/jpeg")
+    gateway["zero_usage"] = total == 0
+    config = _install_config(tmp_path, gateway["base"], native=True, alias="vision", wire_model="openai/gpt-6.3")
+    run = ResearchRun(30)
+    with run.bind(), pytest.raises(ValueError):
+        extract_stock_codes_from_image(b"invalid", "image/jpeg")
+    assert not run.attempts and not gateway["requests"]
+    with run.bind():
+        items, raw = extract_stock_codes_from_image(b"\xff\xd8\xff" + bytes(18), "image/jpeg")
+    (attempt,) = run.attempts
+    with sqlite3.connect(config.database_path) as db:
+        rows = db.execute(
+            "SELECT id, call_type, model, stock_code, normalized_total_tokens FROM llm_usage"
+        ).fetchall()
+    assert attempt.usage_record_id is not None
+    assert rows == [(attempt.usage_record_id, "vision", "vision", None, total)]
     assert items == [("600519", None, "medium")]
     assert raw == gateway["content"]
     (request,) = gateway["requests"]
@@ -669,6 +685,22 @@ def test_vision_preserves_image_and_uses_deployment_policy(
     assert body["max_completion_tokens"] == 1024
     assert "stream" not in body and "stream_options" not in body
     assert body["messages"][0]["content"][1]["image_url"]["url"] == "data:image/jpeg;base64,/9j/" + "A" * 24
+
+
+def test_vision_preserves_enclosing_usage_scope(
+    tmp_path: Path, gateway: dict[str, Any], config_guard: None
+) -> None:
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope
+    from src.services.image_stock_extractor import extract_stock_codes_from_image
+
+    config = _install_config(tmp_path, gateway["base"], native=True)
+    gateway["content"] = '["600519"]'
+    with attempt_scope(ENTRY_AGENT, "fixture", stock_code="600519"):
+        extract_stock_codes_from_image(b"\xff\xd8\xff" + bytes(18), "image/jpeg")
+    with sqlite3.connect(config.database_path) as db:
+        assert db.execute("SELECT call_type, stock_code, total_tokens FROM llm_usage").fetchall() == [
+            ("agent", "600519", 12)
+        ]
 
 
 def test_hotspot_uses_wire_model_instead_of_alias_for_reasoning(
@@ -724,6 +756,13 @@ def test_direct_quota_scope_and_missing_usage(
     models = [request["body"]["model"] for request in gateway["requests"]]
     assert len(run.attempts) == len(models)
     assert run.attempts[0].status == "rejected"
+    if entry == "vision":
+        with sqlite3.connect(config.database_path) as db:
+            rows = db.execute(
+                "SELECT id, call_type, normalized_total_tokens FROM llm_usage ORDER BY id"
+            ).fetchall()
+        assert len(rows) == 3
+        assert rows == [(a.usage_record_id, "vision", None) for a in run.attempts]
     if entry in ("vision", "hotspot"):
         assert models == ["local-probe"] * (3 if entry == "vision" else 1)
     else:

@@ -5,7 +5,7 @@
 ===================================
 
 从截图/图片中提取股票代码，使用 Vision LLM。
-优先级：Gemini -> Anthropic -> OpenAI（首个可用）。
+优先使用 VISION_MODEL，其次使用 OPENAI_VISION_MODEL 和主模型。
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import time
 from typing import List, Optional, Tuple
 
 from src.config import Config, get_config
+from src.llm.attempt import ENTRY_VISION, attempt_scope_if_unbound
 from src.llm.native_transport import (
     native_completion_text,
     resolve_opted_in_native_plan,
@@ -252,16 +253,17 @@ def _call_litellm_vision(
     if native_plan is None:
         raise ValueError(f"No supported native vision deployment for {model}")
 
-    content = native_completion_text(
-        native_plan,
-        {
-            "model": model,
-            "messages": base_messages,
-            "max_tokens": 1024,
-            "timeout": VISION_API_TIMEOUT,
-        },
-        config=cfg,
-    )
+    with attempt_scope_if_unbound(ENTRY_VISION, "image_stock_extraction"):
+        content = native_completion_text(
+            native_plan,
+            {
+                "model": model,
+                "messages": base_messages,
+                "max_tokens": 1024,
+                "timeout": VISION_API_TIMEOUT,
+            },
+            config=cfg,
+        )
     if not content:
         raise ValueError("Native vision returned empty response")
     return content
@@ -274,8 +276,8 @@ def extract_stock_codes_from_image(
     """
     从图片中提取股票代码及名称（使用 Vision LLM）。
 
-    优先级：Gemini -> Anthropic -> OpenAI（首个可用）。
-    支持多 Key 轮询与重试（最多 3 次，指数退避）。
+    优先使用 VISION_MODEL，其次使用 OPENAI_VISION_MODEL 和主模型。
+    提取失败最多尝试 3 次，逐次记录实际出站用量。
 
     Args:
         image_bytes: 原始图片字节
