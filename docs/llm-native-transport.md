@@ -50,6 +50,8 @@ HTTP 400 及以上响应声明 `application/json`、`text/json` 或 `+json` 时�
 
 普通 JSON 不作为流式交付。首笔失败请求优先记顶层 `usage`，缺少对象时读取 `choices[0].usage`。普通分析在剩余预算内回退时单独记账。例如首笔上报 7、回退上报 5，两个尝试分别关联 7 和 5 的审计行。无法转换为整数的明细不影响其他有效计数。显式 0 保留，缺报或无有效计数时归一化总量为 NULL。
 
+非流式请求即使收到 HTTP 200，也可能因响应字段格式错误而解析失败。此时仍按本次尝试记录解析前已取得的白名单用量，保留失败状态，不因记账增加请求。例如大盘复盘收到 `choices[0].index=null` 且供应商实报 7 Token 时，生成失败，用量记录为 7。
+
 上游能传递等价证据后，移除 `native_engine.py` 本地差异及其清单中的 `local_blob` 和 `scope`，更新来源测试中的差异列表，复跑 `test_analysis_json_instead_of_stream_falls_back_once_without_delivery` 和 `test_analysis_long_http_error_usage`。如需提前撤销，整体回退本次用量修复提交，无需改库，首笔用量将重新缺失。
 
 后续同步先核对上游提交与源对象，优先移除上游已解决的差异，再更新清单。离线运行 `python -m pytest tests/test_analysis_engine_source.py tests/test_llm_native_transport.py` 核对本地对象和回环行为，同时运行 Pyright、mypy。回环验证不代表真实供应商已开通或线上已切换。

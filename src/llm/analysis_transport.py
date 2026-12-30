@@ -127,7 +127,11 @@ class _AnalysisPump(local._ResponsePump):
         # In-band failures reach the audit writer through the exception body.
         payload = {**raw, "usage": self.latest if raw.get("error") else None}
         local._raise_if_quota(200, payload)
-        return parse_openai_response(entry, payload, secrets)
+        try:
+            return parse_openai_response(entry, payload, secrets)
+        except (TypeError, ValueError, OverflowError):
+            # Conversion errors may echo the provider's raw field in logs.
+            raise local.NativeProviderError("Invalid non-stream response field", failoverable=False) from None
 
     def _frames(
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]
@@ -245,6 +249,7 @@ class _AnalysisPump(local._ResponsePump):
 
 
 def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
+    """Hand streams to the caller and adopt non-stream usage before attempt finalization."""
     windows = kwargs.pop("_native_stream_windows", None)
     attempt = local._current_attempt()
     if attempt is not None:
@@ -275,6 +280,12 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
         assert response is not None
         local._adopt_non_stream_response(attempt, response)
         return response
+    except Exception:
+        # Parsing can fail after _parse captured usage. Keep the original error
+        # and let limited_completion persist this attempt exactly once.
+        if not kwargs.get("stream") and pump.latest is not None:
+            local._adopt_non_stream_response(attempt, {"usage": pump.latest})
+        raise
     finally:
         if not handed_off:
             pump.stop()

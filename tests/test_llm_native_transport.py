@@ -975,6 +975,60 @@ print("USAGE-ROWS:" + json.dumps(conn.execute(
     ], rows
 
 
+def test_market_review_parse_failure_preserves_reported_usage(
+    tmp_path: Path, provider: tuple[str, dict[str, Any]]
+) -> None:
+    """Invalid response fields must not erase usage or turn a failure into a winner."""
+    base, observed = provider
+    for index, top, nested in [
+        (0, 7, None),
+        (None, 7, 99),
+        ("malformed", 7, None),
+        (None, None, 7),
+        (None, None, None),
+        ("fixture-key", 0, 99),
+    ]:
+        choice: dict[str, Any] = {
+            "index": index, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop",
+        }
+        payload: dict[str, Any] = {"choices": [choice]}
+        if top is not None:
+            payload["usage"] = {"total_tokens": top, "extra": "private-detail"}
+        if nested is not None:
+            choice["usage"] = {"total_tokens": nested, "extra": "private-detail"}
+        observed["script"].append({"mode": "status", "code": 200, "payload": payload})
+
+    result = run_native(tmp_path, base, """
+import os, sqlite3
+run = ResearchRun(30)
+with run.bind():
+    analyzer = GeminiAnalyzer()
+    results = [analyzer.generate_text("market review") for _ in range(6)]
+assert results == ["hello", None, None, None, None, None], results
+attempts = run.attempts
+assert [a.status for a in attempts] == ["ok"] + ["provider_error"] * 5
+assert all(a.outbound for a in attempts)
+with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+    rows = db.execute("SELECT id, call_type, normalized_total_tokens, provider_usage_json FROM llm_usage ORDER BY id").fetchall()
+assert [row[0] for row in rows] == [a.usage_record_id for a in attempts]
+assert all(row[1] == "market_review" for row in rows)
+expected = [7, 7, 7, 7, None, 0]
+assert [row[2] for row in rows] == expected, rows
+assert [json.loads(row[3]) if row[3] else None for row in rows] == [
+    {"total_tokens": value} if value is not None else None for value in expected
+]
+assert [a.usage_provided.get("total_tokens") for a in attempts] == expected
+""", deployments=[
+        {"model_name": "openai/fixture", "api_base": base + path, "api_key": "fixture-key"}
+        for path in ("/primary", "/backup")
+    ])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fixture-key" not in result.stdout + result.stderr
+    assert observed["count"] == 6
+    assert all(request["path"] == "/v1/primary/chat/completions" for request in observed["requests"])
+    assert all(not request["body"].get("stream") for request in observed["requests"])
+
+
 # ---------------------------------------------------------------------------
 # 排队取消零出站。
 # ---------------------------------------------------------------------------
