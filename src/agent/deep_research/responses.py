@@ -56,9 +56,15 @@ class _OutputOrder:
         elif kind == "response.completed":
             response = event.get("response") or {}
             if "output" in response:
-                # An explicit terminal list supersedes all provisional tool positions.
+                # A removed or replaced item cannot be replayed into the next turn.
+                output = response["output"]
+                if not isinstance(output, list) or any(
+                    i >= len(output) or not isinstance(output[i], dict) or output[i].get("type") != slot["type"]
+                    for i, slot in self.items.items()
+                ):
+                    raise ValueError("Conflicting terminal output")
                 self.completed.clear()
-                for index, item in enumerate(response["output"]):
+                for index, item in enumerate(output):
                     self._record(index, item)
 
     def _record(self, index: Any, item: Any, *, final: bool = True) -> None:
@@ -75,7 +81,7 @@ class _OutputOrder:
         slot = self.items.setdefault(index, {})
         for key in ("type", "id", "call_id", "name", "encrypted_content", "arguments"):
             value = item.get(key)
-            if value is None or value == "" or (not final and key in ("arguments", "encrypted_content")):
+            if value is None or value == "" or (not final and key == "arguments"):
                 continue
             # Luna updates the encrypted snapshot between added, done and completed.
             if not isinstance(value, str) or (key != "encrypted_content" and key in slot and slot[key] != value):
@@ -111,7 +117,9 @@ class _OutputOrder:
                     raise ValueError("Conflicting argument delta")
                 offsets[index] = start + len(text)
 
-    def validate(self, reply: LLMResponse, tools: list[dict[str, Any]], used: set[str]) -> list[dict[str, Any]]:
+    def validate(
+        self, reply: LLMResponse, tools: list[dict[str, Any]], used: set[str], reasoning: dict[str, str | None],
+    ) -> list[dict[str, Any]]:
         """Validate the whole batch before the runner can execute any member."""
         self._check_fragments()
         schemas = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
@@ -121,6 +129,13 @@ class _OutputOrder:
         for index in sorted(self.items):
             item = self.items[index]
             if item["type"] == "reasoning":
+                rid = item.get("id")
+                if rid:
+                    if rid in reasoning:
+                        if reasoning[rid] != item.get("encrypted_content"):
+                            raise ValueError("Conflicting reasoning identity")
+                        continue
+                    reasoning[rid] = item.get("encrypted_content")
                 if item.get("encrypted_content"):
                     blocks.append({k: item[k] for k in ("type", "id", "encrypted_content") if k in item})
                 continue
@@ -218,7 +233,12 @@ class ResponsesExploration(LLMToolAdapter):
                 _aggregate_stream(chunks, finish), self._entry.alias,
                 model_list=self._config.research_deployments, stream_raw_usage=usage,
             )
-            blocks = order.validate(reply, tools, self._used)
+            reasoning = {
+                block["id"]: block["encrypted_content"]
+                for previous in self._blocks.values() for block in previous
+                if block["type"] == "reasoning" and block.get("id")
+            }
+            blocks = order.validate(reply, tools, self._used, reasoning)
             if reply.tool_calls:
                 operations = {_build_tool_cache_key(tc.name, tc.arguments) for tc in reply.tool_calls}
                 if None in operations or len(operations) != len(reply.tool_calls) or operations & self._operations:
@@ -241,10 +261,10 @@ class ReportResponses:
     """Pinned dual-track deployment. Only individual exploration loops own private history."""
 
     def __init__(self, config: Config) -> None:
-        from src.llm.analysis_transport import _deployment_id, preflight_research_text
+        from src.llm.analysis_transport import _deployment_id, _preflight_entry
 
-        effort = preflight_research_text(config)
         entry = _research_entry(config)
+        effort = _preflight_entry(entry)
         self._config = config
         self.scope = "dual_responses_" + _deployment_id(entry, {"stream": True})
         self.route = {"api_surface": "responses", "model": entry.wire_model, "reasoning_effort": effort}

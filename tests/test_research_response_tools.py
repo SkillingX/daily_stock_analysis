@@ -355,3 +355,87 @@ def test_unauthorized_effort(route: Route, status: int | str) -> None:
     assert not result["ok"] and state["count"] == 1
     assert ("授权" in result["error"]) == (status != "waf")
     assert last_attempt.get().status == ("provider_error" if status == "waf" else "rejected")
+
+
+@pytest.mark.parametrize("case", ["refusal_delta", "refusal_terminal", "stale", "conflict", "duplicate", "added"])
+def test_terminal_reconciliation_before_tools(route: Route, case: str) -> None:
+    """Do not execute a contradictory batch or replay provisional reasoning twice."""
+    from src.agent.deep_research.responses import ResponsesExploration
+    from src.llm.attempt import last_attempt
+
+    load, state = route
+    seen: list[str] = []
+    item = reasoning(1)
+    tool = call("a", "D")
+    added = dict(type="response.output_item.added", item=item, output_index=0)
+    refusal = dict(type="message", content=[dict(type="refusal", refusal="declined")])
+    state["script"] = [{
+        "refusal_delta": turn(tool, frames=(dict(type="response.refusal.delta", delta="declined"),)),
+        "refusal_terminal": turn(refusal, tool),
+        "stale": turn(tool, frames=(dict(added, type="response.output_item.done", output_index=1),)),
+        "conflict": turn(item, tool, dict(item, encrypted_content="different")),
+        "duplicate": turn(item, tool, item),
+        "added": turn(dict(type="reasoning", id=item["id"]), tool, frames=(added,)),
+    }[case], turn()]
+    adapter = ResponsesExploration(load(), max_output_tokens=512)
+    result = run_agent_loop(messages=[dict(role="user", content="start")], tool_registry=registry(seen),
+                            llm_adapter=adapter, max_steps=2)
+    assert last_attempt.get().usage_record_id
+    if case in ("duplicate", "added"):
+        assert result.success and seen == ["D"] and state["count"] == 2
+        replay = state["requests"][1]["body"]["input"]
+        assert [block for block in replay if block.get("type") == "reasoning"] == [item]
+    else:
+        assert not result.success and not seen and state["count"] == 1
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_cross_round_reasoning_identity(route: Route, changed: bool) -> None:
+    """A later tool round may repeat an ID only with the same ciphertext."""
+    from src.agent.deep_research.responses import ResponsesExploration
+
+    load, state = route
+    seen: list[str] = []
+    again = reasoning(1)
+    if changed:
+        again["encrypted_content"] = "conflict"
+    state["script"] = [turn(reasoning(1), call("a", "A")), turn(again, call("b", "B")), turn()]
+    adapter = ResponsesExploration(load(), max_output_tokens=512)
+    result = run_agent_loop(messages=[dict(role="user", content="start")], tool_registry=registry(seen),
+                            llm_adapter=adapter, max_steps=3)
+    assert result.success != changed
+    assert seen == (["A"] if changed else ["A", "B"])
+    assert state["count"] == (2 if changed else 3)
+    assert [b for b in state["requests"][-1]["body"]["input"] if b.get("type") == "reasoning"] == [reasoning(1)]
+
+
+@pytest.mark.parametrize("case", ["text", "part", "message", "role", "truncated", "refusal", "consistent"])
+def test_text_finality(route: Route, case: str) -> None:
+    """A usage-only terminal must not erase an intermediate refusal, truncation or contradiction."""
+    from src.agent.deep_research.responses import ReportResponses
+    from src.llm.attempt import ENTRY_NARRATE, attempt_scope, last_attempt
+
+    load, state = route
+    reply = turn()
+    frames = reply["frames"]
+    part = dict(type="output_text", text="different")
+    message = dict(type="message", content=[part])
+    terminal = frames[-1]["response"]
+    if case == "text":
+        frames.insert(1, dict(type="response.output_text.done", text=part["text"]))
+    elif case == "part":
+        frames.insert(1, dict(type="response.content_part.done", part=part))
+    elif case == "message":
+        frames.insert(1, dict(type="response.output_item.done", item=message, output_index=0))
+    elif case == "truncated":
+        terminal["incomplete_details"] = {"reason": "max_output_tokens"}
+    elif case == "refusal":
+        terminal["output"] = [dict(type="refusal", refusal="declined")]
+    else:
+        part["text"] = frames[0]["delta"]
+        terminal["output"] = [dict(message, role="assistant" if case == "consistent" else "user")]
+    state["script"] = [reply]
+    with attempt_scope(ENTRY_NARRATE, "test"):
+        response = ReportResponses(load()).call_text([{"role": "user", "content": "test"}])
+    assert (response.provider != "error") == (case == "consistent")
+    assert last_attempt.get().usage_record_id and state["count"] == 1

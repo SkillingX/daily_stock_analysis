@@ -459,3 +459,91 @@ def test_dimension_reuse_without_parameter_learning(isolated_report: Route, monk
         assert report["status"] == "success" and state["count"] == expected
     assert [r["body"]["reasoning"]["effort"] for r in state["requests"]] == ["medium", "high", "medium"]
     assert params._GENERATION_PARAM_RECOVERY_CACHE == learned
+
+
+def test_chat_snapshot_and_rollback(isolated_report: Route, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reload between API admission and dispatch must not change the account or cache owner."""
+    from datetime import date
+    import yaml
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.v1.endpoints.deep_research import router
+    from src.config import Config
+    from tests.test_issue64_no_target_mode import _sse_events
+    from tests.test_llm_native_transport import _content_frame, _finish_frame, _usage_frame
+
+    load, state = isolated_report
+    params = dict(load().research_deployments[0]["litellm_params"], reasoning_effort="none")
+    params.pop("api_surface")
+    path = tmp_path / "ordinary.yaml"
+    monkeypatch.setenv("LITELLM_CONFIG", str(path))
+    monkeypatch.setenv("AGENT_LITELLM_MODEL", "ordinary")
+    monkeypatch.setenv("LITELLM_FALLBACK_MODELS", "unused")
+    monkeypatch.setenv("AGENT_MODE", "true")
+
+    def chat(key: str) -> None:
+        monkeypatch.delenv("DEEP_RESEARCH_LITELLM_CONFIG", raising=False)
+        path.write_text(yaml.safe_dump({"model_list": [
+            {"model_name": "ordinary", "litellm_params": dict(params, api_key=key)},
+            # A fallback incompatible with Chat must not block a valid primary.
+            {"model_name": "unused", "litellm_params": dict(
+                params, api_surface="responses", api_version=date(2025, 2, 1),
+            )},
+        ]}))
+        Config.reset_instance()
+
+    original = service.DeepResearchService._generate_report
+
+    def switch_after_accept(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        chat("second")
+        return original(*args, **kwargs)
+
+    streamed = dict(mode="sse", frames=[
+        _content_frame(business_stream()["frames"][0]["delta"]), _finish_frame(), _usage_frame(),
+    ])
+    state["script"] = [streamed, business_stream(), streamed]
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        def generate() -> dict[str, Any]:
+            body = dict(stock_code="600519", stock_name="fixture", dims=["business"])
+            done = _sse_events(client.post("/generate/stream", json=body))[-1]
+            assert done["status"] == "success"
+            return done
+
+        chat("first")
+        with monkeypatch.context() as switch:
+            switch.setattr(service.DeepResearchService, "_generate_report", switch_after_accept)
+            first = generate()
+        assert state["requests"][0]["auth_values"] == ["Bearer first"]
+        monkeypatch.setenv("DEEP_RESEARCH_LITELLM_CONFIG", str(tmp_path / "dedicated.yaml"))
+        load(reasoning_effort="high")
+        high = generate()
+        chat("second")
+        second = generate()
+        assert len({r["report_id"] for r in (first, high, second)}) == 3
+        assert state["count"] == 3 and state["requests"][2]["auth_values"] == ["Bearer second"]
+        chat("first")
+        assert generate()["report_id"] == first["report_id"]
+        service._report_cache.clear()
+        assert generate()["model_usage"]["outbound"] == 0 and state["count"] == 3
+
+
+def test_terminal_text_and_cache(isolated_report: Route) -> None:
+    """Reject stale prose, preserve its receipt, and accept a clean terminal-only retry."""
+    load, state = isolated_report
+    load()
+    stale, fresh = business_stream(), business_stream()
+    text = fresh["frames"].pop(0)["delta"]
+    for reply, body in ((stale, "{}"), (fresh, text)):
+        reply["frames"][-1]["response"]["output"] = [
+            dict(type="message", content=[dict(type="output_text", text=body)]),
+        ]
+    state["script"] = [stale, fresh]
+    generate = service.deep_research_service.generate_report
+    failed = generate("600519", "fixture", dims=["business"])
+    assert failed["status"] != "success" and not service._report_cache
+    record, = failed["model_usage"]["attempt_records"]
+    assert record["status"] != "ok" and record["usage_record_id"]
+    assert generate("600519", "fixture", dims=["business"])["status"] == "success"
+    assert generate("600519", "fixture", dims=["business"])["cache_hit"] and state["count"] == 2

@@ -10,6 +10,8 @@ Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LL
 
 在同一份 YAML 中设置 `reasoning_effort: high` 并预检、重载即可切档。切回 `medium` 或删除档位字段可恢复默认。已受理任务保持原档位。核验渠道回显和缓存归属见[生成、回读与升级](llm-native-transport.md#生成回读与升级)。
 
+专用部署的 `model_name` 请避开内部保留名 `error`。移除专用配置后，普通 Chat 也会按受理时的部署和账号生成报告。旧的无部署标识缓存需要重新生成，按 ID 查看已保存报告不受影响。
+
 ## 快速配置
 
 使用同一 OpenAI 兼容服务提供的地址、密钥和模型。将下例中的地址和模型替换为实际值。系统会拼接 /chat/completions，仅填写密钥不会自动选择官方端点。

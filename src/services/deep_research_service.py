@@ -253,6 +253,11 @@ _dual_track_adapter_lock = threading.Lock()
 def _get_dual_track_adapter() -> Any:
     """获取（缓存的）双轨引擎 LLM adapter；配置重载后按 Config 同一性重建。"""
     global _dual_track_adapter, _dual_track_adapter_config
+    run = current_research.get()
+    if run and run.report_config is not None:
+        from src.agent.llm_adapter import LLMToolAdapter
+
+        return LLMToolAdapter(run.report_config)
     with _dual_track_adapter_lock:
         config = get_config()
         if _dual_track_adapter is None or config is not _dual_track_adapter_config:
@@ -275,6 +280,11 @@ def snapshot_report_config(config: Config) -> Config:
 
     snapshot = copy(config)
     snapshot.research_deployments = deepcopy(getattr(config, "research_deployments", None))
+    if snapshot.research_deployments is None:
+        snapshot.llm_model_list = deepcopy(config.llm_model_list)
+        snapshot.quota_fallback_deployment = deepcopy(config.quota_fallback_deployment)
+        snapshot.litellm_fallback_models = list(config.litellm_fallback_models)
+        snapshot.openai_api_keys = list(config.openai_api_keys)
     return snapshot
 
 
@@ -426,30 +436,34 @@ class DeepResearchService:
         """生成一份深度投研报告并落盘。返回 {report_id, status, markdown, ...}。
 
         dims：维度子集（省钱模式），None/空 = 全部；force_refresh：跳过维度缓存。
-        可复用的日缓存按股票、范围及专用部署隔离。
+        可复用的日缓存按股票、范围及授权模型路由隔离。
         """
         run = current_research.get()
         code = normalize_a_share(raw_code)
         config = run.report_config if run and run.report_config is not None else get_config()
         engine = config.deep_research_engine if run and run.report_config is not None else get_deep_research_engine()
+        if engine == "dual_track" and run and run.report_config is None:
+            config = run.report_config = snapshot_report_config(config)
         dedicated = None
-        if engine == "dual_track" and getattr(config, "research_deployments", None) is not None:
+        if engine == "dual_track" and config.research_deployments is not None:
             from src.agent.deep_research.responses import ReportResponses
 
             if config._agent_mode_explicit and not config.agent_mode:
                 raise DeepResearchInputError("Agent mode is not enabled")
             try:
-                if run is not None and run.report_config is None:
-                    run.report_config = snapshot_report_config(config)
-                dedicated = ReportResponses(run.report_config if run and run.report_config else config)
+                dedicated = ReportResponses(config)
             except ValueError:
                 raise DeepResearchInputError("Invalid DEEP_RESEARCH_LITELLM_CONFIG") from None
             if run is not None:
-                run.model_scope = dedicated.scope
                 run.model_route = dedicated.route
         cache_key = _date_key(code, dims)
-        if dedicated is not None:
-            cache_key += ":" + dedicated.scope
+        if engine == "dual_track":
+            from src.llm.analysis_transport import chat_research_scope
+
+            scope = dedicated.scope if dedicated else chat_research_scope(config)
+            cache_key += ":" + scope
+            if run is not None:
+                run.model_scope = scope
         if run is not None:
             run.report_cache_key = cache_key
         name = (raw_name or "").strip()

@@ -29,11 +29,13 @@ from src.llm.generation_params import (
     remember_litellm_generation_param_recovery,
 )
 from src.llm.native_resolve import ALLOWED_REQUEST_DEFAULT_KEYS, resolve_deployment
-from src.llm.openai_transport import iter_openai_stream_chunks, parse_chat_completion_stream_chunk, parse_openai_response
+from src.llm.openai_transport import (
+    iter_openai_stream_chunks, parse_chat_completion_stream_chunk, parse_openai_response, parse_responses_api_response,
+)
 from src.llm.sse import SSEStreamState, iter_sse_events, iter_sse_json_events
 from src.llm.transport import _prepare_protocol_request
 from src.llm.upstream_errors import classify_litellm_generation_param_error
-from src.llm.usage import raw_chat_usage, sanitized_provider_usage
+from src.llm.usage import raw_chat_usage, responses_usage
 
 
 def _resolve(d: local.NativeDeployment) -> types.DeploymentSpec:
@@ -111,7 +113,7 @@ def _research_entry(config: Config) -> types.DeploymentSpec:
         if (not isinstance(value, str) or not value or not value.isascii() or not value.isprintable()
                 or " " in value or value.startswith(("os.environ/", "$"))):
             raise invalid
-    if not model.startswith("openai/") or not all(model.split("/")) or any(c in model for c in "$?#{}"):
+    if alias == "error" or not model.startswith("openai/") or not all(model.split("/")) or any(c in model for c in "$?#{}"):
         raise invalid
     try:
         url = urlsplit(base)
@@ -136,7 +138,10 @@ def _research_entry(config: Config) -> types.DeploymentSpec:
 
 def preflight_research_text(config: Config) -> str:
     """Exercise the same request builder offline. Return only the effective effort."""
-    entry = _research_entry(config)
+    return _preflight_entry(_research_entry(config))
+
+
+def _preflight_entry(entry: types.DeploymentSpec) -> str:
     body = _prepare(entry, [{"role": "user", "content": "probe"}], True, {"max_output_tokens": 1})[2]
     return str(body["reasoning"]["effort"])
 
@@ -159,7 +164,7 @@ def _research_stream(
 
 
 def generate_research_text(config: Config, prompt: str, *, max_output_tokens: int) -> str:
-    """Generate text in one admitted stream without global candidates or parameter retries."""
+    """Probe the dedicated transport without business-level tool or JSON handling."""
     from src.llm.attempt import ENTRY_NARRATE, attempt_scope_if_unbound
 
     if not isinstance(prompt, str) or not prompt.strip():
@@ -220,6 +225,9 @@ class _AnalysisPump(local._ResponsePump):
         self.kwargs = kwargs
         self.status = 0
         self.effort_echo = "missing"
+        self._invalid_text = False
+        self._done_text: dict[tuple[int, int], str] = {}
+        self._text_deltas: list[str] = []
         client = httpx.Client(event_hooks={"request": [self._trace], "response": [self._received]})
         super().__init__(client, self._pump, deadline, first)
 
@@ -246,14 +254,7 @@ class _AnalysisPump(local._ResponsePump):
     def _observe_response(self, event: dict[str, Any], name: str) -> None:
         """Keep raw counters by field, preferring top-level values within one event."""
         response = event.get("response")
-        for source in (response, event):
-            if isinstance(source, Mapping) and isinstance(source.get("usage"), dict):
-                snapshot = dict(self.latest or {})
-                for key, value in sanitized_provider_usage(source["usage"]).items():
-                    if isinstance(value, dict):
-                        value = {**snapshot.get(key, {}), **value}
-                    snapshot[key] = value
-                self.latest = snapshot
+        self.latest = responses_usage(event, self.latest)
         kind = event.get("type") or name
         # Keep conflicts sticky across lifecycle events. Drain through the terminal
         # receipt before rejecting the turn, so its usage is still auditable.
@@ -265,14 +266,68 @@ class _AnalysisPump(local._ResponsePump):
             self._attempt.effort_echo = self.effort_echo
         if kind == "response.completed" and self.effort_echo == "mismatch":
             raise local.NativeProviderError("Responses reasoning effort mismatch", failoverable=False)
+        if kind == "response.output_text.delta":
+            if not isinstance(event.get("delta"), str):
+                raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
+            self._text_deltas.append(event["delta"])
+        elif kind in ("response.refusal.delta", "response.refusal.done"):
+            self._invalid_text = True
+        elif kind == "response.output_text.done":
+            self._observe_part(event.get("output_index", 0), event.get("content_index", 0),
+                               {"type": "output_text", "text": event.get("text")})
+        elif kind in ("response.content_part.added", "response.content_part.done"):
+            self._observe_part(event.get("output_index", 0), event.get("content_index", 0),
+                               event.get("part"), final=kind.endswith(".done"))
+        elif kind in ("response.output_item.added", "response.output_item.done"):
+            self._observe_message(event.get("output_index", 0), event.get("item"), final=kind.endswith(".done"))
         if self.observe is not None:
             self.observe(event, kind)
-        if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
-            raise local.NativeProviderError("Invalid Responses text delta", failoverable=False)
-        if kind == "response.completed" and isinstance(response, Mapping) and (
-            response.get("status") not in (None, "completed", "incomplete") or response.get("error")
-        ):
-            raise local.NativeProviderError("Conflicting Responses terminal", failoverable=False)
+
+    def _observe_part(self, index: int, position: int, part: Any, *, final: bool = True) -> None:
+        # A refusal must not turn into ordinary prose via the neutral stream decoder.
+        if not isinstance(part, dict) or part.get("type") not in ("output_text", "text"):
+            self._invalid_text = True
+        elif final:
+            text = part.get("text")
+            if (type(index) is not int or type(position) is not int or min(index, position) < 0
+                    or not isinstance(text, str) or self._done_text.setdefault((index, position), text) != text):
+                self._invalid_text = True
+
+    def _observe_message(self, index: int, item: Any, *, final: bool = True) -> None:
+        if not isinstance(item, dict) or item.get("type") == "refusal":
+            self._invalid_text = True
+        elif item.get("type") == "message":
+            parts = item.get("content", [])
+            if (item.get("role") not in (None, "assistant") or not isinstance(parts, list)
+                    or (final and (not parts or item.get("status") not in (None, "completed")))):
+                self._invalid_text = True
+                return
+            for position, part in enumerate(parts):
+                self._observe_part(index, position, part, final=final)
+
+    def _terminal_text(self, response: Any) -> str:
+        """Require consistent final text before releasing any tools, retaining the raw receipt."""
+        invalid = local.NativeProviderError("Refused or conflicting Responses output", failoverable=False)
+        if (not isinstance(response, Mapping) or response.get("error") or response.get("incomplete_details")
+                or response.get("status") not in (None, "completed", "incomplete")):
+            raise invalid
+        output = response.get("output", [])
+        if not isinstance(output, list):
+            raise invalid
+        for index, item in enumerate(output):
+            self._observe_message(index, item)
+        if self._invalid_text:
+            raise invalid
+        messages = [item for item in output if item.get("type") == "message"]
+        text = "".join(self._done_text[k] for k in sorted(self._done_text))
+        if messages:
+            # Project only the final message bodies. Tools and raw usage have separate owners.
+            parsed = parse_responses_api_response({"output": messages}, default_model=self.entry.wire_model)
+            if text != (parsed.choices[0].message.content or ""):
+                raise invalid
+        if self._done_text and self._text_deltas and "".join(self._text_deltas) != text:
+            raise invalid
+        return "" if self._text_deltas else text
 
     def _frames(
         self, entry: types.DeploymentSpec, parts: Iterable[bytes], secrets: Iterable[str], cancel: Callable[[], None]
@@ -292,6 +347,11 @@ class _AnalysisPump(local._ResponsePump):
                             raise local.NativeProviderError("Invalid Responses event", failoverable=False) from None
                         if isinstance(event, dict):
                             self._observe_response(event, frame.event)
+                            if (event.get("type") or frame.event) == "response.completed":
+                                text = self._terminal_text(event.get("response", {}))
+                                if text:
+                                    delta = {"type": "response.output_text.delta", "delta": text}
+                                    yield f"data: {json.dumps(delta)}\n\n".encode()
                     data = frame.data.replace("\n", "\ndata: ")
                     yield f"event: {frame.event}\ndata: {data}\n\n".encode()
 
@@ -482,6 +542,22 @@ def _deployment_id(entry: types.DeploymentSpec, params: Mapping[str, Any]) -> st
         sort_keys=True,
     )
     return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def chat_research_scope(config: Config) -> str:
+    """Fingerprint the authorized Chat candidates, including ordered fallbacks and reserve."""
+    from src.config import get_effective_agent_models_to_try, model_attempt_config, queue_quota_backup
+
+    models = get_effective_agent_models_to_try(config)
+    regular = len(models)
+    queue_quota_backup(config, models, regular - 1)
+    # Fingerprint configuration only. An unused fallback is validated only if actually selected.
+    routes = []
+    for model in models:
+        plan = local.resolve_opted_in_native_plan(model, model_attempt_config(config, model))
+        routes.append((model, [d.entry_params for d in plan.deployments] if plan else []))
+    identity = (config.scheduler_model_role, config.minimax_reasoning_effort, regular, routes)
+    return "dual_chat_" + hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def dispatch_analysis(

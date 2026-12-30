@@ -310,3 +310,47 @@ def test_settings_reload_rejects_invalid_deployment(route: Route, tmp_path: Path
     assert unrelated["success"] and any(key in message for message in unrelated["warnings"])
     with pytest.raises(ValueError):
         preflight_research_text(Config.get_instance())
+
+
+@pytest.mark.parametrize("status", [200, 429])
+@pytest.mark.parametrize("size", [0, 70000])
+def test_nested_error_receipt(route: Route, tmp_path: Path, status: int, size: int) -> None:
+    """The bounded JSON error path and SSE observer must preserve the same reported counters."""
+    from src.llm.analysis_transport import generate_research_text
+    from src.llm.attempt import last_attempt
+    from src.llm.native_transport import NativeRateLimitError
+
+    load, state = route
+    config = load()
+    for field in ("response", "error"):
+        payload: dict[str, Any] = {
+            "error": {"code": "rate_limit_exceeded", "message": "limited"}, "padding": "x" * size,
+        }
+        if field == "response":
+            payload.update(choices=[], usage={"total_tokens": 8})
+        else:
+            payload.update(choices=None)
+        payload.setdefault(field, {})["usage"] = {**USAGE, "private": "discard"}
+        state["script"].append(dict(mode="status", code=status, payload=payload))
+        with pytest.raises(NativeRateLimitError):
+            generate_research_text(config, "test", max_output_tokens=32)
+        assert last_attempt.get().usage_provided == (dict(USAGE, total_tokens=8) if field == "response" else USAGE)
+        assert last_attempt.get().usage_record_id
+    assert state["count"] == 2
+    with sqlite3.connect(tmp_path / "test.db") as db:
+        rows = db.execute("SELECT provider_usage_json FROM llm_usage").fetchall()
+        assert [json.loads(row[0]) for row in rows] == [dict(USAGE, total_tokens=8), USAGE]
+
+
+def test_reserved_alias_is_rejected(route: Route) -> None:
+    """Internal failure marker must never become a billable deployment alias."""
+    from src.llm.analysis_transport import generate_research_text, preflight_research_text
+
+    load, state = route
+    config = load()
+    config.research_deployments[0]["model_name"] = "error"
+    with pytest.raises(ValueError):
+        preflight_research_text(config)
+    with pytest.raises(ValueError):
+        generate_research_text(config, "test", max_output_tokens=32)
+    assert state["count"] == 0

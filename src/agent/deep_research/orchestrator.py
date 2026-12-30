@@ -864,7 +864,7 @@ def _run_dual_track(
                 if run is not None:
                     run.check()
                 start_dim(dim_id)
-                adapter = llm_adapter.new_exploration() if run and run.model_scope else llm_adapter
+                adapter = llm_adapter.new_exploration() if run and run.model_route else llm_adapter
                 return runner(stock_code, stock_name, adapter, progress_callback, explore_max_steps, **({"research": ctx.fundamental.get("research")} if dim_id == "business" else {}))
             finally:
                 research_dimension.reset(dim_token)
@@ -1198,7 +1198,7 @@ def _run_dual_track(
     valid = _has_useful_data(dims)
     status = "success" if not degraded else "partial" if valid else "failed"
 
-    if status == "success" and run.model_scope:
+    if status == "success" and run.model_route:
         # A JSON repair supersedes the preceding parse failure in the same
         # exploration. Text stages can fall back to template prose independently.
         outcomes = {

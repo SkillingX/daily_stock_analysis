@@ -138,12 +138,34 @@ def _exceeds_storable_range(value: Optional[int]) -> bool:
     return value is not None and value > _MAX_STORABLE_TOKEN_COUNT
 
 
+def responses_usage(
+    raw: Mapping[str, Any], previous: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Merge only reported counters, including split receipts on failed requests."""
+    response = raw.get("response")
+    nested_error = response.get("error") if isinstance(response, Mapping) else None
+    for source in (nested_error, raw.get("error"), response, raw):
+        if not isinstance(source, Mapping) or not isinstance(source.get("usage"), Mapping):
+            continue
+        snapshot = dict(previous or {})
+        for key, value in sanitized_provider_usage(source["usage"]).items():
+            if isinstance(value, dict):
+                value = {**snapshot.get(key, {}), **value}
+            snapshot[key] = value
+        previous = snapshot
+    return previous
+
+
 def raw_chat_usage(raw: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Prefer top-level usage, falling back to the first Chat Completions choice."""
+    """Keep Chat choice fallback and capture Responses receipts before error compaction."""
     value = raw.get("usage")
     choices = raw.get("choices")
     if not isinstance(value, Mapping) and isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
         value = choices[0].get("usage")
+        if isinstance(value, Mapping):
+            return dict(value)
+    if "response" in raw or "error" in raw:
+        return responses_usage(raw)
     return dict(value) if isinstance(value, Mapping) else None
 
 

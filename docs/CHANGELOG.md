@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 双轨深研拒绝采用拒答和冲突终稿，校验工具续轮推理项，补记嵌套错误用量，并隔离回滚 Chat 后的在途任务与生成缓存。
 - [改进] 双轨深研支持重载切换 medium 与 high，逐请求记录档位回显，拒绝采用冲突回显的正文和工具调用。
 - [修复] 深研经理终稿可识别完整 JSON 对象末尾多出的单个右花括号，保留有效正文和原请求用量。
 - [新功能] 双轨深研可用 DEEP_RESEARCH_LITELLM_CONFIG 指定独立 Responses 部署，默认 medium。探索工具、文本与终稿共用任务快照，按部署隔离生成缓存，历史报告保留逐笔用量。

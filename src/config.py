@@ -1106,6 +1106,7 @@ class Config:
     litellm_config_path: Optional[str] = None
     # None: disabled. Empty: explicitly configured but unreadable, never fall back.
     research_deployments: Optional[List[Dict[str, Any]]] = field(default=None, repr=False)
+    scheduler_model_role: bool = False  # Captured at load time, independent of later runtime reloads.
     # Kept for callers reading the effective transport.
     llm_native_transport: str = "native"
     # Internal metadata: which config layer actually produced llm_model_list
@@ -2198,6 +2199,7 @@ class Config:
             quota_fallback_deployment=quota_fallback_deployment,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
             litellm_config_path=litellm_config_path,
+            scheduler_model_role=scheduler,
             research_deployments=(
                 cls._parse_litellm_yaml(research_path, dedicated=True)
                 if not scheduler and (research_path := os.getenv("DEEP_RESEARCH_LITELLM_CONFIG", "").strip())

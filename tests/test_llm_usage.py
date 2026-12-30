@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1597,11 +1598,12 @@ class TestLLMUsageMigration(unittest.TestCase):
                 Connection,
                 "exec_driver_sql",
                 new=flaky_exec_driver_sql,
-            ), patch("src.storage.time.sleep") as sleep_mock:
-                DatabaseManager(db_url=f"sqlite:///{db_path}")
+            ), patch("src.storage.time", wraps=time) as storage_time:
+                # Patching time.sleep itself also intercepts unrelated worker threads.
+                manager = DatabaseManager(db_url=f"sqlite:///{db_path}")
 
             self.assertTrue(lock_fired["value"])
-            sleep_mock.assert_called_once()
+            storage_time.sleep.assert_called_once_with(manager._sqlite_write_retry_base_delay)
             self._assert_all_telemetry_columns(db_path)
 
 

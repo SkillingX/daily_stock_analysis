@@ -8,6 +8,8 @@ Optional `DEEP_RESEARCH_LITELLM_CONFIG` enables one [Responses deployment](examp
 
 To switch, set `reasoning_effort: high` in the same YAML, run the offline check again and reload the API configuration. Set `medium` or omit the field to roll back. Accepted reports keep their original deployment. Check `model_usage.attempt_records[].effort_echo` for `matched`, `missing` or `mismatch`. A missing echo leaves the requested effort unconfirmed. Conflicting echoes invalidate the turn, including its tool calls. Reading a saved report by ID requires no model request.
 
+The dedicated deployment alias `error` is reserved. After rollback to Chat, accepted reports keep their original account and deployment. New reports cannot reuse generated caches without a deployment identity. Saved reports remain readable by ID.
+
 ## Quick start
 
 Set the gateway URL, key and model from the same OpenAI-compatible service. Replace the example URL and model below. The server appends /chat/completions. A key alone does not select a public endpoint.
