@@ -158,6 +158,10 @@ print(generate_research_text(Config.get_instance(), "Reply only OK", max_output_
 
 ### 生成、回读与升级
 
+切档只改同一份 YAML 的 `reasoning_effort`，按上文预检并重载 API 配置。切回 `medium` 或删除该字段可恢复默认。预检失败时先恢复旧文件再重载。若必须重启进程，先等在途任务完成。进程内重载保留已受理任务的原档位。更换部署别名也会隔离模型生成缓存，升级前缺少该身份的维度需重新生成。
+
+`model_usage.route.reasoning_effort` 表示请求档位。专用请求的 `attempt_records[].effort_echo` 取自 Responses 事件的 `response.reasoning.effort`。`matched` 表示回显相符，`missing` 表示未回显、实际档位未经确认，`mismatch` 表示出现冲突。冲突时丢弃本轮正文与工具调用，保留已收到的用量。旧记录无此字段时不能据此确认档位。日缓存命中时上述字段属于原报告。
+
 升级前检查运行环境中是否已设置本变量。此前只用于隔离验证的文件现在会影响正式双轨生成。希望保留原路径时先移除该变量。启用时 API 与 Scheduler 必须[分进程启动](scheduler-model-routing.md)，避免调度重载替换 API 配置。完成离线预检后重载 API 进程，按需使用独立测试库，切勿把测试凭据提交到仓库。`AGENT_MODE=false` 的显式关停仍然生效。仅配置专用部署不会启用问股等其他 Agent。
 
 - 通过 `POST /api/v1/deep-research/generate/stream` 受理时固定本次配置，先检查部署再读取缓存。完整、快速及自选模式按原范围执行。探索、无工具解读、补充评分、终读与经理三波在满足各自条件时共用本次部署。每个探索维度独立管理对话。当前技术、资金用无工具单轮解读。数据透视直接使用规则叙述，历史已有叙述时也不额外请求。补充评分只填缺项，证据不全时终读和经理终稿沿用模板。专用调用默认最多 8192 个输出 Token（包括推理），保留请求时限、总预算和收尾预留。模型截断或失败不能作为完整解读。

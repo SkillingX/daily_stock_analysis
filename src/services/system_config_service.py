@@ -1812,7 +1812,7 @@ class SystemConfigService:
             expected_version=config_version,
         )
 
-        warnings: List[str] = []
+        warnings = [issue["message"] for issue in issues if issue["code"] == "invalid_research_deployment"]
         reload_triggered = False
         if reload_now:
             try:
@@ -3939,6 +3939,23 @@ class SystemConfigService:
     ) -> List[Dict[str, Any]]:
         """Validate dependencies across multiple keys."""
         issues: List[Dict[str, Any]] = []
+
+        research_key = "DEEP_RESEARCH_LITELLM_CONFIG"
+        if path := effective_map.get(research_key, os.getenv(research_key, "")).strip():
+            from src.llm.analysis_transport import preflight_research_text
+
+            route_keys = {research_key}
+            deployments = Config._parse_litellm_yaml(
+                path, env=effective_map, dedicated=True, referenced_keys=route_keys,
+            )
+            try:
+                preflight_research_text(Config(research_deployments=deployments))
+            except ValueError:
+                issues.append({
+                    "key": research_key, "code": "invalid_research_deployment",
+                    "severity": "error" if updated_keys & route_keys else "warning",
+                    "message": f"{research_key} 校验失败，深研不可用。请检查 YAML、凭据、Responses 地址与推理档位。",
+                })
 
         token_value = (effective_map.get("TELEGRAM_BOT_TOKEN") or "").strip()
         chat_id_value = (effective_map.get("TELEGRAM_CHAT_ID") or "").strip()

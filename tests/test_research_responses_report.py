@@ -338,3 +338,124 @@ def test_manager_terminal_extra_brace(isolated_report: Route) -> None:
     assert state["count"] == len(run.attempts) == 3
     assert all(a.status == "ok" and a.usage_record_id for a in run.attempts)
     assert out["section_narratives"]["business"] == _MANAGER_WAVE_C["section_narratives"]["business"]
+
+
+def test_switch_reload_and_rollback(isolated_report: Route, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reload one file while a report is running, then switch back without rewriting history."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    from threading import Event
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.v1.endpoints.deep_research import router
+    from src.config import Config
+    from src.llm.analysis_transport import _AnalysisPump
+    from tests.test_issue64_no_target_mode import _sse_events
+
+    load, state = isolated_report
+    load()
+    app = FastAPI()
+    app.include_router(router)
+    body = dict(stock_code="600519", stock_name="fixture", dims=["business"])
+    path = "/generate/stream"
+    received, resume = Event(), Event()
+    original = _AnalysisPump._observe_response
+
+    def pause(pump: _AnalysisPump, event: dict[str, Any], name: str) -> None:
+        original(pump, event, name)
+        if not received.is_set():
+            received.set()
+            assert resume.wait(10)
+
+    monkeypatch.setattr(_AnalysisPump, "_observe_response", pause)
+    for effort in ("medium", "medium", "high", "medium"):
+        reply = business_stream()
+        reply["frames"][-1]["response"]["reasoning"] = {"effort": effort}
+        state["script"].append(reply)
+    # A malformed first answer causes a second round after the deployment reload.
+    state["script"][0]["frames"][0]["delta"] = "[]"
+    with TestClient(app) as client, TestClient(app) as other, ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(other.post, path, json=body)
+        try:
+            assert received.wait(8)
+            load(reasoning_effort="high")
+            assert client.post(path, json=body).status_code == 409
+        finally:
+            resume.set()
+        first = _sse_events(running.result(timeout=10))[-1]
+        high = _sse_events(client.post(path, json=body))[-1]
+        for report, effort in ((first, "medium"), (high, "high")):
+            assert report["status"] == "success"
+            usage = report["model_usage"]
+            assert usage["route"]["reasoning_effort"] == effort
+            assert usage["attempt_records"][0]["effort_echo"] == "matched"
+        assert first["report_id"] != high["report_id"]
+        assert _sse_events(client.post(path, json=body))[-1]["cache_hit"]
+        load(reasoning_effort="none")
+        assert _sse_events(client.post(path, json=body))[-1]["type"] == "error"
+        deployment_path = os.environ["DEEP_RESEARCH_LITELLM_CONFIG"]
+        for bound in (True, False):
+            if not bound:
+                monkeypatch.delenv("DEEP_RESEARCH_LITELLM_CONFIG")
+                Config.reset_instance()
+                assert Config.get_instance().research_deployments is None
+            for report in (first, high):
+                detail = client.get("/reports/" + report["report_id"]).json()["data"]
+                assert detail["model_usage"] == report["model_usage"]
+                assert detail["markdown"] == report["markdown"]
+        monkeypatch.setenv("DEEP_RESEARCH_LITELLM_CONFIG", deployment_path)
+        load(reasoning_effort="medium")
+        cached = _sse_events(client.post(path, json=body))[-1]
+        assert cached["cache_hit"] and cached["model_usage"] == first["model_usage"]
+        assert state["count"] == 3
+        fresh = _sse_events(client.post(path, json=dict(body, force_refresh=True)))[-1]
+        assert fresh["status"] == "success"
+        assert [req["body"]["reasoning"]["effort"] for req in state["requests"]] == [
+            "medium", "medium", "high", "medium",
+        ]
+
+
+@pytest.mark.parametrize("echo", [None, "medium", "unknown-private-value"])
+def test_effort_receipt(isolated_report: Route, echo: str | None) -> None:
+    """Missing receipt is unknown. An explicit downgrade must not populate either cache."""
+    load, state = isolated_report
+    load(reasoning_effort="high")
+    reply = business_stream()
+    if echo:
+        reply["frames"][-1]["response"]["reasoning"] = {"effort": echo}
+    state["script"] = [reply, business_stream()]
+    result = service.deep_research_service.generate_report("600519", "fixture", dims=["business"])
+    record, = result["model_usage"]["attempt_records"]
+    assert record["usage_record_id"] and state["count"] == 1
+    assert record["effort_echo"] == ("mismatch" if echo else "missing")
+    assert "unknown-private-value" not in str(result)
+    if echo:
+        assert result["status"] != "success" and record["status"] != "ok"
+        retry = service.deep_research_service.generate_report("600519", "fixture", dims=["business"])
+        assert retry["status"] == "success" and state["count"] == 2
+    else:
+        assert result["status"] == "success"
+
+
+def test_dimension_reuse_without_parameter_learning(isolated_report: Route, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold day cache still reuses only the same deployment's dimension prose."""
+    from src.llm import upstream_generation_params as params
+
+    load, state = isolated_report
+    monkeypatch.setattr(params, "_GENERATION_PARAM_RECOVERY_CACHE", {})
+    recovery = params.GenerationParamRecovery(omit_params=("reasoning_effort",))
+    params.remember_litellm_generation_param_recovery("dedicated", recovery)
+    learned = dict(params._GENERATION_PARAM_RECOVERY_CACHE)
+    assert learned
+    state["script"] = [business_stream() for _ in range(3)]
+    for effort, alias, expected in (
+        ("medium", "dedicated", 1), ("high", "dedicated", 2),
+        ("medium", "dedicated", 2), ("medium", "other", 3),
+    ):
+        cfg = load(reasoning_effort=effort)
+        cfg.research_deployments[0]["model_name"] = alias
+        service._report_cache.clear()
+        report = service.deep_research_service.generate_report("600519", "fixture", dims=["business"])
+        assert report["status"] == "success" and state["count"] == expected
+    assert [r["body"]["reasoning"]["effort"] for r in state["requests"]] == ["medium", "high", "medium"]
+    assert params._GENERATION_PARAM_RECOVERY_CACHE == learned

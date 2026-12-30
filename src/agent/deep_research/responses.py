@@ -16,7 +16,8 @@ from src.core.research_run import ResearchStopped, current_research
 from src.llm.analysis_transport import _research_entry, _research_stream
 from src.llm.attempt import refine_attempt_parse_error
 from src.llm.native_transport import (
-    NativeRateLimitError, NativeStreamStopRequested, NativeTimeoutError, NativeTransportError, stream_stop_probe_scope,
+    NativeAuthenticationError, NativeRateLimitError, NativeStreamStopRequested, NativeTimeoutError,
+    NativeTransportError, stream_stop_probe_scope,
 )
 
 
@@ -202,6 +203,8 @@ class ResponsesExploration(LLMToolAdapter):
                     stream.close()
         except ResearchStopped:
             raise
+        except NativeAuthenticationError:
+            return LLMResponse(provider="error", content="Responses authorization denied")
         except NativeRateLimitError:
             return LLMResponse(provider="error", content="Responses rate limited")
         except NativeTimeoutError:

@@ -2886,7 +2886,8 @@ class Config:
 
     @classmethod
     def _parse_litellm_yaml(
-        cls, config_path: str, *, env: Optional[Dict[str, str]] = None, dedicated: bool = False
+        cls, config_path: str, *, env: Optional[Dict[str, str]] = None, dedicated: bool = False,
+        referenced_keys: Optional[set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Read model_list from a compatible YAML file. Router settings are ignored.
 
@@ -2948,7 +2949,13 @@ class Config:
                 val = params.get(key)
                 if isinstance(val, str) and val.startswith("os.environ/"):
                     env_name = val.split("/", 1)[1]
-                    params[key] = os.getenv(env_name, env.get(env_name, "") if env is not None else "")
+                    if referenced_keys is not None:
+                        referenced_keys.add(env_name)
+                    if dedicated and env is not None and env_name in env:
+                        # Settings validation must see proposed values, including an explicit clear.
+                        params[key] = env[env_name]
+                    else:
+                        params[key] = os.getenv(env_name, env.get(env_name, "") if env is not None else "")
                     if key == "api_key" and not params[key].strip():
                         entry["missing_api_key_reference"] = True
 

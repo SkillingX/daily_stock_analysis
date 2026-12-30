@@ -153,7 +153,7 @@ def test_no_replay(route: Route, mode: str, tmp_path: Path) -> None:
         ]
 
 
-@pytest.mark.parametrize("change", ["account", "endpoint", "session", "task", "duplicate_result", "changed_prompt", "changed_call"])
+@pytest.mark.parametrize("change", ["account", "endpoint", "effort", "session", "task", "duplicate_result", "changed_prompt", "changed_call"])
 def test_private_scope(route: Route, change: str) -> None:
     """Private data is neither returned nor replayable after a scope or history change."""
     from src.agent.deep_research.responses import ResponsesExploration
@@ -170,6 +170,8 @@ def test_private_scope(route: Route, change: str) -> None:
         history = list(history)
     elif change == "account":
         config.research_deployments[0]["litellm_params"]["api_key"] = "different-key"
+    elif change == "effort":
+        config.research_deployments[0]["litellm_params"]["reasoning_effort"] = "high"
     elif change == "endpoint":
         config.research_deployments[0]["litellm_params"]["api_base"] += "/other"
     elif change == "changed_prompt":
@@ -311,3 +313,45 @@ def test_unlinked_arguments(route: Route, mode: str) -> None:
     assert result.success is allowed
     assert seen == (["D"] if allowed else [])
     assert state["count"] == (2 if allowed else 1)
+
+
+def test_conflicting_effort_blocks_tool(route: Route) -> None:
+    """An early downgrade cannot be undone by a matching terminal echo."""
+    from src.agent.deep_research.responses import ResponsesExploration
+    from src.llm.attempt import last_attempt
+
+    load, state = route
+    seen: list[str] = []
+    reply = turn(call("a", "D"), frames=(
+        {"type": "response.created", "response": {"reasoning": {"effort": "medium"}}},
+    ))
+    reply["frames"][-1]["response"]["reasoning"] = {"effort": "high"}
+    state["script"] = [reply]
+    adapter = ResponsesExploration(load(reasoning_effort="high"), max_output_tokens=512)
+    result = run_agent_loop(messages=[dict(role="user", content="start")], tool_registry=registry(seen),
+                            llm_adapter=adapter, max_steps=2)
+    assert not result.success and not seen and state["count"] == 1
+    assert last_attempt.get().effort_echo == "mismatch" and last_attempt.get().usage_record_id
+
+
+@pytest.mark.parametrize("status", [401, 403, "invalid_api_key", "403", "waf"])
+def test_unauthorized_effort(route: Route, status: int | str) -> None:
+    """Reject high without crossing accounts or retrying at a lower effort."""
+    from src.agent.deep_research import explore_agents
+    from src.agent.deep_research.responses import ResponsesExploration
+    from src.llm.attempt import last_attempt
+
+    load, state = route
+    if status == "waf":
+        state["script"] = [dict(mode="status", code=403, content_type="text/html", payload=b"<html>blocked</html>")]
+    elif isinstance(status, str):
+        state["script"] = [dict(mode="sse_then_drop", frames=[
+            {"type": "response.failed", "response": {"error": {"code": status, "message": "denied"}}},
+        ])]
+    else:
+        state["script"] = [dict(mode="status", code=status)]
+    adapter = ResponsesExploration(load(reasoning_effort="high"), max_output_tokens=512)
+    result = explore_agents._run_explore("fixture", set(), "start", adapter, max_steps=1)
+    assert not result["ok"] and state["count"] == 1
+    assert ("授权" in result["error"]) == (status != "waf")
+    assert last_attempt.get().status == ("provider_error" if status == "waf" else "rejected")

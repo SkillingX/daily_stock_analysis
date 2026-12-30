@@ -8,6 +8,8 @@ Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LL
 
 可选的 `DEEP_RESEARCH_LITELLM_CONFIG` 为[双轨深研](llm-native-transport.md#双轨深研-responses)指定独立的 Responses 部署。未配置时保持原路由，配置后默认使用 `medium`，不改变问股、独立专项或调度账号。
 
+在同一份 YAML 中设置 `reasoning_effort: high` 并预检、重载即可切档。切回 `medium` 或删除档位字段可恢复默认。已受理任务保持原档位。核验渠道回显和缓存归属见[生成、回读与升级](llm-native-transport.md#生成回读与升级)。
+
 ## 快速配置
 
 使用同一 OpenAI 兼容服务提供的地址、密钥和模型。将下例中的地址和模型替换为实际值。系统会拼接 /chat/completions，仅填写密钥不会自动选择官方端点。

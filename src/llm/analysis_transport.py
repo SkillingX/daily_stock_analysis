@@ -219,6 +219,7 @@ class _AnalysisPump(local._ResponsePump):
         self.observe = kwargs.pop("_observe_response", None)
         self.kwargs = kwargs
         self.status = 0
+        self.effort_echo = "missing"
         client = httpx.Client(event_hooks={"request": [self._trace], "response": [self._received]})
         super().__init__(client, self._pump, deadline, first)
 
@@ -254,6 +255,16 @@ class _AnalysisPump(local._ResponsePump):
                     snapshot[key] = value
                 self.latest = snapshot
         kind = event.get("type") or name
+        # Keep conflicts sticky across lifecycle events. Drain through the terminal
+        # receipt before rejecting the turn, so its usage is still auditable.
+        reasoning = response.get("reasoning") if isinstance(response, Mapping) else None
+        effort = reasoning.get("effort") if isinstance(reasoning, Mapping) else None
+        if effort is not None and self.effort_echo != "mismatch":
+            self.effort_echo = "matched" if effort == self.entry.request_defaults["reasoning_effort"] else "mismatch"
+        if self._attempt is not None:
+            self._attempt.effort_echo = self.effort_echo
+        if kind == "response.completed" and self.effort_echo == "mismatch":
+            raise local.NativeProviderError("Responses reasoning effort mismatch", failoverable=False)
         if self.observe is not None:
             self.observe(event, kind)
         if kind == "response.output_text.delta" and not isinstance(event.get("delta"), str):
@@ -378,13 +389,18 @@ class _AnalysisPump(local._ResponsePump):
                 body = exc.body if isinstance(exc.body, dict) else None
                 if body and (usage := raw_chat_usage(body)) is not None:
                     body = {**body, "usage": usage}
-                # A reader timeout after HTTP 200 still belongs to the active deadline.
-                if (self.entry.protocol == "openai_responses" and self.status == 200
-                        and not isinstance(exc, types.NativeTimeoutError)):
-                    if isinstance(exc, types.NativeRateLimitError):
-                        raise local.NativeRateLimitError("Responses rate limited", status_code=200) from exc
-                    raise local.NativeStreamIncompleteError("Responses stream failed", body=body) from exc
+                responses = self.entry.protocol == "openai_responses"
+                if responses and isinstance(exc, types.NativeRateLimitError):
+                    raise local.NativeRateLimitError("Responses rate limited", status_code=self.status, body=body) from exc
                 local._raise_if_quota(self.status, body)
+                if responses and (isinstance(exc, types.NativeAuthenticationError)
+                                  or exc.error_code == "model_access_denied"):
+                    raise local.NativeAuthenticationError(
+                        "Responses authorization denied", status_code=self.status, body=body, failoverable=False,
+                    ) from exc
+                # A reader timeout after HTTP 200 still belongs to the active deadline.
+                if responses and self.status == 200 and not isinstance(exc, types.NativeTimeoutError):
+                    raise local.NativeStreamIncompleteError("Responses stream failed", body=body) from exc
                 if self.status == 200 and exc.error_code == "non_sse_json_response":
                     # The engine consumed the response without delivering any delta.
                     raise local.NativeStreamIncompleteError("Expected SSE, received JSON", body=body) from exc
@@ -409,6 +425,8 @@ def _send(entry: types.DeploymentSpec, **kwargs: Any) -> Any:
     attempt = local._current_attempt()
     if attempt is not None:
         attempt.wire_model = entry.wire_model
+        if entry.protocol == "openai_responses":
+            attempt.effort_echo = "missing"
     local._install_sensitive_url_filter()
     deadline = monotonic() + kwargs["timeout"] if kwargs.get("timeout") else None
     first = monotonic() + windows[0] if windows else None
@@ -451,6 +469,7 @@ def _deployment_id(entry: types.DeploymentSpec, params: Mapping[str, Any]) -> st
     # No credentials or signed URLs in the cache key. Separate JSON and SSE.
     identity = json.dumps(
         [
+            *([entry.alias] if entry.protocol == "openai_responses" else []),
             entry.wire_model,
             entry.endpoint_url,
             entry.api_key,

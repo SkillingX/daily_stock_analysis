@@ -168,6 +168,8 @@ def _run_explore(
             lowered = original.lower()
             if run is not None and run.stop_reason:
                 error = run.reason_text
+            elif original == "Responses authorization denied":
+                error = "深研模型拒绝授权，请检查专用部署凭据与模型权限"
             elif "等待模型额度" in original:
                 error = "等待模型额度超时，尚未发送模型请求"
             elif "Agent timed out" in original or "insufficient budget" in lowered:

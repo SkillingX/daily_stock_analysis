@@ -6,6 +6,8 @@ For separate API and Scheduler processes, `SCHEDULER_LITELLM_CONFIG` selects a d
 
 Optional `DEEP_RESEARCH_LITELLM_CONFIG` enables one [Responses deployment](examples/litellm_deep_research.example.yaml) for newly accepted dual-track reports. Set the referenced base URL and key and run `python scripts/check_tool_deps.py --routes --json` offline before reloading. The default effort is `medium`. Each exploration has private tool history. Narrative, supplemental scoring and final writing share the deployment when enabled by their evidence requirements. Generated caches are isolated from the previous route. Invalid configurations fail before cache reads. An explicit `AGENT_MODE=false` still disables generation. Ordinary analysis, standalone specialties, legacy reports and scheduled accounts keep their own routes. Unset the path and reload to return to the original configuration. Saved reports retain their original usage.
 
+To switch, set `reasoning_effort: high` in the same YAML, run the offline check again and reload the API configuration. Set `medium` or omit the field to roll back. Accepted reports keep their original deployment. Check `model_usage.attempt_records[].effort_echo` for `matched`, `missing` or `mismatch`. A missing echo leaves the requested effort unconfirmed. Conflicting echoes invalidate the turn, including its tool calls. Reading a saved report by ID requires no model request.
+
 ## Quick start
 
 Set the gateway URL, key and model from the same OpenAI-compatible service. Replace the example URL and model below. The server appends /chat/completions. A key alone does not select a public endpoint.

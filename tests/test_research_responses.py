@@ -35,8 +35,8 @@ def route(provider: tuple[str, dict[str, Any]], tmp_path: Path, monkeypatch: pyt
         path.write_text(json.dumps({"model_list": [
             {"model_name": "dedicated", "litellm_params": {**params, **overrides}}
         ]}))
-        Config._instance = Config._load_from_env()
-        return Config._instance
+        Config.reset_instance()
+        return Config.get_instance()
 
     return load, state
 
@@ -278,3 +278,35 @@ def test_routes_cli(route: Route, tmp_path: Path) -> None:
     assert bad.returncode != 0 and "DEEP_RESEARCH_LITELLM_CONFIG" in bad.stderr
     assert "test-key" not in bad.stdout + bad.stderr
     assert state["count"] == 0
+
+
+def test_settings_reload_rejects_invalid_deployment(route: Route, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the settings save/reload boundary without writing the project environment."""
+    from src.core.config_manager import ConfigManager
+    from src.llm.analysis_transport import preflight_research_text
+    from src.services.system_config_service import ConfigValidationError, SystemConfigService
+
+    load, state = route
+    load(reasoning_effort="high")
+    env = tmp_path / "settings.env"
+    env.write_text("STOCK_LIST=600519\n")
+    monkeypatch.setenv("ENV_FILE", str(env))
+    manager = ConfigManager(env_path=env)
+    settings = SystemConfigService(manager=manager)
+    key = "DEEP_RESEARCH_LITELLM_CONFIG"
+    items = [{"key": key, "value": str(tmp_path / "dedicated.yaml")}]
+    assert not settings.validate(items + [{"key": "TEST_RESEARCH_KEY", "value": ""}])["valid"]
+    saved = settings.update(manager.get_config_version(), items, reload_now=True)
+    assert saved["reload_triggered"] and preflight_research_text(Config.get_instance()) == "high"
+    original = env.read_bytes()
+    with pytest.raises(ConfigValidationError):
+        settings.update(manager.get_config_version(), [{"key": "TEST_RESEARCH_KEY", "value": ""}])
+    (tmp_path / "dedicated.yaml").write_text("model_list: []")
+    with pytest.raises(ConfigValidationError):
+        settings.update(manager.get_config_version(), items, reload_now=True)
+    assert env.read_bytes() == original and state["count"] == 0
+    assert preflight_research_text(Config.get_instance()) == "high"
+    unrelated = settings.update(manager.get_config_version(), [{"key": "LOG_LEVEL", "value": "INFO"}])
+    assert unrelated["success"] and any(key in message for message in unrelated["warnings"])
+    with pytest.raises(ValueError):
+        preflight_research_text(Config.get_instance())
