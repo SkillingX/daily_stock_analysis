@@ -1154,6 +1154,22 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
     return payload
 
 
+def _sector_dispatch_allowed() -> bool:
+    """排行回退及限速结束时重新核对父任务，避免停止后启动下一次请求。"""
+    from src.core.research_run import parent_cancel_check
+    from src.patches.eastmoney_patch import request_deadline
+    from src.scheduler import stop_requested
+
+    run = current_research.get()
+    if run is not None:
+        run.check()
+    parent = parent_cancel_check.get()
+    if parent is not None:
+        parent()
+    deadline = request_deadline.get()
+    return not stop_requested() and (deadline is None or time.monotonic() < deadline)
+
+
 class DataFetcherManager:
     """
     数据源策略管理器
@@ -6229,6 +6245,8 @@ class DataFetcherManager:
             if not hasattr(fetcher, "get_sector_rankings"):
                 continue
 
+            if not _sector_dispatch_allowed():
+                return [], [], source_chain, "板块排行已停止或超出预算"
             start = time.time()
             try:
                 data = fetcher.get_sector_rankings(n)
@@ -6253,6 +6271,8 @@ class DataFetcherManager:
                         "error": last_error,
                     }
                 )
+            except ResearchStopped:
+                raise
             except Exception as e:
                 error_type, error_reason = summarize_exception(e)
                 last_error = f"{fetcher.name} ({error_type}) {error_reason}"

@@ -815,7 +815,7 @@ class TestReuseAndHistory:
         assert analysis["annual_source"] == "ifind"
         assert analysis["health_score"] is None
         if pending:
-            assert analysis["pending_annual_year"] == 2026
+            assert "pending_annual_year" not in analysis
             assert "2026 年报披露情况待确认" in report["markdown"]
             assert "2025、2024、2023、2022" in report["markdown"]
             assert "invalid_response" not in report["markdown"]
@@ -825,6 +825,7 @@ class TestReuseAndHistory:
         download = client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}/markdown?download=1")
         assert report["markdown"] == detail["markdown"] == download.text
         assert detail["analysis_json"]["gaps"] == analysis["gaps"]
+        assert "pending_annual_year" not in detail["analysis_json"]
         # 完整报告普通生成复用 → already_exists
         repeated = client.post("/api/v1/financial-analysis/generate?stock_code=300260")
         assert repeated.json()["status"] == "already_exists"

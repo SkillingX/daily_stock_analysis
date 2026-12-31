@@ -597,7 +597,6 @@ def _score_dims(series: Dict[str, Any], fund: Dict[str, Any],
         "completeness": completeness,
         "annual_source": series.get("annual_source"),
         "annual_routing": series.get("annual_routing"),
-        "pending_annual_year": series.get("pending_annual_year"),
         "annual_fallback_reason": series.get("annual_fallback_reason"),
         "listed_at": series.get("listed_at") or (quarterly or {}).get("listed_at"),
         "no_expected_years": no_expected_years,
@@ -1303,7 +1302,8 @@ def generate_report(
             }
         rid, md_path = claimed
         try:
-            md = _render(name, code, as_of, rid, analysis)
+            # 披露提示只写入正文，保持旧版同日复用的严格数据契约。
+            md = _render(name, code, as_of, rid, {**analysis, "pending_annual_year": series.get("pending_annual_year")})
             md_path.write_text(md, encoding="utf-8")
         except OSError as exc:
             logger.warning("[FinAnalysis] 报告文件写入失败（%s）: %s", rid, exc)
