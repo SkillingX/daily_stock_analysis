@@ -188,6 +188,7 @@ class FinancialAnalysis(_StrictBase):
     """iFinD 整组回退 Choice 的脱敏原因（未回退时 None）。"""
     listed_at: Optional[Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]] = None
     """同证券经 iFinD 标准 API 核实的首次上市日。"""
+    pending_annual_year: Optional[Annotated[int, Field(ge=1900, le=9999)]] = None
     no_expected_years: bool = False
     """首次上市前已结束目前所有年度的常规披露窗口。"""
     quarterly: Optional[FinancialQuarterly] = None

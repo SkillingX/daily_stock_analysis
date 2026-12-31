@@ -74,6 +74,7 @@ logger = logging.getLogger(__name__)
 SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
+_SECTOR_RANKINGS_TIMEOUT = 30.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -371,7 +372,7 @@ def _akshare_call_with_timeout(
     multiprocessing.freeze_support()
     ctx = multiprocessing.get_context(_AKSHARE_TIMEOUT_PROCESS_START_METHOD)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
-    process = multiprocessing.Process(
+    process = ctx.Process(
         target=_akshare_timeout_worker,
         args=(child_conn, func, args, kwargs),
         name=f"akshare-{call_name}",
@@ -2130,6 +2131,17 @@ class AkshareFetcher(BaseFetcher):
         2. 新浪接口 (ak.stock_sector_spot)
         """
         import akshare as ak
+        from src.core.research_run import current_research
+        from src.patches.eastmoney_patch import request_deadline
+
+        # 东财、新浪共享一次等待预算，保留第二路机会。SDK 内部可能无限等待读取。
+        deadline = time.monotonic() + _SECTOR_RANKINGS_TIMEOUT
+        outer = request_deadline.get()
+        run = current_research.get()
+        if outer is not None:
+            deadline = min(deadline, outer)
+        if run is not None:
+            deadline = min(deadline, run.deadline)
 
         def _get_rank_top_n(
             df: pd.DataFrame, change_col: str, industry_name: str, n: int
@@ -2151,37 +2163,29 @@ class AkshareFetcher(BaseFetcher):
             ]
             return top_sectors, bottom_sectors
 
-        # 优先东财接口
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            logger.info("[API调用] ak.stock_board_industry_name_em() 获取板块排行...")
-            df = ak.stock_board_industry_name_em()
-            if df is not None and not df.empty:
-                change_col = "涨跌幅"
-                name = "板块名称"
-                return _get_rank_top_n(df, change_col, name, n)
-
-        except Exception as e:
-            logger.warning(f"[Akshare] 东财接口获取行业板块排行失败: {e}，尝试新浪接口")
-
-        # 东财失败后，尝试新浪接口
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            logger.info("[API调用] ak.stock_sector_spot() 获取行业板块排行(新浪)...")
-            df = ak.stock_sector_spot(indicator="行业")
-            if df is None or df.empty:
-                return None
-            change_col = "涨跌幅"
-            name = "板块"
-            return _get_rank_top_n(df, change_col, name, n)
-
-        except Exception as e:
-            logger.error(f"[Akshare] 新浪接口获取板块排行也失败: {e}")
-            return None
+        for endpoint, column in (("stock_board_industry_name_em", "板块名称"), ("stock_sector_spot", "板块")):
+            if run is not None:
+                run.check()
+            if time.monotonic() >= deadline:
+                break
+            try:
+                self._set_random_user_agent()
+                self._enforce_rate_limit()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                params = {"indicator": "行业"} if endpoint == "stock_sector_spot" else {}
+                if endpoint == "stock_board_industry_name_em":
+                    remaining = min(remaining, _SECTOR_RANKINGS_TIMEOUT / 2)
+                logger.info("[API调用] ak.%s 获取行业板块排行，等待上限 %.2fs", endpoint, remaining)
+                df = _akshare_call_with_timeout(
+                    getattr(ak, endpoint), call_name=f"ak.{endpoint}", timeout=remaining, **params,
+                )
+                if df is not None and not df.empty:
+                    return _get_rank_top_n(df, "涨跌幅", column, n)
+            except Exception as exc:
+                logger.warning("[Akshare] %s 获取行业板块排行失败: %s", endpoint, exc)
+        return None
 
     def get_concept_rankings(
         self, n: int = 5

@@ -8,6 +8,10 @@
 
 ## 一、财务概览
 
+{% if a.pending_annual_year and a.years %}
+> {{ a.pending_annual_year }} 年报披露情况待确认。本次采用的年报年度为 {{ a.years | map(attribute='year') | join('、') }} 年。
+{% endif %}
+
 {% for key, label in [("profitability", "盈利质量"), ("growth", "成长质量"), ("safety", "财务安全"), ("valuation", "估值事实")] %}
 - **{{ label }}**：{{ a.dims[key].label }}
 {% endfor %}
