@@ -222,6 +222,7 @@ class StockAnalysisPipeline:
                 brave_keys=self.config.brave_api_keys,
                 serpapi_keys=self.config.serpapi_keys,
                 minimax_keys=self.config.minimax_api_keys,
+                search_config=self.config,
                 verify_source_dates=getattr(self.config, "news_verify_source_dates", False),
                 coding_plan_search_provider=self.config.coding_plan_search_provider,
                 zhipu_api_key=self.config.zhipu_api_key,

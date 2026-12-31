@@ -161,6 +161,7 @@ class SystemConfigService:
         "CHOICE_USERNAME",
         "CHOICE_PASSWORD",
         "IFIND_MCP_TOKEN",
+        "VOLC_SEARCH_API_KEY",
         "IFIND_HTTP_REFRESH_TOKEN",
         "SECTOR_EASTMONEY_PROXY_URL",
         "TAVILY_API_KEYS",
@@ -172,7 +173,8 @@ class SystemConfigService:
     # 的备份载荷。get/schema 掩码只管展示；导出是完整 .env 副本，必须以
     # dotenv 语法感知的方式按**完整赋值 span** 剔除（见
     # _strip_excluded_env_assignments），不能用物理行切分近似。
-    _EXPORT_EXCLUDED_ENV_KEYS: frozenset = frozenset({"SECTOR_EASTMONEY_PROXY_URL"})
+    _PAID_SEARCH_KEYS = frozenset({"VOLC_SEARCH_API_KEY", "VOLC_SEARCH_DAILY_LIMIT", "ZHIPU_FALLBACK_DAILY_LIMIT"})
+    _EXPORT_EXCLUDED_ENV_KEYS = _PAID_SEARCH_KEYS | {"SECTOR_EASTMONEY_PROXY_URL"}
     _NOTIFICATION_TEST_CHANNELS: Tuple[str, ...] = (
         "wechat",
         "feishu",
@@ -2149,6 +2151,12 @@ class SystemConfigService:
             if is_sensitive and value == mask_token and saved_config_map.get(key):
                 continue
 
+            saved = saved_config_map.get(key, "")
+            if (key in self._PAID_SEARCH_KEYS or (key == "CODING_PLAN_SEARCH_PROVIDER" and
+                    "volc" in {value.strip().lower(), saved.strip().lower()})) and value != saved:
+                issues.append({"key": key, "code": "deployment_only", "severity": "error",
+                               "message": "付费搜索仅允许在部署配置中修改"})
+                continue
             updated_map[key] = value
             effective_map[key] = value
             issues.extend(

@@ -146,7 +146,7 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | Secret Name | Description | Required |
 |------------|------|:----:|
 | `STOCK_LIST` | Watchlist codes, e.g., `600519,300750,002594` | ✅ |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. [Setup](coding-plan-search.md). | Optional |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` (default), `zhipu` or `volc`. [Setup](coding-plan-search.md) | Optional |
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search (structured search results) | Optional |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and does not trigger requests | Retired |
 | `TUSHARE_TOKEN` | [Tushare Pro](https://tushare.pro/weborder/#/login?reg=834638) Token | Optional |
@@ -285,7 +285,7 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 
 | Variable | Description | Required |
 |--------|------|:----:|
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. [Setup](coding-plan-search.md). | Optional |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` (default), `zhipu` or `volc`. [Setup](coding-plan-search.md) | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search (structured results) | Optional |
 | `SOCIAL_SENTIMENT_API_KEY` / `SOCIAL_SENTIMENT_API_URL` | Retired (community evaluation closed; residual config is read for compatibility only, no requests). | Retired |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and does not trigger requests | Retired |
@@ -1485,3 +1485,5 @@ Report chapter counts describe actual completed, incomplete and unselected resea
 For local announcement metadata only, enable the choice profile and standard iFinD HTTP credentials, set `IFIND_HTTP_ANNOUNCEMENTS=true` and restart. Disabled by default. No PDF download or forwarding to models.
 
 News deduplication follows upstream f697714e after relevance checks, retaining local diagnostics, windows, dates and signed figures. Set `NEWS_VERIFY_SOURCE_DATES=true` and restart to check missing dates on approved HTTPS hosts (two articles, shared three-second budget per search). Conflicts, forbidden redirects and 403 responses do not supply dates. Disable to roll back.
+
+For volc only, configure VOLC_SEARCH_API_KEY and a positive VOLC_SEARCH_DAILY_LIMIT. ZHIPU_FALLBACK_DAILY_LIMIT and LLM_ZHIPU_API_KEY allow one transient-error fallback. Both limits default to zero. Share the same SQLite file and limits across processes. Set both to zero, restore the previous provider and restart all workers to roll back.

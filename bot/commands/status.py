@@ -106,6 +106,7 @@ class StatusCommand(BotCommand):
         # 搜索服务状态（issue #47：只保留套餐入口，退休渠道不展示）
         status["search_minimax"] = config.coding_plan_search_provider == "minimax" and bool(config.minimax_api_keys)
         status["search_zhipu"] = config.coding_plan_search_provider == "zhipu" and bool(config.zhipu_api_key)
+        status["search_volc"] = config.coding_plan_search_provider == "volc" and config.has_search_capability_enabled()
         
         # 通知渠道状态
         status["notify_wechat"] = bool(config.wechat_webhook_url)
@@ -179,6 +180,7 @@ class StatusCommand(BotCommand):
             "**🔍 搜索服务**",
             f"• MiniMax: {icon(status['search_minimax'])}",
             f"• 智谱 Coding Plan: {icon(status['search_zhipu'])}",
+            f"• 火山 Web: {icon(status.get('search_volc', False))}",
             "",
             "**📢 通知渠道**",
             f"• 企业微信: {icon(status['notify_wechat'])}",

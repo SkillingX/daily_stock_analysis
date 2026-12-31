@@ -3759,6 +3759,7 @@ def _catalysts_pillar(board_name: str, *, budget: ReportBudget,
                         query, sector_research.CATALYST_SEARCH_LIMIT,
                         days=search_days,
                     )
+                    provider_name = getattr(resp, "provider", None) or provider_name
                 except BudgetExhausted:
                     raise
                 except requests.RequestException as exc:

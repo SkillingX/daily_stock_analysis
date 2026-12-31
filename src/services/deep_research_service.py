@@ -466,6 +466,10 @@ class DeepResearchService:
             if run is not None:
                 run.model_route = dedicated.route
         cache_key = _date_key(code, dims)
+        if (getattr(config, "coding_plan_search_provider", None) in ("volc", "zhipu")
+                or getattr(config, "minimax_api_keys", None) or getattr(config, "news_verify_source_dates", False) is True):
+            from src.search_service import search_policy_scope
+            cache_key += ":web:" + search_policy_scope(config)
         catalog_enabled = getattr(config, "ifind_http_announcements", False) is True
         if catalog_enabled:
             from data_provider.ifind_http_daily_adapter import _credential_fingerprint

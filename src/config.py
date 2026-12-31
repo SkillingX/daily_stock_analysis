@@ -1170,7 +1170,7 @@ class Config:
     bocha_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     minimax_api_keys: List[str] = field(default_factory=list)  # MiniMax API Keys
     tavily_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
-    coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax"
+    coding_plan_search_provider: Literal["minimax", "zhipu", "volc"] = "minimax"
     zhipu_api_key: Optional[str] = None  # Reuses LLM_ZHIPU_API_KEY; explicit search opt-in.
     brave_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     serpapi_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
@@ -1183,6 +1183,9 @@ class Config:
 
     # === 新闻与分析筛选配置 ===
     news_max_age_days: int = 3  # 新闻最大时效（天）
+    volc_search_api_key: str = field(default="", repr=False)
+    volc_search_daily_limit: int = 0
+    zhipu_fallback_daily_limit: int = 0
     news_verify_source_dates: bool = False
     news_strategy_profile: str = (
         "short"  # 新闻窗口策略档位：ultra_short/short/medium/long
@@ -1598,8 +1601,8 @@ class Config:
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
-        if self.coding_plan_search_provider not in {"minimax", "zhipu"}:
-            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu")
+        if self.coding_plan_search_provider not in {"minimax", "zhipu", "volc"}:
+            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu or volc")
         if self.coding_plan_search_provider == "zhipu" and not (self.zhipu_api_key or "").strip():
             raise ValueError("CODING_PLAN_SEARCH_PROVIDER=zhipu requires LLM_ZHIPU_API_KEY")
         if self.data_source_profile not in {"legacy", "choice"}:
@@ -2320,7 +2323,7 @@ class Config:
             bocha_api_keys=bocha_api_keys,
             minimax_api_keys=minimax_api_keys,
             tavily_api_keys=tavily_api_keys,
-            coding_plan_search_provider=cast(Literal["minimax", "zhipu"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
+            coding_plan_search_provider=cast(Literal["minimax", "zhipu", "volc"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
             zhipu_api_key=os.getenv("LLM_ZHIPU_API_KEY", "").strip() or None,
             brave_api_keys=brave_api_keys,
             serpapi_keys=serpapi_keys,
@@ -2332,6 +2335,9 @@ class Config:
                 field_name="NEWS_MAX_AGE_DAYS",
                 minimum=1,
             ),
+            volc_search_api_key=os.getenv("VOLC_SEARCH_API_KEY", "").strip(),
+            volc_search_daily_limit=parse_env_int(os.getenv("VOLC_SEARCH_DAILY_LIMIT"), 0, field_name="VOLC_SEARCH_DAILY_LIMIT", minimum=0),
+            zhipu_fallback_daily_limit=parse_env_int(os.getenv("ZHIPU_FALLBACK_DAILY_LIMIT"), 0, field_name="ZHIPU_FALLBACK_DAILY_LIMIT", minimum=0),
             news_verify_source_dates=parse_env_bool(os.getenv("NEWS_VERIFY_SOURCE_DATES"), default=False),
             news_strategy_profile=cls._parse_news_strategy_profile(
                 os.getenv("NEWS_STRATEGY_PROFILE", "short")
@@ -3595,6 +3601,8 @@ class Config:
         issue #47：只认 MiniMax 或本机智谱套餐。残留的 Bocha/Brave/SerpAPI/
         Anspire/Tavily/SearXNG 配置不构成搜索能力，也不能抑制缺搜索告警。
         """
+        if self.coding_plan_search_provider == "volc":
+            return bool(self.volc_search_api_key.strip() and self.volc_search_daily_limit > 0)
         if self.coding_plan_search_provider == "zhipu":
             return bool(self.zhipu_api_key)
         return bool(self.minimax_api_keys)
@@ -3889,7 +3897,7 @@ class Config:
             issues.append(
                 ConfigIssue(
                     severity="info",
-                    message="未配置套餐搜索能力（MiniMax 或智谱 Coding Plan），新闻搜索功能将不可用",
+                    message="未配置套餐搜索能力或获授权的火山网页搜索，新闻搜索功能将不可用",
                     field="CODING_PLAN_SEARCH_PROVIDER",
                 )
             )

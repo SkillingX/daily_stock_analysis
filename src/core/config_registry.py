@@ -863,12 +863,30 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 18,
     },
+    "VOLC_SEARCH_API_KEY": {
+        "title": "火山 Web 搜索密钥", "description": "仅 volc 策略使用，日上限 0 表示关闭，修改后重启所有进程。",
+        "category": "data_source", "data_type": "string", "ui_control": "password",
+        "is_sensitive": True, "is_required": False, "is_editable": False,
+        "default_value": "", "options": [], "validation": {}, "display_order": 55,
+    },
+    "VOLC_SEARCH_DAILY_LIMIT": {
+        "title": "火山搜索日上限", "description": "仅 volc 策略使用，日上限 0 表示关闭，修改后重启所有进程。",
+        "category": "data_source", "data_type": "integer", "ui_control": "number",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "0", "options": [], "validation": {}, "display_order": 56,
+    },
+    "ZHIPU_FALLBACK_DAILY_LIMIT": {
+        "title": "智谱后备日上限", "description": "仅 volc 策略使用，日上限 0 表示关闭，修改后重启所有进程。",
+        "category": "data_source", "data_type": "integer", "ui_control": "number",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "0", "options": [], "validation": {}, "display_order": 57,
+    },
     "CODING_PLAN_SEARCH_PROVIDER": {
-        "title": "套餐搜索提供方",
-        "description": "选择套餐搜索提供方。zhipu 复用 LLM_ZHIPU_API_KEY，走 Coding Plan 专属 MCP；修改后重启服务。",
+        "title": "网页搜索提供方",
+        "description": "volc 需独立密钥与正数日限额。zhipu 复用 LLM_ZHIPU_API_KEY，走 Coding Plan 专属 MCP；修改后重启服务。",
         "category": "data_source", "data_type": "string", "ui_control": "select",
         "is_sensitive": False, "is_required": False, "is_editable": False,
-        "default_value": "minimax", "options": [{"value": "minimax", "label": "MiniMax Coding Plan"}, {"value": "zhipu", "label": "智谱 Coding Plan"}],
+        "default_value": "minimax", "options": [{"value": "minimax", "label": "MiniMax Coding Plan"}, {"value": "zhipu", "label": "智谱 Coding Plan"}, {"value": "volc", "label": "火山 Web"}],
         "validation": {}, "display_order": 54,
     },
     "ENABLE_REALTIME_QUOTE": {

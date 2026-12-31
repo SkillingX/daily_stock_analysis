@@ -406,3 +406,13 @@ def test_minimax_error_echo_is_bounded_and_redacted(monkeypatch):
     request_result, request_log = run(explode)
     assert request_result.error_message.startswith("Network error:")
     assert blob not in request_log
+
+
+def test_signed_url_is_not_an_empty_success(zhipu_wire):
+    payload, _ = zhipu_wire
+    row = dict(title="公告", content="公告", link="https://www.sse.com.cn/a?%74oken=private")
+    payload.clear()
+    payload.update({"content": [{"type": "text", "text": json.dumps([row])}]})
+    response = ZhipuSearchProvider(["fixture"]).search("公告")
+    assert not response.success and response.malformed_rows == 1
+    assert "private" not in str(response)
