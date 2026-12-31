@@ -88,9 +88,14 @@ def fundamentals_runtime(ifind_transport, monkeypatch, tmp_path):
     monkeypatch.setattr(explore_agents, '_run_explore', lambda *a, **kw: {'ok': False, 'error': 'model unavailable'})
     monkeypatch.setattr(deep_research_service, '_get_dual_track_adapter', lambda: None)
     monkeypatch.setattr(service, '_REPORT_DIR', tmp_path / 'reports')
+    # 隔离单例，否则同日 300260 报告会被后续独立用例直接复用。
+    monkeypatch.setattr(DatabaseManager, '_instance', None)
     database = DatabaseManager('sqlite:///' + str(tmp_path / 'reports.db'))
     monkeypatch.setattr(src.storage, 'get_db', lambda: database)
-    return service, manager, database
+    try:
+        yield service, manager, database
+    finally:
+        DatabaseManager.reset_instance()
 
 
 def test_fundamental_force_refresh_updates_supplier_products(ifind_transport, fundamentals_runtime):

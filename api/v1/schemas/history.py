@@ -401,6 +401,7 @@ class ReportRunMetadata(BaseModel):
     version: int = Field(1, description="契约版本")
     query_id: Optional[str] = Field(None, description="关联 query_id")
     stock_code: Optional[str] = Field(None, description="证券代码")
+    announcements: Optional[Dict[str, Any]] = Field(None, description="iFinD 公告目录，未核验正文")
     news: NewsOutcomeOverview = Field(..., description="新闻检索结果状态")
     adopted_quote_fields: Optional[AdoptedQuoteProvenanceOverview] = Field(
         None, description="已采用行情字段溯源；无行情时为 null"

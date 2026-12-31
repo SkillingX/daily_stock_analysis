@@ -288,7 +288,7 @@ class _TimedEnv:
 
 
 @pytest.fixture()
-def virtual_clock(monkeypatch):
+def virtual_clock(financial_sample_date, monkeypatch):
     import data_provider.base as base_mod
     import data_provider.capital_flow_provider as cfp
 

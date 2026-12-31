@@ -17,6 +17,9 @@ import logging
 import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 from urllib.parse import quote, unquote, urlparse
@@ -1049,10 +1052,15 @@ class Config:
     ifind_mcp_endpoint: Optional[str] = None  # 同花顺 iFinD MCP endpoint
     ifind_mcp_token: Optional[str] = None  # iFinD MCP Authorization token
     ifind_mcp_timeout_seconds: float = 30.0  # iFinD MCP 调用超时
-    # iFinD 标准 HTTP API 日线候选（issue #91）：MCP 日线失败后、东财兜底之前
-    # 的同口径整窗候选。凭据与 MCP token 独立，互不混用；默认关。唯一凭据
+    # 默认保留深研 MCP → HTTP 日线顺序。显式选择 HTTP 优先才扩展到个股任务与调度。
+    # 凭据与 MCP token 独立，互不混用。唯一凭据
     # IFIND_HTTP_REFRESH_TOKEN（长期有效，网页版超级命令账号详情可获取）：
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
+    ifind_http_daily_first: bool = False
+    ifind_http_financial_first: bool = False
+    ifind_http_profile_first: bool = False
+    ifind_http_details_first: bool = False
+    ifind_http_announcements: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1162,7 +1170,7 @@ class Config:
     bocha_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     minimax_api_keys: List[str] = field(default_factory=list)  # MiniMax API Keys
     tavily_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
-    coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax"
+    coding_plan_search_provider: Literal["minimax", "zhipu", "volc"] = "minimax"
     zhipu_api_key: Optional[str] = None  # Reuses LLM_ZHIPU_API_KEY; explicit search opt-in.
     brave_api_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
     serpapi_keys: List[str] = field(default_factory=list)  # Retired; ignored by search.
@@ -1175,6 +1183,10 @@ class Config:
 
     # === 新闻与分析筛选配置 ===
     news_max_age_days: int = 3  # 新闻最大时效（天）
+    volc_search_api_key: str = field(default="", repr=False)
+    volc_search_daily_limit: int = 0
+    zhipu_fallback_daily_limit: int = 0
+    news_verify_source_dates: bool = False
     news_strategy_profile: str = (
         "short"  # 新闻窗口策略档位：ultra_short/short/medium/long
     )
@@ -1589,21 +1601,41 @@ class Config:
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
-        if self.coding_plan_search_provider not in {"minimax", "zhipu"}:
-            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu")
+        if self.coding_plan_search_provider not in {"minimax", "zhipu", "volc"}:
+            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu or volc")
         if self.coding_plan_search_provider == "zhipu" and not (self.zhipu_api_key or "").strip():
             raise ValueError("CODING_PLAN_SEARCH_PROVIDER=zhipu requires LLM_ZHIPU_API_KEY")
         if self.data_source_profile not in {"legacy", "choice"}:
             raise ValueError("DATA_SOURCE_PROFILE must be legacy or choice")
         if self.financial_primary_source not in {"choice", "ifind"}:
             raise ValueError("FINANCIAL_PRIMARY_SOURCE must be choice or ifind")
-        if self.financial_primary_source == "ifind" and (self.data_source_profile != "choice" or not self.enable_ifind_mcp):
-            raise ValueError("FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true")
+        if self.financial_primary_source == "ifind" and (
+            self.data_source_profile != "choice" or not (
+                self.enable_ifind_mcp or (
+                    self.ifind_http_eligible and self.ifind_http_daily_first and self.ifind_http_financial_first
+                    and self.ifind_http_profile_first and self.ifind_http_details_first
+                )
+            )
+        ):
+            raise ValueError(
+                "FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true "
+                "or a configured ENABLE_IFIND_HTTP_API with IFIND_HTTP_{DAILY,FINANCIAL,PROFILE,DETAILS}_FIRST=true"
+            )
         if self.enable_ifind_mcp and self.data_source_profile == "choice":
             if not (self.ifind_mcp_endpoint or '').strip() or not (self.ifind_mcp_token or '').strip():
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_announcements and not self.ifind_http_eligible:
+            raise ValueError("IFIND_HTTP_ANNOUNCEMENTS requires choice profile and configured iFinD HTTP")
+        if self.ifind_http_details_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DETAILS_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_profile_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_PROFILE_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_financial_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_FINANCIAL_FIRST requires ENABLE_IFIND_HTTP_API=true")
+        if self.ifind_http_daily_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DAILY_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.enable_ifind_http_api:
             if self.data_source_profile != "choice":
                 raise ValueError("ENABLE_IFIND_HTTP_API requires DATA_SOURCE_PROFILE=choice")
@@ -1668,8 +1700,17 @@ class Config:
     @classmethod
     def reload_for_scheduler(cls) -> "Config":
         """Install scheduled-process config for all consumers of this singleton."""
+        previous = cls._instance
         config = cls._load_from_env(scheduler=True)
         cls._instance = config
+        # 旧 validator 的来源列表在创建时固定。切换策略或账号时与设置页复用同一失效入口。
+        if previous is not None and any(
+            getattr(previous, key, None) != getattr(config, key, None)
+            for key in ("data_source_profile", "enable_ifind_mcp", "ifind_mcp_endpoint",
+                        "ifind_mcp_token", "ifind_mcp_timeout_seconds")
+        ):
+            from src.agent.tools.data_tools import reset_fetcher_manager
+            reset_fetcher_manager()
         return config
 
     @classmethod
@@ -2144,6 +2185,11 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_announcements=parse_env_bool(os.getenv("IFIND_HTTP_ANNOUNCEMENTS"), default=False),
+            ifind_http_details_first=parse_env_bool(os.getenv("IFIND_HTTP_DETAILS_FIRST"), default=False),
+            ifind_http_profile_first=parse_env_bool(os.getenv("IFIND_HTTP_PROFILE_FIRST"), default=False),
+            ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),
+            ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
             enable_ifind_http_api=parse_env_bool(os.getenv("ENABLE_IFIND_HTTP_API"), default=False),
             ifind_http_refresh_token=os.getenv("IFIND_HTTP_REFRESH_TOKEN") or None,
             ifind_http_timeout_seconds=float(
@@ -2277,7 +2323,7 @@ class Config:
             bocha_api_keys=bocha_api_keys,
             minimax_api_keys=minimax_api_keys,
             tavily_api_keys=tavily_api_keys,
-            coding_plan_search_provider=cast(Literal["minimax", "zhipu"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
+            coding_plan_search_provider=cast(Literal["minimax", "zhipu", "volc"], os.getenv("CODING_PLAN_SEARCH_PROVIDER", "minimax").strip().lower()),
             zhipu_api_key=os.getenv("LLM_ZHIPU_API_KEY", "").strip() or None,
             brave_api_keys=brave_api_keys,
             serpapi_keys=serpapi_keys,
@@ -2289,6 +2335,10 @@ class Config:
                 field_name="NEWS_MAX_AGE_DAYS",
                 minimum=1,
             ),
+            volc_search_api_key=os.getenv("VOLC_SEARCH_API_KEY", "").strip(),
+            volc_search_daily_limit=parse_env_int(os.getenv("VOLC_SEARCH_DAILY_LIMIT"), 0, field_name="VOLC_SEARCH_DAILY_LIMIT", minimum=0),
+            zhipu_fallback_daily_limit=parse_env_int(os.getenv("ZHIPU_FALLBACK_DAILY_LIMIT"), 0, field_name="ZHIPU_FALLBACK_DAILY_LIMIT", minimum=0),
+            news_verify_source_dates=parse_env_bool(os.getenv("NEWS_VERIFY_SOURCE_DATES"), default=False),
             news_strategy_profile=cls._parse_news_strategy_profile(
                 os.getenv("NEWS_STRATEGY_PROFILE", "short")
             ),
@@ -3383,24 +3433,78 @@ class Config:
             # 第二十四轮：该 HTTP 段仅保留在全局契约（深研报告/维度缓存身份
             # 不变）；与日线口径无关的普通财务缓存身份见
             # ``financial_cache_contract``，不再随 HTTP 开关翻转失效。
+            if self.ifind_http_eligible and self.financial_primary_source == "ifind":
+                contract += "-flow-close-v3" if self.enable_ifind_mcp and self.ifind_http_financial_first else "-flow-close-v2"
+            if self.enable_ifind_http_api and self.ifind_http_daily_first:
+                return contract + "-ifind-http-daily-first-v1"
             return contract + ("-ifind-http-daily-v1" if self.enable_ifind_http_api else "")
         return "legacy"
 
     @property
-    def financial_cache_contract(self) -> str:
-        """财务/基本面缓存身份（本轮审查收敛：不再含 HTTP 开关段）。
+    def http_profile_enabled(self) -> bool:
+        return self.ifind_http_profile_first and self.ifind_http_eligible
 
-        标准 HTTP 财务/公司快照仅在个股深研授权上下文出站（非深研普通
-        基本面专项保持 MCP/Choice 原路径）——非深研的财务来源与 HTTP 开关
-        无关，本身份不再随开关翻转（非深研调用、预算、缓存均不被该开关
-        改变）。深研身份的 HTTP 段由消费键的深研段承载（base.py 深研缓存
-        键 ``|d1`` 在开关开启时附加 ``-http-fin-v1``）；深研报告/维度缓存
-        继续使用含 HTTP 段的完整 ``data_source_contract``。写入与读取两侧
-        必须同用本属性。开关翻转/本收敛落地时既有按旧身份写入的财务缓存
-        一次性失效重取（保留可读不命中，既有回滚语义不变）。
-        """
+    @property
+    def http_profile_active(self) -> bool:
+        """共享基本面聚合仅授权个股、调度、问股、专项和深研。"""
+        return self.http_profile_enabled and self._research_scope
+
+    @property
+    def http_details_enabled(self) -> bool:
+        return self.ifind_http_details_first and self.ifind_http_eligible
+
+    @property
+    def http_details_active(self) -> bool:
+        return self.http_details_enabled and self._research_scope
+
+    @property
+    def details_cache_suffix(self) -> str:
+        if not self.http_details_enabled:
+            return ""
+        from data_provider.ifind_http_details import observation_day
+        from src.core.research_run import current_research
+        return f"-detail1-{observation_day():%Y%m%d}-r{int(current_research.get() is not None)}"
+
+    @property
+    def _research_scope(self) -> bool:
+        from src.core.research_run import current_research
+        return _ordinary_financial.get() or current_research.get() is not None or _agent_profile.get() is True
+
+    @property
+    def profile_cache_suffix(self) -> str:
+        if not self.http_profile_enabled:
+            return ""
+        from data_provider.ifind_http_daily_adapter import profile_trade_day
+        day = profile_trade_day()
+        return f"-profile1-{day:%Y%m%d}" if day else "-profile1-unknown"
+
+    @property
+    def ordinary_http_financial_active(self) -> bool:
+        return (
+            self.ifind_http_financial_first and (
+                _ordinary_financial.get()
+                or (self.financial_primary_source == "ifind" and _agent_profile.get() is True)
+            )
+            and self.ifind_http_eligible
+        )
+
+    @property
+    def ifind_http_eligible(self) -> bool:
+        timeout = float(self.ifind_http_timeout_seconds or 0)
+        return (
+            self.data_source_profile == "choice" and self.enable_ifind_http_api
+            and bool((self.ifind_http_refresh_token or "").strip())
+            and math.isfinite(timeout) and timeout > 0
+        )
+
+    @property
+    def financial_cache_contract(self) -> str:
+        """普通快照和专项按实际策略隔离，深研仍在原消费键中分段。"""
         if self.data_source_profile == "choice":
-            return self._choice_contract_base
+            contract = self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
+            if self.http_details_active:
+                contract += self.details_cache_suffix
+            return contract + (self.profile_cache_suffix if self.http_profile_active else "")
         return "legacy"
 
     def get_effective_news_window_days(self) -> int:
@@ -3497,6 +3601,8 @@ class Config:
         issue #47：只认 MiniMax 或本机智谱套餐。残留的 Bocha/Brave/SerpAPI/
         Anspire/Tavily/SearXNG 配置不构成搜索能力，也不能抑制缺搜索告警。
         """
+        if self.coding_plan_search_provider == "volc":
+            return bool(self.volc_search_api_key.strip() and self.volc_search_daily_limit > 0)
         if self.coding_plan_search_provider == "zhipu":
             return bool(self.zhipu_api_key)
         return bool(self.minimax_api_keys)
@@ -3791,7 +3897,7 @@ class Config:
             issues.append(
                 ConfigIssue(
                     severity="info",
-                    message="未配置套餐搜索能力（MiniMax 或智谱 Coding Plan），新闻搜索功能将不可用",
+                    message="未配置套餐搜索能力或获授权的火山网页搜索，新闻搜索功能将不可用",
                     field="CODING_PLAN_SEARCH_PROVIDER",
                 )
             )
@@ -4121,6 +4227,30 @@ class Config:
 
 
 # === 便捷的配置访问函数 ===
+_ordinary_financial = ContextVar("ordinary_financial", default=False)
+_agent_profile: ContextVar[Optional[bool]] = ContextVar("agent_profile", default=None)
+
+
+@contextmanager
+def agent_profile_scope(enabled: bool = True) -> Iterator[None]:
+    """问股与调度工具共用资料和财务授权，禁止标记向嵌套调用传递。"""
+    token = _agent_profile.set(enabled and _agent_profile.get() is not False)
+    try:
+        yield
+    finally:
+        _agent_profile.reset(token)
+
+
+@contextmanager
+def ordinary_financial_scope(enabled: bool = True) -> Iterator[None]:
+    """个股分析、自选股调度与专项入口，避免授权其他共享 manager 的入口。"""
+    token = _ordinary_financial.set(enabled)
+    try:
+        yield
+    finally:
+        _ordinary_financial.reset(token)
+
+
 def get_config() -> Config:
     """获取全局配置实例的快捷方式"""
     return Config.get_instance()

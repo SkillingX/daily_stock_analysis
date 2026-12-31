@@ -1364,7 +1364,8 @@ def test_channel_test_native_transport_base_and_stream(
         {},  # 基础探测
         {
             "mode": "sse",
-            "frames": [_content_frame("OK-STREAM"), _finish_frame(), _usage_frame()],
+            # Probes close on the first visible token; a later usage frame may never arrive.
+            "frames": [_usage_frame(), _content_frame("OK-STREAM"), _finish_frame()],
         },  # stream 能力探测
     ]
     result = run_native(
@@ -1379,6 +1380,10 @@ result = SystemConfigService().test_llm_channel(
 assert result["success"], result
 assert result["details"]["transport"] == "native", result["details"]
 assert result["capability_results"]["stream"]["status"] == "passed", result
+import os, sqlite3
+with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+    rows = db.execute("SELECT call_type, model, total_tokens FROM llm_usage ORDER BY id").fetchall()
+assert rows == [("channel_test", "channel_test", n) for n in (18, 8)], rows
 ''',
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -3325,6 +3330,10 @@ for expected in ("passed", "failed"):
     )
     assert result["success"] and result["capability_results"]["stream"]["status"] == expected, result
     assert time.monotonic() - start < 5
+import os, sqlite3
+with sqlite3.connect(os.environ["DATABASE_PATH"]) as db:
+    rows = db.execute("SELECT normalized_total_tokens FROM llm_usage WHERE call_type='channel_test' ORDER BY id").fetchall()
+assert rows == [(18,), (None,), (None,), (18,), (None,), (None,)], rows
 ''')
     assert result.returncode == 0, result.stdout + result.stderr
     assert [r["body"].get("stream_options") for r in state["requests"]] == [

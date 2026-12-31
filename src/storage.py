@@ -119,6 +119,18 @@ def shanghai_report_day(now: datetime) -> date_type:
 # === 数据模型定义 ===
 
 
+class WebSearchReservation(Base):
+    """One committed slot per approved attempt. No credentials or search text."""
+
+    __tablename__ = "web_search_reservations"
+    id = Column(Integer, primary_key=True)
+    day = Column(String(10), nullable=False, index=True)
+    provider = Column(String(16), nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    started = Column(Float, nullable=False)
+    outcome = Column(String(40), nullable=False, default="reserved")
+
+
 class DatabaseSchemaMigration(Base):
     """Applied database schema version marker."""
 

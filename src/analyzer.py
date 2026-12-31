@@ -1514,6 +1514,9 @@ def _capital_flow_bias_with_status(
     if not isinstance(stock_flow, dict) or not stock_flow:
         return "unavailable", "empty_stock_flow"
 
+    if stock_flow.get("requires_fresh_data"):
+        return "unavailable", "missing_current_session"
+
     def _flow_direction(value: Optional[float]) -> Optional[str]:
         if value is None or value == 0:
             return None
@@ -3728,8 +3731,16 @@ class GeminiAnalyzer:
                 )
                 or "N/A"
             )
-            prompt += f"""
+            if stock_flow.get("requires_fresh_data"):
+                prompt += f"""
+### 资金数据时效
+个股资金仅截至{stock_flow.get("as_of_date")}，{stock_flow.get("expected_date")}窗口未完整。不得据此推断当日资金方向或参与评分。
+板块资金流入靠前：{top_sector_text}；流出靠前：{bottom_sector_text}。板块信息不能替代个股资金。
+"""
+            else:
+                prompt += f"""
 ### 主力资金流向（操作建议过滤器）
+{stock_flow.get("note") or ""}
 | 指标 | 数值 | 决策含义 |
 |------|------|----------|
 | 主力净流入 | {stock_flow.get("main_net_inflow", "N/A")} | 正值偏支持，负值偏压制 |

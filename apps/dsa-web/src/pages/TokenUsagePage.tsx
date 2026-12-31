@@ -22,6 +22,8 @@ const CALL_TYPE_LABEL_KEYS: Record<string, UiTextKey> = {
   agent: 'usage.callType.agent',
   market_review: 'usage.callType.marketReview',
   vision: 'usage.callType.vision',
+  sector_analysis: 'usage.callType.sectorAnalysis',
+  channel_test: 'usage.callType.channelTest',
 };
 
 function getLocale(language: UiLanguage): string {

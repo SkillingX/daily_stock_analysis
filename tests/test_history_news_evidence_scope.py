@@ -160,6 +160,24 @@ class AdoptedNewsFreezeTestCase(unittest.TestCase):
         # 检索不可用是"已知零采用"，与旧记录"无归属信息"（缺键）区分
         self.assertEqual(kwargs["run_metadata"]["adopted_news"], [])
 
+    def test_local_directory_without_web_is_not_adopted_news(self) -> None:
+        pipeline = _make_pipeline(save_context_snapshot=False)
+        pipeline.search_service.is_available = False
+        cfg = pipeline.config
+        cfg.ifind_http_announcements = cfg.ifind_http_eligible = True
+        cfg.ifind_http_refresh_token = "fixture"
+        cfg.ifind_http_timeout_seconds = 5
+        cfg.get_effective_news_window_days = lambda: 3
+        with patch("data_provider.ifind_http_daily_adapter._resolve_access_token", return_value="fixture"), patch(
+            "data_provider.ifind_http_daily_adapter._http_api_curl_post",
+            return_value=(200, b'{"errorcode":0,"dataVol":0,"tables":[]}'),
+        ) as post:
+            _, kwargs = self._run_analyze(pipeline, None)
+        post.assert_called_once()
+        self.assertEqual(kwargs["run_metadata"]["announcements"]["status"], "empty")
+        self.assertFalse(kwargs["run_metadata"]["news"]["service_available"])
+        self.assertEqual(kwargs["run_metadata"]["adopted_news"], [])
+
     def test_normal_path_freezes_known_empty_when_zero_results(self) -> None:
         pipeline = _make_pipeline(save_context_snapshot=False)
         _, kwargs = self._run_analyze(pipeline, {})
@@ -313,7 +331,7 @@ class AgentAdoptedNewsFreezeTestCase(unittest.TestCase):
     """Agent 报告入口：从 tool_calls_log 冻结模型可见的资讯证据。"""
 
     def _run_agent(
-        self, tool_calls_log: List[Dict[str, Any]]
+        self, tool_calls_log: List[Dict[str, Any]], *, with_catalog: bool = False
     ) -> tuple[Optional[AnalysisResult], StockAnalysisPipeline]:
         from src.agent.executor import AgentResult
 
@@ -335,6 +353,12 @@ class AgentAdoptedNewsFreezeTestCase(unittest.TestCase):
             provider="gemini",
         )
         pipeline = _make_pipeline()
+        if with_catalog:
+            cfg = pipeline.config
+            cfg.ifind_http_announcements = cfg.ifind_http_eligible = True
+            cfg.ifind_http_refresh_token = "fixture"
+            cfg.ifind_http_timeout_seconds = 5
+            cfg.get_effective_news_window_days = lambda: 3
         pipeline.search_service.is_available = True
         pipeline.search_service.search_stock_news = MagicMock(
             return_value=SearchResponse(query="q", results=[], provider="Fixture", success=True)
@@ -372,6 +396,16 @@ class AgentAdoptedNewsFreezeTestCase(unittest.TestCase):
                 None,
             )
         return result, pipeline
+
+    def test_agent_catalog_failure_independent_from_web(self) -> None:
+        with patch("data_provider.ifind_http_daily_adapter._resolve_access_token", return_value="fixture"), patch(
+            "data_provider.ifind_http_daily_adapter._http_api_curl_post", return_value=(403, b""),
+        ) as post:
+            _, pipeline = self._run_agent([], with_catalog=True)
+        self.assertEqual(post.call_count, 2)
+        metadata = pipeline.db.save_analysis_history.call_args.kwargs["run_metadata"]
+        self.assertEqual(metadata["announcements"]["status"], "unavailable")
+        self.assertEqual(metadata["adopted_news"], [])
 
     def test_agent_path_freezes_tool_log_evidence(self) -> None:
         log = [

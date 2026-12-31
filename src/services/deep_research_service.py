@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlparse
 
 from src.config import Config, get_config
-from src.services.stock_code_utils import normalize_code
+from src.services.stock_code_utils import normalize_research_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
@@ -185,6 +185,14 @@ _cache_lock = threading.Lock()
 
 def _cacheable_report(result: Dict[str, Any]) -> bool:
     """Do not freeze a failed optional verification as a successful day cache."""
+    from src.deep_research_dims.dim_cache import _business_carries_product_failure
+
+    if result.get("announcements", {}).get("status") in ("partial", "unavailable"):
+        return False
+    if get_config().http_details_enabled and _business_carries_product_failure(
+        (result.get("dimensions") or {}).get("business") or {}
+    ):
+        return False
     return result.get("status") in ("success", "ok") and not any(
         field.get("source_errors")
         for dim in (result.get("dimensions") or {}).values()
@@ -226,7 +234,8 @@ def _date_key(code: str, dims: Optional[List[str]] = None) -> str:
         dims_fp = "full"
     else:
         dims_fp = ",".join(sorted(resolved))
-    return f"{get_config().data_source_contract}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
+    config = get_config()
+    return f"{config.data_source_contract}{config.profile_cache_suffix}{config.details_cache_suffix}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
 
 
 # 报告产物目录：项目根/reports/deep_research/（对齐 notification.py 的 reports/ 约定）
@@ -364,7 +373,7 @@ def normalize_a_share(raw_code: str) -> str:
     if not raw_code or not str(raw_code).strip():
         raise DeepResearchInputError("股票代码不能为空")
 
-    normalized = normalize_code(str(raw_code).strip())
+    normalized = normalize_research_code(str(raw_code).strip())
     if not normalized:
         raise DeepResearchInputError(f"无法识别的股票代码：{raw_code}")
 
@@ -457,6 +466,15 @@ class DeepResearchService:
             if run is not None:
                 run.model_route = dedicated.route
         cache_key = _date_key(code, dims)
+        if (getattr(config, "coding_plan_search_provider", None) in ("volc", "zhipu")
+                or getattr(config, "minimax_api_keys", None) or getattr(config, "news_verify_source_dates", False) is True):
+            from src.search_service import search_policy_scope
+            cache_key += ":web:" + search_policy_scope(config)
+        catalog_enabled = getattr(config, "ifind_http_announcements", False) is True
+        if catalog_enabled:
+            from data_provider.ifind_http_daily_adapter import _credential_fingerprint
+            scope_id = _credential_fingerprint(config.ifind_http_refresh_token or "")
+            cache_key += f":announcements:{scope_id}:{config.get_effective_news_window_days()}"
         if engine == "dual_track":
             from src.llm.analysis_transport import chat_research_scope
 
@@ -503,7 +521,7 @@ class DeepResearchService:
                         "cache_hit": True,
                     }
                     # 透传双轨增量字段（engine/dimensions/guardrail_events/dims_degraded）
-                    for _k in ("engine", "dimensions", "guardrail_events", "dims_degraded", "final_conclusion", "model_usage"):
+                    for _k in ("announcements", "engine", "dimensions", "guardrail_events", "dims_degraded", "final_conclusion", "model_usage"):
                         if _k in cached_result:
                             done_event[_k] = cached_result[_k]
                     # B4 冻结接口：缓存载荷里的列表可能过期/被清理，done 按当前
@@ -579,6 +597,12 @@ class DeepResearchService:
             result.usage = refreshed
             result.total_tokens = known_total_tokens(refreshed)
 
+        # 仅附加到本地结构化产物。模型调用、正文和网页新闻证据均不接触目录。
+        extras: Dict[str, Any] = {}
+        if catalog_enabled and dims_payload is not None and not (run and (run.stop_reason or run.finalized)):
+            from data_provider.ifind_announcements import report_catalog
+            extras["announcements"] = report_catalog(code, config)
+
         # 写 Markdown 文件（即使 partial 也写，保证有产物）
         markdown = result.markdown or ""
         if markdown and run is not None and run.stop_reason:
@@ -633,6 +657,7 @@ class DeepResearchService:
                             "model_usage": getattr(result, "usage", None),
                             "guardrail_events": guardrail_events,
                             "dimensions": dims_payload,
+                            **extras,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -681,6 +706,7 @@ class DeepResearchService:
             done_event["available_dim_reports"] = (
                 self._available_dim_reports(report_id) if write_ok else []
             )
+            done_event.update(extras)
             done_event["dimensions"] = dims_payload
             done_event["guardrail_events"] = guardrail_events
             done_event["dims_degraded"] = list(result.missing_layers)
@@ -709,6 +735,7 @@ class DeepResearchService:
         }
         if dims_payload is not None:
             return_dict["engine"] = "dual_track"
+            return_dict.update(extras)
             return_dict["dimensions"] = dims_payload
             return_dict["guardrail_events"] = guardrail_events
             # B4 冻结接口：日缓存命中路径的 done/返回值据此透传实际可用子报告
@@ -726,7 +753,7 @@ class DeepResearchService:
             now = time.time()
             with _cache_lock:
                 _report_cache[cache_key] = (report_id, now, return_dict)
-            logger.info("[DeepResearch] 日缓存已写入 %s → %s", cache_key, report_id)
+            logger.info("[DeepResearch] 日缓存已写入 %s → %s", code, report_id)
 
         return return_dict
 
@@ -822,7 +849,7 @@ class DeepResearchService:
         data["markdown"] = normalize_saved_markdown(markdown)
         payload = self.get_dims_payload(report_id)
         if payload is not None:
-            for key in ("engine", "dimensions", "guardrail_events", "run_id", "end_reason", "model_usage"):
+            for key in ("announcements", "engine", "dimensions", "guardrail_events", "run_id", "end_reason", "model_usage"):
                 if key in payload:
                     data[key] = payload[key]
         # B4 冻结接口：实际存在的维度子报告文件（历史动态提供，未知/空不伪造）

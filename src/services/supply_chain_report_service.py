@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from src.config import get_config
+from src.config import agent_profile_scope, get_config
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.services.run_diagnostics import sanitize_diagnostic_text
@@ -470,6 +470,7 @@ class SupplyChainReportService:
             sanitize_diagnostic_text(sanitize_decision_signal_text(error)) or "",
         )
 
+    @agent_profile_scope()
     def generate_report_async(
         self,
         stock_code: str,

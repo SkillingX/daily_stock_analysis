@@ -16,6 +16,7 @@ from datetime import date
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.config import agent_profile_scope
 from src.agent.tools.registry import ToolParameter, ToolDefinition
 from data_provider.cross_source_validator import AnchorQuality, adopted_field_record, reading_from_field_record
 from data_provider.capital_flow_provider import get_main_inflow_cumulative
@@ -235,6 +236,8 @@ def _backfill_capital_flow(
     out = dict(result or {})
     records = dict(out.get("field_meta") or {})
     cumulative = ifind_cumulative if isinstance(ifind_cumulative, dict) else {}
+    if cumulative.get("requires_fresh_data"):
+        cumulative = {}
     anchors = cv_block.get("anchors") if isinstance(cv_block, dict) else None
     backfilled = False
     fallback_source = None
@@ -713,13 +716,15 @@ def _concept_membership(stock_code: str, deadline: float) -> dict[str, Any]:
     from src.core.research_run import ResearchStopped
 
     config = get_config()
-    # 第五十六轮：HTTP 概念候选仅在授权深研上下文参与（current_research 活跃
-    # ——与公司资料/财务快照的深研限定同语义）。第五十二轮补充：非深研 +
-    # HTTP 开 + MCP 关 = 零出站（ifind_disabled——不直调已关闭的 MCP，遗留
-    # 凭据也不出站）；非深研 + MCP 开 = MCP 既有行为不变。
     from src.core.research_run import current_research
 
-    http_authorized = config.enable_ifind_http_api and current_research.get() is not None
+    http_authorized = config.http_profile_active or (
+        config.enable_ifind_http_api and current_research.get() is not None
+    )
+    if config.http_profile_enabled:
+        from data_provider.ifind_http_daily_adapter import http_qualified_identity
+        if not http_qualified_identity(stock_code):
+            return {"concepts": [], "source": "ifind", "as_of_nature": "latest", "error": "permission_denied"}
     if not config.enable_ifind_mcp and not http_authorized:
         # 双关（或 HTTP 开但非深研）：零出站——不直调已关闭的 MCP。
         return {"concepts": [], "source": "ifind", "as_of_nature": "latest", "error": "ifind_disabled"}
@@ -766,13 +771,19 @@ def _deep_research_scope_active() -> bool:
     }
 
 
+@agent_profile_scope()
 def _handle_get_stock_info(stock_code: str, *, deadline: Optional[float] = None) -> dict[str, Any]:
     """Get stock fundamental information through unified fundamental context."""
     from src.core.market_policy import require_stock_market
     require_stock_market(stock_code)
 
-    manager = _get_fetcher_manager()
     from src.config import get_config
+    from src.services.stock_code_utils import normalize_research_code
+    from data_provider.base import stock_identity_mismatch
+    if stock_identity_mismatch(stock_code) or (get_config().http_profile_active and normalize_research_code(stock_code) is None):
+        raise ValueError("证券身份与显式交易所不符或不支持")
+
+    manager = _get_fetcher_manager()
     deadline = deadline if deadline is not None else monotonic() + get_config().fundamental_stage_timeout_seconds
     try:
         budget = {"budget_seconds": max(0.0, deadline - monotonic())} if "budget_seconds" in signature(manager.get_fundamental_context).parameters else {}
@@ -855,7 +866,9 @@ def _handle_get_stock_info(stock_code: str, *, deadline: Optional[float] = None)
     concept_membership = _concept_membership(stock_code, deadline)
     belong_boards: list[dict[str, Any]] = []
     stock_name = stock_code.upper()
-    if hasattr(manager, "_run_with_timeout"):
+    if get_config().http_profile_active and fundamental_context.get("stock_name"):
+        stock_name = fundamental_context["stock_name"]
+    elif hasattr(manager, "_run_with_timeout"):
         budget_seconds = min(get_config().fundamental_fetch_timeout_seconds, max(0.0, deadline - monotonic()))
         if budget_seconds > 0:
             fetched_name, _, _ = manager._run_with_timeout(lambda: manager.get_stock_name(stock_code), budget_seconds, "stock_info_name")
@@ -1093,6 +1106,9 @@ def _capital_flow_tool_result(stock_code: str, ctx: dict[str, Any]) -> dict[str,
         }
     if get_config().data_source_profile == "choice":
         result.update({key: stock_flow.get(key) for key in ("latest_date", "expected_date", "as_of_date", "coverage", "source", "source_unit", "currency")})
+        for key in ("channel", "requires_fresh_data", "http_failure"):
+            if key in stock_flow:
+                result[key] = stock_flow[key]
         as_of = stock_flow.get("as_of_date") or stock_flow.get("expected_date")
         pending = ((stock_flow.get("coverage") or {}).get("pending_day") or {}).get("expected_date")
         date_text = (
@@ -1128,6 +1144,8 @@ def _capital_flow_tool_result(stock_code: str, ctx: dict[str, Any]) -> dict[str,
         records["main_inflow"] = adopted_field_record(
             "main_inflow", main, quality=quality, previous_record=previous,
         )
+        if result.get("requires_fresh_data"):
+            records["main_inflow"]["rule_eligible"] = False
     result["field_meta"] = records
     return result
 
@@ -1146,6 +1164,8 @@ def _apply_capital_cross_validation(
     ``allow_choice_fallback=False``（issue #73 iFinD 主源深研 scope）：回填窗口
     同样不回退 Choice 出站。
     """
+    if result.get("requires_fresh_data"):
+        return result  # 展示窗口不得用另一日期或渠道补成当日评分。
     records = result["field_meta"]
     main = reading_from_field_record(result["main_net_inflow"], records.get("main_inflow"))
     currency = ctx.get("currency") or (ctx.get("data", {}).get("stock_flow") or {}).get("currency") or (records.get("main_inflow") or {}).get("currency")
@@ -1162,6 +1182,7 @@ def _apply_capital_cross_validation(
     return result
 
 
+@agent_profile_scope()
 def _handle_get_capital_flow(stock_code: str, include_sector_flows: bool = True) -> dict[str, Any]:
     """Get main-force capital flow data for a stock.
 
@@ -1172,6 +1193,9 @@ def _handle_get_capital_flow(stock_code: str, include_sector_flows: bool = True)
     require_stock_market(stock_code)
 
     from src.config import get_config
+    from data_provider.base import stock_identity_mismatch
+    if stock_identity_mismatch(stock_code):
+        return _capital_flow_tool_result(stock_code, {"status": "not_supported"})
     deadline = monotonic() + get_config().fundamental_stage_timeout_seconds
     manager = _get_fetcher_manager()
     try:

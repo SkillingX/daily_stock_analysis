@@ -728,6 +728,7 @@ def run_full_analysis(
             max_workers=args.workers,
             query_id=query_id,
             query_source="cli",
+            scheduled_run=bool(getattr(args, "scheduled_run", False)),
             save_context_snapshot=save_context_snapshot,
             daily_market_context_enabled=should_use_daily_market_context,
             daily_market_context_allow_generate=should_use_daily_market_context,
@@ -1341,6 +1342,8 @@ def main() -> int:
 
         # 模式2: 定时任务模式
         if args.schedule or config.schedule_enabled:
+            # 启动入口决定任务身份，运行时配置重载不能把调度批次改成手动 CLI。
+            args.scheduled_run = True
             config = _reload_runtime_config()
             logger.info("模式: 定时任务")
             logger.info("Scheduler LLM: model=%s, source=%s", config.litellm_model, config.llm_models_source)

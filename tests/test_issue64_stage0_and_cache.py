@@ -209,13 +209,14 @@ def test_capital_dim_cache_boundary_uses_saved_evidence(tmp_path, monkeypatch: p
     - T-1 缓存跨次日读取（10/28 晚 10/27 资金在 10/29 读）→ 保守 miss；
     - 未来/缺证据/乱序 → miss。不新增任何探测请求。
     """
-    from datetime import date as _date, datetime as _datetime, timedelta
+    from datetime import date as _date, timedelta
 
     from src.deep_research_dims import dim_cache
     from src.schemas.deep_research_dims import CapitalDim
 
     monkeypatch.setattr(dim_cache, "_CACHE_DIR", str(tmp_path))
-    today = _datetime.now().date()
+    today = _date(2026, 10, 29)
+    _freeze_capital_clock(monkeypatch, today.isoformat())
 
     def _dim(as_of: str, expected: str) -> CapitalDim:
         return CapitalDim(
@@ -234,6 +235,7 @@ def test_capital_dim_cache_boundary_uses_saved_evidence(tmp_path, monkeypatch: p
     assert _load((today - timedelta(days=1)).isoformat(), (today - timedelta(days=1)).isoformat()) is not None
     # 采信 b)：保存时 T-1 回退且 T_save==今天
     assert _load((today - timedelta(days=1)).isoformat(), today.isoformat()) is not None
+    assert _load("2026-10-23", today.isoformat()) is None
     # 保守 miss：T-1 缓存跨次日读取（反例 10/27 资金在 10/29 读）——as_of==T_save-1
     # 且 T_save==昨天（≠今天）
     assert _load((today - timedelta(days=2)).isoformat(), (today - timedelta(days=1)).isoformat()) is None

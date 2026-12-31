@@ -20,11 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dotenv import load_dotenv
 
-load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
-
-# 强制开启开关（覆盖 .env，确保走验证路径）
-os.environ["DEEP_RESEARCH_CROSS_VALIDATE"] = "true"
-
 from data_provider.cross_source_validator import CrossSourceValidator  # noqa: E402
 from data_provider.mx_data_adapter import MXSource  # noqa: E402
 from data_provider.ifind_fundamental_adapter import IfindFetcher, IfindSource  # noqa: E402
@@ -32,18 +27,21 @@ from src.agent.tools.cross_validation_helpers import reset_validator  # noqa: E4
 
 
 def main() -> int:
+    load_dotenv(dotenv_path=os.getenv("ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
     print("=" * 70)
     print("端到端交叉验证 · 600519 贵州茅台（真实 MX + iFinD）")
     print("=" * 70)
 
     # 构建验证器：MX 主源 + iFinD 验证源
     mx = MXSource()
-    ifind_fetcher = IfindFetcher()
+    from src.config import get_config
+    config = get_config()
+    ifind_fetcher = IfindFetcher.get_instance() if config.enable_ifind_mcp else None
     ifind = IfindSource(fetcher=ifind_fetcher)
     print(f"MX available: {mx.available}")
     print(f"iFinD available: {ifind.available}")
 
-    validator = CrossSourceValidator(sources=[mx, ifind])
+    validator = CrossSourceValidator(sources=[mx, ifind] if ifind.available else [mx])
 
     # 估值/财务/资金锚点
     anchors = [

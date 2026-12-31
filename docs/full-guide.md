@@ -154,7 +154,7 @@ daily_stock_analysis/
 | Secret 名称 | 说明 | 必填 |
 |------------|------|:----:|
 | `STOCK_LIST` | 自选股代码，如 `600519,300750,002594` | ✅ |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search（结构化搜索结果） | 可选 |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求，不再按可用搜索渠道展示 | 已停用 |
 | `TUSHARE_TOKEN` | [Tushare Pro](https://tushare.pro/weborder/#/login?reg=834638 ) Token | 可选 |
@@ -324,7 +324,7 @@ daily_stock_analysis/
 
 | 变量名 | 说明 | 必填 |
 |--------|------|:----:|
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search（结构化搜索结果） | 可选 |
 | `SOCIAL_SENTIMENT_API_KEY` / `SOCIAL_SENTIMENT_API_URL` | 已停用（社区评价关闭，残留配置仅兼容读取，不触发请求） | 已停用 |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求，不再按可用搜索渠道展示 | 已停用 |
@@ -1474,6 +1474,8 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。
 > 说明：`GET /api/v1/usage/dashboard` 复用 `llm_usage` 审计表，不新增配置项或数据库迁移。接口仅返回已落库的调用次数、Prompt/Completion/Total Token 聚合、模型维度用量和最近调用记录，不推导模型上下文窗口或 provider 元数据。
+
+行业专项独立生成和深研联动均按 `sector_analysis` 记录实际模型请求，保留股票代码。已缓存或无合格催化事实而跳过模型时不记调用。联动专项独立计入用量看板，深研正文的 Token 总量只统计主报告。供应链工具、机器人意图识别等直接调用默认归入 `agent`，沿用已有业务分类优先。渠道测试记为 `channel_test`，用同名占位符代替草稿模型标识。行业与渠道测试未回报用量时保留未知值，不能从兼容列的 0 推断免费。旧记录不回填。
 > 说明（Issue #1520）：列表中的模型名展示字段仅来源于历史快照中的 `model_used`，仅用于历史回溯展示，不影响运行时模型模型路由（`litellm_model`、`llm_model_list`）、Provider、Base URL 与配置迁移/清理语义。回退方式为回退本次提交，现网历史查询/抽屉/接口链路兼容性保持不变。
 > 说明：历史详情、同步分析响应和 completed 任务状态会在 `report.details.analysis_context_pack_overview` 返回低敏输入数据块 overview；其中同步分析响应依赖本次已持久化的 `analysis_history.context_snapshot`，`SAVE_CONTEXT_SNAPSHOT=false` 时新记录不保证返回 overview。`details.context_snapshot` 会剥离该顶层字段，不返回完整 `AnalysisContextPack` 或 Prompt summary。
 > 说明：`POST /api/v1/agent/chat` 与 `POST /api/v1/agent/chat/stream` 会把前端传入的 `context.stock_code` 作为问股当前标的基线，但服务端会先重新判定 stock scope。前端从历史报告进入问股后会持续发送 active stock context；切回或重载已有会话时，会根据已加载的历史用户消息恢复基础 `{stock_code, stock_name: null}`。服务端会在每轮消息中重新判定 `maintain` / `switch` / `compare`：未明确切换时，带 `stock_code` 的股票工具调用只能访问当前标的；显式切换会清理旧标的历史摘要和预取数据；含比较/对比/vs/差异/相比等明确比较意图或多个非当前明确股票代码的问题允许本轮明确出现的多个代码，但不改写当前标的。若模型误把 TTM、PE、MACD、KDJ 等金融缩写、移动均线语境下的 `MA` 指标词，或 SH/SZ/BJ/HK/SS 等交易所片段当成股票代码调用工具，后端会返回不可重试的 `stock_scope_violation` 工具结果，而不会执行对应股票工具。工具名只解析注册表中的精确名称；任何 provider namespace 或 suffix 都不会路由到已有工具。
@@ -1673,3 +1675,9 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - Agent 可通过 `get_portfolio_snapshot` 获取面向账户的紧凑持仓摘要，默认包含精简风险块，适合控制 Token 开销。
 - 可选参数包括 `account_id`、`cost_method`、`as_of`、`include_positions`、`include_risk`。
 - 若风险块生成失败，快照仍会返回；若当前环境未启用持仓模块，工具会返回结构化 `not_supported`。
+
+启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。
+
+新闻去重复用 ZhuLinsen/daily_stock_analysis 的 `f697714e` 标题规则，本地保留渠道诊断和行业窗口。相关性过滤后再合并同日副本，保留不同日期、数值和涨跌方向。可选 `NEWS_VERIFY_SOURCE_DATES=true` 并重启，仅为缺日期的白名单 HTTPS 文章补证，每次搜索最多两篇、共用 3 秒预算。冲突、403 或非许可跳转不补日期。恢复默认 false 可停用探查。
+
+仅 volc 需要 VOLC_SEARCH_API_KEY 和正数 VOLC_SEARCH_DAILY_LIMIT。ZHIPU_FALLBACK_DAILY_LIMIT 与 LLM_ZHIPU_API_KEY 可授权瞬时失败后备一次。两项日上限默认 0，各进程需共用 SQLite 文件和限额。回滚先清零、恢复原渠道并重启全部进程。

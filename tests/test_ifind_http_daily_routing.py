@@ -551,7 +551,7 @@ def test_http_preset_requires_deep_research_scope(provider_runs, monkeypatch):
 def test_http_constraint_outside_deep_research_stays_gated(monkeypatch):
     """约束路径不构成绕过：非深研 + constraint_source 点名 HTTP 仍零出站。
 
-    核实（第二十二轮）：生产 constraint_source 仅由 history_loader 深研
+    默认策略下，constraint_source 由 history_loader 深研
     作用域（slot/retained）设置，不存在「非深研 + 显式约束 HTTP」调用；
     本反例锁定即使出现该形态也不绕过深研门（深研扩窗内约束行为由
     ``test_constraint_to_http_blocks_mcp_and_legacy`` 等既有测试在
@@ -639,3 +639,100 @@ def test_non_cn_market_http_preset_stays_gated_even_in_deep_research(manager):
     df, source = mgr.get_daily_data("hk00700")
     assert http_stub.calls == []
     assert source == "LegacyOneFetcher"
+
+
+def test_http_first_deep_order_and_fixed_source(manager, monkeypatch, provider_runs):
+    mgr, legacy = manager
+    cfg = http_enabled_config(monkeypatch, mcp_enabled=True)
+    original = cfg.data_source_contract
+    financial = cfg.financial_cache_contract
+    cfg.ifind_http_daily_first = True
+    assert cfg.data_source_contract != original
+    assert cfg.financial_cache_contract == financial
+    mcp = mgr._ifind_daily_fetcher = RecordingIfindStub(df=std_frame())
+    http = mgr._ifind_http_daily_fetcher = RecordingHttpStub(df=std_frame())
+    assert mgr.get_daily_data("600519")[1] == http.name
+    assert not mcp.calls
+    assert mgr.get_daily_data("600519", constraint_source=mcp.name)[1] == mcp.name
+    assert len(http.calls) == 1
+
+    http.error = DataFetchError("HTTP failure")
+    assert mgr.get_daily_data("600519")[1] == mcp.name
+    assert provider_runs[-2]["fallback_to"] == mcp.name
+    assert not legacy.calls
+    cfg.ifind_http_daily_first = False
+    assert cfg.data_source_contract == original
+
+
+def test_http_first_requires_http_api():
+    from src.config import Config
+
+    with pytest.raises(ValueError, match="IFIND_HTTP_DAILY_FIRST"):
+        Config(ifind_http_daily_first=True)
+
+
+@pytest.mark.parametrize("mcp_enabled", [False, True])
+def test_http_first_ordinary_window_excludes_same_stock_compass(monkeypatch, mcp_enabled):
+    from src.services import history_loader
+    from src.services.compass.fetcher import fetch_daily_closes
+    from tests.ifind_daily_testutil import LATEST_SESSION
+
+    strict_calendar(monkeypatch)
+    cfg = http_enabled_config(monkeypatch, mcp_enabled=mcp_enabled)
+    cfg.ifind_http_daily_first = True
+    mgr = DataFetcherManager(fetchers=[_LegacyFetcher()])
+    http = mgr._ifind_http_daily_fetcher = RecordingHttpStub(df=std_frame())
+    mcp = mgr._ifind_daily_fetcher = RecordingIfindStub(df=std_frame())
+    monkeypatch.setattr(history_loader, "_get_fetcher_manager", lambda: mgr)
+    token, _ = history_loader.open_current_stock_scope(
+        "600519", target_date=LATEST_SESSION, http_daily_first=True,
+    )
+    try:
+        assert history_loader.load_history_df("600519", target_date=LATEST_SESSION)[1] == http.name
+        assert not mcp.calls
+        _, source = fetch_daily_closes(mgr, "600519", end_date=LATEST_SESSION.isoformat())
+        assert source == (mcp.name if mcp_enabled else "LegacyOneFetcher")
+        assert len(http.calls) == 1
+    finally:
+        history_loader.close_current_stock_scope(token)
+
+
+def test_manual_watchlist_trigger_is_still_a_scheduled_batch():
+    from api.v1.endpoints.schedule import _build_default_args
+
+    assert _build_default_args().scheduled_run is True
+
+
+@pytest.mark.parametrize("cli_schedule", [False, True])
+def test_scheduled_entry_keeps_its_identity_after_config_reload(monkeypatch, cli_schedule):
+    import sys
+    import main
+    from src.config import Config
+
+    startup = Config(schedule_enabled=not cli_schedule)
+    runtime = Config(schedule_enabled=False)
+    monkeypatch.setattr(sys, "argv", ["main.py"] + (["--schedule"] if cli_schedule else []))
+    monkeypatch.setattr(main, "get_config", lambda: startup)
+    monkeypatch.setattr(main, "_reload_runtime_config", lambda: runtime)
+    monkeypatch.setattr(main, "_setup_bootstrap_logging", lambda **kw: None)
+    monkeypatch.setattr(main, "_setup_runtime_logging", lambda *a, **kw: None)
+    seen = []
+    monkeypatch.setattr(main, "run_full_analysis", lambda cfg, args, codes: seen.append(args.scheduled_run))
+    monkeypatch.setattr("src.scheduler.run_with_schedule", lambda **kw: kw["task"]())
+    assert main.main() == 0
+    assert seen == [True]
+
+
+def test_http_first_respects_session_instrument_and_cancel(manager, monkeypatch):
+    from src.core.research_run import ResearchStopped
+
+    mgr, legacy = manager
+    http_enabled_config(monkeypatch, mcp_enabled=True).ifind_http_daily_first = True
+    mcp = mgr._ifind_daily_fetcher = RecordingIfindStub(df=std_frame())
+    http = mgr._ifind_http_daily_fetcher = RecordingHttpStub(error=ResearchStopped("cancelled"))
+    assert mgr.get_daily_data("600519", end_date="2026-11-05")[1] == legacy.name
+    assert mgr.get_daily_data("000001.SH")[1] == legacy.name
+    assert not http.calls and not mcp.calls
+    with pytest.raises(ResearchStopped):
+        mgr.get_daily_data("300750")
+    assert len(http.calls) == 1 and not mcp.calls and len(legacy.calls) == 2

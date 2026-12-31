@@ -225,6 +225,8 @@ def test_http_mcp_handshake_and_ifind_use_same_bounded_transport(monkeypatch):
         return httpx.Response(200, json={'jsonrpc':'2.0','id':data['id'],'result':result})
 
     monkeypatch.setattr(_httpx_utils, 'create_mcp_http_client', lambda headers: httpx.AsyncClient(headers=headers, transport=httpx.MockTransport(wire)))
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), 'enable_ifind_mcp', True)
     deadline = time.monotonic() + 5
     result = asyncio.run(IfindFetcher('https://fixture.invalid/mcp', 'Bearer test-only')._async_query('get_stock_financials', '300260', deadline=deadline))
     assert result['code'] == 1
@@ -404,3 +406,13 @@ def test_minimax_error_echo_is_bounded_and_redacted(monkeypatch):
     request_result, request_log = run(explode)
     assert request_result.error_message.startswith("Network error:")
     assert blob not in request_log
+
+
+def test_signed_url_is_not_an_empty_success(zhipu_wire):
+    payload, _ = zhipu_wire
+    row = dict(title="公告", content="公告", link="https://www.sse.com.cn/a?%74oken=private")
+    payload.clear()
+    payload.update({"content": [{"type": "text", "text": json.dumps([row])}]})
+    response = ZhipuSearchProvider(["fixture"]).search("公告")
+    assert not response.success and response.malformed_rows == 1
+    assert "private" not in str(response)

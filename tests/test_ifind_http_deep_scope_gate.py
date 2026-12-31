@@ -296,7 +296,7 @@ def test_non_deep_cache_identity_survives_http_toggle(choice_transport, monkeypa
     assert len(manager._fundamental_cache) == 1, "同身份命中不新增条目"
 
 
-def test_deep_cache_identity_isolated_by_http_toggle(choice_transport, monkeypatch, tmp_path):  # noqa: F811  参数注入 fixture
+def test_deep_cache_identity_isolated_by_http_toggle(financial_sample_date, choice_transport, monkeypatch, tmp_path):  # noqa: F811  参数注入 fixture
     """深研缓存键携带 HTTP 段（同一 manager 实例 + 回执齐备零错误真实冷写，
     two_way 已验证的可缓存构造）：HTTP 开深研冷写（API 来源写入键 A，零
     MCP 兜底）→ 翻转关深研读（键 B 未命中 → MCP 兜底真实调用=隔离证据）
@@ -621,7 +621,7 @@ def test_dim_cache_legacy_files_isolated_for_both_forms(choice_transport, monkey
     config.enable_ifind_http_api = True
     config.ifind_http_refresh_token = "test-refresh"
     config.ifind_http_timeout_seconds = 30.0
-    config.financial_primary_source = "ifind"
+    config.financial_primary_source = "choice"  # 主源为 ifind 时财务评分必须重新读取
     monkeypatch.setattr(dim_cache, "_CACHE_DIR", str(tmp_path / "cache"))
     code, dim = "600519", "fundamental"
     # 只放置旧版本形态文件（payload 为合法 save 产物复制，schema/TTL 全合规）：
@@ -703,7 +703,7 @@ def test_stage0_invalid_credential_state_is_degraded_not_normal(choice_transport
         "失效形态降级为不参与来源（不命中参与产物）"
 
 
-def test_deep_manager_credential_toggle_rekeys(choice_transport, monkeypatch, tmp_path):  # noqa: F811  参数注入 fixture
+def test_deep_manager_credential_toggle_rekeys(financial_sample_date, choice_transport, monkeypatch, tmp_path):  # noqa: F811  参数注入 fixture
     """阻断 2（manager 进程内键，同一 manager + 真实数据源调用计数）：
     合法参与配置冷写（键 A）→ 切换合法不参与配置（键 B miss → MCP 兜底
     真实调用）→ 切回参与配置（键 A 缓存返回：iFinD 数据源零新增调用且

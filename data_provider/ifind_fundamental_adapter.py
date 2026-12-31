@@ -443,6 +443,7 @@ class IfindHolder(BaseModel):
 
 
 class IfindShareholders(BaseModel):
+    security: str | None = None
     model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
     source: Literal["ifind"] = "ifind"
     coverage: Literal["partial", "complete"] = "partial"
@@ -455,6 +456,8 @@ class IfindShareholders(BaseModel):
 @ensure(lambda result: result[0] == result[1] - result[2], "Concentration change is current minus previous in percentage points")
 def shareholder_concentration_change(current: IfindShareholders, previous: IfindShareholders) -> tuple[Decimal, Decimal, Decimal]:
     """Compare each period's complete top ten, without matching exits to zero holdings."""
+    if current.security != previous.security:
+        raise ValueError("holder_security_mismatch")
     totals: list[Decimal] = []
     periods: list[str] = []
     for dataset in (current, previous):
@@ -1026,7 +1029,9 @@ class IfindFetcher:
     financial_fields = ("revenue", "net_profit", "roe", "gross_margin", "revenue_yoy", "net_profit_yoy")
     contract_version = "ifind-financial-v1"
 
-    def __init__(self, endpoint: str | None = None, token: str | None = None, timeout_seconds: float | None = None) -> None:
+    def __init__(self, endpoint: str | None = None, token: str | None = None, timeout_seconds: float | None = None, *,
+                 allow_http_details: bool = True) -> None:
+        self._allow_http_details = allow_http_details
         self._endpoint = (os.getenv("IFIND_MCP_ENDPOINT", "") if endpoint is None else endpoint).strip()
         self._token = (os.getenv("IFIND_MCP_TOKEN", "") if token is None else token).strip()
         self._timeout = float(os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30") if timeout_seconds is None else timeout_seconds
@@ -1037,9 +1042,16 @@ class IfindFetcher:
 
     @classmethod
     def get_instance(cls) -> "IfindFetcher":
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
+        from src.config import get_config
+        config = get_config()
+        endpoint = (config.ifind_mcp_endpoint or "").strip() if config.enable_ifind_mcp else ""
+        token = (config.ifind_mcp_token or "").strip() if config.enable_ifind_mcp else ""
+        timeout = config.ifind_mcp_timeout_seconds
+        cached = cls._instance
+        if cached is None or (cached._endpoint, cached._token, cached._timeout) != (endpoint, token, timeout):
+            cached = cls(endpoint, token, timeout)
+            cls._instance = cached
+        return cached
 
     def query(self, tool: str, question: str, *, deadline: float | None = None) -> IfindData:
         from src.core.research_run import ResearchStopped, current_research, supplier_need_key
@@ -1104,6 +1116,9 @@ class IfindFetcher:
 
     async def _async_query(self, tool: str, question: str, *, deadline: float | None = None) -> object:
         from src.services.mcp_client import call_mcp_tool
+        from src.config import get_config
+        if not get_config().enable_ifind_mcp:
+            raise SourceReadError("ifind", "invalid_configuration")
         result = await call_mcp_tool(self._endpoint, self._token, tool, {"query": question}, timeout_seconds=self._timeout, deadline=deadline)
         payload = _mcp_payload(result)
         is_error = bool(getattr(result, "is_error", getattr(result, "isError", False)))
@@ -1326,6 +1341,12 @@ class IfindFetcher:
         return CompanyProfile(facts=facts)
 
     def product_segments(self, code: str, period: str | None = None, *, deadline: float | None = None) -> ProductSegments:
+        from src.config import get_config
+        if self._allow_http_details and get_config().http_details_enabled:
+            from data_provider.ifind_http_details import read_details
+            result = read_details(code, "products", period, deadline)
+            assert isinstance(result, ProductSegments)
+            return result
         target = period or f"{date.today().year - 1}-12-31"
         data = self.query("get_stock_financials", f"{code} 报告期{target} 主营构成(按产品)：项目名称、收入、成本、毛利金额、毛利率，列出排名与实际财期、各字段单位、披露日期及原文链接；空值不要推算。", deadline=deadline)
         cells, errors = _ranked_cells(data, code, _PRODUCT_FIELD_PREFIXES)
@@ -1353,6 +1374,12 @@ class IfindFetcher:
         return ProductSegments(items=items, errors=list(dict.fromkeys(errors)))
 
     def shareholders(self, code: str, period: str | None = None, *, deadline: float | None = None) -> IfindShareholders:
+        from src.config import get_config
+        if self._allow_http_details and get_config().http_details_enabled:
+            from data_provider.ifind_http_details import read_details
+            result = read_details(code, "holders", period, deadline)
+            assert isinstance(result, IfindShareholders)
+            return result
         requested = normalize_report_period(period)[0] if period else None
         if requested:
             question = f"{code} 报告期{requested} 前十大股东：各排名的股东名称、持股数量(单位股)、持股比例(单位%)；明确实际截止日期、披露日和原文链接，合计比例另列，空值不要推算。"
@@ -1408,13 +1435,134 @@ class IfindFetcher:
     def fetch_main_inflow_series(self, code: str, days: int = 12, *, deadline: float | None = None) -> Optional[List[Tuple[str, float]]]:
         if not self.available:
             return None
-        # 问句与已验证的逐日契约同语义（root 真实探针）：每个交易日逐行 + 元单位
-        # + 不要累计/估算/填充；严格解析层另行强制证券身份与单日字段身份。
-        question = (f"{code} 近{days}个交易日内每个交易日的主力净流入额，按交易日期逐行列出；"
-                    "明确真实证券代码、实际交易日期、人民币元金额单位与统计口径；"
-                    "不要累计值，不要估算或前向填充。")
-        data = self.query("get_stock_performance", question, deadline=deadline)
-        return _parse_main_inflow_series(data, code)
+        from src.config import get_config
+        from data_provider.ifind_http_daily_adapter import http_financial_participation_active
+
+        config = get_config()
+        if not (config.ifind_http_financial_first and http_financial_participation_active()):
+            question = (f"{code} 近{days}个交易日内每个交易日的主力净流入额，按交易日期逐行列出；"
+                        "明确真实证券代码、实际交易日期、人民币元金额单位与统计口径；"
+                        "不要累计值，不要估算或前向填充。")
+            return _parse_main_inflow_series(self.query("get_stock_performance", question, deadline=deadline), code)
+
+        # 短窗口只有缩放预览。显式日历区间取得原始 CSV，补取与首查共享报告内的同一个 Future。
+        from datetime import timedelta
+        from src.core.trading_calendar import get_market_now
+        from src.core.research_run import current_research, supplier_need_key
+        from src.patches.eastmoney_patch import request_deadline
+        from data_provider.mx_data_adapter import financial_refresh
+
+        end = get_market_now("cn").date()
+        start = end - timedelta(days=max(180, days * 2))
+        question = (f"{code} {start:%Y%m%d}-{end:%Y%m%d} 每日主力净流入额（元），"
+                    "按交易日期逐行列出证券代码、证券简称、日期和主力净流入额，返回完整时间序列或全量CSV导出。")
+        run = current_research.get()
+        limit = monotonic() + self._timeout
+        for parent in (deadline, request_deadline.get(), run.deadline if run else None):
+            if parent is not None:
+                limit = min(limit, parent)
+
+        from .ifind_daily_adapter import DataFetchError, check_attempt_alive, export_download_url, stream_export_csv
+        from src.core.research_run import ResearchStopped
+
+        def fetch() -> list[tuple[str, float]]:
+            try:
+                data = self.query("get_stock_performance", question, deadline=limit)
+            except SourceReadError as exc:
+                if run is None or exc.reason_code not in {"timeout", "http_502", "http_503", "http_504"}:
+                    raise
+                data = None
+            check_attempt_alive()
+            # 只补取无表无链接的空结果或短暂传输失败。已有表格、身份或单位
+            # 证据的响应一律交严格解析，不能用重试覆盖冲突或配额拒绝。
+            if run is not None and (data is None or re.fullmatch(
+                r"(?:(?:未查询到|未检索到|未找到|暂无|没有|无)(?:相关|符合条件的|查询)?(?:数据|结果)"
+                r"|查询结果为空)[。！! ]*",
+                data.answer.strip(),
+            )):
+                # 独立问句避免命中 query 的首查失败；不重置 budget 或通用缓存。
+                data = self.query("get_stock_performance", question + "请提供逐日明细的CSV下载链接。", deadline=limit)
+                check_attempt_alive()
+            assert data is not None
+            url = export_download_url(data.answer)
+            if not url:
+                return _parse_main_inflow_series(data, code)
+            try:
+                raw = stream_export_csv(url)
+            except TimeoutError:
+                raise
+            except OSError:
+                raise SourceReadError("ifind", "source_error") from None
+            check_attempt_alive()
+            return _parse_inflow_export(data, code, raw, start, end)
+
+        token = request_deadline.set(limit)
+        try:
+            check_attempt_alive()
+            if run is None:
+                return fetch()
+            refresh = financial_refresh.get()
+            key = supplier_need_key("ifind", config.data_source_contract, "flow_csv", question, refresh[1] if refresh else "")
+            return run.single_fetch(key, fetch, timeout=max(0.0, limit - monotonic()))
+        except ResearchStopped:
+            raise
+        except TimeoutError:
+            raise SourceReadError("ifind", "timeout") from None
+        except DataFetchError:
+            raise SourceReadError("ifind", "invalid_response") from None
+        finally:
+            request_deadline.reset(token)
+
+
+def _parse_inflow_export(data: IfindData, code: str, raw: str, start: date, end: date) -> list[tuple[str, float]]:
+    """仅接收元原表，逐行核对同一回执中按亿元展示的四位小数预览。"""
+    import csv
+    import io
+
+    params = data.indicators_params.get("主力净流入额", {})
+    invalid = SourceReadError("ifind", "invalid_response")
+    if str(params.get("单位", "")).strip() != "元" or str(params.get("币种") or "").strip() not in ("", "CNY", "人民币", "人民币元"):
+        raise invalid
+    tables = _ifind_tables(data.answer)
+    preview = "主力净流入额（单位：亿元）"
+    if len(tables) != 1 or set(tables[0][0]) != {"证券代码", "证券简称", "日期", preview}:
+        raise invalid
+    # 通用解析会在破损行处停止。资金表不允许只核对前缀便采纳整个导出。
+    if sum(line.strip().startswith("|") for line in data.answer.splitlines()) != len(tables[0]) + 2:
+        raise invalid
+    rows = csv.reader(io.StringIO(raw), strict=True)
+    values: dict[str, Decimal] = {}
+    try:
+        if next(rows, []) != ["证券代码", "证券简称", "日期", "主力净流入额"]:
+            raise invalid
+        dates: dict[str, date] = {}
+        for security, _, day, amount in rows:
+            if not _same_security(security, code) or not re.fullmatch(r"[0-9]{8}", day) or day in dates:
+                raise invalid
+            dates[day] = datetime.strptime(day, "%Y%m%d").date()
+            if not start <= dates[day] <= end:
+                raise invalid
+            if amount.strip():
+                if not re.fullmatch(r"-?[0-9]{1,18}(?:[.][0-9]+)?", amount):
+                    raise invalid
+                values[day] = Decimal(amount)
+        checked: set[str] = set()
+        for row in tables[0]:
+            day, display = row["日期"], row[preview]
+            if not _same_security(row["证券代码"], code) or day not in dates or day in checked or bool(display) != (day in values):
+                raise invalid
+            if display:
+                # 亿元四舍五入至小数点后四位，最大舍入差 5000 元。
+                if not re.fullmatch(r"-?[0-9]+(?:[.][0-9]{1,4})?", display) or abs(
+                    values[day] - Decimal(display) * 100_000_000
+                ) > 5000:
+                    raise invalid
+                checked.add(day)
+        if not checked or max(values) not in checked or not any(abs(values[day]) > 5000 for day in checked):
+            raise invalid
+        return [(dates[day].isoformat(), float(value)) for day, value in values.items()]
+    except (ValueError, DecimalException, csv.Error):
+        raise invalid from None
 
 
 def _parse_main_inflow_series(data: IfindData, code: str) -> List[Tuple[str, float]]:
@@ -1533,14 +1681,22 @@ class IfindSource:
 
     name = "ifind"
 
-    def __init__(self, fetcher: Optional[IfindFetcher] = None, *, readings: dict[str, AnchorReading] | None = None, error: str | None = None) -> None:
-        self._fetcher = fetcher
+    def __init__(self, fetcher: Optional[IfindFetcher] = None, *, readings: dict[str, AnchorReading] | None = None, error: str | None = None, from_config: bool = False) -> None:
+        self._injected = fetcher
+        self._from_config = from_config
         self._readings = readings
         self._error = error
 
     @property
+    def _fetcher(self) -> IfindFetcher | None:
+        if not self._from_config:
+            return self._injected
+        from src.config import get_config
+        return IfindFetcher.get_instance() if getattr(get_config(), "enable_ifind_mcp", False) else None
+
+    @property
     def available(self) -> bool:
-        return bool(self._fetcher and getattr(self._fetcher, "available", False))
+        return bool(getattr(self._fetcher, "available", False))
 
     def read(
         self, code: str, field: str, period: Optional[str] = None, *, deadline: Optional[float] = None
@@ -1550,13 +1706,16 @@ class IfindSource:
             raise SourceReadError("ifind", self._error)
         if self._readings is not None:
             return self._readings.get(field)
-        if self._fetcher is None:
+        from src.config import get_config
+        # 旧 validator 也可能仍持有已关闭的 MCP 客户端；内存快照无需出站。
+        fetcher = self._fetcher
+        if fetcher is None or (isinstance(fetcher, IfindFetcher) and not get_config().enable_ifind_mcp):
             return None
         if field not in _IFIND_ANCHOR_QUERIES:
             return None
         from src.core.research_run import ResearchStopped
         try:
-            reading = self._fetcher.fetch(code, field, period, **({"deadline": deadline} if deadline is not None else {}))
+            reading = fetcher.fetch(code, field, period, **({"deadline": deadline} if deadline is not None else {}))
         except ResearchStopped:
             raise
         except Exception as exc:  # noqa: BLE001 — fail-open

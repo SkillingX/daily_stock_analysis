@@ -232,7 +232,6 @@ class TestStockInfoCacheFreshness:
         """缓存命中：在 TTL 内调用 ``_fetch_real_stock_info`` 返回原 payload。"""
         ticker = "TEST_CACHE_HIT"
         t_mod._STOCK_INFO_CACHE.clear()
-        t_mod._STOCK_INFO_PAYLOAD.clear()
         sentinel = {"ticker": ticker, "cached": True}
         with patch(
             "src.agent.tools.supply_chain_tools._fetch_real_stock_info_uncached",
@@ -251,10 +250,9 @@ class TestStockInfoCacheFreshness:
         assert t_mod._STOCK_INFO_CACHE_TTL == 300.0
 
     def test_cache_payload_separated_for_quote_reuse(self) -> None:
-        """_STOCK_INFO_PAYLOAD 用于 _fetch_real_realtime_quote 复用 quote dict。"""
+        """实时报价复用相同 TTL 内的 quote dict。"""
         ticker = "TEST_PAYLOAD"
         t_mod._STOCK_INFO_CACHE.clear()
-        t_mod._STOCK_INFO_PAYLOAD.clear()
         sentinel = {
             "code": ticker,
             "fundamental_context": {},
@@ -267,36 +265,32 @@ class TestStockInfoCacheFreshness:
         ):
             t_mod._fetch_real_stock_info(ticker)
 
-        # _STOCK_INFO_PAYLOAD 应被填充（供 _fetch_real_realtime_quote 复用）
-        assert f"legacy:{ticker}" in t_mod._STOCK_INFO_PAYLOAD
-        cached_payload = t_mod._STOCK_INFO_PAYLOAD[f"legacy:{ticker}"]
-        assert cached_payload["_quote_dict"]["price"] == 100.0
+        assert t_mod._fetch_real_realtime_quote(ticker)["price"] == 100.0
 
     def test_inflight_lock_prevents_concurrent_fetches(self) -> None:
         """_STOCK_INFO_INFLIGHT 机制：并发场景下第二次调用应等待而非重拉。"""
         ticker = "TEST_INFLIGHT"
         t_mod._STOCK_INFO_CACHE.clear()
-        t_mod._STOCK_INFO_PAYLOAD.clear()
         t_mod._STOCK_INFO_INFLIGHT.pop(f"legacy:{ticker}", None)
 
-        # 第一次模拟耗时长：注入一个已 set 的 evt 表示"有别的线程在跑"
-        evt = MagicMock()
-        evt.wait.return_value = True
-        t_mod._STOCK_INFO_INFLIGHT[f"legacy:{ticker}"] = evt
+        from concurrent.futures import Future
+        future = Future()
+        future.set_result({"code": ticker})
+        key = f"legacy:{ticker}"
+        with patch.dict(t_mod._STOCK_INFO_INFLIGHT, {key: future}), patch.object(
+            t_mod, "_fetch_real_stock_info_uncached"
+        ) as fetch:
+            assert t_mod._fetch_real_stock_info(ticker) == {"code": ticker}
+            fetch.assert_not_called()
 
-        with patch(
-            "src.agent.tools.supply_chain_tools._fetch_real_stock_info_uncached"
-        ) as mock_uncached:
-            mock_uncached.return_value = {"code": ticker}
-            out = t_mod._fetch_real_stock_info(ticker)
-            # 由于 inflight 已存在 evt，应等待后直接读 PAYLOAD（无 PAYLOAD 时 fallback
-            # 到 PAYLOAD.get ticker），最终返回 {}（PAYLOAD 仍为空）
-            assert out == {}
-            # uncached 不应被调用（等待机制生效）
-            mock_uncached.assert_not_called()
-
-        # 清理
-        t_mod._STOCK_INFO_INFLIGHT.pop(f"legacy:{ticker}", None)
+    def test_wait_timeout_never_reads_previous_day(self):
+        from concurrent.futures import Future
+        key = "legacy:TEST_TIMEOUT"
+        with patch.dict(t_mod._STOCK_INFO_CACHE, {key: (0, {"stale": True})}, clear=True), patch.dict(
+            t_mod._STOCK_INFO_INFLIGHT, {key: Future()}
+        ), patch.object(t_mod, "_STOCK_INFO_CACHE_TTL", 0):
+            assert t_mod._fetch_real_stock_info("TEST_TIMEOUT") == {}
+            assert key not in t_mod._STOCK_INFO_CACHE
 
 
 # ============================================================
@@ -360,3 +354,41 @@ class TestReportEndToEndFreshness:
         assert "deep_dive_obj" in parsed
         assert parsed["deep_dive_obj"]["ticker"] == "600519"
         assert parsed["deep_dive_obj"]["fetched_at"] is None
+
+
+def test_stock_info_wait_respects_deadline_and_cancellation(monkeypatch):
+    from concurrent.futures import Future
+    from src.core.research_run import ResearchRun, ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+    from time import monotonic
+    import pytest
+
+    future = Future()
+    monkeypatch.setattr(t_mod, "_STOCK_INFO_CACHE", {})
+    monkeypatch.setattr(t_mod, "_STOCK_INFO_INFLIGHT", {"legacy:TEST_WAIT": future})
+    monkeypatch.setattr(t_mod, "_STOCK_INFO_CACHE_TTL", 0.5)
+    start = monotonic()
+    token = request_deadline.set(start + 0.01)
+    try:
+        assert t_mod._fetch_real_stock_info("TEST_WAIT") == {}
+    finally:
+        request_deadline.reset(token)
+    assert monotonic() - start < 0.3
+    future.set_exception(ResearchStopped("cancelled"))
+    run = ResearchRun(5)
+    key = f"legacy:TEST_WAIT:{run.run_id}"
+    t_mod._STOCK_INFO_INFLIGHT[key] = future
+    with run.bind(), pytest.raises(ResearchStopped):
+        t_mod._fetch_real_stock_info("TEST_WAIT")
+
+    def cancel_on_delivery(*args, **kwargs):
+        run.stop("cancelled")
+        return {"code": "TEST_WAIT"}
+
+    monkeypatch.setattr(run, "wait_for", cancel_on_delivery)
+    with run.bind(), pytest.raises(ResearchStopped):
+        t_mod._fetch_real_stock_info("TEST_WAIT")
+
+    monkeypatch.setattr(t_mod, "_fetch_real_stock_info_uncached", lambda ticker: {"code": ticker})
+    with ResearchRun(5).bind():
+        assert t_mod._fetch_real_stock_info("TEST_WAIT") == {"code": "TEST_WAIT"}

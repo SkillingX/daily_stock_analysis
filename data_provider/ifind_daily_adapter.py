@@ -183,32 +183,18 @@ def ifind_daily_enabled() -> bool:
     return bool(endpoint and token) and math.isfinite(timeout) and timeout > 0
 
 
-def ifind_daily_read_scope(raw_code: str) -> bool:
-    """任一 iFinD 日线传输对其**各自证券资格范围**内标的的读取范围。
-
-    读取范围语义（共享窗口权威、持久 DB 命中不作依据、整窗同源扩窗）由
-    窗口实际来源标签承载（``is_ifind_daily_source`` 按子串覆盖
-    ``IfindDailyFetcher`` 与 ``IfindHttpDailyFetcher``）。判定按 MCP/HTTP
-    **各自证券资格求并集**（第十二轮）：MCP 启用 → 全普通股范围（供应商
-    元数据回显校验单位，既有语义保持原样，第二十二轮不加调用方门限）；
-    仅 HTTP 启用 → HTTP 候选资格段（第十九轮段级方案后与普通股资格一致）
-    **且须处于个股深研执行上下文**（第二十二轮：``http_preset_scope_active``，
-    预警/回测/罗盘/定时任务等非深研调用不由 HTTP 贡献读取范围——否则
-    scope True 会跳过旧 DB 命中而 HTTP 又不预置，造成不自洽退化；深研内
-    行为与段级方案一致）。资格外标的保持原有候选与旧 DB 行为。函数内延迟
-    import 避免循环依赖。
-    """
+def ifind_daily_read_scope(raw_code: str, *, opening_http_analysis: bool = False) -> bool:
+    """共享窗口和预置取数使用相同证券资格。仅普通任务开窗前没有现成作用域。"""
     if qualified_daily_identity(raw_code) is None:
         return False
     if ifind_daily_enabled():
         return True
-    from .ifind_http_daily_adapter import (
-        http_preset_scope_active,
-        http_qualified_identity,
-        ifind_http_daily_enabled,
-    )
+    from .ifind_http_daily_adapter import http_preset_scope_active, http_qualified_identity, ifind_http_daily_enabled
+    from src.services.history_loader import ordinary_http_daily_scope
 
-    if not ifind_http_daily_enabled() or not http_preset_scope_active():
+    if not ifind_http_daily_enabled() or not (
+        opening_http_analysis or http_preset_scope_active() or ordinary_http_daily_scope(raw_code)
+    ):
         return False
     return http_qualified_identity(raw_code) is not None
 
@@ -845,7 +831,12 @@ class IfindDailyFetcher(BaseFetcher):
     priority = 0
 
     def __init__(self, fetcher: Optional[IfindFetcher] = None) -> None:
-        self._fetcher = fetcher if fetcher is not None else IfindFetcher.get_instance()
+        self._injected = fetcher
+
+    @property
+    def _fetcher(self) -> IfindFetcher:
+        # manager 跨调度轮次复用，默认账号在实际调用时解析。
+        return self._injected if self._injected is not None else IfindFetcher.get_instance()
 
     @property
     def available(self) -> bool:

@@ -239,13 +239,15 @@ async def _consume(endpoint, run_id: str, *, expect_eof: bool) -> dict:
     }
 
 
-def test_user_cancel_at_sdk_boundary_delivers_exactly_one_terminal():
+def test_user_cancel_at_sdk_boundary_delivers_exactly_one_terminal(monkeypatch):
     """用户取消在 SDK 边界炸出裸 CancelledError：恰好一个取消终态 + 自然 EOF + 门禁释放。
 
     只替换业务体（``_generate_report``），真实 ``generate_report`` 的
     ``finally: run.finish()`` 与线程池/清理链全部保留——finalized 置位下的
     取消归因必须仍然正确。
     """
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     from data_provider.ifind_fundamental_adapter import IfindFetcher
     from src.core.research_run import current_research
 

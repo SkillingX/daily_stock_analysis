@@ -63,10 +63,11 @@ def probe_mx() -> dict:
 
 def probe_ifind() -> dict:
     """探测 iFinD MCP：连通 + 工具列表（需 endpoint+token）。"""
-    report = {
-        "available": bool(os.getenv("IFIND_MCP_ENDPOINT") and os.getenv("IFIND_MCP_TOKEN")),
-        "endpoint": os.getenv("IFIND_MCP_ENDPOINT", ""),
-    }
+    from src.config import get_config
+    config = get_config()
+    if not config.enable_ifind_mcp:
+        return {"available": False, "error": "ENABLE_IFIND_MCP disabled"}
+    report = {"available": bool(config.ifind_mcp_endpoint and config.ifind_mcp_token)}
     if not report["available"]:
         report["error"] = "IFIND_MCP_ENDPOINT/IFIND_MCP_TOKEN not set"
         return report
@@ -76,9 +77,9 @@ def probe_ifind() -> dict:
         from mcp.client.streamable_http import streamablehttp_client
 
         async def _probe():
-            headers = {"Authorization": os.getenv("IFIND_MCP_TOKEN", "")}
+            headers = {"Authorization": config.ifind_mcp_token}
             async with streamablehttp_client(
-                report["endpoint"], headers=headers, timeout=10
+                config.ifind_mcp_endpoint, headers=headers, timeout=config.ifind_mcp_timeout_seconds
             ) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
@@ -86,7 +87,7 @@ def probe_ifind() -> dict:
                     return [t.name for t in tools.tools]
         report["tools"] = asyncio.run(_probe())
     except Exception as exc:  # pragma: no cover  # noqa: BLE001
-        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["error"] = type(exc).__name__
     return report
 
 
@@ -94,7 +95,7 @@ def main() -> int:
     # 加载项目根 .env（独立脚本默认不读 dotenv，与 config.py 同路径约定）
     from dotenv import load_dotenv
 
-    load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
+    load_dotenv(dotenv_path=os.getenv("ENV_FILE") or Path(__file__).resolve().parent.parent / ".env")
 
     print("=" * 60)
     print("深度投研数据源可行性探测（Phase 0）")

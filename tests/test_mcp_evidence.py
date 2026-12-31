@@ -135,6 +135,11 @@ def _envelope(msg: str, *, code: int = 1, sub_code: int = 0, answer: str = "ok")
 
 
 class TestProductionMcpTransport:
+    @pytest.fixture(autouse=True)
+    def enable_transport(self, monkeypatch):
+        from src.config import get_config
+        monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
+
     def test_get_405_post_success_redacts_known_credential_and_keeps_subcode(self) -> None:
         secret = "fixture-native-secret-value"
         lines, handler = _records()

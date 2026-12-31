@@ -226,6 +226,7 @@ def _build_default_args() -> argparse.Namespace:
         force_run=True,
         no_run_immediately=True,
         schedule=False,
+        scheduled_run=True,  # API 手动触发的仍是自选股调度批次
         debug=False,
         dry_run=False,
     )

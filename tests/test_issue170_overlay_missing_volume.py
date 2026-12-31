@@ -26,8 +26,7 @@ def _pipeline() -> StockAnalysisPipeline:
 
 def _history_df(rows: int = 5) -> pd.DataFrame:
     # 末行固定为 2024-06-16（冻结市场时钟 06-17 的上一自然日）：
-    # 多行帧也走「追加当日 bar」路径，与单行帧同一场景；date 用与
-    # overlay 追加行一致的 datetime.date，避免混合类型排序崩溃。
+    # 多行帧也走「追加当日 bar」路径，与单行帧同一场景。
     return pd.DataFrame(
         [
             {

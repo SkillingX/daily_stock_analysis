@@ -63,6 +63,8 @@ def build_market_review_runtime(
             brave_keys=getattr(config, "brave_api_keys", None),
             serpapi_keys=getattr(config, "serpapi_keys", None),
             minimax_keys=getattr(config, "minimax_api_keys", None),
+            search_config=config,
+            verify_source_dates=getattr(config, "news_verify_source_dates", False),
             coding_plan_search_provider=getattr(config, "coding_plan_search_provider", "minimax"),
             zhipu_api_key=getattr(config, "zhipu_api_key", None),
             searxng_base_urls=getattr(config, "searxng_base_urls", None),

@@ -55,7 +55,7 @@ def _payload(values: dict | None = None, *, code: str = IDENTITY, disclosed=DISC
 
 
 @pytest.fixture()
-def finance_env(monkeypatch):
+def finance_env(financial_sample_date, monkeypatch):
     # 默认 MCP 开启：兜底场景（API 失败→MCP）的既有契约语义；MCP 关闭类
     # 反例在用例内显式关闭。
     http_enabled_config(monkeypatch, enabled=True, mcp_enabled=True)
@@ -1254,3 +1254,29 @@ def test_ineligible_mcp_candidate_no_evidence_loss(finance_env, monkeypatch):
     assert readings["roe"].normalization_error is None, "拼入候选不带失败标注（补缺成功）"
     assert _eligible_current_financial(readings["roe"], "roe") is False, "无资格候选最终如实拒"
     assert readings["revenue"].value == 123.45, "API 证据不受影响"
+
+
+@pytest.mark.parametrize("conflict", ["currency", "unit", "multiple", "period", "date_range", "dates"])
+def test_snapshot_conflicting_evidence(finance_env, monkeypatch, conflict):
+    from data_provider.cross_source_validator import SourceReadError
+
+    payload = json.loads(_payload())
+    table = payload["tables"][0]["table"]
+    if conflict == "period":
+        payload["inputParams"] = {"params": [{"function": "ths_revenue_stock",
+                                              "params": [{"name": "FDREPORT", "value": "20260630"}]}]}
+    elif conflict == "dates":
+        table[A._FINANCE_DISCLOSED_AT_INDICATOR].append("20261101")
+    elif conflict == "date_range":
+        table[A._FINANCE_DISCLOSED_AT_INDICATOR] = ["2026-10-31 ~ 2026-11-03"]
+    elif conflict == "multiple":
+        table["ths_revenue_stock"].append(456.78)
+    else:
+        payload["tables"][0][conflict] = "USD" if conflict == "currency" else "万元"
+    monkeypatch.setattr(A, "_http_api_curl_post", lambda *a, **kw: (200, json.dumps(payload).encode()))
+    if conflict in {"period", "dates", "date_range"}:
+        with pytest.raises(SourceReadError):
+            A.ifind_http_financial_snapshot(CODE, PERIOD, deadline=_real_deadline(10))
+    else:
+        result = A.ifind_http_financial_snapshot(CODE, PERIOD, deadline=_real_deadline(10))
+        assert "revenue" not in result and result["roe"].value == 123.45

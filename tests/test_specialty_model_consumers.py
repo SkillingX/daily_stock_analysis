@@ -72,6 +72,7 @@ with run.bind():
     assert result["positions"][0]["subsegment"] == "sample", result
     failure = analyze(ticker="600519", company="样本")
     assert failure["error"] and not failure["positions"], failure
+    assert run.attempts[0].entry == "agent" and run.attempts[0].usage_record_id
 """ + loopback.print_attempts_expr())
     assert result.returncode == 0, result.stdout + result.stderr
     assert state["count"] == 2 and loopback.attempt_rows(result)[0]["usage_provided"]["total_tokens"] == 5
@@ -82,6 +83,7 @@ def test_sector_skips_missing_facts_and_preserves_claim_references(
 ) -> None:
     base, state = provider
     state["script"] = [
+        _reply({"claims": [{"kind": "interpretation", "text": "政策构成催化", "evidence_refs": ["cat-1"]}]}),
         _reply({"claims": [{"kind": "interpretation", "text": "政策构成催化", "evidence_refs": ["cat-1"]}]}),
         {"mode": "status", "code": 503},
     ]
@@ -95,11 +97,21 @@ items = [{"evidence_id": "cat-1", "title": "行业新政策发布", "url": "http
           "snippet": "新规落地", "source_domain": "example.org", "published_date": "2026-01-01"}]
 result = synth(items)
 assert result["status"] == "ok" and result["claims"][0]["evidence_refs"] == ["cat-1"], result
+from src.llm.attempt import ENTRY_AGENT, attempt_scope
+parent = ResearchRun(30)
+with parent.bind(), attempt_scope(ENTRY_AGENT, "unrelated_parent"):
+    linked = synth(items)
+assert linked["status"] == "ok" and not parent.attempts
 failure = synth(items)
 assert failure["status"] == "model_error" and failure["gaps"] and not failure["claims"], failure
+import sqlite3
+from src.config import get_config
+with sqlite3.connect(get_config().database_path) as db:
+    rows = db.execute("select call_type, stock_code, normalized_total_tokens from llm_usage order by id").fetchall()
+assert rows == [("sector_analysis", "600519", n) for n in [5, 5, None]], rows
 """)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert state["count"] == 2
+    assert state["count"] == 3
     assert all(r["body"]["stream"] and r["auth_values"] == ["Bearer fixture-key"] for r in state["requests"])
 
 

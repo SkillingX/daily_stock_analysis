@@ -95,16 +95,21 @@ def _mapping_version_scoped(dim: str) -> bool:
         return True
     from src.config import get_config
     config = get_config()
+    if dim == "business" and config.http_details_active:
+        return True
     return (dim in _MAPPING_VERSION_DIMS and config.data_source_profile == "choice"
-            and config.enable_ifind_mcp and config.financial_primary_source == "ifind")
+            and config.financial_primary_source == "ifind")
 
 
 def _cache_path(stock_code: str, dim: str) -> str:
     from src.config import get_config
-    contract = get_config().data_source_contract
+    config = get_config()
+    contract = config.data_source_contract + (config.profile_cache_suffix if config.http_profile_active else "")
+    if dim in ("business", "ownership") and config.http_details_active:
+        contract += config.details_cache_suffix
     suffix = "" if contract == "legacy" else f"_{contract}"
     # 本轮审查收敛：HTTP 财务参与形态进入持久维度缓存身份——iFinD 主源下
-    # 深研（HTTP 财务）与普通（MCP 财务）的维度投影来源不同，与阶段 0 快照
+    # 深研与普通业务的财务来源可能不同，与阶段 0 快照
     # /manager 进程键用同一参与判定分段（``http_financial_participation_
     # active``，含资格收敛）。**两种形态都带段**（参与 ``_httpfin``/不参与
     # ``_plain``）：第八轮审查——旧版本 HTTP 开启期的无后缀文件可能由深研
@@ -126,6 +131,9 @@ def _cache_path(stock_code: str, dim: str) -> str:
     # Raw financial and sector projections are independent of narration and tool history.
     from src.core.research_run import current_research
     run = current_research.get()
+    if dim in _SOURCE_LABEL_DIMS:
+        from src.search_service import search_policy_scope
+        suffix += "_web" + search_policy_scope(run.report_config if run and run.report_config else config)
     if run is not None and run.model_scope and dim not in {"fundamental", "sector"}:
         suffix += "_" + run.model_scope
     return os.path.join(_CACHE_DIR, f"{stock_code}{suffix}_{dim}.json")
@@ -150,7 +158,7 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
     if not isinstance(flow, dict):
         return False
     # CapitalDim 序列化后实际截至日字段名随 Pydantic 契约；兼容历史已保存载荷。
-    as_of = str(flow.get("as_of_date") or flow.get("as_of_date") or "")
+    as_of = str(flow.get("as_of_date") or "")
     expected = str(flow.get("expected_date") or "")
     if not as_of or not expected:
         return False
@@ -161,7 +169,20 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
         expected_day = _date.fromisoformat(expected[:10])
     except (ValueError, TypeError):
         return False
-    today = now if now is not None else _datetime.now().date()
+    from src.config import get_config
+    from src.core.trading_calendar import recent_completed_trading_sessions
+
+    if flow.get("requires_fresh_data"):
+        return False
+    # CapitalDim 不持久化渠道；旧的双开报告也须复核最新收盘日。
+    if flow.get("source") == "ifind" or flow.get("channel") in ("api", "mcp") or (
+        not flow.get("source") and get_config().financial_primary_source == "ifind"
+    ):
+        if as_of_day != expected_day or (now is not None and not isinstance(now, _datetime)):
+            return False
+        sessions = recent_completed_trading_sessions("cn", 1, current_time=now)
+        return bool(sessions and expected_day == sessions[0])
+    today = now.date() if isinstance(now, _datetime) else now or _datetime.now().date()
     if as_of_day > expected_day or expected_day > today:
         return False
     # 保存时证据仍"新鲜"（T_save ∈ {今天, 昨天}）才可无出站采信：T_now 相对
@@ -174,7 +195,12 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
     if as_of_day == expected_day:
         return True
     # 保存时 T-1 回退采用：仅当证据日 == 今天（T_now 仍 == T_save，as_of 仍合法）
-    return expected_day == today
+    if expected_day != today:
+        return False
+    # Choice 仍允许 T-1，但必须紧邻 T，不能接受任意更早的日期。
+    anchor = _datetime.combine(expected_day, _datetime.max.time())
+    pair = recent_completed_trading_sessions("cn", 2, current_time=anchor)
+    return pair == [expected_day, as_of_day]
 
 
 def valid_quote_price(price: Any) -> bool:
@@ -282,7 +308,10 @@ def load_cached_dim(
         return None  # 基本面及依赖维度的旧载荷可能含已丢失的零值/市值；本次迁移前载荷缺同财期资产负债/行业，重算
     if dim in _FUNDAMENTAL_MAPPING_DIMS:
         from src.config import get_config
-        if get_config().deep_research_cross_validate or (get_config().data_source_profile == "choice" and get_config().enable_ifind_mcp):
+        config = get_config()
+        if config.deep_research_cross_validate or (
+            config.data_source_profile == "choice" and (config.enable_ifind_mcp or config.financial_primary_source == "ifind")
+        ):
             return None  # 本次核验依赖当前读数，不能复用以前的high或派生评分
         if record.get("cross_validation_enabled") != bool(get_config().deep_research_cross_validate):
             return None

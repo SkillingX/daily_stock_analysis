@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -114,10 +115,12 @@ class TestRenderMarkdownWithFreshness(unittest.TestCase):
     def test_markdown_template_renders_fresh_badge(self) -> None:
         from src.services.report_renderer import render
 
-        result = self._make_result(as_of="2025-12-31")
-        out = render("markdown", [result], report_date="2026-07-08")
+        today = date.today()
+        as_of = f"{today.year - 1}-12-31"
+        result = self._make_result(as_of=as_of)
+        out = render("markdown", [result], report_date=today.isoformat())
         self.assertIsNotNone(out)
-        self.assertIn("2025-12-31", out)
+        self.assertIn(as_of, out)
         self.assertIn("📅", out)
         self.assertNotIn("⚠ 数据截至", out)
 

@@ -100,3 +100,20 @@ def normalize_code(raw: str) -> Optional[str]:
     if stripped is not None:
         return stripped
     return None
+
+
+def normalize_research_code(raw: str, *, require_stock_exchange: bool = False) -> Optional[str]:
+    """所有研究入口在去掉交易所之前核对个股身份，与供应商开关无关。"""
+    code = normalize_code(raw)
+    if not code or raw.strip() == code:
+        return code
+    from data_provider.ifind_daily_adapter import qualified_daily_identity
+    identity = raw.strip().upper().replace(" ", "")
+    if identity.startswith("SS"):
+        identity = "SH" + identity[2:]
+    if identity in {f"{code}.BJ", f"BJ{code}"}:
+        return code
+    expected = qualified_daily_identity(code)
+    if (expected or require_stock_exchange) and not (expected and qualified_daily_identity(identity) == expected):
+        return None
+    return code

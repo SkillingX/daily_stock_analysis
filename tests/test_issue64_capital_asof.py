@@ -10,7 +10,7 @@ T 已有值但窗口中间缺数不回退；连续两日缺/短窗口/非有限/
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -265,22 +265,13 @@ def test_t_minus_one_vertical_report_api_md_pdf_sse_consistency(
         tmp_path, monkeypatch, choice_transport,
     )
     try:
-        # 冻结收盘边界为最近已收盘交易日（收盘后语义）：T 与日历断言与运行时刻
-        # 无关地确定。周六/周日运行时先回退到周五——受控日历只含交易日，
-        # expected_t 必须有日历行，否则 T 无空值行、资金直接选周五为 T 且不回退，
-        # 与 expected_date/T-1 采用断言矛盾（PR #65 周末边界反例）。
-        today = date.today()
-        while today.weekday() >= 5:  # 周六=5，周日=6
-            today -= timedelta(days=1)
-        monkeypatch.setattr(ChoiceAdapter, "completed_day", staticmethod(lambda: today))
-        expected_t = today.isoformat()
-        # 升序 12 个应有交易日（跳过周末的真实交易日形态）：T 结尾，T-1 起连续 10 日完整。
-        trading_desc: List[str] = []
-        cursor = today
-        while len(trading_desc) < 12:
-            if cursor.weekday() < 5:  # 周一..周五
-                trading_desc.append(cursor.isoformat())
-            cursor -= timedelta(days=1)
+        # 与缓存边界使用同一交易日历，避免把元旦等工作日假期当成开市日。
+        from src.core.trading_calendar import recent_completed_trading_sessions
+        sessions = recent_completed_trading_sessions("cn", 12, current_time=datetime.combine(date.today(), datetime.max.time()))
+        assert sessions and len(sessions) == 12
+        monkeypatch.setattr(ChoiceAdapter, "completed_day", staticmethod(lambda: sessions[0]))
+        trading_desc = [day.isoformat() for day in sessions]
+        expected_t = trading_desc[0]
         calendar_asc = list(reversed(trading_desc))
         as_of_t1 = calendar_asc[-2]
 

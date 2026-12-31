@@ -173,7 +173,7 @@ def stage0_fundamental_cache_key(config: Any, code: str) -> str:
     身份段：完整 ``data_source_contract``（含 HTTP 开关段——阶段 0 随开关
     一次性失效重取）+ mapping/cv 版本 + ``_d``（零 Choice 收敛身份，Choice
     主源恒 0）+ ``_h``（HTTP 财务参与段——Choice 主源深研（HTTP 参与）与
-    普通专项（不参与）必须隔离，否则双向串缓存）。手拼此键的测试曾因参与
+    普通专项必须隔离，否则双向串缓存）。手拼此键的测试曾因参与
     段引入而全部失效——统一走本构造防再漂移。
     """
     from data_provider.base import ifind_deep_research_scope_active
@@ -182,10 +182,12 @@ def stage0_fundamental_cache_key(config: Any, code: str) -> str:
 
     deep_scope_cached = ifind_deep_research_scope_active(include_sector_flows=False)
     http_participating = http_financial_participation_active()
+    ordinary = "_ordinary" if getattr(config, "ordinary_http_financial_active", False) else ""
     return (
-        f"stage0_fund_{config.data_source_contract}"
+        f"stage0_fund_{config.data_source_contract}{config.profile_cache_suffix if config.http_profile_active else ''}"
+        f"{config.details_cache_suffix if config.http_details_active else ''}"
         f"_v{FUNDAMENTAL_MAPPING_VERSION}_cv{int(bool(config.deep_research_cross_validate))}"
-        f"_d{int(deep_scope_cached)}_h{int(http_participating)}_{code}"
+        f"_d{int(deep_scope_cached)}_h{int(http_participating)}{ordinary}_{code}"
     )
 
 

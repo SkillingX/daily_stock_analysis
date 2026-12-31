@@ -187,6 +187,9 @@ def test_legacy_sdk_request_gets_task_local_timeout_without_changing_other_calls
 @pytest.mark.parametrize("modern", [False, True])
 @pytest.mark.parametrize("module_name,class_name", [("ifind_fundamental_adapter", "IfindFetcher"), ("mx_mcp_adapter", "MxMcpFetcher")])
 def test_actual_mcp_session_uses_remaining_timeout_and_cancels_slow_tool(monkeypatch: pytest.MonkeyPatch, module_name: str, class_name: str, modern: bool) -> None:
+    from src.config import get_config
+    if class_name == "IfindFetcher":
+        monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     import asyncio
     import importlib
     from contextlib import asynccontextmanager
@@ -310,6 +313,8 @@ def install_real_mcp_mock_http(monkeypatch, *, slow_tool=False, slow_delete=Fals
 
 
 def test_ifind_requested_period_hint_keeps_actual_other_period(monkeypatch):
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     from data_provider.ifind_fundamental_adapter import IfindFetcher, IfindSource
     install_real_mcp_mock_http(monkeypatch)
     adapter = TushareIfindFundamentalAdapter(ifind_source=IfindSource(IfindFetcher(endpoint="https://fixture.invalid", token="fixture", timeout_seconds=1)))
@@ -323,6 +328,9 @@ def test_ifind_requested_period_hint_keeps_actual_other_period(monkeypatch):
 
 @pytest.mark.parametrize("module_name,class_name", [("ifind_fundamental_adapter","IfindFetcher"),("mx_mcp_adapter","MxMcpFetcher")])
 def test_real_sdk_does_not_start_cleanup_io_past_deadline(monkeypatch, module_name, class_name):
+    from src.config import get_config
+    if class_name == "IfindFetcher":
+        monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     import importlib
     calls = install_real_mcp_mock_http(monkeypatch, slow_tool=True, slow_delete=True)
     cls = getattr(importlib.import_module("data_provider."+module_name), class_name)

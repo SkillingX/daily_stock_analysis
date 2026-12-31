@@ -16,6 +16,7 @@ import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ifind_daily"
 NOW = datetime(2026, 11, 8, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+SPECIALIST_ANCHOR = date(2026, 12, 2)
 LATEST_SESSION = date(2026, 11, 6)
 SESSIONS_NEWEST_FIRST = [LATEST_SESSION, date(2026, 11, 5), date(2026, 11, 4)]
 

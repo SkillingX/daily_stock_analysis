@@ -24,6 +24,7 @@ import pandas as pd
 import numpy as np
 
 from src.config import get_config
+from src.core.intraday_volume import ordered_daily_bars
 
 logger = logging.getLogger(__name__)
 
@@ -215,13 +216,13 @@ class StockTrendAnalyzer:
         """
         result = TrendAnalysisResult(code=code)
         
-        if df is None or df.empty or len(df) < 20:
+        if df is not None and not df.empty and "date" in df.columns:
+            df = ordered_daily_bars(df)
+
+        if df is None or df.empty or "date" not in df.columns or len(df) < 20:
             logger.warning(f"{code} 数据不足，无法进行趋势分析")
             result.risk_factors.append("数据不足，无法完成分析")
             return result
-        
-        # 确保数据按日期排序
-        df = df.sort_values('date').reset_index(drop=True)
         
         # 计算均线
         df = self._calculate_mas(df)

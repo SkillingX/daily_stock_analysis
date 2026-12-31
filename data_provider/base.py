@@ -159,6 +159,15 @@ def _capital_block_status(flow_status: Any) -> str:
     return "partial"
 
 
+def stock_identity_mismatch(raw: str) -> bool:
+    """在去掉交易所前排除会被误认成沪深个股的指数或冲突代码。"""
+    from .ifind_daily_adapter import qualified_daily_identity
+
+    normalized = normalize_stock_code(raw)
+    return (normalized != raw and qualified_daily_identity(normalized) is not None
+            and qualified_daily_identity(raw) is None)
+
+
 @require(
     lambda stock_code: isinstance(stock_code, str) and len(stock_code.strip()) > 0,
     "stock_code must be a non-empty string",
@@ -907,7 +916,7 @@ def _prior_products_period_disqualified(prior: "ProductSegments", current_period
     return None
 
 
-def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: float, config: Any, include_holders: bool = True, include_company: bool = False, deep_identity: bool = False, products_deadline: float | None = None) -> Dict[str, Any]:
+def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: float, config: Any, include_holders: bool = True, include_company: bool = False, deep_identity: bool = False, products_deadline: float | None = None, report_date: str | None = None) -> Dict[str, Any]:
     """主营/股东已有合格 iFinD 结果时，跳过对应 Choice 查询并带回结果。
 
     ``include_company``（issue #73，深研 scope）：公司事实改由 iFinD 提供
@@ -935,7 +944,11 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
     from data_provider.ifind_fundamental_adapter import IfindFetcher, ProductSegments
 
     period = next((reading.period for reading in readings.values() if getattr(reading, "period", None)), None)
-    fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds)
+    http_details = config.http_details_active
+    if http_details:
+        period = report_date or period
+    fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds,
+                           allow_http_details=http_details)
     omitted: list[str] = []
     payload: Dict[str, Any] = {}
     errors: list[str] = []
@@ -993,13 +1006,13 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                 payload["product_segments"] = products.model_dump(mode="json")
         elif products.errors:
             errors.append(f"ifind:products:{','.join(products.errors)}")
-            if deep_identity:
+            if deep_identity or http_details:
                 # v6/v7：资格失败状态随 research 共享（business 不因缺键另查
                 # 默认年报；含错误的聚合不写缓存，无跨报告负缓存）。
                 payload["product_segments"] = products.model_dump(mode="json")
     except SourceReadError as exc:
         errors.append(f"ifind:products:{exc.reason_code}")
-        if deep_identity:
+        if deep_identity or http_details:
             # v6/v7：供应商失败（timeout/权限/额度/认证/invalid_response）状态
             # 随 research 共享并保留真实原因——business 复用失败，不再旁路
             # latest_annual；报告内复用（错误聚合不缓存），新 run/强刷可恢复。
@@ -1081,7 +1094,7 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                 pass
             else:
                 combined = tuple(dict.fromkeys((*products_no_data, *prior.no_data_periods)))
-                if prior.items and not prior.errors:
+                if prior.items and (not prior.errors or http_details):
                     # v6：采纳前校验**实际**返回财期——全部 items 一致、严格早于
                     # 本次研究期、非未来；请求的候选日期不替代回显日期。不合格
                     # 保留本期无覆盖与已取得公司/财务/资金，记录准确原因，不把
@@ -1091,7 +1104,9 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                         payload["product_segments"] = prior.model_copy(update={
                             "no_data_periods": combined,
                             "earlier_period_reference": True,
+                            "errors": [f"prior:{reason}" for reason in prior.errors],
                         }).model_dump(mode="json")
+                        errors.extend(f"ifind:products_prior:{reason}" for reason in prior.errors)
                     else:
                         errors.append(f"ifind:products_prior:{disqualified}")
                         _mark_prior_failure((disqualified,))
@@ -1123,7 +1138,9 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
     try:
         holders = fetcher.shareholders(code, period, deadline=deadline)
         if holders.items and not holders.errors:
-            omitted.extend(["AHOLDER", "AHOLDERTYPE", "HOLDNAMER", "HOLDPCTR"])
+            if not http_details:
+                omitted.extend(["AHOLDER", "AHOLDERTYPE"])
+            omitted.extend(["HOLDNAMER", "HOLDPCTR"])
             payload["shareholder_details"] = holders.model_dump(mode="json")
         elif holders.errors:
             errors.append(f"ifind:holders:{','.join(holders.errors)}")
@@ -1202,18 +1219,10 @@ class DataFetcherManager:
             tushare_token = os.getenv("TUSHARE_TOKEN")
         except Exception:  # noqa: BLE001
             tushare_token = None
-        # The iFinD fallback creates a daemon thread + MCP session on
-        # first use. Only spin it up when both endpoint and token are
-        # configured; tests that do not mock ``_tushare_ifind_adapter``
-        # get a no-op adapter and stay network-free.
+        # 旧 manager 可跨账号重载，仅在实际读取时解析 iFinD 客户端。
         from src.config import get_config
         choice_profile = get_config().data_source_profile == "choice"
-        ifind_source: Optional[Any] = None
-        try:
-            if not choice_profile and os.getenv("IFIND_MCP_TOKEN") and os.getenv("IFIND_MCP_ENDPOINT"):
-                ifind_source = IfindSource(fetcher=IfindFetcher.get_instance())
-        except Exception:  # noqa: BLE001
-            ifind_source = None
+        ifind_source = None if choice_profile else IfindSource(from_config=True)
         self._tushare_ifind_adapter = TushareIfindFundamentalAdapter(
             ifind_source=ifind_source, tushare_token=tushare_token
         )
@@ -2031,6 +2040,8 @@ class DataFetcherManager:
         end_date: Optional[str] = None,
         days: int = 30,
         constraint_source: Optional[str] = None,
+        *,
+        from_stock_window: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2047,9 +2058,10 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            from_stock_window: 仅当前个股共享窗口取数传入，同股罗盘等直接调用不继承授权。
             constraint_source: 来源约束（issue #94）。已采用日线窗口未被替换前，
                 换源候选注定被上层跨源整窗一致性保护拒绝；约束生效时只有同名
-                数据源（含 iFinD 预置尝试仅当约束为 ``IfindDailyFetcher``）出站，
+                数据源（含 MCP 或 HTTP 各自的日线来源名）出站，
                 其余候选跳过并在错误摘要中如实记录「未出站」。尝试级预算预留、
                 fallback_to / 数据源切换 / 剩余未尝试计数等预算与诊断均按受约束
                 后的真实候选链计算，不为被排除候选预留或报告。不改变任何候选
@@ -2245,81 +2257,43 @@ class DataFetcherManager:
             )
             raise DataFetchError(error_summary)
 
-        # issue #86：启用且合格（证券 + 日历 + 当前最新已完成交易日口径）时，
-        # iFinD 现金分红前复权日线在既有候选链之前尝试一次；失败/不合格/日历
-        # 不可用/历史目标均不打乱既有候选相对次序，真实原因保留在 errors。
-        # issue #94：来源约束为 IfindDailyFetcher 时才参与，其余约束跳过预置尝试。
-        # issue #91：MCP 预置尝试失败后，标准 HTTP 同口径候选在既有候选链
-        # （东财优先）之前作为第二预置尝试；约束语义与预算诊断与 MCP 相同。
-        # 第十三轮：HTTP 候选的 prepare 提前到 MCP 尝试之前——MCP 失败诊断
-        # 的下一跳按**当前证券（第十九轮段级后为沪深普通股资格段）+ 截止日
-        # 期 + 实际候选可用性（含健康熔断）**计算，非资格证券不误写「下一跳
-        # HTTP」。
-        # 第十四轮：可用性观察改用 `peek_available`（纯读、不消耗 HALF_OPEN
-        # 探测名额）——诊断不得为观察预消费有副作用的出站配额；真正出站的
-        # 取号只发生在 `_attempt_preset_daily_source` 内的一次 `is_available`。
-        http_attempt = None
+        # 日线专用授权不改变财务等深研入口。先过滤固定来源，再按策略排序，
+        # 让实际出站、整窗扩展和失败诊断共同使用同一候选顺序。
         from .ifind_http_daily_adapter import http_preset_scope_active
+        from src.config import get_config
+        from src.services.history_loader import ordinary_http_daily_scope
 
-        # 第二十二轮：HTTP 预置仅个股深研执行上下文参与（`current_research`
-        # 活跃；预警/回测/罗盘/定时任务等非深研调用保持既有候选顺序，零
-        # HTTP 出站）。MCP 预置保持既有行为不动；扩窗换源约束只发生在深研
-        # 上下文内，无「非深研 + 显式约束」的生产调用（已核实），门不构成
-        # 约束路径绕过。
-        if (
-            market == "cn"
-            and http_preset_scope_active()
-            and (
-                not constraint_source or constraint_source == "IfindHttpDailyFetcher"
-            )
-        ):
-            http_attempt = self._prepare_ifind_http_daily_attempt(raw_stock_code, end_date)
-        http_ready = (
-            http_attempt is not None
-            and self._daily_source_health.peek_available(
-                self._daily_health_key(http_attempt[0], market)
-            )
-        )
+        presets: List[Tuple[BaseFetcher, str, str]] = []
         if market == "cn" and (
             not constraint_source or constraint_source == "IfindDailyFetcher"
         ):
-            ifind_attempt = self._prepare_ifind_daily_attempt(raw_stock_code, end_date)
-            if ifind_attempt is not None:
-                # MCP 失败后的实际下一跳（第五轮修正 + 第十三轮精确化）：无
-                # 约束且 HTTP 候选真实可参与（深研上下文 + prepare 通过 +
-                # 熔断可用）时是 HTTP 预置尝试，否则是通用链首源（HTTP 关闭/
-                # 非资格/非深研/熔断时的既有语义）；约束生效时无兜底，不虚构
-                # fallback。
-                if not constraint_source:
-                    mcp_fallback = (
-                        "IfindHttpDailyFetcher"
-                        if http_ready
-                        else (fetchers[0].name if fetchers else None)
-                    )
-                else:
-                    mcp_fallback = None
-                adopted = self._attempt_preset_daily_source(
-                    ifind_attempt[0], ifind_attempt[1], start_date, ifind_attempt[2],
-                    days, errors, market, outer_daily_deadline, fetchers=fetchers,
-                    has_fallback=not constraint_source,
-                    attempt_label=f"现金分红前复权日线（窗口截止 {ifind_attempt[2]}）",
-                    fallback_to=mcp_fallback,
-                )
-                if adopted is not None:
-                    return adopted
-        if http_attempt is not None:
-            # HTTP 失败后的实际下一跳是通用链首源；约束生效时无兜底。
-            http_fallback = (
-                (fetchers[0].name if fetchers else None)
-                if not constraint_source
-                else None
+            mcp_daily = self._prepare_ifind_daily_attempt(raw_stock_code, end_date)
+            if mcp_daily is not None:
+                presets.append(mcp_daily)
+        if (
+            market == "cn"
+            and (not constraint_source or constraint_source == "IfindHttpDailyFetcher")
+            and (http_preset_scope_active() or (from_stock_window and ordinary_http_daily_scope(raw_stock_code)))
+        ):
+            http_daily = self._prepare_ifind_http_daily_attempt(raw_stock_code, end_date)
+            if http_daily is not None:
+                presets.append(http_daily)
+                if getattr(get_config(), "ifind_http_daily_first", False):
+                    presets.reverse()
+
+        for index, (preset, identity, clamped_end) in enumerate(presets):
+            # 诊断只读熔断状态，不消耗 HALF_OPEN 探测名额。
+            next_source = next(
+                (candidate.name for candidate, _, _ in presets[index + 1:]
+                 if self._daily_source_health.peek_available(self._daily_health_key(candidate, market))),
+                fetchers[0].name if fetchers and not constraint_source else None,
             )
+            prefix = "标准 HTTP " if preset.name == "IfindHttpDailyFetcher" else ""
             adopted = self._attempt_preset_daily_source(
-                http_attempt[0], http_attempt[1], start_date, http_attempt[2],
-                days, errors, market, outer_daily_deadline, fetchers=fetchers,
-                has_fallback=not constraint_source,
-                attempt_label=f"标准 HTTP 现金分红前复权日线（窗口截止 {http_attempt[2]}）",
-                fallback_to=http_fallback,
+                preset, identity, start_date, clamped_end, days, errors, market,
+                outer_daily_deadline, fetchers=fetchers, has_fallback=next_source is not None,
+                attempt_label=f"{prefix}现金分红前复权日线（窗口截止 {clamped_end}）",
+                fallback_to=next_source,
             )
             if adopted is not None:
                 return adopted
@@ -4631,6 +4605,8 @@ class DataFetcherManager:
                 reason="fundamental pipeline disabled",
             )
 
+        if stock_identity_mismatch(stock_code):
+            return self._build_market_not_supported("cn", "iFinD security identity mismatch")
         stock_code = normalize_stock_code(stock_code)
         market = _market_tag(stock_code)
         is_etf = _is_etf_code(stock_code)
@@ -5236,12 +5212,9 @@ class DataFetcherManager:
         deep_scope_key = ifind_deep_research_scope_active(include_sector_flows)
         # 第二十四轮：财务聚合缓存身份不含 HTTP 日线开关段（与日线口径无关，
         # 开关翻转不再触发财务重取）；深研维度/报告缓存身份保持完整契约。
-        # 本轮审查收敛：HTTP 财务快照仅个股深研执行上下文出站——参与形态的
-        # 缓存键附加 HTTP 段（来源随开关变化），非深研键不受开关影响（段用
-        # 统一参与判定 ``http_financial_participation_active``，与阶段 0 持久
-        # 快照/维度持久缓存一致）。
+        # 普通策略已进入财务契约，深研另按参与资格分段。
         key = f"{config.financial_cache_contract}|{self._get_fundamental_cache_key(code, budget_seconds, include_sector_flows=include_sector_flows)}|d{int(deep_scope_key)}"
-        if http_financial_participation_active():
+        if not config.ordinary_http_financial_active and http_financial_participation_active():
             key += "-http-fin-v1"
         refresh = financial_refresh.get()
         self._prune_fundamental_cache(config.fundamental_cache_ttl_seconds, config.fundamental_cache_max_entries)
@@ -5250,9 +5223,15 @@ class DataFetcherManager:
                 cached = self._fundamental_cache.get(key)
                 if cached is not None:
                     context = cast(Dict[str, Any], cached["context"])
-                    # issue #64/B2：资金日期边界只在深研 false-scope 读取点强制；
-                    # 普通消费者（include_sector_flows=True）按既有契约原样返回。
-                    return self._capital_within_adoption_boundary(context) if not include_sector_flows else context
+                    flow = ((context.get("capital_flow") or {}).get("data") or {}).get("stock_flow") or {}
+                    if not include_sector_flows:
+                        return self._capital_within_adoption_boundary(context)
+                    if flow.get("source") != "ifind" and flow.get("channel") not in ("api", "mcp"):
+                        return context
+                    # 普通入口无深研补查阶段，iFinD 各渠道跨收盘时重新取数。
+                    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+                    if capital_block_within_date_boundary(flow):
+                        return context
         if _is_etf_code(code):
             return self._build_market_not_supported("cn", "Choice financial reports are not applicable to ETFs")
         if run is not None:
@@ -5281,18 +5260,18 @@ class DataFetcherManager:
         # 否则深研/非深研结果互串）。HTTP 段用统一参与判定（与读取键/阶段 0
         # 快照/维度缓存一致），非深研键不受开关影响。
         key = f"{config.financial_cache_contract}|{self._get_fundamental_cache_key(code, budget_seconds, include_sector_flows=include_sector_flows)}|d{int(ifind_deep_research_scope_active(include_sector_flows))}"
-        if http_financial_participation_active():
+        if not config.ordinary_http_financial_active and http_financial_participation_active():
             key += "-http-fin-v1"
         from data_provider.cross_source_validator import AnchorQuality, AnchorReading, SourceReadError, adopted_field_record, normalize_report_period, p1_single_source_eligible, reading_input_reasons
-        prefer_ifind = config.financial_primary_source == "ifind"
+        # 未授权 HTTP 的入口在 MCP 关闭时保留 Choice 基线。
+        prefer_ifind = config.financial_primary_source == "ifind" and (
+            config.enable_ifind_mcp or http_financial_participation_active()
+        )
         readings: dict[str, AnchorReading] = {}
         source_error = None
         if prefer_ifind:
             try:
                 if http_financial_participation_active():
-                    # 标准 HTTP 财务快照仅在「开关+个股深研执行上下文」同时
-                    # 成立时参与（与缓存身份段同判定）；普通基本面专项不因
-                    # 该开关改变数据源。
                     from data_provider.ifind_http_daily_adapter import financial_snapshot_with_fallback
 
                     readings = financial_snapshot_with_fallback(
@@ -5327,6 +5306,7 @@ class DataFetcherManager:
         ifind_capital_flow: Dict[str, Any] | None = None
         ifind_info_error: str | None = None
         research_omit: tuple[str, ...] = ()
+        http_profile = config.http_profile_active
         info_batch_attempted = False
         if prefer_ifind and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
             info_batch_attempted = True
@@ -5335,9 +5315,14 @@ class DataFetcherManager:
             # 给资金窗口留有界机会；不重置全局截止时间，不加队列。
             flow_budget = min(config.fundamental_fetch_timeout_seconds, budget / 3)
             try:
-                info = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds).current_info_snapshot(
-                    code, deadline=deadline - flow_budget,
-                )
+                if http_profile:
+                    from data_provider.ifind_http_daily_adapter import ifind_http_current_info
+                    info = ifind_http_current_info(code, deadline=deadline - flow_budget)
+                    valuation_rejections.update(info["rejections"])
+                else:
+                    info = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds).current_info_snapshot(
+                        code, deadline=deadline - flow_budget,
+                    )
             except SourceReadError as exc:
                 ifind_info_error = f"ifind:current_info:{exc.reason_code}"
             except ResearchStopped:
@@ -5388,13 +5373,9 @@ class DataFetcherManager:
         # 超时；HTTP 开启但凭据/资格不满足同样不虚占）。预留自总 deadline
         # 划出，不延长总上限。
         eligible_timeouts: List[float] = []
-        from data_provider.ifind_http_daily_adapter import ifind_http_daily_enabled
-
         if config.enable_ifind_mcp:
             eligible_timeouts.append(float(config.ifind_mcp_timeout_seconds))
-        # HTTP 交叉验证份额仅实际参与形态计入（``http_financial_participation_
-        # active`` 已含资格收敛：开关+深研上下文+profile+凭据+timeout）——
-        # 非深研、HTTP 关闭或凭据不满足时不虚占。
+        # 仅为当前入口实际参与的 HTTP 核验预留预算。
         if http_financial_participation_active():
             eligible_timeouts.append(float(config.ifind_http_timeout_seconds))
         verification_budget = (
@@ -5415,7 +5396,7 @@ class DataFetcherManager:
         # participation_active``，与公司 API 出站同资格）：HTTP 关闭/缺凭据
         # 时公司 HTTP 不出站、预留无受益方，PB/主营保持原阶段截止；非深研
         # 消费者不套用（公司资料走 Choice 可选补查，基线行为不变）。
-        reserve_scope = deep_scope and http_financial_participation_active()
+        reserve_scope = deep_scope and (http_financial_participation_active() or http_profile)
         company_reserve = 0.0
         optional_deadline = deadline
         if reserve_scope:
@@ -5425,7 +5406,8 @@ class DataFetcherManager:
                     8.0, remaining_for_optional * 0.3,
                     float(config.fundamental_fetch_timeout_seconds))
                 optional_deadline = deadline - company_reserve
-        if deep_scope and "pb_ratio" not in valuation_records and time.monotonic() < optional_deadline and not (run and (run.stop_reason or run.finalized)):
+        # 专用 MRQ 不以 MCP 最新 PB 代填。
+        if deep_scope and not http_profile and "pb_ratio" not in valuation_records and time.monotonic() < optional_deadline and not (run and (run.stop_reason or run.finalized)):
             # issue #73（返修）：聚合批次未取得合格 PB（含已知中证/% 误映射变体）
             # 时，用 root 已捕获验证过的单指标定向问句做每报告至多一次有界补全：
             # 同绝对预算（不新增预算，可选前序截止内既有 single_fetch 共享——同
@@ -5570,17 +5552,18 @@ class DataFetcherManager:
         if ifind_info_error:
             snapshot.setdefault("errors", []).append(ifind_info_error)
         ifind_research: Dict[str, Any] = {}
-        if prefer_ifind and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
+        if (prefer_ifind or config.http_details_active) and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
             # issue #64：深研 scope（include_sector_flows=False）同时禁 iFinD 股东隐式出站；
             # issue #73：深研身份内公司事实改由 iFinD 提供（include_company），非深研
             # false-scope 调用者保持 Choice 公司补查（基线行为）。主营初查仅在 HTTP
             # 实际参与形态用缩短后的可选前序截止（公司预留），其余出站与全局
             # 停止检查仍用原阶段截止。
             ifind_research = _ifind_research_omissions(
-                code, readings, deadline, config,
+                code, readings, choice_deadline, config,
                 include_holders=include_sector_flows, include_company=deep_scope,
-                deep_identity=deep_scope,
+                deep_identity=deep_scope or (config.http_details_active and run is not None and not include_sector_flows),
                 products_deadline=optional_deadline if reserve_scope else None,
+                report_date=snapshot.get("report_date"),
             )
             research_omit = research_omit + tuple(ifind_research.pop("omit", ()))
         if not deep_scope and time.monotonic() < choice_deadline and not (run and (run.stop_reason or run.finalized)):
@@ -5642,13 +5625,7 @@ class DataFetcherManager:
             except ResearchStopped:
                 pass
         cross_validation = None
-        # 第三十一/四十四轮 + 本轮审查收敛：标准 HTTP API 财务快照仅在个股
-        # 深研执行上下文参与（``http_preset_scope_active``，与概念候选门同
-        # 语义）——深研身份下 MCP 关闭（choice 主源 + ENABLE_IFIND_HTTP_API）
-        # 时 API 仍是合法次源补充候选（经 fallback：API 优先 → MCP 兜底
-        # [未配置即跳过] → 既有同期补充契约）；非深研普通业务保持 MCP 原路径
-        # （HTTP 接入前旧行为：段门仅 enable_ifind_mcp、readings 走 MCP 快照
-        # 直调），不因 HTTP 开关改变数据源。
+        # HTTP 可以独立提供同财期读数，MCP 关闭时不参与补缺或核验。
         _http_scope_active = http_financial_participation_active()
         if config.enable_ifind_mcp or _http_scope_active:
             from data_provider.cross_source_validator import CrossSourceValidator, SnapshotSource, adopted_field_record, reading_from_field_record, reading_input_reasons, select_current_financials
@@ -5671,7 +5648,7 @@ class DataFetcherManager:
                     except ResearchStopped:
                         pass
                 else:
-                    # 非深研：MCP 快照直调（旧行为）；MCP 未配置时
+                    # HTTP 未授权：MCP 快照直调（旧行为）；MCP 未配置时
                     # SourceReadError(invalid_configuration) 走同一 except 隔离。
                     try:
                         readings = fetcher.financial_snapshot(
@@ -5684,8 +5661,23 @@ class DataFetcherManager:
                         pass
             primary = {}
             choice_readings = {}
-            candidate_periods = {reading.period for reading in readings.values() if reading.period}
-            supplement_period = snapshot.get("report_date") or (next(iter(candidate_periods)) if len(candidate_periods) == 1 else None)
+            supplement_period = snapshot.get("report_date")
+            if not prefer_ifind and _http_scope_active:
+                # Choice 缺失时只让合格损益决定主期，不让旧期余额或比率否决本期。
+                if not supplement_period:
+                    income = {k: v for k, v in readings.items() if k in ("revenue", "net_profit")}
+                    supplement_period, selected_income = select_current_financials(income, {})
+                    if supplement_period:
+                        snapshot["report_date"] = snapshot["growth"]["report_date"] = supplement_period
+                        snapshot["growth"]["disclosure_date"] = next(
+                            (r.disclosed_at for r in selected_income.values() if r.disclosed_at), None)
+                if supplement_period and not snapshot["growth"].get("balance_sheet"):
+                    balance = _qualified_ifind_balance(readings, supplement_period)
+                    if balance is not None:
+                        snapshot["growth"]["balance_sheet"] = balance
+            elif not supplement_period:
+                candidate_periods = {reading.period for reading in readings.values() if reading.period}
+                supplement_period = next(iter(candidate_periods)) if len(candidate_periods) == 1 else None
             for field in fetcher.financial_fields:
                 reading = reading_from_field_record(snapshot["growth"].get(field), snapshot["field_meta"].get(field))
                 if reading is not None:
@@ -5864,17 +5856,31 @@ class DataFetcherManager:
         from data_provider.mx_data_adapter import financial_refresh
         from src.core.research_run import current_research
         config = get_config()
-        if config.data_source_profile != "choice" or not config.enable_ifind_mcp:
+        if section not in ("products", "holders"):
+            raise ValueError("unsupported iFinD research section")
+        use_http = config.http_details_enabled
+        if use_http:
+            from data_provider.ifind_http_daily_adapter import _parent_cancel_gate
+            _parent_cancel_gate()
+            if active_run := current_research.get():
+                active_run.check()
+        if config.data_source_profile != "choice" or not (config.enable_ifind_mcp or use_http):
             return {}
+        if use_http:
+            from data_provider.ifind_http_daily_adapter import http_qualified_identity
+            if not http_qualified_identity(stock_code):
+                return {"source": "ifind", "coverage": "partial", "items": [], "errors": ["ifind:permission_denied"]}
         stock_code = normalize_stock_code(stock_code)
-        key = f"{config.financial_cache_contract}|ifind_{section}|{stock_code}|{period or 'latest_annual'}"
+        suffix = config.details_cache_suffix if use_http and not config.http_details_active else ""
+        key = f"{config.financial_cache_contract}{suffix}|ifind_{section}|{stock_code}|{period!r}"
         refresh = financial_refresh.get()
         self._prune_fundamental_cache(config.fundamental_cache_ttl_seconds, config.fundamental_cache_max_entries)
         with self._fundamental_cache_lock:
             cached = self._fundamental_cache.get(key)
             if cached is not None and not (refresh and refresh[0] == stock_code):
                 return cast(Dict[str, Any], cached["context"])
-        deadline = min(deadline, time.monotonic() + config.ifind_mcp_timeout_seconds) if deadline is not None else time.monotonic() + config.ifind_mcp_timeout_seconds
+        limit = time.monotonic() + (config.ifind_http_timeout_seconds if use_http else config.ifind_mcp_timeout_seconds)
+        deadline = min(deadline, limit) if deadline is not None else limit
 
         def _fetch() -> Dict[str, Any]:
             fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds)
@@ -5882,8 +5888,8 @@ class DataFetcherManager:
             return dataset.model_dump(mode="json")
 
         run = current_research.get()
-        # Issue #51: the supplier outbound is shared inside IfindFetcher.query,
-        # including the known failure. This cache stores only a qualified success.
+        # MCP query 与 HTTP read_details 均按报告共享，包括已知失败。
+        # 进程缓存只保留合格结果。
         try:
             result = _fetch()
         except SourceReadError as exc:
@@ -5905,6 +5911,8 @@ class DataFetcherManager:
         from src.config import get_config
 
         config = get_config()
+        if stock_identity_mismatch(stock_code):
+            return self._build_fundamental_block("not_supported", {}, [], ["security identity mismatch"])
         stock_code = normalize_stock_code(stock_code)
         timeout = float(
             budget_seconds

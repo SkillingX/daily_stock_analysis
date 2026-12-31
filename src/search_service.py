@@ -6,7 +6,7 @@ A股自选股智能分析系统 - 搜索服务模块
 
 职责：
 1. 提供统一的新闻搜索接口
-2. 支持套餐搜索（MiniMax Web Search、智谱 Coding Plan）
+2. 支持套餐搜索（MiniMax、智谱）和显式授权的火山 Web 搜索
 3. 多 Key 负载均衡和故障转移
 4. 搜索结果缓存和格式化
 """
@@ -18,10 +18,11 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Annotated, List, Dict, Any, Literal, Optional, Tuple, cast
+from typing import Callable, Annotated, List, Dict, Any, Literal, Optional, Tuple, cast
 from itertools import cycle
 from urllib.parse import unquote, urlparse
 import requests
@@ -174,6 +175,7 @@ class BaseSearchProvider(ABC):
     """搜索引擎基类"""
 
     requires_api_key = True
+    authorized: Optional[Callable[[], bool]] = None
 
     def __init__(self, api_keys: List[str], name: str):
         """
@@ -260,6 +262,8 @@ class BaseSearchProvider(ABC):
         deadline = request_deadline.get()
         if deadline is not None and time.monotonic() >= deadline:
             return SearchResponse(query=query, results=[], provider=self.name, success=False, error_message="搜索时限耗尽", error_category="timeout")
+        if self.authorized and not self.authorized():
+            return SearchResponse("", [], self.name, False, "搜索授权已变更", error_category="invalid_configuration")
         api_key = api_key or self._get_next_key()
         if not api_key and self.requires_api_key:
             return SearchResponse(
@@ -277,6 +281,8 @@ class BaseSearchProvider(ABC):
             response = self._do_search(
                 query, api_key, max_results, days=days, **search_kwargs
             )
+            if self.authorized and not self.authorized():
+                return SearchResponse("", [], self.name, False, "搜索授权已变更", error_category="invalid_configuration")
             response.search_time = time.time() - start_time
             if not response.success and run is not None:
                 run.check()
@@ -326,6 +332,16 @@ class BaseSearchProvider(ABC):
             SearchResponse 对象
         """
         return self._execute_search(query, max_results=max_results, days=days)
+
+
+def _public_search_url(url: str) -> bool:
+    from src.services.sector_research import validate_public_http_url
+    from src.utils.sanitize import _is_sensitive_url
+
+    return validate_public_http_url(url)[0] and not _is_sensitive_url(url) and not re.search(
+        r"[?&#;](?:token|auth|auth_key|signature|sig|key|ossaccesskeyid|x-amz-[^=]+|x-tos-[^=]+)=",
+        unquote(url), re.I,
+    )
 
 
 class _ZhipuSearchItem(BaseModel):
@@ -379,10 +395,17 @@ class ZhipuSearchProvider(BaseSearchProvider):
             coro = request() if timeout <= 0 else asyncio.wait_for(request(), timeout)
             raw = asyncio.run(coro)
             items = TypeAdapter(list[_ZhipuSearchItem]).validate_python(raw, strict=True)
-            results = [SearchResult(title=item.title, snippet=item.content[:1500], url=item.link, source=urlparse(item.link).netloc, published_date=item.published_date) for item in items[:max_results]]
-            # issue #173 复审：校验通过的合法空载荷是成功空结果，不是失败
-            # （修复前 success=bool(results) 把合法空误标为失败）。
-            return SearchResponse(query=query, results=results, provider=self.name, success=True)
+            selected = items[:max_results]
+            results = [
+                SearchResult(title=item.title, snippet=item.content[:1500], url=item.link,
+                             source=urlparse(item.link).netloc, published_date=item.published_date)
+                for item in selected if _public_search_url(item.link)
+            ]
+            malformed = len(selected) - len(results)
+            if malformed and not results:
+                return SearchResponse(query, [], self.name, False, "zhipu:invalid_response",
+                                      malformed_rows=malformed, error_category="invalid_response")
+            return SearchResponse(query, results, self.name, malformed_rows=malformed)
         except Exception as exc:
             if run := current_research.get():
                 run.check()
@@ -630,7 +653,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
                 if not isinstance(title_val, str) or not title_val.strip():
                     malformed_rows += 1
                     continue
-                if not isinstance(link_val, str) or not link_val.strip():
+                if not isinstance(link_val, str) or not _public_search_url(link_val):
                     malformed_rows += 1
                     continue
                 snippet_val = item.get("snippet")
@@ -773,6 +796,236 @@ class MiniMaxSearchProvider(BaseSearchProvider):
             return domain or "未知来源"
         except Exception:
             return "未知来源"
+
+
+def search_policy_scope(config: Any) -> str:
+    """Opaque scope for in-memory services and report cache isolation."""
+    from data_provider.ifind_http_daily_adapter import _credential_fingerprint
+
+    return _credential_fingerprint(json.dumps([str(getattr(config, name, None)) for name in (
+        "coding_plan_search_provider", "volc_search_api_key", "volc_search_daily_limit",
+        "zhipu_fallback_daily_limit", "zhipu_api_key", "minimax_api_keys", "database_path",
+        "news_strategy_profile", "news_max_age_days", "news_verify_source_dates",
+    )]))
+
+
+class _VolcItem(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True, str_strip_whitespace=True)
+    Title: Annotated[str, Field(min_length=1)]
+    Url: str
+    Summary: str | None = None
+    Snippet: str | None = None
+    PublishTime: str | None = None
+
+
+class VolcSearchProvider(BaseSearchProvider):
+    """A single Web slot. Only transient transport failures may spend a standby slot."""
+
+    def __init__(self, config: Any) -> None:
+        super().__init__([config.volc_search_api_key.strip()], "Volc")
+        self.limit = config.volc_search_daily_limit
+        self.standby_limit = config.zhipu_fallback_daily_limit
+        key = (config.zhipu_api_key or "").strip()
+        self.standby = ZhipuSearchProvider([key]) if key and self.standby_limit > 0 else None
+
+    @staticmethod
+    def _reserve(provider: str, limit: int, fingerprint: str) -> tuple[int, str]:
+        from sqlalchemy import text
+        from src.storage import WebSearchReservation as Slot, get_db
+
+        with get_db().get_session() as session:
+            bind = session.get_bind()
+            if bind.dialect.name != "sqlite" or bind.url.database in (None, "", ":memory:"):
+                return 0, "invalid_configuration"
+            # One short writer transaction across Web and Scheduler. Never reclaim an
+            # ambiguous debit after a crash. Suppress concurrent identical requests.
+            session.execute(text("BEGIN IMMEDIATE"))
+            day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            slots = session.query(Slot).filter_by(provider=provider, day=day)
+            used = slots.count()
+            if used >= limit:
+                return 0, "quota_exhausted"
+            now = time.time()
+            if slots.filter_by(fingerprint=fingerprint, outcome="reserved").filter(Slot.started > now - 60).first():
+                return 0, "in_flight"
+            slot = Slot(day=day, provider=provider, fingerprint=fingerprint, started=now)
+            session.add(slot)
+            session.flush()
+            slot_id = int(slot.id)
+            session.commit()
+            if used < limit * 0.8 <= used + 1:
+                logger.warning("%s 搜索已预占日预算的至少 80%%", provider)
+            return slot_id, ""
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        import httpx
+        from hashlib import sha256
+        from src.patches.eastmoney_patch import request_deadline
+        from src.storage import WebSearchReservation, get_db
+
+        def fail(reason: str) -> SearchResponse:
+            return SearchResponse(query, [], name, False, reason, error_category=reason)
+
+        name = self.name
+        if (not query.strip() or len(query) > 160 or re.search(
+                r"[\r\n@={}<>]|://|\b(?:bearer|password|token|sk-|api[_ -]?key)|私密|内部|持仓|账户|密码|密钥|机密|未公开|[a-z0-9_-]{32,}", query, re.I)):
+            return fail("invalid_request")
+        sites = re.findall(r"^site:([a-z0-9.-]+)(?=\s|$)", query, re.I)
+        if len(re.findall(r"site\s*:", query, re.I)) != len(sites):
+            return fail("invalid_request")
+        count = max(1, min(max_results, 10))
+        filters: dict[str, Any] = {"NeedUrl": True}
+        if sites:
+            filters["Sites"] = "|".join(sites)
+        body: dict[str, Any] = {"Query": query, "SearchType": "web", "Count": count, "Filter": filters}
+        if days <= 31:
+            body["TimeRange"] = "OneWeek" if days <= 7 else "OneMonth"
+
+        run = current_research.get()
+        stop = time.monotonic() + 15
+        outer = request_deadline.get()
+        if outer is not None:
+            stop = min(stop, outer)
+        if run:
+            stop = min(stop, run.deadline)
+
+        def allowed() -> bool:
+            if run:
+                run.check()
+            return self.authorized is not None and self.authorized() and time.monotonic() < stop
+
+        received_status: int | None = None
+
+        async def send() -> httpx.Response:
+            nonlocal received_status
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+                if not allowed():
+                    raise TimeoutError
+                async with client.stream(
+                    "POST", "https://open.feedcoopapi.com/search_api/web_search",
+                    headers={"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"}, json=body,
+                ) as wire:
+                    received_status = wire.status_code
+                    if received_status not in (200, 429) and received_status < 500:
+                        return httpx.Response(received_status)
+                    data = bytearray()
+                    async for chunk in wire.aiter_bytes():
+                        if len(data) + len(chunk) > 1024 * 1024:
+                            raise ValueError("oversized search response")
+                        data.extend(chunk)
+                    return httpx.Response(wire.status_code, content=bytes(data))
+
+        def primary() -> SearchResponse:
+            response = asyncio.run(asyncio.wait_for(send(), timeout=min(8.0, stop - time.monotonic())))
+            status = response.status_code
+            if status in (401, 403):
+                return fail("authentication_failed")
+            if status == 429 or 500 <= status < 600:
+                hint = response.text[:4096].lower()
+                if re.search(r"quota|exhaust|balance|额度|余额|欠费|配额|套餐|insufficient", hint):
+                    return fail("quota_exhausted")
+                if status == 429:
+                    return fail("rate_limited" if re.search(r"rate.?limit|throttl|qps|限流|too many requests", hint) else "business_error")
+                return fail(f"http_{status}")
+            if status != 200:
+                return fail("business_error")
+            payload = response.json()
+            if not isinstance(payload, dict):
+                return fail("invalid_response")
+            meta = payload.get("ResponseMetadata", {})
+            if not isinstance(meta, dict) or meta.get("Error"):
+                return fail("business_error")
+            result = payload.get("Result")
+            if not isinstance(result, dict) or not isinstance(result.get("WebResults"), list):
+                return fail("invalid_response")
+            rows = result["WebResults"]
+            items: list[SearchResult] = []
+            malformed = 0
+            for row in rows[:count]:
+                try:
+                    hit = _VolcItem.model_validate(row)
+                except ValueError:
+                    malformed += 1
+                    continue
+                if not _public_search_url(hit.Url):
+                    malformed += 1
+                    continue
+                items.append(SearchResult(hit.Title, (hit.Summary or hit.Snippet or "")[:1500],
+                                          hit.Url, urlparse(hit.Url).hostname or "", hit.PublishTime))
+            if malformed and not items:
+                return replace(fail("invalid_response"), malformed_rows=malformed)
+            return SearchResponse(query, items, name, malformed_rows=malformed)
+
+        attempts: list[dict[str, Any]] = []
+        reply = fail("timeout")
+        fingerprint = sha256(json.dumps([query, count, days]).encode()).hexdigest()
+        for channel in (self, self.standby):
+            if channel is None or not allowed():
+                break
+            name = channel.name
+            try:
+                slot_id, reason = self._reserve(name, self.limit if channel is self else self.standby_limit, fingerprint)
+            except Exception as exc:
+                logger.warning("搜索预占失败：%s", type(exc).__name__)
+                slot_id, reason = 0, "invalid_configuration"
+            if not slot_id:
+                if attempts:
+                    break
+                return fail(reason)
+            token = request_deadline.set(stop)
+            try:
+                if not allowed():
+                    return replace(fail("timeout"), attempts=attempts)
+                if channel is self:
+                    reply = primary()
+                else:
+                    reply = channel.search(query, max_results=count, days=days)
+            except ResearchStopped:
+                raise
+            except (httpx.TimeoutException, TimeoutError):
+                reply = fail("timeout" if received_status in (None, 200) else "business_error")
+            except (ValueError, httpx.HTTPError):
+                reply = fail("invalid_response")
+            finally:
+                request_deadline.reset(token)
+            try:
+                with get_db().get_session() as session:
+                    session.query(WebSearchReservation).filter_by(id=slot_id).update(
+                        {"outcome": "success" if reply.success else reply.error_category or "provider_error"})
+                    session.commit()
+            except Exception as exc:
+                logger.warning("搜索结果记账失败，保留预占：%s", type(exc).__name__)
+                return fail("source_error")
+            attempts.append(dict(provider=name, success=reply.success, result_count=len(reply.results),
+                                 error_category=reply.error_category))
+            if not allowed():
+                return replace(fail("timeout"), attempts=attempts)
+            if reply.success or reply.results or not re.fullmatch(r"timeout|rate_limited|http_5\d\d", reply.error_category or ""):
+                break
+        if not attempts:
+            return fail("timeout")
+        if sites:
+            reply.results = [r for r in reply.results if any(
+                (urlparse(r.url).hostname or "").lower().endswith("." + site.lower())
+                or urlparse(r.url).hostname == site.lower() for site in sites)]
+        today = date.today()
+        earliest = today - timedelta(days=min(36500, max(1, days)) - 1)
+        reply.results = [
+            item for item in reply.results
+            if (published := SearchService._normalize_news_publish_date(item.published_date)) is None
+            or earliest <= published <= today
+        ]
+        attempts[-1]["result_count"] = len(reply.results)
+        return replace(reply, attempts=attempts)
+
+
+def _article_allowed(url: str) -> bool:
+    """只对已知公开资讯站点的 HTTPS 文章核验，跳转同样受限。"""
+    parsed = urlparse(url)
+    return (parsed.scheme == "https" and parsed.port in (443, None)
+            and parsed.hostname in {"finance.sina.com.cn", "finance.eastmoney.com", "stock.eastmoney.com",
+                                    "www.cnstock.com", "www.stcn.com", "www.cls.cn", "news.cnstock.com"}
+            and not parsed.query and not parsed.path.lower().endswith(".pdf"))
 
 
 class SearchService:
@@ -1142,8 +1395,10 @@ class SearchService:
         searxng_public_instances_enabled: bool = True,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
-        coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax",
+        coding_plan_search_provider: Literal["minimax", "zhipu", "volc"] = "minimax",
         zhipu_api_key: Optional[str] = None,
+        verify_source_dates: bool = False,
+        search_config: Any = None,
     ):
         """
         初始化搜索服务
@@ -1156,9 +1411,11 @@ class SearchService:
                 已停用的 SearXNG 兼容参数，不装配实例，也不自动发现公共实例
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
-            coding_plan_search_provider: 套餐搜索提供方，minimax（默认）或 zhipu
+            coding_plan_search_provider: minimax（默认）、zhipu 或 volc
+            search_config: 部署配置及授权范围，volc 必需
             zhipu_api_key: 选择 zhipu 时必填，复用 LLM_ZHIPU_API_KEY
         """
+        self.verify_source_dates = verify_source_dates
         self._providers: List[BaseSearchProvider] = []
         self.news_max_age_days = max(1, news_max_age_days)
         raw_profile = (news_strategy_profile or "short").strip().lower()
@@ -1179,22 +1436,29 @@ class SearchService:
             NEWS_STRATEGY_WINDOWS["short"],
         )
 
-        # 本期搜索只保留套餐入口（issue #47）：线上 MiniMax，本机同位置用智谱
-        # Coding Plan。Bocha/Brave/SerpAPI/Anspire/SearXNG/html_scrape 搜索回退
-        # 全部退休：残留 Key 与旧配置不参与调用，失败不回退其他渠道。
-        # 网页正文阅读（fetch_url_content）是独立能力，不受搜索回退退休影响。
-        if coding_plan_search_provider == "zhipu":
+        self._scope = search_policy_scope(search_config)
+        self._generation = _search_generation
+        from src.config import Config as RuntimeConfig
+        self._config = search_config
+        self._uses_runtime = search_config is not None and RuntimeConfig._instance is search_config
+        if coding_plan_search_provider == "volc":
+            if search_config is not None and search_config.coding_plan_search_provider == "volc" and search_config.has_search_capability_enabled():
+                self._providers.append(VolcSearchProvider(search_config))
+        elif coding_plan_search_provider == "zhipu":
             if not zhipu_api_key:
                 raise ValueError("CODING_PLAN_SEARCH_PROVIDER=zhipu requires LLM_ZHIPU_API_KEY")
             self._providers.append(ZhipuSearchProvider([zhipu_api_key]))
         elif coding_plan_search_provider != "minimax":
-            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu")
+            raise ValueError("CODING_PLAN_SEARCH_PROVIDER must be minimax or zhipu or volc")
         elif minimax_keys:
             self._providers.append(MiniMaxSearchProvider(minimax_keys))
             logger.info(f"已配置 MiniMax 搜索，共 {len(minimax_keys)} 个 API Key")
 
+        for provider in self._providers:
+            provider.authorized = self._active
+
         if not self._providers:
-            logger.warning("未配置套餐搜索能力，新闻搜索功能将不可用")
+            logger.warning("未配置网页搜索能力，新闻搜索功能将不可用")
 
         # In-memory search result cache: {cache_key: (timestamp, SearchResponse)}
         self._cache: Dict[str, Tuple[float, "SearchResponse"]] = {}
@@ -1287,14 +1551,7 @@ class SearchService:
                 other_results.append(item)
 
         return (
-            SearchResponse(
-                query=response.query,
-                results=chinese_results + other_results,
-                provider=response.provider,
-                success=response.success,
-                error_message=response.error_message,
-                search_time=response.search_time,
-            ),
+            replace(response, results=chinese_results + other_results),
             len(chinese_results),
         )
 
@@ -1353,13 +1610,26 @@ class SearchService:
     @property
     def is_available(self) -> bool:
         """检查是否有可用的搜索引擎"""
-        return any(p.is_available for p in self._providers)
+        return self._active() and any(p.is_available for p in self._providers)
+
+    def _active(self) -> bool:
+        from src.config import Config as RuntimeConfig
+        if self._config is None:
+            return True
+        config = RuntimeConfig._instance if self._uses_runtime else self._config
+        if config is None or self._generation != _search_generation or search_policy_scope(config) != self._scope:
+            return False
+        run = current_research.get()
+        return not run or not run.report_config or search_policy_scope(run.report_config) == self._scope
 
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
         """Build a cache key from query parameters."""
-        return f"{query}|{max_results}|{days}"
+        from hashlib import sha256
+        return sha256(f"{query}|{max_results}|{days}".encode()).hexdigest()
 
     def _get_cached_locked(self, key: str) -> Optional["SearchResponse"]:
+        if not self._active():
+            return None
         entry = self._cache.get(key)
         if entry is None:
             return None
@@ -1402,7 +1672,11 @@ class SearchService:
         self, key: str, event: threading.Event
     ) -> Optional["SearchResponse"]:
         run = current_research.get()
+        from src.patches.eastmoney_patch import request_deadline
         limit = time.monotonic() + max(1.0, min(float(self._cache_ttl), 30.0))
+        outer = request_deadline.get()
+        if outer is not None:
+            limit = min(limit, outer)
         while not event.is_set() and time.monotonic() < limit:
             if run is not None:
                 run.check()
@@ -1413,6 +1687,8 @@ class SearchService:
         """Store a successful SearchResponse in cache."""
         run = current_research.get()
         if run is not None and (run.stop_reason or run.finalized or run.remaining() <= 0):
+            return
+        if not self._active():
             return
         with self._cache_lock:
             # Hard cap: evict oldest entries when cache exceeds limit
@@ -2034,16 +2310,7 @@ class SearchService:
                 "；".join(top.relevance_reasons or []),
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=limited_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        return replace(response, results=limited_results)
 
     @classmethod
     def _filter_ranked_news_for_context(
@@ -2098,16 +2365,7 @@ class SearchService:
                 dropped_zero_relevance,
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=filtered_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        return replace(response, results=filtered_results)
 
     @classmethod
     def _news_relevance_stats(
@@ -2248,7 +2506,10 @@ class SearchService:
         now = datetime.now()
         local_tz = now.astimezone().tzinfo or timezone.utc
 
-        relative_date = cls._parse_relative_news_date(text, now)
+        try:
+            relative_date = cls._parse_relative_news_date(text, now)
+        except (OverflowError, ValueError):
+            return None
         if relative_date:
             return relative_date
 
@@ -2326,6 +2587,152 @@ class SearchService:
 
         return None
 
+    def _verify_publication_dates(
+        self, response: SearchResponse, probes: list[float],
+    ) -> SearchResponse:
+        """每次个股或综合搜索共享两篇、三秒上限。只用文章明确声明的发布日期。"""
+        if not self.verify_source_dates or not response.success or not response.results:
+            return response
+        from src.services.sector_analysis_service import BudgetExhausted, ReportBudget, _probe_article_date_evidence
+        from src.services.sector_research import qualifies_article_declared_date, validate_public_http_url
+        from src.patches.eastmoney_patch import request_deadline
+
+        run = current_research.get()
+        checked = []
+        for item in response.results:
+            if not validate_public_http_url(item.url)[0]:
+                continue
+            published = self._normalize_news_publish_date(item.published_date)
+            if len(probes) < 2 and _article_allowed(item.url) and not published:
+                if run:
+                    run.check()
+                now = time.monotonic()
+                stop = (probes[0] if probes else now) + 3.0
+                outer = request_deadline.get()
+                if outer is not None:
+                    stop = min(stop, outer)
+                if run:
+                    stop = min(stop, run.deadline)
+                if stop > now:
+                    probes.append(now)
+                    budget = ReportBudget(stop - now, cancel_check=run.check if run else None)
+                    try:
+                        evidence, failure, _ = _probe_article_date_evidence(item.url, budget, allow_url=_article_allowed)
+                        if not failure and not budget.fetch_expired():
+                            declared, _ = qualifies_article_declared_date(evidence, date.min, datetime.now().date())
+                            if declared is not None:
+                                item = replace(item, published_date=declared.isoformat())
+                    except BudgetExhausted:
+                        pass
+            checked.append(item)
+        return replace(response, results=checked)
+
+    @staticmethod
+    def _dedup_title_key(title: Any) -> str:
+        text = unicodedata.normalize("NFKC", str(title or "")).strip().casefold()
+        text = text.replace("−", "-").replace("﹣", "-").replace("－", "-")
+        text = re.sub(r"([+-])\s+(?=\d|\.\d)", r"\1", text)
+        text = re.sub(r"(?<!\d)\.(?=\d)", "0.", text)
+        if not text:
+            return ""
+        compact: List[str] = []
+        for index, char in enumerate(text):
+            if char.isalnum() or "\u4e00" <= char <= "\u9fff" or char in "%↑↓▲▼":
+                compact.append(char)
+                continue
+            if char in "+-" and (
+                (index > 0 and text[index - 1].isdigit())
+                or (index + 1 < len(text) and text[index + 1].isdigit())
+            ):
+                compact.append(char)
+                continue
+            if char == "." and index > 0 and index + 1 < len(text):
+                if text[index - 1].isdigit() and text[index + 1].isdigit():
+                    compact.append(char)
+        return "".join(compact) or text
+
+    def _deduplicate_news_response(
+        self,
+        response: SearchResponse,
+        *,
+        max_results: int,
+    ) -> SearchResponse:
+        """Collapse equivalent titles without letting a weak copy win.
+
+        This is intentionally applied after freshness filtering and, where
+        possible, after relevance/admission filtering.  The provider result
+        order is not a quality signal: an undated download page can precede a
+        dated exchange announcement with the same title.
+        """
+        if not response.success or not response.results:
+            return response
+
+        selected: List[SearchResult] = []
+        selected_indexes: Dict[str, Dict[Optional[date], int]] = {}
+        for item in response.results:
+            key = self._dedup_title_key(item.title)
+            if not key:
+                selected.append(item)
+                continue
+
+            current_date = self._normalize_news_publish_date(item.published_date)
+            editions = selected_indexes.setdefault(key, {})
+            if current_date is None and editions and None not in editions:
+                # An undated copy cannot erase a dated edition.
+                continue
+            previous_date = current_date if current_date in editions else None
+            previous_index = editions.get(previous_date)
+            if previous_index is None:
+                editions[current_date] = len(selected)
+                selected.append(item)
+                continue
+
+            previous = selected[previous_index]
+            previous_official = self._is_trusted_official_news_source(previous)
+            current_official = self._is_trusted_official_news_source(item)
+            previous_bad = (
+                self._has_low_quality_news_page_signal(previous)
+                or self._has_adult_service_spam_news_page_signal(previous)
+            )
+            current_bad = (
+                self._has_low_quality_news_page_signal(item)
+                or self._has_adult_service_spam_news_page_signal(item)
+            )
+            previous_score = previous.relevance_score or 0
+            current_score = item.relevance_score or 0
+            if current_bad != previous_bad:
+                current_wins = not current_bad
+            elif previous.relevance_category != item.relevance_category and self._DIRECT_NEWS_CATEGORY in (
+                previous.relevance_category, item.relevance_category,
+            ):
+                current_wins = item.relevance_category == self._DIRECT_NEWS_CATEGORY
+            elif previous_date is None and current_date is not None:
+                current_wins = not current_bad
+            else:
+                current_wins = (
+                    (not previous_official and current_official)
+                    or (
+                        previous_score == 0
+                        and current_score > 0
+                        and not current_bad
+                    )
+                )
+            if current_wins:
+                selected[previous_index] = item
+                if previous_date != current_date:
+                    del editions[previous_date]
+                    editions[current_date] = previous_index
+
+        if len(selected) != len(response.results):
+            response = replace(response, results=selected)
+        return self._limit_search_response(response, max_results=max_results)
+
+    @staticmethod
+    def _limit_search_response(response: SearchResponse, *, max_results: int) -> SearchResponse:
+        if not response.success or len(response.results) <= max_results:
+            return response
+        return replace(response, results=response.results[:max_results])
+
     def _filter_news_response(
         self,
         response: SearchResponse,
@@ -2334,6 +2741,7 @@ class SearchService:
         max_results: int,
         log_scope: str,
         keep_unknown: bool = False,
+        deduplicate: bool = True,
     ) -> SearchResponse:
         """Hard-filter results by published_date recency and normalize date strings."""
         if not response.success or not response.results:
@@ -2364,8 +2772,6 @@ class SearchService:
                             relevance_reasons=item.relevance_reasons,
                         )
                     )
-                    if len(filtered) >= max_results:
-                        break
                     continue
                 dropped_unknown += 1
                 continue
@@ -2388,8 +2794,6 @@ class SearchService:
                     relevance_reasons=item.relevance_reasons,
                 )
             )
-            if len(filtered) >= max_results:
-                break
 
         if dropped_unknown or dropped_old or dropped_future:
             logger.info(
@@ -2405,82 +2809,24 @@ class SearchService:
                 latest.isoformat(),
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=filtered,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        result = replace(response, results=filtered)
+        if deduplicate:
+            return self._deduplicate_news_response(result, max_results=max_results)
+        return result
 
     def _normalize_and_limit_response(
-        self,
-        response: SearchResponse,
-        *,
-        max_results: int,
+        self, response: SearchResponse, *, max_results: int, deduplicate: bool = True,
     ) -> SearchResponse:
-        """Normalize parseable dates without enforcing freshness filtering."""
         if not response.success or not response.results:
             return response
-
-        normalized_results: List[SearchResult] = []
-        for item in response.results[:max_results]:
-            normalized_date = self._normalize_news_publish_date(item.published_date)
-            normalized_results.append(
-                SearchResult(
-                    title=item.title,
-                    snippet=item.snippet,
-                    url=item.url,
-                    source=item.source,
-                    published_date=(
-                        normalized_date.isoformat()
-                        if normalized_date is not None
-                        else item.published_date
-                    ),
-                    relevance_score=item.relevance_score,
-                    relevance_category=item.relevance_category,
-                    relevance_reasons=item.relevance_reasons,
-                )
-            )
-
-        return SearchResponse(
-            query=response.query,
-            results=normalized_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
-
-    @staticmethod
-    def _limit_search_response(
-        response: SearchResponse,
-        *,
-        max_results: int,
-    ) -> SearchResponse:
-        """Trim response results without changing the rest of the metadata."""
-        if not response.success or not response.results:
-            return response
-
-        limited_results = response.results[:max_results]
-        if len(limited_results) == len(response.results):
-            return response
-
-        return SearchResponse(
-            query=response.query,
-            results=limited_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        normalized = []
+        for item in response.results:
+            parsed = self._normalize_news_publish_date(item.published_date)
+            normalized.append(replace(item, published_date=parsed.isoformat() if parsed else item.published_date))
+        result = replace(response, results=normalized)
+        if deduplicate:
+            return self._deduplicate_news_response(result, max_results=max_results)
+        return result
 
     @staticmethod
     def _elapsed_ms(started_at: float) -> int:
@@ -2552,6 +2898,8 @@ class SearchService:
         Returns:
             SearchResponse 对象
         """
+        if not self._active():
+            return SearchResponse("", [], "None", False, "搜索配置已失效", error_category="invalid_configuration")
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
         search_days = self._effective_news_window_days()
@@ -2644,11 +2992,13 @@ class SearchService:
 
         try:
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
+            rejected_rows = 0
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
             # issue #173 复审：与综合情报同一套有界尝试证据
             news_attempts: List[Dict[str, Any]] = []
+            probes: list[float] = []
             for provider in self._providers:
                 if run := current_research.get():
                     run.check()
@@ -2678,16 +3028,20 @@ class SearchService:
                         error_message=exc,
                     )
                     raise
+                response = self._verify_publication_dates(response, probes)
                 filtered_response = self._filter_news_response(
                     response,
+                    deduplicate=False,
                     search_days=search_days,
                     max_results=provider_max_results,
                     log_scope=f"{stock_code}:{provider.name}:stock_news",
                 )
                 had_provider_success = had_provider_success or bool(response.success)
+                rejected_rows += response.malformed_rows
+                news_attempts.extend(response.attempts[:-1])
                 news_attempts.append(
                     {
-                        "provider": str(provider.name),
+                        "provider": str(response.provider),
                         "success": bool(response.success),
                         "result_count": len(filtered_response.results or []),
                         "error_category": (
@@ -2717,7 +3071,7 @@ class SearchService:
                         ranked_response,
                         log_scope=f"{stock_code}:{provider.name}:stock_news",
                     )
-                    limited_response = self._limit_search_response(
+                    limited_response = self._deduplicate_news_response(
                         admitted_response,
                         max_results=max_results,
                     )
@@ -2725,7 +3079,7 @@ class SearchService:
                     if admitted_count and (run := current_research.get()):
                         run.retain("search_stock_news", {"results": [vars(item) for item in limited_response.results]})
                     self._record_news_search_run(
-                        provider=provider.name,
+                        provider=response.provider,
                         operation="search_stock_news",
                         success=bool(
                             limited_response.success and limited_response.results
@@ -2806,7 +3160,7 @@ class SearchService:
                         else 0
                     )
                     self._record_news_search_run(
-                        provider=provider.name,
+                        provider=response.provider,
                         operation="search_stock_news",
                         success=bool(
                             filtered_response.success and filtered_response.results
@@ -2840,6 +3194,7 @@ class SearchService:
                     query=query,
                     results=[],
                     provider="Filtered",
+                    malformed_rows=rejected_rows,
                     success=True,
                     error_message=None,
                     attempts=news_attempts,
@@ -2852,7 +3207,8 @@ class SearchService:
                 provider="None",
                 success=False,
                 error_message="所有搜索引擎都不可用或搜索失败",
-                error_category="provider_error",
+                error_category=(news_attempts[-1]["error_category"] if news_attempts else "provider_error"),
+                malformed_rows=rejected_rows,
                 attempts=news_attempts,
             )
         finally:
@@ -2892,6 +3248,7 @@ class SearchService:
         logger.info(f"搜索股票事件: {stock_name}({stock_code}) - {event_types}")
 
         # 依次尝试各个搜索引擎
+        last_failure = None
         for provider in self._providers:
             if run := current_research.get():
                 run.check()
@@ -2901,9 +3258,13 @@ class SearchService:
             response = provider.search(query, max_results=5)
 
             if response.success:
-                return response
+                return self._deduplicate_news_response(
+                    self._verify_publication_dates(response, []), max_results=5
+                )
 
-        return SearchResponse(
+            last_failure = response
+
+        return last_failure or SearchResponse(
             query=query,
             results=[],
             provider="None",
@@ -3071,6 +3432,7 @@ class SearchService:
 
         from src.patches.eastmoney_patch import request_deadline
         deadline = request_deadline.get()
+        probes: list[float] = []
         for dim_raw in search_dimensions:
             if run := current_research.get():
                 run.check()
@@ -3108,9 +3470,11 @@ class SearchService:
                     max_results=provider_max_results,
                     days=request_days,
                 )
+                response = self._verify_publication_dates(response, probes)
                 if dim["strict_freshness"]:
                     filtered_response = self._filter_news_response(
                         response,
+                        deduplicate=False,
                         search_days=search_days,
                         max_results=provider_max_results,
                         log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
@@ -3118,6 +3482,7 @@ class SearchService:
                 elif profile == "business" or dim["name"] in self.ANALYTICAL_INTEL_DIMENSIONS:
                     filtered_response = self._filter_news_response(
                         response,
+                        deduplicate=False,
                         search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
                         max_results=provider_max_results,
                         keep_unknown=True,
@@ -3126,6 +3491,7 @@ class SearchService:
                 else:
                     filtered_response = self._normalize_and_limit_response(
                         response,
+                        deduplicate=False,
                         max_results=provider_max_results,
                     )
                 filtered_response = self._rank_news_response(
@@ -3140,14 +3506,15 @@ class SearchService:
                     filtered_response,
                     log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
                 )
-                filtered_response = self._limit_search_response(
+                filtered_response = self._deduplicate_news_response(
                     filtered_response,
                     max_results=target_per_dimension,
                 )
                 results[dim["name"]] = filtered_response
+                dim_attempts.extend(response.attempts[:-1])
                 dim_attempts.append(
                     {
-                        "provider": str(provider.name),
+                        "provider": str(response.provider),
                         "success": bool(filtered_response.success),
                         "result_count": len(filtered_response.results or []),
                         "error_category": (
@@ -3370,8 +3737,8 @@ class SearchService:
 
                         if run := current_research.get():
                             run.retain("search_stock_price_fallback", {"results": [vars(item) for item in response.results]})
-                        if provider.name not in successful_providers:
-                            successful_providers.append(provider.name)
+                        if response.provider not in successful_providers:
+                            successful_providers.append(response.provider)
 
                         logger.info(
                             f"[增强搜索] {provider.name} 返回 {len(response.results)} 条结果"
@@ -3488,43 +3855,50 @@ class SearchService:
 
 # === 便捷函数 ===
 _search_service: Optional[SearchService] = None
+_search_generation = 0
 _search_service_lock = threading.Lock()
 
 
 def get_search_service() -> SearchService:
     """获取搜索服务单例"""
-    global _search_service
+    global _search_service, _search_generation
 
-    if _search_service is None:
-        with _search_service_lock:
-            if _search_service is None:
-                from src.config import get_config
+    from src.config import get_config
 
-                config = get_config()
-
-                _search_service = SearchService(
-                    bocha_keys=config.bocha_api_keys,
-                    anspire_keys=config.anspire_api_keys,
-                    brave_keys=config.brave_api_keys,
-                    serpapi_keys=config.serpapi_keys,
-                    minimax_keys=config.minimax_api_keys,
-                    coding_plan_search_provider=config.coding_plan_search_provider,
-                    zhipu_api_key=config.zhipu_api_key,
-                    searxng_base_urls=config.searxng_base_urls,
-                    searxng_public_instances_enabled=config.searxng_public_instances_enabled,
-                    news_max_age_days=config.news_max_age_days,
-                    news_strategy_profile=getattr(
-                        config, "news_strategy_profile", "short"
-                    ),
-                )
-
-    return _search_service
+    with _search_service_lock:
+        config = get_config()
+        scope = search_policy_scope(config)
+        if _search_service is None or (getattr(_search_service, "_config", None) is not None
+                                       and _search_service._scope != scope):
+            if _search_service is not None:
+                _search_generation += 1
+            _search_service = SearchService(
+                bocha_keys=config.bocha_api_keys,
+                anspire_keys=config.anspire_api_keys,
+                brave_keys=config.brave_api_keys,
+                serpapi_keys=config.serpapi_keys,
+                minimax_keys=config.minimax_api_keys,
+                search_config=config,
+                verify_source_dates=getattr(config, "news_verify_source_dates", False),
+                coding_plan_search_provider=config.coding_plan_search_provider,
+                zhipu_api_key=config.zhipu_api_key,
+                searxng_base_urls=config.searxng_base_urls,
+                searxng_public_instances_enabled=config.searxng_public_instances_enabled,
+                news_max_age_days=config.news_max_age_days,
+                news_strategy_profile=getattr(
+                    config, "news_strategy_profile", "short"
+                ),
+            )
+            _search_service._config = config
+            _search_service._scope = scope
+        return _search_service
 
 
 def reset_search_service() -> None:
     """重置搜索服务（用于测试）"""
-    global _search_service
+    global _search_service, _search_generation
     with _search_service_lock:
+        _search_generation += 1
         _search_service = None
 
 

@@ -69,7 +69,10 @@ class _StubManager:
         self.script = list(script)
         self.calls: list[dict] = []
 
-    def get_daily_data(self, stock_code, start_date=None, end_date=None, days=30, constraint_source=None):
+    def get_daily_data(
+        self, stock_code, start_date=None, end_date=None, days=30,
+        constraint_source=None, *, from_stock_window=False,
+    ):
         attempts = self.script.pop(0)
         last: Exception | None = None
         for entry in attempts:
@@ -470,6 +473,16 @@ def test_fundamentals_report_persists_and_dedup_survives_http_toggle(
     assert not second["dims"]["_data_contract"].endswith("-ifind-http-daily-v1")
     assert research_calls == [f"business:{CODE}"]
 
+    cfg = http_enabled_config(monkeypatch, enabled=True, mcp_enabled=False)
+    cfg.ifind_http_financial_first = True
+    third = fs.generate_fundamentals_report(CODE, "贵州茅台")
+    assert third["report_id"] != first["report_id"]
+    assert third["dims"]["_data_contract"].endswith("-http-fin-v1")
+    assert real_db.get_fundamentals_report(first["report_id"])
+    assert fs.generate_fundamentals_report(CODE, "贵州茅台")["report_id"] == third["report_id"]
+    cfg.ifind_http_financial_first = False
+    assert fs.generate_fundamentals_report(CODE, "贵州茅台")["report_id"] == first["report_id"]
+
 
 def test_fundamentals_dedup_skips_degraded_business(monkeypatch, offline, real_db, tmp_path):
     """同日去重过滤链真实执行：business degraded 的当日记录不作为去重命中。"""
@@ -501,3 +514,53 @@ def test_fundamentals_dedup_skips_degraded_business(monkeypatch, offline, real_d
     )
     assert ok
     assert fs._same_day_reusable_report(CODE) is None
+
+
+@pytest.mark.parametrize("source,scheduled,expected", [
+    ("api", False, True), ("web", False, True), ("bot", False, True),
+    ("cli", False, True), ("cli", True, True), ("system", True, True), ("system", False, False),
+    ("schedule", False, False), ("portfolio", False, False),
+])
+def test_ordinary_http_first_is_stock_task_local(
+    monkeypatch, real_db, source, scheduled, expected,
+):
+    from data_provider.ifind_daily_adapter import ifind_daily_read_scope
+    from data_provider.ifind_http_daily_adapter import http_financial_participation_active
+    from src.core.pipeline import StockAnalysisPipeline
+
+    # pipeline 在导入时绑定交易日历，先完成导入再固定日历。
+    strict_calendar(monkeypatch)
+
+    config = http_enabled_config(monkeypatch)
+    config.ifind_http_daily_first = True
+    _seed_legacy_rows(real_db)
+    manager = _StubManager([
+        [(_daily_df(20, 123), HTTP_SOURCE)],
+        [(_daily_df(20, 240), HTTP_SOURCE)],
+    ])
+    monkeypatch.setattr(H, "_get_fetcher_manager", lambda: manager)
+    monkeypatch.setattr(manager, "get_stock_name", lambda *a, **kw: CODE, raising=False)
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.config = config
+    pipeline.db = real_db
+    pipeline.fetcher_manager = manager
+    pipeline.query_source = source
+    pipeline.scheduled_run = scheduled
+    pipeline._resolve_resume_target_date = lambda *a, **kw: LATEST_SESSION
+    observed = []
+
+    def analyze(code, *args, **kwargs):
+        observed.append((ifind_daily_read_scope(code), ifind_daily_read_scope("000002"),
+                         http_financial_participation_active()))
+        if expected:
+            observed.append(len(H.current_window_frame(CODE)[0]))
+            pipeline._ensure_agent_history(code, min_days=240)
+            observed.append(len(H.current_window_frame(CODE, min_rows=240)[0]))
+
+    pipeline.analyze_stock = analyze
+    pipeline.process_single_stock(CODE)
+    assert observed == [(expected, False, False)] + ([123, 240] if expected else [])
+    assert [x["constraint_source"] for x in manager.calls] == ([None, HTTP_SOURCE] if expected else [])
+    assert not ifind_daily_read_scope(CODE)
+    rows = real_db.get_data_range(CODE, LATEST_SESSION - timedelta(days=250), LATEST_SESSION)
+    assert rows and all(r.data_source == LEGACY_SOURCE and r.close == 10 for r in rows)

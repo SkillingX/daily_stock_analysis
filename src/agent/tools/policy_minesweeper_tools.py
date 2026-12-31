@@ -133,7 +133,7 @@ score_policy_minesweeper_tool = ToolDefinition(
 # 一手公告源：交易所/巨潮/港交所/SEC 等（is_official=True）；媒体（腾讯/新浪/东财）返回 False
 _OFFICIAL_ANNOUNCEMENT_DOMAINS = (
     "cninfo.com.cn",       # 巨潮资讯网（沪深公告法定披露平台）
-    "sse.com", "sse.com.cn",  # 上交所
+    "sse.com.cn",  # 上交所
     "szse.cn",             # 深交所
     "hkexnews.hk",         # 港交所
     "sec.gov", "nasdaq.com", "nyse.com",  # 美股监管/交易所
@@ -172,8 +172,12 @@ def _pick_search_provider(service: Any) -> Any:
 
 def _is_official_announcement_source(url: Any, source: Any) -> bool:
     """判断结果是否来自一手公告源（交易所/巨潮/官网）。媒体源（腾讯/新浪等）返回 False。"""
-    text = f"{url or ''} {source or ''}".lower()
-    return any(domain in text for domain in _OFFICIAL_ANNOUNCEMENT_DOMAINS)
+    from src.search_service import SearchService, _public_search_url
+
+    if not isinstance(url, str) or not _public_search_url(url):
+        return False
+    host = SearchService._candidate_hostname(url)
+    return any(host == domain or host.endswith("." + domain) for domain in _OFFICIAL_ANNOUNCEMENT_DOMAINS)
 
 
 def _handle_search_company_announcements(
@@ -183,7 +187,7 @@ def _handle_search_company_announcements(
 ) -> Dict[str, Any]:
     """检索公司公告（腾讯证券/新浪证券/巨潮/交易所/公司官网），返回带原文地址的结果。
 
-    复用共享 ``SearchService`` 的 provider（配置 MiniMax 或智谱 Coding Plan 套餐搜索后
+    复用共享 ``SearchService`` 的 provider（配置 MiniMax、智谱套餐或已授权的火山 Web 搜索后
     可用），走其原生 ``.search()`` 保留一手公告源；每条结果含 ``url``（公告原文地址，
     可直接填入证据）与 ``is_official`` 标注。服务不可用或检索失败时返回 ``error``，α
     据此标注「待核验」而非编造。
@@ -191,7 +195,7 @@ def _handle_search_company_announcements(
     provider = _pick_search_provider(_get_announcement_search_service())
     if provider is None:
         return {
-            "error": "搜索引擎不可用（未配置 MiniMax 或智谱 Coding Plan 套餐搜索），无法检索公司公告，请将相关判断标注「待核验」",
+            "error": "搜索引擎不可用（未配置 MiniMax、智谱套餐或已授权的火山 Web 搜索），无法检索公司公告，请将相关判断标注「待核验」",
             "stock_code": stock_code,
         }
 
@@ -237,7 +241,7 @@ search_company_announcements_tool = ToolDefinition(
     description=(
         "检索一只 A 股的公司公告（来自腾讯证券/新浪证券/巨潮资讯/交易所/公司官网等），"
         "返回标题/摘要/**公告原文地址 url**/来源/日期，并标注是否一手披露源（is_official）。"
-        "用于『排雷 300750』『查 XX 最近公告/增发/回购/业绩预告』。配置 MiniMax 或智谱 Coding Plan 套餐搜索后可用。"
+        "用于『排雷 300750』『查 XX 最近公告/增发/回购/业绩预告』。配置 MiniMax、智谱套餐或已授权的火山 Web 搜索后可用。"
     ),
     parameters=[
         ToolParameter(name="stock_code", type="string",

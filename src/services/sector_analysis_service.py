@@ -3455,7 +3455,8 @@ def _probe_no_evidence(url: str) -> "ArticleDateEvidence":
     )
 
 
-def _probe_article_date_evidence(url: str, budget: ReportBudget
+def _probe_article_date_evidence(url: str, budget: ReportBudget, *,
+                                 allow_url: Optional[Callable[[str], bool]] = None,
                                  ) -> Tuple["ArticleDateEvidence", Optional[str],
                                             Optional[str]]:
     """有界文章日期证据探查（显式错误分类；同一线程同一取数截止）。
@@ -3516,8 +3517,18 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
         response: Optional[requests.Response] = None
         while True:
             budget.require_fetch()
+            if allow_url is not None and not allow_url(current_url):
+                return _probe_no_evidence(url), "source_invalid:unapproved_host", None
+            # Suppress requests' eager Response.next body read on redirects.
+            locations: list[str] = []
+
+            def take_location(reply: requests.Response, **kwargs: Any) -> None:
+                if reply.is_redirect:
+                    locations.append(reply.headers.pop("Location"))
+
             response = requests.get(
                 current_url,
+                hooks={"response": take_location},
                 stream=True,
                 timeout=max(min(5.0, budget.fetch_remaining()), 0.1),
                 allow_redirects=False,
@@ -3529,7 +3540,7 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
                 },
             )
             if response.status_code in (301, 302, 303, 307, 308):
-                location = str(response.headers.get("Location", "") or "")
+                location = locations[0] if locations else str(response.headers.get("Location", "") or "")
                 response.close()
                 hops += 1
                 if hops > 5:
@@ -3540,7 +3551,10 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
                         "redirect_escaped:missing_location"), None
                 from urllib.parse import urljoin
 
-                current_url = urljoin(response.url, location)
+                try:
+                    current_url = urljoin(response.url, location)
+                except ValueError:
+                    return _probe_no_evidence(url), "redirect_escaped:invalid_location", None
                 hop_ok, hop_reason = sector_research.validate_public_http_url(
                     current_url,
                 )
@@ -3745,6 +3759,7 @@ def _catalysts_pillar(board_name: str, *, budget: ReportBudget,
                         query, sector_research.CATALYST_SEARCH_LIMIT,
                         days=search_days,
                     )
+                    provider_name = getattr(resp, "provider", None) or provider_name
                 except BudgetExhausted:
                     raise
                 except requests.RequestException as exc:
@@ -4528,6 +4543,7 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         return out
 
     from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import ENTRY_SECTOR, attempt_scope
     from src.llm.native_transport import NativeTransportError
 
     adapter = LLMToolAdapter()
@@ -4560,14 +4576,16 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         token_run = current_research.set(run)
         token_deadline = request_deadline.set(budget.fetch_deadline)
         try:
-            return adapter.call_text(
-                messages,
-                timeout=max(budget.fetch_remaining(), 0.001),
-                max_tokens=sector_research.SYNTHESIS_MAX_TOKENS,
-                # root 批准的唯一共享边界变更：程序契约错误保留原样身份
-                # 上抛（默认 False 完全保持既有消费者行为）
-                propagate_program_errors=True,
-            )
+            # Bind inside the worker: standalone and linked reports own the same specialty.
+            with attempt_scope(ENTRY_SECTOR, "sector_synthesis", stock_code=code):
+                return adapter.call_text(
+                    messages,
+                    timeout=max(budget.fetch_remaining(), 0.001),
+                    max_tokens=sector_research.SYNTHESIS_MAX_TOKENS,
+                    # root 批准的唯一共享边界变更：程序契约错误保留原样身份
+                    # 上抛（默认 False 完全保持既有消费者行为）
+                    propagate_program_errors=True,
+                )
         finally:
             request_deadline.reset(token_deadline)
             current_research.reset(token_run)
@@ -4679,20 +4697,26 @@ def _concepts_pillar(code: str, *, budget: ReportBudget) -> Dict[str, Any]:
     from src.config import get_config
 
     config = get_config()
-    if not config.enable_ifind_mcp:
+    if not config.enable_ifind_mcp and not config.http_profile_enabled:
         out["gaps"].append("相关概念：iFinD 概念入口未启用，本次未列示")
         return out
     try:
         from data_provider.ifind_fundamental_adapter import IfindFetcher
+        from data_provider.ifind_http_daily_adapter import concept_membership_with_fallback
 
-        fetcher = IfindFetcher(
-            config.ifind_mcp_endpoint, config.ifind_mcp_token,
-            config.ifind_mcp_timeout_seconds,
-        )
-        membership = bounded_call(
-            fetcher.concept_membership, code, budget=budget,
-            deadline=budget.fetch_deadline,
-        )
+        if config.http_profile_enabled:
+            membership = bounded_call(
+                concept_membership_with_fallback, code, budget=budget, deadline=budget.fetch_deadline,
+                mcp_endpoint=config.ifind_mcp_endpoint, mcp_token=config.ifind_mcp_token,
+                mcp_timeout=config.ifind_mcp_timeout_seconds,
+            )
+        else:
+            fetcher = IfindFetcher(
+                config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds,
+            )
+            membership = bounded_call(
+                fetcher.concept_membership, code, budget=budget, deadline=budget.fetch_deadline,
+            )
         raw_names = list(membership.concepts)
         out["total_returned"] = len(raw_names)
         items: List[Dict[str, Any]] = []
@@ -7510,10 +7534,10 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None) -> Dict[str, 
     原样传播走通用 500。
     """
     from src.config import get_config
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     raw = str(raw_code or "").strip()
-    code = normalize_code(raw) if raw else ""
+    code = normalize_research_code(raw) if raw else ""
     if not code or not code.isdigit() or len(code) != 6:
         raise SectorInputError(f"仅支持 A 股 6 位代码：{raw_code}")
     name = (raw_name or "").strip()
@@ -7716,13 +7740,13 @@ def ensure_specialty_for_deep_research(
     from src.core.research_run import ResearchStopped, standalone_specialty_scope, specialty_deadline
 
     from src.config import get_config
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     from src.storage import get_db
 
     if run is not None:
         run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
-    normalized = normalize_code(str(code or "").strip())
+    normalized = normalize_research_code(str(code or "").strip())
     if not normalized or not normalized.isdigit() or len(normalized) != 6:
         return {"status": "not_generated", "reason": "股票代码不适用于板块专项"}
     deadline = specialty_deadline(

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """iFinD 标准 HTTP API 现金分红前复权日线候选（issue #91 施工边界）。
 
-在既有 MCP 日线（issue #86）不可用或失败时，于东财等既有候选链之前提供
-标准 HTTP 同口径整窗候选，减少深研日线对东财公开接口的依赖。与 MCP 路径
+默认深研 MCP 失败时提供同口径 HTTP 整窗候选。显式启用日线优先策略后，
+普通个股任务及深研先尝试 HTTP，再按既有资格回退。与 MCP 路径
 复用同一套资格边界（证券身份、严格交易日历全窗口、Decimal 金融口径、
 跨字段不变式、空值/停牌不放宽），差异仅在传输与元数据来源：
 
@@ -325,12 +325,7 @@ def ifind_http_daily_enabled() -> bool:
     """
     from src.config import get_config
 
-    config = get_config()
-    if config.data_source_profile != "choice" or not config.enable_ifind_http_api:
-        return False
-    refresh = (getattr(config, "ifind_http_refresh_token", None) or "").strip()
-    timeout = float(getattr(config, "ifind_http_timeout_seconds", 0) or 0)
-    return bool(refresh) and math.isfinite(timeout) and timeout > 0
+    return get_config().ifind_http_eligible
 
 
 # 资格段与证据边界（第十九轮按协调者采纳的段级代表性方案扩大，删除第十一
@@ -379,32 +374,14 @@ def is_ifind_http_daily_source(source: object) -> bool:
 
 
 def http_financial_participation_active() -> bool:
-    """HTTP 财务参与形态判定（缓存身份段的单一判定源）。
+    """深研沿用原资格，普通财务须显式选择，和缓存读写同判定。"""
+    from src.config import get_config
 
-    **与实际出站资格完全同判定**：``ifind_http_daily_enabled()``（choice
-    profile + 开关 + refresh_token + 有效 timeout）**且**个股深研执行上下文
-    （``http_preset_scope_active``）。第八轮审查：仅查开关+run 时，凭据补齐
-    /撤去不改变判定——撤凭据后调用已回 MCP 而缓存身份段仍为「参与」，会
-    命中错误身份旧快照；本判定随资格实时收敛，凭据切换两方向身份同步。
-    所有承载「HTTP 财务参与来源差异」的缓存身份（manager 进程内键、阶段 0
-    持久快照键、维度持久缓存键）必须用本函数分段：参与形态与不参与形态
-    互不串用，非深研/HTTP 关闭/凭据缺失形态不因开关分裂。
-    """
-    return ifind_http_daily_enabled() and http_preset_scope_active()
+    return get_config().ordinary_http_financial_active or (http_preset_scope_active() and ifind_http_daily_enabled())
 
 
 def http_preset_scope_active() -> bool:
-    """HTTP 候选（manager 预置与读取范围贡献）仅个股深研执行上下文参与。
-
-    判定复用 ``current_research``（ResearchRun 上下文变量，第二十二轮）：
-    个股深研编排经 ``run.bind()`` 设置并随线程/任务传播（扩窗换源约束同在
-    该上下文内）。设置点核实清单——个股深研编排器（``orchestrator.bind``）
-    与深研服务入口是个股深研语境；板块分析在 LLM 调用线程内 set
-    （``sector_analysis_service``），与日线获取线程隔离，不把板块分析误判
-    为个股深研；预警/回测/罗盘/定时任务等非深研链路无 ResearchRun。新增
-    ResearchRun 设置点时须复审本判定。非深研调用返回 False：HTTP 预置不
-    出站、读取范围不由 HTTP 贡献（MCP 语义独立、保持原样）。
-    """
+    """原有深研范围，亦供财务等非日线入口使用。"""
     from src.core.research_run import current_research
 
     return current_research.get() is not None
@@ -1368,6 +1345,15 @@ def _same_security_identity(returned: str, requested: str) -> bool:
     return norm(returned) == norm(requested)
 
 
+def _money_unit_conflict(*metadata: Dict[str, Any]) -> bool:
+    """金额指标默认人民币元，仅拒绝响应中明确矛盾的单位。"""
+    return any(
+        item.get("currency") not in (None, "CNY", "人民币")
+        or item.get("unit") not in (None, "CNY", "元", "人民币元", "currency_base")
+        for item in metadata
+    )
+
+
 def _period_echo_contradicts(
     payload: Dict[str, object], period: str,
     specs: Tuple[Tuple[str, str, str, str, str], ...], report_type_enum: str,
@@ -1455,7 +1441,7 @@ def _parse_finance_table(
       「确定未披露」**（issue #109 复审：不使用硬编码披露日历推断）；
       晚于分析时点（本地今日，与既有 ``confirmed_disclosed_period`` 锚
       一致）或早于/等于报告期 → 整期拒绝；
-    - **期次回显核对（仅 ``period_echo=True`` 的专项路径）**：响应顶层
+    - **期次回显核对（共享快照和专项）**：响应顶层
       ``inputParams.params[].params[]`` 按 function 回显 ``FDREPORT``（报告
       期）与 ``FL``（报表类型 C 枚举）；与请求 canonical 期次/枚举矛盾的
       整期按 ``invalid_response`` 期次级拒绝（供应商回退/错乱响应不得按
@@ -1491,20 +1477,14 @@ def _parse_finance_table(
     if not isinstance(table, dict):
         raise DataFetchError(f"ifind http finance {identity} missing table")
 
-    if period_echo:
-        # 期次回显核对（真实形态见 _period_echo_contradicts）：任一已知组
-        # 的相关回显矛盾 → 整期拒绝，不按请求期冒充财期、不给数值贴错误
-        # 的 C 口径；日志只记内部矛盾类型，不回显供应商原串。
-        contradiction = _period_echo_contradicts(payload, period, specs, report_type_enum)
-        if contradiction:
-            logger.warning(
-                "ifind http finance %s %s 期次回显核对失败（%s），该期拒绝采纳",
-                identity, period, contradiction,
-            )
-            raise SourceReadError("ifind", "invalid_response")
+    # 共享快照与专项均拒绝明确的错期、报表类型矛盾。
+    contradiction = _period_echo_contradicts(payload, period, specs, report_type_enum)
+    if contradiction:
+        logger.warning("ifind http finance %s %s 期次回显核对失败（%s）", identity, period, contradiction)
+        raise SourceReadError("ifind", "invalid_response")
 
     disclosed_raw = table.get(_FINANCE_DISCLOSED_AT_INDICATOR)
-    if period_echo and isinstance(disclosed_raw, list) and len(disclosed_raw) > 1:
+    if isinstance(disclosed_raw, list) and len(disclosed_raw) > 1:
         raise SourceReadError("ifind", "invalid_response")
     disclosed_cell = disclosed_raw[0] if isinstance(disclosed_raw, list) and disclosed_raw else None
     disclosed_text = str(disclosed_cell).strip() if disclosed_cell is not None and str(disclosed_cell).strip() else ""
@@ -1524,14 +1504,10 @@ def _parse_finance_table(
         deadline_year = report_day.year + int(report_day.month == 12)
         if listed_day > _date(deadline_year, deadline_month, deadline_day):
             raise SourceReadError("ifind", "pre_listing")
-    if disclosed_text and period_echo:
+    if disclosed_text:
         parsed_date, basis = normalize_report_period(disclosed_text)
         if basis == "unknown":
             disclosed_at = parsed_date
-    elif disclosed_text:
-        digits = re.sub(r"\D", "", disclosed_text)[:8]
-        if len(digits) == 8:
-            disclosed_at = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
     if disclosed_text and disclosed_at is None:
         # 占位符/不可解析文本：未知（不宣称确定未披露）。
         logger.warning(
@@ -1581,9 +1557,12 @@ def _parse_finance_table(
         "unadjusted" if report_type_enum == _ANNUAL_REPORT_TYPE_ENUM else "restated"
     )
     readings: Dict[str, Any] = {}
+    money_conflict = _money_unit_conflict(payload, entry)
     for field, indicator, unit, form, caliber in specs:
+        if money_conflict and unit == "currency_base":
+            continue
         cells = table.get(indicator)
-        if period_echo and isinstance(cells, list) and len(cells) > 1:
+        if isinstance(cells, list) and len(cells) > 1:
             continue
         value = cells[0] if isinstance(cells, list) and cells else None
         if value is None or str(value).strip() in ("", "--"):
@@ -1664,8 +1643,7 @@ def _ifind_http_financial_snapshot_once(
     （MCP 兜底份额），各单期出站直接复用该绝对截止——若每期再套
     ``_finance_api_deadline`` 会重复预留（线上 600031 事件：90 秒阶段
     预算的财务半窗 45 秒被两层预留 45→27→约 19 秒）。字段批与报表类型
-    枚举随调用方语义透传（快照 C='3' / 年报 C='1'）；``period_echo`` 仅
-    专项路径开启响应 FDREPORT/FL 回显核对（共享快照默认关闭，语义不变）。
+    枚举随调用方语义透传。快照与专项均核对存在的 FDREPORT/FL 回显。
     ``allow_disclosed_empty``/``disclosed_at_out`` 仅季报专项窄路径使用
     （披露门合格但金额全空时返回空读数组并透出披露日）；不传时共享路径
     拒绝语义逐字不变。"""
@@ -2558,6 +2536,9 @@ def _company_profile_indiparams(today: str) -> List[Dict[str, object]]:
         ("ths_actual_controller_stock", [today]),
         ("ths_actual_controller_type_stock", [today]),
     ]
+    from src.config import get_config
+    if get_config().http_profile_enabled:
+        spec.append(("ths_stock_short_name_stock", []))
     return [{"indicator": indicator, "indiparams": params} for indicator, params in spec]
 
 
@@ -2593,13 +2574,12 @@ def _post_authorized_generic(
 
 
 def ifind_http_company_profile(code: str, *, deadline: float) -> Dict[str, str]:
-    """标准 API 公司资料批次（第五十五轮）：五字段单值文本（空=该字段缺失）。
+    """标准 API 公司资料批次：五字段与可选证券简称，空值按字段缺失。
 
     字段→指标映射（官方模板逐指标核实）：corp_profile/profile 无参、
     main_businuess/main_products D=查询基准日（main_businuess 缺 D 返回空
     ——第五十五轮实测）、controller/controller_type D=查询基准日。
-    证券归属精确匹配；空值字段缺（CompanyProfile 允许部分 facts，name 由
-    消费层既有 stock_name 承载——API 无独立名称指标，缺口如实）。
+    证券归属精确匹配。启用资料策略后，同批请求无参证券简称，不标注历史日期。
     """
     from data_provider.cross_source_validator import SourceReadError
     from src.config import get_config
@@ -2637,14 +2617,17 @@ def ifind_http_company_profile(code: str, *, deadline: float) -> Dict[str, str]:
             raise DataFetchError(f"ifind http company_profile {identity} missing table")
         facts: Dict[str, str] = {}
         for key, indicator, *_ in (
+            ("name", "ths_stock_short_name_stock",),
             ("profile", "ths_corp_profile_stock",),
             ("main_business", "ths_main_businuess_stock",),
             ("main_products", "ths_mo_product_name_stock",),
             ("controller", "ths_actual_controller_stock",),
             ("controller_type", "ths_actual_controller_type_stock",),
         ):
+            if key == "name" and not config.http_profile_enabled:
+                continue
             cells = table.get(indicator)
-            raw = (cells or [None])[0] if isinstance(cells, list) and cells else None
+            raw = cells[0] if isinstance(cells, list) and len(cells) == 1 else None
             # 仅接受非空字符串（第五十八轮：布尔/数字/对象/数组不得经 str()
             # 伪装成资料文本）；[None]/占位符如实缺失不补造。
             if not isinstance(raw, str):
@@ -2769,7 +2752,7 @@ def company_profile_with_fallback(
     - 预算预留按实际可用计算（``_finance_api_deadline``：API 阶段为 MCP
       兜底留正剩余份额，总 deadline/取消语义不变）；
     - MCP 兜底/补缺参与按**显式开关+实际配置**同时判定（``mcp_ready``）；
-    - **部分资料补缺**：API 部分字段非空但缺字段（含 name——API 无独立名称
+    - **部分资料补缺**：API 部分字段非空但缺字段（含 name——旧配置不请求名称
       指标，深研 scope stock_name 由 company.NAME 承载）时，MCP 同字段补入
       并保留 MCP CompanyFact **原对象**（value/observed_at/raw_column 均为
       MCP 真实元数据，渠道标注不伪装同一来源）；
@@ -2834,8 +2817,10 @@ def company_profile_with_fallback(
     }
     mcp_errors: List[str] = []
     mcp_profile: Optional[CompanyProfile] = None
+    if config.http_profile_enabled:
+        indicator_by_key["name"] = "ths_stock_short_name_stock"
     # MCP 兜底：API 整体失败 → MCP 快照整批；API 部分字段（含 name）→ MCP 同字段补缺。
-    # name 缺失（API 无独立名称指标）也触发 MCP 兜底——深研 scope stock_name
+    # 未选择 HTTP 简称或简称缺失时仍按旧策略补缺，深研 scope stock_name
     # 由 company.NAME 承载（base.py:5423-5428）。
     if (api_readings is None or missing_fields(api_readings, indicator_by_key)
             or "name" not in api_readings) and mcp_ready:
@@ -2881,7 +2866,7 @@ def company_profile_with_fallback(
         # MCP errors 随补缺合并进最终 CompanyProfile（原错误披露不丢失）。
         fill_targets = missing_fields(api_readings, indicator_by_key)
         if "name" not in api_readings and current_research.get() is not None:
-            # name 契约（第六十轮）：API 无独立名称指标——深研 scope stock_name
+            # 深研 scope stock_name
             # 由 company.NAME 承载（base.py:5423-5428），name 缺失必然 → MCP
             # 同批补 name fact（需名称时利用原 MCP，不凭空造值）；非深研无该
             # 消费、不多出站。
@@ -3012,6 +2997,8 @@ def financial_snapshot_with_fallback(
         from src.config import get_config as _cfg
         return _redact_token(str(msg), (getattr(_cfg(), "ifind_http_refresh_token", None) or "").strip())
 
+    if deadline <= monotonic():
+        raise SourceReadError("ifind", "timeout")
     api_readings: Optional[Dict[str, Any]] = None
     api_failure: Optional[BaseException] = None
     if ifind_http_daily_enabled():
@@ -3041,7 +3028,7 @@ def financial_snapshot_with_fallback(
     # ——用户关闭 MCP 但遗留 endpoint/token 时不得错误出站。
     mcp_ready = bool(get_config().enable_ifind_mcp) and bool(mcp_endpoint) and bool(mcp_token)
     if api_readings is None:
-        if not mcp_ready:
+        if not mcp_ready or deadline <= monotonic():
             # MCP 关闭或未配置：保留 API 实际失败原因（第四十七轮——统一
             # invalid_configuration 会误导为 MCP 配置问题并丢失真实原因）：
             # 映射到既有白名单内最贴近的 code，诊断文本在 warning（已脱敏），
@@ -3069,7 +3056,7 @@ def financial_snapshot_with_fallback(
         # 路径如实降级（不虚构 restated）。
         or api_readings[f].statement_scope is None or api_readings[f].adjustment is None
     ]
-    if missing and mcp_ready:
+    if missing and mcp_ready and deadline > monotonic():
         # 补缺财期契约按**实际发出的请求形态**判定（第四十轮修正第三十九轮
         # 的过宽合并；2026-12-04 修订 ``period=None`` 且 API 证据唯一财期时的
         # 请求形态与拼入门）：
@@ -3208,6 +3195,9 @@ def _parse_flow_series(
     returned_code = str(entry.get("thscode") or "")
     if not _same_security_identity(returned_code, identity):
         raise DataFetchError(f"ifind http flow {identity} returned {returned_code or 'unknown'}")
+    # date_sequence 通常不回传单位，明确与人民币元矛盾则拒绝整窗。
+    if _money_unit_conflict(payload, entry):
+        raise SourceReadError("ifind", "invalid_response")
     time_list = entry.get("time")
     table = entry.get("table")
     cells = table.get(_FLOW_INDICATOR) if isinstance(table, dict) else None
@@ -3315,3 +3305,137 @@ def ifind_http_main_inflow_series(
         return series
     finally:
         request_deadline.reset(deadline_token)
+
+
+# PE 用公告日基准，防止历史观察日提前看到尚未披露的报表。PB 只认专用 MRQ。
+_VALUATION_INDICATORS = {
+    "pe_ratio": "ths_pe_ttm_stock",
+    "pb_ratio": "ths_pb_mrq_stock",
+    "total_mv": "ths_market_value_stock",
+    "circ_mv": "ths_current_mv_stock",
+}
+
+
+def _indicator_echo_error(groups: list[Any], indicator: str, expected: dict[str, str]) -> str | None:
+    """单一指标组且每个请求参数恰有一次相同回显。"""
+    echoes = [g.get("params") for g in groups if isinstance(g, dict) and g.get("function") == indicator]
+    if len(echoes) != 1 or not isinstance(echoes[0], list):
+        return "time_unknown"
+    if any([str(p.get("value")) for p in echoes[0] if isinstance(p, dict) and p.get("name") == key] != [v]
+           for key, v in expected.items()):
+        return "invalid_response"
+    return None
+
+
+def _dated_valuation(identity: str, day: _date, refresh: str, deadline: float) -> Tuple[Dict[str, Any], Dict[str, Tuple[str, ...]]]:
+    """不复权日线证明当日确有成交，基础函数逐列核对交易日及口径回显。"""
+    from data_provider.cross_source_validator import AnchorReading, SourceReadError
+
+    payload, token = _post_history_query_authorized(identity, day, day, cps=_UNADJUSTED_CPS, refresh_token=refresh)
+    rows = _parse_history_rows(payload, identity, access_token=token, extra_secrets=_redaction_secrets(refresh, token))
+    row = rows.get(day, {})
+    if not all((value := _decimal_or_none(row.get(key, ""))) is not None and value > 0
+               for key in ("成交量", "成交额", "收盘价")):
+        return {}, {field: ("time_unknown",) for field in _VALUATION_INDICATORS}
+    compact = day.strftime("%Y%m%d")
+    params: List[Dict[str, object]] = [
+        {"indicator": indicator, "indiparams": [compact, "101"] if field == "pe_ratio" else [compact]}
+        for field, indicator in _VALUATION_INDICATORS.items()
+    ]
+    payload, token = _post_authorized_generic(
+        identity, params, label="valuation", access_token=token, refresh_token=refresh, deadline=deadline,
+    )
+    _require_zero_errorcode(payload, identity, access_token=token, extra_secrets=_redaction_secrets(refresh, token))
+    tables = payload.get("tables")
+    if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
+        raise SourceReadError("ifind", "invalid_response")
+    entry = tables[0]
+    table = entry.get("table")
+    if not _same_security_identity(entry.get("thscode"), identity) or not isinstance(table, dict):
+        raise SourceReadError("ifind", "invalid_response")
+    inputs = payload.get("inputParams")
+    groups = inputs.get("params") if isinstance(inputs, dict) else None
+    if not isinstance(groups, list):
+        raise SourceReadError("ifind", "invalid_response")
+    readings: Dict[str, AnchorReading] = {}
+    rejected: Dict[str, Tuple[str, ...]] = {}
+    for field, indicator in _VALUATION_INDICATORS.items():
+        expected = {"FD0" if field == "pb_ratio" else "FTRADEDATE": compact}
+        if field == "pe_ratio":
+            expected["TTMBD"] = "101"
+        error = _indicator_echo_error(groups, indicator, expected)
+        if error:
+            rejected[field] = (error,)
+            continue
+        money = field in ("total_mv", "circ_mv")
+        if ((money and _money_unit_conflict(payload, entry)) or
+                (not money and any(m.get("unit") not in (None, "倍", "multiple") for m in (payload, entry)))):
+            rejected[field] = ("unit_incompatible",)
+            continue
+        cells = table.get(indicator)
+        raw = cells[0] if isinstance(cells, list) and len(cells) == 1 else None
+        if not isinstance(raw, Decimal) or not raw.is_finite() or not math.isfinite(float(raw)) or (money and raw <= 0):
+            rejected[field] = ("invalid_value",)
+            continue
+        readings[field] = AnchorReading(
+            "ifind", float(raw), caliber={"pe_ratio": "TTM", "pb_ratio": "MRQ"}.get(field),
+            unit="currency_base" if money else "multiple", currency="CNY" if money else None,
+            observed_at=day.isoformat(), raw_label=indicator,
+        )
+    return readings, rejected
+
+
+def profile_trade_day(current_time: Optional[_datetime] = None) -> Optional[_date]:
+    """观察日不晚于最近收盘或本次冻结日，缓存与出站共用。"""
+    from src.core.trading_calendar import recent_completed_trading_sessions
+    from src.services.history_loader import get_frozen_target_date
+
+    sessions = recent_completed_trading_sessions("cn", 1, current_time=current_time)
+    frozen = get_frozen_target_date()
+    if sessions and frozen and frozen < sessions[0]:
+        sessions = recent_completed_trading_sessions("cn", 1, current_time=_datetime.combine(frozen, _datetime.max.time()))
+    return sessions[0] if sessions else None
+
+
+def ifind_http_current_info(code: str, *, deadline: float, current_time: Optional[_datetime] = None) -> Dict[str, Any]:
+    """个股估值与申万一级各自取证，某一路缺数不抹掉另一路。"""
+    from data_provider.cross_source_validator import SourceReadError
+    from src.config import get_config
+    from src.core.research_run import ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+    from src.services.sector_sw_market import resolve_sw_main_industry
+
+    cfg = get_config()
+    identity = http_qualified_identity(code)
+    if not cfg.http_profile_enabled or not identity:
+        raise SourceReadError("ifind", "invalid_configuration" if not cfg.http_profile_enabled else "permission_denied")
+    day = profile_trade_day(current_time)
+    if day is None:
+        raise SourceReadError("ifind", "calendar_unavailable")
+    refresh = (cfg.ifind_http_refresh_token or "").strip()
+    outer = request_deadline.get()
+    deadline = min(deadline, outer if outer is not None else deadline, monotonic() + cfg.ifind_http_timeout_seconds)
+    if deadline <= monotonic():
+        raise SourceReadError("ifind", "timeout")
+    scope = request_deadline.set(deadline)
+    try:
+        try:
+            valuation, reasons = _dated_valuation(identity, day, refresh, deadline)
+        except ResearchStopped:
+            raise
+        except (SourceReadError, DataFetchError, TimeoutError) as exc:
+            valuation = {}
+            reasons = {field: (_finance_failure_code(exc),) for field in _VALUATION_INDICATORS}
+        industry: Dict[str, Any] = {"errors": ["timeout"]}
+        if monotonic() < deadline:
+            sw = resolve_sw_main_industry(identity, observation_date=day.isoformat(), refresh_token=refresh,
+                                          timeout_seconds=cfg.ifind_http_timeout_seconds, deadline=deadline)
+            if sw["status"] == "confirmed":
+                industry = {"name": sw["index_name"], "index_code": sw["index_code"], "source": "ifind",
+                            "system": "sw", "level": "一级行业", "classification_version": sw["classification_version"],
+                            "as_of": sw["vendor_as_of"], "date_basis": "requested", "errors": []}
+            else:
+                industry = {"errors": sw["gaps"] or ["no_sw_industry"]}
+        return {"valuation": valuation, "industry": industry, "rejections": reasons, "requested_date": day.isoformat()}
+    finally:
+        request_deadline.reset(scope)

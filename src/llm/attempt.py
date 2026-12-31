@@ -56,6 +56,8 @@ ENTRY_MARKET_REVIEW = "market_review"
 # ordinary-report and market-review ledgers.
 ENTRY_SCREEN_RERANK = "screen_rerank"
 ENTRY_VISION = "vision"
+ENTRY_SECTOR = "sector_analysis"
+ENTRY_CHANNEL_TEST = "channel_test"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.

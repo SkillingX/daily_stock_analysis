@@ -426,3 +426,57 @@ def test_strict_chokepoint_sentinel_scoring_inputs(
     else:
         assert scoring_capture[0].get("moat_type") == expect_moat[0]
         assert scoring_capture[0].get("moat_strength") == expect_moat[1]
+
+
+def test_report_timeout_skips_duplicate_and_next_run_recovers(monkeypatch, scoring_capture):
+    boundary = _Boundary([TimeoutError(), _FULL_BODY])
+    first = _run(monkeypatch, boundary, enrich_return={})
+    assert len(boundary.base_calls) == 1
+    assert first.research_framework and "llm" not in first.supply_chain["data_sources"]
+    second = _run(monkeypatch, boundary)
+    assert len(boundary.base_calls) == 2 and "llm" in second.supply_chain["data_sources"]
+
+
+def test_optional_extractions_share_remaining_time(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(scs, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scs, "get_config", lambda: SimpleNamespace(llm_stream_response_timeout=600.0))
+    config = {}
+    with scs.report_extraction_budget():
+        with scs.extraction_attempt("base", config):
+            assert config["timeout"] == 30
+        now[0] += 28
+        with scs.extraction_attempt("enrichment", config):
+            assert config["timeout"] == 2
+        now[0] += 2
+        with pytest.raises(TimeoutError), scs.extraction_attempt("base", config):
+            pytest.fail("exhausted report budget allowed another call")
+    outside = {}
+    with scs.extraction_attempt("independent", outside):
+        assert not outside
+
+
+def test_extraction_leaves_process_proxy_unchanged(monkeypatch, scoring_capture):
+    import os
+    from src.services import research_scoring_service as rss
+
+    proxy = "http://proxy.invalid"
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+
+    class CheckProxy(_Boundary):
+        def __call__(self, *args, **kwargs):
+            assert os.environ.get("HTTPS_PROXY") == proxy
+            return super().__call__(*args, **kwargs)
+
+    boundary = CheckProxy([_FULL_BODY])
+    _run(monkeypatch, boundary)
+    assert boundary.base_calls
+    monkeypatch.setattr(rss, "get_config", scs.get_config)
+    monkeypatch.setattr(rss, "native_completion_text", boundary)
+    with scs.report_extraction_budget():
+        with pytest.raises(TimeoutError), scs.extraction_attempt("base", {}):
+            raise TimeoutError()
+        assert ResearchScoringService().extract_supply_chain_from_llm(
+            "600519", "贵州茅台", _result().fundamental_analysis
+        ) == {}
+    assert os.environ["HTTPS_PROXY"] == proxy

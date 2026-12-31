@@ -65,6 +65,7 @@ from src.report_language import (
 )
 from src.schemas.decision_action import localize_action_label
 from src.search_service import SearchService
+from data_provider.ifind_announcements import report_catalog
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import (
@@ -102,6 +103,7 @@ from src.services.decision_signal_extractor import (
 )
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.core.intraday_volume import concat_aligned_daily_frames, ordered_daily_bars
 from src.utils.data_processing import (
     finite_nonnegative_volume,
     finite_price_change_ratio,
@@ -163,6 +165,7 @@ class StockAnalysisPipeline:
         daily_market_context_enabled: Optional[bool] = None,
         daily_market_context_allow_generate: bool = True,
         compass_snapshot_write: bool = False,
+        scheduled_run: bool = False,
     ):
         """
         初始化调度器
@@ -176,6 +179,7 @@ class StockAnalysisPipeline:
         self.source_message = source_message
         self.query_id = query_id
         self.trace_id = trace_id or query_id
+        self.scheduled_run = scheduled_run
         self.query_source = self._resolve_query_source(query_source)
         self.save_context_snapshot = (
             self.config.save_context_snapshot
@@ -218,6 +222,8 @@ class StockAnalysisPipeline:
                 brave_keys=self.config.brave_api_keys,
                 serpapi_keys=self.config.serpapi_keys,
                 minimax_keys=self.config.minimax_api_keys,
+                search_config=self.config,
+                verify_source_dates=getattr(self.config, "news_verify_source_dates", False),
                 coding_plan_search_provider=self.config.coding_plan_search_provider,
                 zhipu_api_key=self.config.zhipu_api_key,
                 searxng_base_urls=self.config.searxng_base_urls,
@@ -304,9 +310,7 @@ class StockAnalysisPipeline:
                 code, current_time=current_time
             )
 
-            # issue #86：启用范围内（choice + ENABLE_IFIND_MCP + 合格沪深普通股）
-            # 不再做「DB 有当日数据就跳过」的断点续传捷径——整个完整同源窗口经
-            # 共享入口一次取得并照常落库存档；未启用/不合格标的保持原行为。
+            # iFinD 使用任务内完整同源窗口，不走 DB 断点捷径。存储层排除 HTTP 日线。
             from data_provider.ifind_daily_adapter import ifind_daily_read_scope
 
             if ifind_daily_read_scope(code):
@@ -516,25 +520,27 @@ class StockAnalysisPipeline:
             # - 失败时返回 partial/failed，不影响既有技术面/新闻链路
             # - 关闭开关时仍返回 not_supported 结构
             fundamental_context = None
+            from src.config import ordinary_financial_scope
             try:
-                fundamental_context = self.fetcher_manager.get_fundamental_context(
-                    code,
-                    budget_seconds=getattr(
-                        self.config,
-                        "fundamental_stage_timeout_seconds",
-                        FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
-                    ),
-                )
+                with ordinary_financial_scope(self._ordinary_stock_analysis()):
+                    fundamental_context = self.fetcher_manager.get_fundamental_context(
+                        code,
+                        budget_seconds=getattr(
+                            self.config,
+                            "fundamental_stage_timeout_seconds",
+                            FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+                        ),
+                    )
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 基本面聚合失败: {e}")
                 fundamental_context = (
                     self.fetcher_manager.build_failed_fundamental_context(code, str(e))
                 )
 
-            fundamental_context = self._attach_belong_boards_to_fundamental_context(
-                code,
-                fundamental_context,
-            )
+            with ordinary_financial_scope(self._ordinary_stock_analysis()):
+                fundamental_context = self._attach_belong_boards_to_fundamental_context(
+                    code, fundamental_context,
+                )
 
             # P0: write-only snapshot, fail-open, no read dependency on this table.
             try:
@@ -847,6 +853,7 @@ class StockAnalysisPipeline:
                     # issue #175：同时冻结本次采用的资讯证据（adopted_news），
                     # 原子地随报告一次写入；零采用为空列表（已知），非缺键。
                     report_run_metadata = compose_report_run_metadata(
+                        announcements=report_catalog(code, self.config),
                         news_outcome=news_outcome,
                         quote_provenance=build_adopted_quote_provenance(
                             enhanced_context.get("realtime"),
@@ -1330,7 +1337,8 @@ class StockAnalysisPipeline:
             return
         from src.agent.tools.data_tools import _concept_membership
 
-        timeout = getattr(get_config(), "ifind_mcp_timeout_seconds", 30)
+        config = get_config()
+        timeout = config.ifind_http_timeout_seconds if config.http_profile_active else config.ifind_mcp_timeout_seconds
         enriched_context["concept_membership"] = _concept_membership(code, monotonic() + float(timeout))
 
     def _ensure_agent_history(self, code: str, min_days: int = 240) -> None:
@@ -1351,7 +1359,16 @@ class StockAnalysisPipeline:
 
         if ifind_daily_read_scope(code):
             try:
-                if current_window_frame(code, min_rows=min_days) is not None:
+                from data_provider.ifind_http_daily_adapter import is_ifind_http_daily_source
+
+                window = current_window_frame(code, min_rows=min_days)
+                # 趋势允许短历史。仅 HTTP 优先的 Agent 补足请求交给
+                # load_history_df 按真实需求跨度判断，不能把跨过昨天当成已覆盖。
+                if window is not None and (
+                    len(window[0]) >= min_days
+                    or not getattr(self.config, "ifind_http_daily_first", False)
+                    or not is_ifind_http_daily_source(window[1])
+                ):
                     logger.debug("[%s] Agent history: shared window covers %d rows", code, min_days)
                     return
             except ResearchStopped:
@@ -1591,7 +1608,9 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                from src.config import agent_profile_scope
+                with agent_profile_scope(self._ordinary_stock_analysis()):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,
@@ -1782,6 +1801,7 @@ class StockAnalysisPipeline:
                         stock_code=code,
                     )
                     agent_run_metadata = compose_report_run_metadata(
+                        announcements=report_catalog(code, self.config),
                         news_outcome=build_news_outcome_from_agent_log(
                             agent_tool_calls_log
                         ),
@@ -2714,7 +2734,7 @@ class StockAnalysisPipeline:
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
         Issue #234：技术指标使用实时价格，而不是沿用昨日收盘价。
         """
-        if df is None or df.empty or "close" not in df.columns:
+        if df is None or df.empty or "close" not in df.columns or "date" not in df.columns:
             return df
         if realtime_quote is None:
             return df
@@ -2734,23 +2754,12 @@ class StockAnalysisPipeline:
         if market and not is_market_open(market, market_today):
             return df
 
-        last_val_raw: Any = df["date"].max()
-        last_val_scalar: Any = (
-            last_val_raw.iloc[0] if hasattr(last_val_raw, "iloc") else last_val_raw
-        )
-        last_date_raw: Any = (
-            last_val_scalar.date()
-            if hasattr(last_val_scalar, "date")
-            else (
-                last_val_scalar
-                if isinstance(last_val_scalar, date)
-                else pd.Timestamp(last_val_scalar).date()
-            )
-        )
-        if not isinstance(last_date_raw, date) or pd.isna(last_date_raw):
+        df = ordered_daily_bars(df)
+        if df.empty:
             return df
-        last_date: date = last_date_raw
-        yesterday_close = float(df.iloc[-1]["close"]) if len(df) > 0 else price
+        df["date"] = df["date"].dt.date
+        last_date = df.iloc[-1]["date"]
+        yesterday_close = float(df.iloc[-1]["close"])
         open_p = (
             getattr(realtime_quote, "open_price", None)
             or getattr(realtime_quote, "pre_close", None)
@@ -2841,7 +2850,7 @@ class StockAnalysisPipeline:
                 "pct_chg": pct if pct is not None else 0,
             }
             new_df = pd.DataFrame([new_row])
-            df = pd.concat([df, new_df], ignore_index=True)
+            df = concat_aligned_daily_frames(df, new_df)
         if volume_unverified:
             df.attrs["volume_unverified"] = True
         return df
@@ -3367,6 +3376,12 @@ class StockAnalysisPipeline:
 
         return context
 
+    def _ordinary_stock_analysis(self) -> bool:
+        return (
+            getattr(self, "query_source", None) in ("web", "api", "bot", "cli")
+            or getattr(self, "scheduled_run", False)
+        )
+
     def process_single_stock(
         self,
         code: str,
@@ -3422,8 +3437,15 @@ class StockAnalysisPipeline:
         from data_provider.ifind_daily_adapter import ifind_daily_read_scope
 
         scope_token = None
-        if ifind_daily_read_scope(code):
-            scope_token = open_current_stock_scope(code, target_date=frozen_td)[0]
+        # 自选股调度与手动任务共用目标证券作用域，未知入口不扩大出站范围。
+        ordinary_http = (
+            self._ordinary_stock_analysis()
+            and bool(getattr(self.config, "ifind_http_daily_first", False))
+        )
+        if ifind_daily_read_scope(code, opening_http_analysis=ordinary_http):
+            scope_token = open_current_stock_scope(
+                code, target_date=frozen_td, http_daily_first=ordinary_http
+            )[0]
         effective_query_id = (
             analysis_query_id or getattr(self, "query_id", None) or uuid.uuid4().hex
         )

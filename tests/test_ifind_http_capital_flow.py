@@ -457,9 +457,8 @@ def test_deep_api_today_t_null_mcp_empty_keeps_api_no_fake_success(monkeypatch):
     assert len(env.mcp_calls) == 1, "MCP 恰好一次"
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    # 与既有 T-1 回退语义一致（_select_window_end：T-1 完整窗 + pending_day
-    # + note 即正常形态——空序列非供应商失败，不虚构错误码）。
-    assert result["status"] == "ok"
+    # T-1 完整窗可以展示，缺当前交易日按 partial 处理，不虚构供应商错误码。
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"]), \
         "空序列不伪造供应商失败原因（仅既有窗口披露语义）"
 
@@ -528,7 +527,7 @@ def test_deep_api_today_t_nonnull_mcp_empty_exactly_once_partial(monkeypatch):
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["daily_series"][0]["date"] == expected[1], "T 行被解析层丢弃，未拼入"
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    assert result["status"] == "ok"
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"])
 
 
@@ -624,7 +623,7 @@ def test_deep_api_today_t_mcp_empty_api_supplement_t_null_keeps_t1(monkeypatch):
     assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", "")
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    assert result["status"] == "ok"
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"])
 
 
@@ -1016,3 +1015,164 @@ def test_http_off_mcp_path_keeps_none_deadline(monkeypatch):
     assert env.curl_calls == [] and env.mcp_calls
     assert env.mcp_calls[0][2] is None, "HTTP 关闭：MCP 原路径 deadline=None 语义不变"
     assert result["main_net_inflow"] == pytest.approx(-200.0)
+
+
+@pytest.mark.parametrize("now,offset", [
+    (NOW_INTRADAY, 0), (NOW_JUST_CLOSED, 1), (NOW_NEXT_DAY, 0), (NOW_TZ_UTC14, 1),
+    (datetime(2026, 10, 2, 16, tzinfo=SH), 0),
+])
+def test_http_only_window_and_score(monkeypatch, now, offset):
+    from src.config import get_config, ordinary_financial_scope
+    from src.analyzer import _capital_flow_bias_with_status
+    from src.agent.deep_research import explore_agents
+
+    dates = _expected(now)
+    env = _Env(monkeypatch, reply=_api_reply_for(dates))
+    cfg = get_config()
+    cfg.enable_ifind_mcp = False
+    cfg.ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=now, allow_choice_fallback=False)
+    assert env.outbound_order == ["api"]
+    assert flow["as_of_date"] == dates[offset]
+    assert [flow[k] for k in ("main_net_inflow", "inflow_5d", "inflow_10d")] == (
+        [1, 15, 55] if offset else [100, 110, 145]
+    )
+    if offset:
+        assert flow["field_meta"]["main_inflow"]["rule_eligible"] is False
+        assert _capital_flow_bias_with_status({"capital_flow": {"status": "ok", "stock_flow": flow}})[0] == "unavailable"
+        from src.core.research_run import ResearchRun
+        from src.deep_research_dims.context import SharedContext
+        run = ResearchRun(30)
+        run.context = SharedContext(CODE, "test", now.isoformat())
+        run.context.fundamental = {"capital_flow": {"status": "ok", "data": {"stock_flow": flow}}}
+        monkeypatch.setattr(explore_agents, "_run_explore", lambda *a, **kw: pytest.fail("stale score"))
+        with run.bind():
+            projected = explore_agents._capital_flow_material(CODE)
+            assert projected["field_meta"]["main_inflow"]["rule_eligible"] is False
+            out = explore_agents.run_capital_agent(CODE, "test", None)
+        assert not out["ok"] and dates[1] in out["error"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unit", "null", "gap", "expired"])
+def test_http_only_failure_no_unauthorized_fallback(monkeypatch, failure):
+    from src.config import get_config
+    from src.core.research_run import ResearchRun
+
+    dates = _expected(NOW_JUST_CLOSED)
+    values = _anchor_for(dates)
+    if failure == "gap":
+        values[-1] = None
+    payload = json.loads(_api_reply_for(dates, [None] * 11 if failure == "null" else values))
+    if failure == "unit":
+        payload["tables"][0]["unit"] = "万元"
+    env = _Env(monkeypatch, reply=json.dumps(payload).encode(), fail_curl=TimeoutError() if failure == "timeout" else None)
+    get_config().enable_ifind_mcp = False
+    calls = []
+
+    def choice(*args, **kwargs):
+        calls.append(args)
+        return {"status": "ok", "source": "choice"}
+
+    monkeypatch.setattr(CF, "_choice_main_inflow_cumulative", choice)
+    with ResearchRun(120).bind():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED, allow_choice_fallback=False,
+                                          deadline=0 if failure == "expired" else None)
+        assert not calls and not env.mcp_calls
+        assert flow["errors"] and flow["main_net_inflow"] is None and flow["inflow_5d"] is None
+        if failure == "expired":
+            assert not env.curl_calls
+        if failure == "timeout":
+            fallback = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
+            assert len(calls) == 1 and "ifind:timeout" in fallback["errors"]
+
+
+def test_http_only_cached_intraday_expires_at_close(monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+
+    dates = _expected(NOW_INTRADAY)
+    _Env(monkeypatch, reply=_api_reply_for(dates))
+    get_config().enable_ifind_mcp = False
+    get_config().ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_INTRADAY, allow_choice_fallback=False)
+    assert capital_block_within_date_boundary(flow, now=NOW_INTRADAY)
+    assert not capital_block_within_date_boundary(flow, now=NOW_JUST_CLOSED)
+    dim = {k: flow[k] for k in ("expected_date", "as_of_date")}
+    assert not capital_block_within_date_boundary(dim, now=NOW_JUST_CLOSED)
+    assert not capital_block_within_date_boundary(dim, now=NOW_INTRADAY.date())
+
+
+def test_http_only_default_budget_not_restarted_for_choice(monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+
+    clock = _FakeClock()
+    _Env(monkeypatch)
+    get_config().enable_ifind_mcp = False
+    get_config().ifind_http_financial_first = True
+    monkeypatch.setattr(CF, "monotonic", clock.monotonic)
+    monkeypatch.setattr(A, "monotonic", clock.monotonic)
+
+    def timeout(*args, **kwargs):
+        clock.advance(get_config().fundamental_fetch_timeout_seconds + 1)
+        raise TimeoutError()
+
+    monkeypatch.setattr(A, "_http_api_curl_post", timeout)
+    monkeypatch.setattr(CF, "_choice_main_inflow_cumulative", lambda *a, **kw: pytest.fail("budget restarted"))
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_INTRADAY)
+    assert flow["status"] == "failed" and "ifind:timeout" in flow["errors"]
+
+
+@pytest.mark.parametrize("now", [NOW_JUST_CLOSED, NOW_INTRADAY])
+def test_mcp_export_keeps_only_completed_window(monkeypatch, now):
+    from src.config import get_config, ordinary_financial_scope
+
+    expected = _expected(now)
+    series = [("2026-11-18", 99.0), *zip(expected, _anchor_for(expected)), ("2026-10-01", 99.0)]
+    _Env(monkeypatch, mcp_series=series, fail_curl=TimeoutError())
+    get_config().ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        result = get_main_inflow_cumulative(CODE, current_time=now)
+    assert result["channel"] == "mcp"
+    assert result["latest_date"] == expected[0]
+    assert [row["date"] for row in result["daily_series"]] == expected
+
+
+@pytest.mark.parametrize("source", ["api", "mcp"])
+def test_pending_ifind_window_is_evidence_only(monkeypatch, source):
+    from data_provider.cross_source_validator import SourceReadError
+    from src.agent.deep_research import explore_agents
+    from src.agent.tools.data_tools import _capital_flow_tool_result
+    from src.core.research_run import ResearchRun
+    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+    from src.services.deep_research_service import _day_cache_capital_within_boundary
+
+    expected = _expected(NOW_JUST_CLOSED)
+    values = [None, *_anchor_for(expected)[1:]]
+    if source == "api":
+        _Env(monkeypatch, reply=_flow_payload(expected, values),
+             mcp_error=SourceReadError("ifind", "invalid_response"))
+    else:
+        _Env(monkeypatch, mcp_series=list(zip(expected, values)))
+    with ResearchRun(120).bind():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
+    assert flow["channel"] == source and flow["main_net_inflow"] is not None
+    assert flow["requires_fresh_data"] and not flow["field_meta"]["main_inflow"]["rule_eligible"]
+    block = {"status": "partial", "data": {"stock_flow": flow}}
+    material = _capital_flow_tool_result(CODE, block)
+    assert not material["field_meta"]["main_inflow"]["rule_eligible"]
+    monkeypatch.setattr(explore_agents, "_capital_flow_material", lambda code: material)
+    monkeypatch.setattr(explore_agents, "_run_explore", lambda *a, **kw: pytest.fail("stale input"))
+    assert not explore_agents.run_capital_agent(CODE, "fixture", None)["ok"]
+    for actual in (expected[1], expected[4]):
+        legacy = dict(flow, as_of_date=actual)
+        legacy.pop("requires_fresh_data")
+        assert not capital_block_within_date_boundary(legacy, now=NOW_JUST_CLOSED)
+        dim = {"status": "ok", "as_of_date": actual, "expected_date": expected[0]}
+        assert not _day_cache_capital_within_boundary({"dimensions": {"capital": dim}}, now=NOW_JUST_CLOSED)
+
+
+def test_new_year_uses_last_closed_session():
+    assert _expected(datetime(2027, 1, 1, 9, tzinfo=ZoneInfo("Asia/Shanghai")))[0] == "2026-12-31"

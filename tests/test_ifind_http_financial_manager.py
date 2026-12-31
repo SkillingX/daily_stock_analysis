@@ -221,7 +221,7 @@ class _McpStub:
 
 
 
-def test_manager_q3_full_snapshot_assembles_balance(monkeypatch):
+def test_manager_q3_full_snapshot_assembles_balance(financial_sample_date, monkeypatch):
     _stub_mcp_methods(monkeypatch)
     _stub_capital_chain(monkeypatch)
     """真实 manager 入口（Q3 全齐）：balance_sheet 装配成功且 period=Q3、
@@ -257,7 +257,7 @@ def test_manager_q3_full_snapshot_assembles_balance(monkeypatch):
     assert growth["balance_sheet"]["source"] == "ifind"
 
 
-def test_manager_q3_income_with_q2_pair_gap_disclosed(monkeypatch):
+def test_manager_q3_income_with_q2_pair_gap_disclosed(financial_sample_date, monkeypatch):
     _stub_mcp_methods(monkeypatch)
     _stub_capital_chain(monkeypatch)
     """Q3 损益+Q2 配对：同主期装配拒绝 → balance_sheet 缺口如实披露（不把
@@ -1412,3 +1412,87 @@ def test_manager_d_only_all_missing_and_mcp_timeout_keeps_valid_fields(monkeypat
     # 补缺失败日志留痕（脱敏 warning）。
     assert any("MCP 补缺超时" in r.message for r in caplog.records), "超时按既有日志方式留痕"
     # 资产负债等其他字段不受影响（D+C 证据照常装配，见上 balance_sheet）。
+
+
+def test_ordinary_financial_scope_isolated_and_reversible(monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+
+    _install_config(monkeypatch, mcp=False, http=True)
+    _freeze_calendar(monkeypatch)
+    _stub_capital_chain(monkeypatch)
+    calls = _install_http(monkeypatch, {"20260930": _http_payload(Q3, "000001.SZ", "20261031")})
+    _install_choice_native(monkeypatch, "000001.SZ")
+    manager = DataFetcherManager()
+    cfg = get_config()
+    from src.deep_research_dims.context import stage0_fundamental_cache_key
+    old = cfg.financial_cache_contract
+    with ResearchRun(120).bind():
+        deep_key = stage0_fundamental_cache_key(cfg, "000001")
+    cfg.ifind_http_financial_first = True
+    assert cfg.financial_cache_contract == old
+    assert not A.http_financial_participation_active()
+    with ordinary_financial_scope():
+        assert cfg.financial_cache_contract != old and not A.http_preset_scope_active()
+        assert stage0_fundamental_cache_key(cfg, "000001") != deep_key
+        current = manager.get_fundamental_context("000001", budget_seconds=60, include_sector_flows=False)
+        assert current["growth"]["data"]["revenue"] == 575.1
+        assert current["data_contract"] == cfg.financial_cache_contract
+        assert calls == ["20260930"]
+        cfg.ifind_http_refresh_token = None
+        assert cfg.financial_cache_contract == old
+    cfg.ifind_http_refresh_token = "test-refresh"
+    baseline = manager.get_fundamental_context("000001", budget_seconds=60, include_sector_flows=False)
+    assert baseline["data_contract"] == old and calls == ["20260930"]
+
+
+def test_ordinary_http_choice_unavailable_locks_income_period(financial_sample_date, monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+    from data_provider.cross_source_validator import SourceReadError
+
+    _install_config(monkeypatch, mcp=False, http=True)
+    _freeze_calendar(monkeypatch)
+    _stub_capital_chain(monkeypatch)
+    get_config().ifind_http_financial_first = True
+
+    def unavailable(*args, **kwargs):
+        raise SourceReadError("choice", "timeout")
+
+    monkeypatch.setattr(ChoiceAdapter, "_native_request", staticmethod(unavailable))
+    _install_http(monkeypatch, {
+        "20260930": _http_payload({**Q3, "assets": None, "liabilities": None}, "600519.SH", "20261031"),
+        "20260630": _http_payload(Q3, "600519.SH", "20260831"),
+    })
+    with ordinary_financial_scope():
+        result = DataFetcherManager().get_fundamental_context("600519", budget_seconds=60, include_sector_flows=False)
+    growth = result["growth"]["data"]
+    assert growth["report_date"] == "2026-09-30" and growth["disclosure_date"] == "2026-10-31"
+    assert growth["revenue"] == 575.1 and growth["net_profit"] == 92.6
+    assert not growth.get("balance_sheet")
+    assert "choice:timeout" in str(result["errors"])
+
+
+@pytest.mark.parametrize("source,scheduled,expected", [
+    ("web", False, True), ("cli", True, True), ("system", True, True), ("system", False, False),
+])
+def test_stock_and_schedule_finance_independent_of_daily(monkeypatch, source, scheduled, expected):
+    from src.config import get_config
+    from tests.test_pipeline_market_phase_context import _make_pipeline, ReportType
+
+    with pytest.raises(ValueError, match="IFIND_HTTP_FINANCIAL_FIRST"):
+        Config(ifind_http_financial_first=True)
+    _install_config(monkeypatch, mcp=False, http=True)
+    config = get_config()
+    config.ifind_http_financial_first = True
+    assert not config.ifind_http_daily_first
+    pipeline = _make_pipeline()
+    pipeline.query_source = source
+    pipeline.scheduled_run = scheduled
+    observed = []
+
+    def record(*args, **kwargs):
+        observed.append(A.http_financial_participation_active())
+        return {}
+
+    pipeline.fetcher_manager.get_fundamental_context.side_effect = record
+    pipeline.analyze_stock("600519", ReportType.SIMPLE, "financial-scope")
+    assert observed == [expected] and not A.http_financial_participation_active()

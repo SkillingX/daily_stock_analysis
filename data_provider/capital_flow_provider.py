@@ -60,15 +60,31 @@ def get_main_inflow_cumulative(
     供应商失败按缺口如实披露，不登录 Choice 补窗；其余消费者默认 True 保持
     既有有界回退。"""
     from src.config import get_config
+    from data_provider.base import stock_identity_mismatch
+
+    if stock_identity_mismatch(code):
+        return {"status": "not_supported", "errors": ["security identity mismatch"]}
     if get_config().data_source_profile == "choice":
         if get_config().financial_primary_source == "ifind":
+            from data_provider.ifind_http_daily_adapter import http_financial_participation_active
+            from src.core.research_run import current_research
+
+            run = current_research.get()
+            if not get_config().enable_ifind_mcp and not http_financial_participation_active() and allow_choice_fallback:
+                return _choice_main_inflow_cumulative(code, days, deadline=deadline)
+            if http_financial_participation_active():
+                if deadline is None:
+                    deadline = monotonic() + get_config().fundamental_fetch_timeout_seconds
+                if run is not None:
+                    deadline = min(deadline, run.deadline)
             result = _ifind_main_inflow_cumulative(code, days, deadline=deadline, current_time=current_time)
             # 本地交易日历不可用不是供应商失败：不回退 Choice 登录取日历，
             # 按缺口如实披露；其余 iFinD 供应商失败时 Choice 仍是有界补充
             # （10001009 后由同报告止损约束）。窗口不完整（partial）不算失败。
             if result.get("status") != "failed" or "ifind:calendar_unavailable" in result.get("errors", []):
                 return result
-            if not allow_choice_fallback:
+            if (not allow_choice_fallback or (deadline is not None and deadline <= monotonic())
+                    or (run and (run.finalized or run.stop_reason))):
                 # issue #73：深研 scope 零 Choice 出站——失败原因已随 result 保留。
                 return result
             fallback = _choice_main_inflow_cumulative(code, days, deadline=deadline)
@@ -79,6 +95,8 @@ def get_main_inflow_cumulative(
 
     from data_provider.ifind_fundamental_adapter import IfindFetcher
     from data_provider.cross_source_validator import AnchorReading, adopted_field_record
+    if not get_config().enable_ifind_mcp:
+        return {}
     fetcher = IfindFetcher.get_instance()
     if not fetcher.available or (deadline is not None and deadline <= monotonic()):
         return {}
@@ -176,36 +194,30 @@ def _ifind_main_inflow_cumulative(
     result: dict[str, Any] = {"status": "partial", "source": "ifind", "currency": "CNY", "source_unit": "CNY",
                               "main_net_inflow": None, "inflow_5d": None, "inflow_10d": None,
                               "errors": [], "daily_series": [], "coverage": {}}
-    fetcher = IfindFetcher.get_instance()
-    if not fetcher.available:
+    from data_provider.ifind_http_daily_adapter import http_financial_participation_active
+    from src.config import get_config
+
+    use_http = http_financial_participation_active()
+    fetcher = IfindFetcher.get_instance() if get_config().enable_ifind_mcp else None
+    mcp_ready = fetcher is not None and fetcher.available
+    if not (use_http or mcp_ready):
         result["status"] = "failed"
         result["errors"].append("ifind:invalid_configuration")
         return result
     expected_sessions = recent_completed_trading_sessions("cn", _WINDOW_10D + 1, current_time=current_time)
-    if expected_sessions is None:
+    if not expected_sessions or (not mcp_ready and len(expected_sessions) < 2):
         result["status"] = "failed"
         result["errors"].append("ifind:calendar_unavailable")
         return result
     expected = [session.isoformat() for session in expected_sessions]
     result["expected_date"] = expected[0]
-    # 第十一轮：标准 HTTP 资金流候选仅「开关+个股深研执行上下文+出站资格」
-    # 同时成立时参与（与财务/公司快照同一 ``http_financial_participation_
-    # active`` 判定）——API 优先，失败/不可靠解析回 MCP 原路径；窗口起止由
-    # **本地完成交易日历**锚定（历史窗口 enddate=expected[0]；当日 T 窗口
-    # MCP 真失败/空响应后的唯一 HTTP 后备直接锚定 expected[1]=T-1，T 日定稿
-    # 未证明不进请求，解析层再防御性丢弃更晚行）；非深研/HTTP
-    # 关闭形态保持 MCP 原路径零变化（预算：API 阶段为 MCP 兜底预留份额，
-    # 取消照 curl 边界穿透，与 MCP 同语义）。
     series = None
     _adopted_channel: Optional[str] = None
     # 通用 MCP 后备的窗口：HTTP 参与时与 API 同用路由建立的 ``_flow_deadline``
     # （同窗合同——API 失败后后备不得按 ``deadline=None`` 重开自身 timeout 的
     # 更长窗口）；HTTP 不参与时保持调用方原 ``deadline``/None 语义。
     _mcp_fallback_deadline = deadline
-    from data_provider.ifind_http_daily_adapter import http_financial_participation_active
-    # 日历不足 2 个完成交易日时无法锚定 T-1 后备请求：HTTP 整体不参与（不发
-    # 任何出站），落通用 MCP 原路径（该形态下的首次 MCP，窗口按既有缺口披露）。
-    if http_financial_participation_active() and len(expected) >= 2:
+    if use_http and len(expected) >= 2:
         from data_provider.ifind_http_daily_adapter import (
             _finance_api_deadline,
             _finance_failure_code,
@@ -237,7 +249,12 @@ def _ifind_main_inflow_cumulative(
         # 的本次尝试 deadline，不再内部预留不存在的第三次请求（适配入口
         # 仍夹取父截止与 HTTP 请求上限），两渠道同一外层绝对截止。
         _ref_day = get_market_now("cn", current_time=current_time).date().isoformat()
-        if expected[0] >= _ref_day:
+        if _stopped_or_exhausted():
+            result["status"] = "failed"
+            result["errors"].append("ifind:timeout")
+            return result
+        today = expected[0] >= _ref_day
+        if today and fetcher is not None and mcp_ready:
             # --- 当日 T：MCP 优先（至多一次）---
             # ``recent_completed_trading_sessions`` 只证明交易所已收盘——
             # 收盘后供应商可能返回尚会修订的 T 日值（官方手册无定稿时效说
@@ -279,6 +296,7 @@ def _ifind_main_inflow_cumulative(
                 except _FlowRS:
                     raise
                 except (_FlowSRE, _FlowDFE, TimeoutError) as exc:
+                    result["errors"].append(f"ifind:{_finance_failure_code(exc)}")
                     logger.warning(
                         "capital flow API T-1 候选不合格/失败（%s: %s）", code,
                         _finance_failure_code(exc))
@@ -309,43 +327,47 @@ def _ifind_main_inflow_cumulative(
             else:
                 series = []  # MCP 空序列后停止/耗尽：窗口全缺 partial
         else:
-            # --- 历史窗口：API 优先（四证券×20 交易日双源对照背书）---
+            # 历史整窗优先 HTTP。仅 HTTP 且当日已收盘时，绝不请求未证实定稿的 T。
+            end_iso = expected[1] if today else expected[0]
+            failure = "invalid_response"
             api_series = None
             try:
                 api_series = ifind_http_main_inflow_series(
-                    code, deadline=_finance_api_deadline(_flow_deadline),
-                    start_iso=expected[-1], end_iso=expected[0],
+                    code, deadline=_finance_api_deadline(_flow_deadline) if mcp_ready else _flow_deadline,
+                    start_iso=expected[-1], end_iso=end_iso,
                 )
             except _FlowRS:
                 raise  # 取消不是供应商失败：不回退、不消耗 MCP 出站
             except (_FlowSRE, _FlowDFE, TimeoutError) as exc:
-                logger.warning(
-                    "capital flow API 不合格/失败（%s: %s），回退 MCP", code,
-                    _finance_failure_code(exc))
+                failure = _finance_failure_code(exc)
             else:
-                # 有效性按 expected 交易日集合判定：API 序列在 expected 内
-                # 零有效值（全 null、或区间内非交易日/窗口外行非空而
-                # expected 全 null）视同不合格——回 MCP 原路径，不得跳过
-                # 兜底；单个 expected 日 null 仍为缺值行（不补零）。
-                _expected_set = set(expected)
-                if not any(value is not None for day, value in api_series if day in _expected_set):
-                    logger.warning(
-                        "capital flow API（%s）expected 交易日零有效值，视同不合格回 MCP", code)
-                else:
+                if any(value is not None for day, value in api_series if day in expected):
                     series = api_series
                     _adopted_channel = "api"
-            # API 失败/不合格 → 落入下方通用 MCP 分支（历史路径兜底，一次）。
+            if series is None:
+                logger.warning("capital flow HTTP 不合格或失败（%s: %s）", code, failure)
+                if not mcp_ready or _stopped_or_exhausted():
+                    result["status"] = "failed"
+                    result["errors"].append(f"ifind:{failure}")
+                    return result
+                result["http_failure"] = failure
     if series is None:
+        assert fetcher is not None and mcp_ready
         try:
             series = fetcher.fetch_main_inflow_series(
                 code, max(days + 8, _IFIND_FLOW_FETCH_ROWS),
                 **({"deadline": _mcp_fallback_deadline} if _mcp_fallback_deadline is not None else {}),
             )
+            if use_http:
+                _adopted_channel = "mcp"
         except SourceReadError as exc:
             result["status"] = "failed"
+            if result.get("http_failure"):
+                result["errors"].append(f"ifind:{result['http_failure']}")
             result["errors"].append(str(exc))
             return result
     if _adopted_channel is not None and series:
+        result["channel"] = _adopted_channel
         # 实际渠道采纳由消费层在此确认记录（底层日志只承载「取得候选」，
         # 候选随后被拒绝时不得宣称已采用）。
         logger.info(
@@ -354,10 +376,14 @@ def _ifind_main_inflow_cumulative(
             sum(1 for _d, v in series if v is None))
     # 归一供应商日期并丢弃无法证明实际日期的行；空白/无法解析的金额不补零。
     normalized: list[tuple[str, float | None]] = []
+    trim_export = _adopted_channel == "mcp" and get_config().ifind_http_financial_first
     for raw_day, raw_value in series or ():
         day, _basis = normalize_report_period(raw_day)
         if day is None:
             result["errors"].append("ifind:row_date_unknown")
+            continue
+        # MCP 导出覆盖较长日历区间，只保留本次窗口，不让盘中数据污染最新日期。
+        if trim_export and day not in expected:
             continue
         normalized.append((day, raw_value))
     normalized.sort(key=lambda item: item[0], reverse=True)
@@ -381,13 +407,17 @@ def _ifind_main_inflow_cumulative(
             f"资金数据截至{as_of}（最近完整交易日）；{expected[0]}资金窗口尚未完整，"
             f"单日及近5/10交易日均截至{as_of}。"
         )
+        # 最近完整窗口仅供展示；渠道是否可用不能替代实际交易日证据。
+        result["requires_fresh_data"] = True
     if result["main_net_inflow"] is not None:
         reading = AnchorReading("ifind", result["main_net_inflow"], observed_at=as_of,
                                 unit="currency_base", currency="CNY", caliber="daily_main_net_inflow", raw_label="主力净流入额")
         result["field_meta"] = {"main_inflow": adopted_field_record("main_inflow", reading, AnchorQuality(status="single_source", reason_codes=("single_family",)))}
+        if result.get("requires_fresh_data"):
+            result["field_meta"]["main_inflow"]["rule_eligible"] = False
     else:
         result["field_meta"] = {"main_inflow": {"value": None, "rule_eligible": False, "quality": {"status": "missing", "reason_codes": ["window_incomplete"]}}}
-    result["status"] = "ok" if not result["errors"] else "partial"
+    result["status"] = "partial" if offset or result["errors"] else "ok"
     return result
 
 
