@@ -1105,7 +1105,7 @@ def run_business_agent(
         research = research or {}
         if run := current_research.get():
             run.retain_vendor("business", research)
-        if get_config().enable_ifind_mcp and not research.get("product_segments"):
+        if (get_config().enable_ifind_mcp or get_config().http_details_enabled) and not research.get("product_segments"):
             from src.agent.tools.data_tools import _get_fetcher_manager
             if run := current_research.get():
                 run.check()

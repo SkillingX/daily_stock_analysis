@@ -1059,6 +1059,7 @@ class Config:
     ifind_http_daily_first: bool = False
     ifind_http_financial_first: bool = False
     ifind_http_profile_first: bool = False
+    ifind_http_details_first: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1610,6 +1611,8 @@ class Config:
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_details_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DETAILS_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_profile_first and not self.enable_ifind_http_api:
             raise ValueError("IFIND_HTTP_PROFILE_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_financial_first and not self.enable_ifind_http_api:
@@ -2156,6 +2159,7 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_details_first=parse_env_bool(os.getenv("IFIND_HTTP_DETAILS_FIRST"), default=False),
             ifind_http_profile_first=parse_env_bool(os.getenv("IFIND_HTTP_PROFILE_FIRST"), default=False),
             ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),
             ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
@@ -3412,8 +3416,26 @@ class Config:
     @property
     def http_profile_active(self) -> bool:
         """共享基本面聚合只授权手动个股、专项和个股深研。"""
-        if not self.http_profile_enabled:
-            return False
+        return self.http_profile_enabled and self._research_scope
+
+    @property
+    def http_details_enabled(self) -> bool:
+        return self.ifind_http_details_first and self.ifind_http_eligible
+
+    @property
+    def http_details_active(self) -> bool:
+        return self.http_details_enabled and self._research_scope
+
+    @property
+    def details_cache_suffix(self) -> str:
+        if not self.http_details_enabled:
+            return ""
+        from data_provider.ifind_http_details import observation_day
+        from src.core.research_run import current_research
+        return f"-detail1-{observation_day():%Y%m%d}-r{int(current_research.get() is not None)}"
+
+    @property
+    def _research_scope(self) -> bool:
         from src.core.research_run import current_research
         return _ordinary_financial.get() or current_research.get() is not None or _agent_profile.get() is True
 
@@ -3446,6 +3468,8 @@ class Config:
         """普通快照和专项按实际策略隔离，深研仍在原消费键中分段。"""
         if self.data_source_profile == "choice":
             contract = self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
+            if self.http_details_active:
+                contract += self.details_cache_suffix
             return contract + (self.profile_cache_suffix if self.http_profile_active else "")
         return "legacy"
 

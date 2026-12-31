@@ -108,7 +108,8 @@ def normalize_research_code(raw: str) -> Optional[str]:
     if code and raw.strip() != code:
         from src.config import get_config
         from data_provider.ifind_daily_adapter import qualified_daily_identity
-        if get_config().http_profile_enabled and qualified_daily_identity(code):
+        config = get_config()
+        if (config.http_profile_enabled or config.http_details_enabled) and qualified_daily_identity(code):
             identity = raw.strip().upper().replace(" ", "")
             if identity.startswith("SS"):
                 identity = "SH" + identity[2:]

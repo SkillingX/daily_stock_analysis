@@ -907,7 +907,7 @@ def _prior_products_period_disqualified(prior: "ProductSegments", current_period
     return None
 
 
-def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: float, config: Any, include_holders: bool = True, include_company: bool = False, deep_identity: bool = False, products_deadline: float | None = None) -> Dict[str, Any]:
+def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: float, config: Any, include_holders: bool = True, include_company: bool = False, deep_identity: bool = False, products_deadline: float | None = None, report_date: str | None = None) -> Dict[str, Any]:
     """主营/股东已有合格 iFinD 结果时，跳过对应 Choice 查询并带回结果。
 
     ``include_company``（issue #73，深研 scope）：公司事实改由 iFinD 提供
@@ -935,7 +935,11 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
     from data_provider.ifind_fundamental_adapter import IfindFetcher, ProductSegments
 
     period = next((reading.period for reading in readings.values() if getattr(reading, "period", None)), None)
-    fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds)
+    http_details = config.http_details_active
+    if http_details:
+        period = report_date or period
+    fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds,
+                           allow_http_details=http_details)
     omitted: list[str] = []
     payload: Dict[str, Any] = {}
     errors: list[str] = []
@@ -993,13 +997,13 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                 payload["product_segments"] = products.model_dump(mode="json")
         elif products.errors:
             errors.append(f"ifind:products:{','.join(products.errors)}")
-            if deep_identity:
+            if deep_identity or http_details:
                 # v6/v7：资格失败状态随 research 共享（business 不因缺键另查
                 # 默认年报；含错误的聚合不写缓存，无跨报告负缓存）。
                 payload["product_segments"] = products.model_dump(mode="json")
     except SourceReadError as exc:
         errors.append(f"ifind:products:{exc.reason_code}")
-        if deep_identity:
+        if deep_identity or http_details:
             # v6/v7：供应商失败（timeout/权限/额度/认证/invalid_response）状态
             # 随 research 共享并保留真实原因——business 复用失败，不再旁路
             # latest_annual；报告内复用（错误聚合不缓存），新 run/强刷可恢复。
@@ -1081,7 +1085,7 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                 pass
             else:
                 combined = tuple(dict.fromkeys((*products_no_data, *prior.no_data_periods)))
-                if prior.items and not prior.errors:
+                if prior.items and (not prior.errors or http_details):
                     # v6：采纳前校验**实际**返回财期——全部 items 一致、严格早于
                     # 本次研究期、非未来；请求的候选日期不替代回显日期。不合格
                     # 保留本期无覆盖与已取得公司/财务/资金，记录准确原因，不把
@@ -1091,7 +1095,9 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
                         payload["product_segments"] = prior.model_copy(update={
                             "no_data_periods": combined,
                             "earlier_period_reference": True,
+                            "errors": [f"prior:{reason}" for reason in prior.errors],
                         }).model_dump(mode="json")
+                        errors.extend(f"ifind:products_prior:{reason}" for reason in prior.errors)
                     else:
                         errors.append(f"ifind:products_prior:{disqualified}")
                         _mark_prior_failure((disqualified,))
@@ -1123,7 +1129,9 @@ def _ifind_research_omissions(code: str, readings: Dict[str, Any], deadline: flo
     try:
         holders = fetcher.shareholders(code, period, deadline=deadline)
         if holders.items and not holders.errors:
-            omitted.extend(["AHOLDER", "AHOLDERTYPE", "HOLDNAMER", "HOLDPCTR"])
+            if not http_details:
+                omitted.extend(["AHOLDER", "AHOLDERTYPE"])
+            omitted.extend(["HOLDNAMER", "HOLDPCTR"])
             payload["shareholder_details"] = holders.model_dump(mode="json")
         elif holders.errors:
             errors.append(f"ifind:holders:{','.join(holders.errors)}")
@@ -4596,7 +4604,7 @@ class DataFetcherManager:
                 reason="fundamental pipeline disabled",
             )
 
-        if getattr(config, "http_profile_active", False):
+        if getattr(config, "http_profile_active", False) or getattr(config, "http_details_active", False):
             from data_provider.ifind_http_daily_adapter import http_qualified_identity
             # 规范化可能把 000001.SH 变为深圳股票。缓存查询之前先检查原始身份。
             if http_qualified_identity(stock_code) is None and http_qualified_identity(normalize_stock_code(stock_code)):
@@ -5541,17 +5549,18 @@ class DataFetcherManager:
         if ifind_info_error:
             snapshot.setdefault("errors", []).append(ifind_info_error)
         ifind_research: Dict[str, Any] = {}
-        if prefer_ifind and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
+        if (prefer_ifind or config.http_details_active) and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
             # issue #64：深研 scope（include_sector_flows=False）同时禁 iFinD 股东隐式出站；
             # issue #73：深研身份内公司事实改由 iFinD 提供（include_company），非深研
             # false-scope 调用者保持 Choice 公司补查（基线行为）。主营初查仅在 HTTP
             # 实际参与形态用缩短后的可选前序截止（公司预留），其余出站与全局
             # 停止检查仍用原阶段截止。
             ifind_research = _ifind_research_omissions(
-                code, readings, deadline, config,
+                code, readings, choice_deadline, config,
                 include_holders=include_sector_flows, include_company=deep_scope,
-                deep_identity=deep_scope,
+                deep_identity=deep_scope or (config.http_details_active and run is not None and not include_sector_flows),
                 products_deadline=optional_deadline if reserve_scope else None,
+                report_date=snapshot.get("report_date"),
             )
             research_omit = research_omit + tuple(ifind_research.pop("omit", ()))
         if not deep_scope and time.monotonic() < choice_deadline and not (run and (run.stop_reason or run.finalized)):
@@ -5844,17 +5853,31 @@ class DataFetcherManager:
         from data_provider.mx_data_adapter import financial_refresh
         from src.core.research_run import current_research
         config = get_config()
-        if config.data_source_profile != "choice" or not config.enable_ifind_mcp:
+        if section not in ("products", "holders"):
+            raise ValueError("unsupported iFinD research section")
+        use_http = config.http_details_enabled
+        if use_http:
+            from data_provider.ifind_http_daily_adapter import _parent_cancel_gate
+            _parent_cancel_gate()
+            if active_run := current_research.get():
+                active_run.check()
+        if config.data_source_profile != "choice" or not (config.enable_ifind_mcp or use_http):
             return {}
+        if use_http:
+            from data_provider.ifind_http_daily_adapter import http_qualified_identity
+            if not http_qualified_identity(stock_code):
+                return {"source": "ifind", "coverage": "partial", "items": [], "errors": ["ifind:permission_denied"]}
         stock_code = normalize_stock_code(stock_code)
-        key = f"{config.financial_cache_contract}|ifind_{section}|{stock_code}|{period or 'latest_annual'}"
+        suffix = config.details_cache_suffix if use_http and not config.http_details_active else ""
+        key = f"{config.financial_cache_contract}{suffix}|ifind_{section}|{stock_code}|{period!r}"
         refresh = financial_refresh.get()
         self._prune_fundamental_cache(config.fundamental_cache_ttl_seconds, config.fundamental_cache_max_entries)
         with self._fundamental_cache_lock:
             cached = self._fundamental_cache.get(key)
             if cached is not None and not (refresh and refresh[0] == stock_code):
                 return cast(Dict[str, Any], cached["context"])
-        deadline = min(deadline, time.monotonic() + config.ifind_mcp_timeout_seconds) if deadline is not None else time.monotonic() + config.ifind_mcp_timeout_seconds
+        limit = time.monotonic() + (config.ifind_http_timeout_seconds if use_http else config.ifind_mcp_timeout_seconds)
+        deadline = min(deadline, limit) if deadline is not None else limit
 
         def _fetch() -> Dict[str, Any]:
             fetcher = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds)
@@ -5862,8 +5885,8 @@ class DataFetcherManager:
             return dataset.model_dump(mode="json")
 
         run = current_research.get()
-        # Issue #51: the supplier outbound is shared inside IfindFetcher.query,
-        # including the known failure. This cache stores only a qualified success.
+        # MCP query 与 HTTP read_details 均按报告共享，包括已知失败。
+        # 进程缓存只保留合格结果。
         try:
             result = _fetch()
         except SourceReadError as exc:

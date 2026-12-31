@@ -95,6 +95,8 @@ def _mapping_version_scoped(dim: str) -> bool:
         return True
     from src.config import get_config
     config = get_config()
+    if dim == "business" and config.http_details_active:
+        return True
     return (dim in _MAPPING_VERSION_DIMS and config.data_source_profile == "choice"
             and config.enable_ifind_mcp and config.financial_primary_source == "ifind")
 
@@ -103,6 +105,8 @@ def _cache_path(stock_code: str, dim: str) -> str:
     from src.config import get_config
     config = get_config()
     contract = config.data_source_contract + (config.profile_cache_suffix if config.http_profile_active else "")
+    if dim in ("business", "ownership") and config.http_details_active:
+        contract += config.details_cache_suffix
     suffix = "" if contract == "legacy" else f"_{contract}"
     # 本轮审查收敛：HTTP 财务参与形态进入持久维度缓存身份——iFinD 主源下
     # 深研与普通业务的财务来源可能不同，与阶段 0 快照

@@ -156,6 +156,13 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,
     },
+    "IFIND_HTTP_DETAILS_FIRST": {
+        "title": "主营分产品与十大股东优先使用 iFinD HTTP",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。核对同财期合并报表、股东排名和披露日。修改后重启进程。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 16,
+    },
     "IFIND_HTTP_REFRESH_TOKEN": {
         "title": "iFinD标准HTTP刷新令牌", "description": "标准 HTTP 日线候选凭据（issue #91；候选默认不出站）。长期有效（网页版超级命令账号详情可获取）；配置后进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。仅本机私有.env或部署凭据注入，修改后重启进程。",
         "category": "data_source", "data_type": "string", "ui_control": "password",

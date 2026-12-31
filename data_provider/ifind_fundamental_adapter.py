@@ -443,6 +443,7 @@ class IfindHolder(BaseModel):
 
 
 class IfindShareholders(BaseModel):
+    security: str | None = None
     model_config = ConfigDict(strict=True, frozen=True, validate_assignment=True)
     source: Literal["ifind"] = "ifind"
     coverage: Literal["partial", "complete"] = "partial"
@@ -455,6 +456,8 @@ class IfindShareholders(BaseModel):
 @ensure(lambda result: result[0] == result[1] - result[2], "Concentration change is current minus previous in percentage points")
 def shareholder_concentration_change(current: IfindShareholders, previous: IfindShareholders) -> tuple[Decimal, Decimal, Decimal]:
     """Compare each period's complete top ten, without matching exits to zero holdings."""
+    if current.security != previous.security:
+        raise ValueError("holder_security_mismatch")
     totals: list[Decimal] = []
     periods: list[str] = []
     for dataset in (current, previous):
@@ -1026,7 +1029,9 @@ class IfindFetcher:
     financial_fields = ("revenue", "net_profit", "roe", "gross_margin", "revenue_yoy", "net_profit_yoy")
     contract_version = "ifind-financial-v1"
 
-    def __init__(self, endpoint: str | None = None, token: str | None = None, timeout_seconds: float | None = None) -> None:
+    def __init__(self, endpoint: str | None = None, token: str | None = None, timeout_seconds: float | None = None, *,
+                 allow_http_details: bool = True) -> None:
+        self._allow_http_details = allow_http_details
         self._endpoint = (os.getenv("IFIND_MCP_ENDPOINT", "") if endpoint is None else endpoint).strip()
         self._token = (os.getenv("IFIND_MCP_TOKEN", "") if token is None else token).strip()
         self._timeout = float(os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30") if timeout_seconds is None else timeout_seconds
@@ -1326,6 +1331,12 @@ class IfindFetcher:
         return CompanyProfile(facts=facts)
 
     def product_segments(self, code: str, period: str | None = None, *, deadline: float | None = None) -> ProductSegments:
+        from src.config import get_config
+        if self._allow_http_details and get_config().http_details_enabled:
+            from data_provider.ifind_http_details import read_details
+            result = read_details(code, "products", period, deadline)
+            assert isinstance(result, ProductSegments)
+            return result
         target = period or f"{date.today().year - 1}-12-31"
         data = self.query("get_stock_financials", f"{code} 报告期{target} 主营构成(按产品)：项目名称、收入、成本、毛利金额、毛利率，列出排名与实际财期、各字段单位、披露日期及原文链接；空值不要推算。", deadline=deadline)
         cells, errors = _ranked_cells(data, code, _PRODUCT_FIELD_PREFIXES)
@@ -1353,6 +1364,12 @@ class IfindFetcher:
         return ProductSegments(items=items, errors=list(dict.fromkeys(errors)))
 
     def shareholders(self, code: str, period: str | None = None, *, deadline: float | None = None) -> IfindShareholders:
+        from src.config import get_config
+        if self._allow_http_details and get_config().http_details_enabled:
+            from data_provider.ifind_http_details import read_details
+            result = read_details(code, "holders", period, deadline)
+            assert isinstance(result, IfindShareholders)
+            return result
         requested = normalize_report_period(period)[0] if period else None
         if requested:
             question = f"{code} 报告期{requested} 前十大股东：各排名的股东名称、持股数量(单位股)、持股比例(单位%)；明确实际截止日期、披露日和原文链接，合计比例另列，空值不要推算。"

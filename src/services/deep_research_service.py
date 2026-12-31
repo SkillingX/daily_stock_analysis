@@ -185,6 +185,12 @@ _cache_lock = threading.Lock()
 
 def _cacheable_report(result: Dict[str, Any]) -> bool:
     """Do not freeze a failed optional verification as a successful day cache."""
+    from src.deep_research_dims.dim_cache import _business_carries_product_failure
+
+    if get_config().http_details_enabled and _business_carries_product_failure(
+        (result.get("dimensions") or {}).get("business") or {}
+    ):
+        return False
     return result.get("status") in ("success", "ok") and not any(
         field.get("source_errors")
         for dim in (result.get("dimensions") or {}).values()
@@ -227,7 +233,7 @@ def _date_key(code: str, dims: Optional[List[str]] = None) -> str:
     else:
         dims_fp = ",".join(sorted(resolved))
     config = get_config()
-    return f"{config.data_source_contract}{config.profile_cache_suffix}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
+    return f"{config.data_source_contract}{config.profile_cache_suffix}{config.details_cache_suffix}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
 
 
 # 报告产物目录：项目根/reports/deep_research/（对齐 notification.py 的 reports/ 约定）
