@@ -31,7 +31,7 @@ import time
 from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Optional, Dict, Any, List, Set, Tuple, cast
+from typing import Callable, Optional, Dict, Any, List, Set, Tuple, cast
 
 import pandas as pd
 import requests
@@ -47,6 +47,7 @@ from src.patches.eastmoney_patch import eastmoney_patch
 from src.config import get_config
 from .base import (
     BaseFetcher,
+    _sector_dispatch_allowed,
     DataFetchError,
     RateLimitError,
     STANDARD_COLUMNS,
@@ -74,6 +75,7 @@ logger = logging.getLogger(__name__)
 SINA_REALTIME_ENDPOINT = "hq.sinajs.cn/list"
 TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
+_SECTOR_RANKINGS_TIMEOUT = 30.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -371,7 +373,7 @@ def _akshare_call_with_timeout(
     multiprocessing.freeze_support()
     ctx = multiprocessing.get_context(_AKSHARE_TIMEOUT_PROCESS_START_METHOD)
     parent_conn, child_conn = ctx.Pipe(duplex=False)
-    process = multiprocessing.Process(
+    process = ctx.Process(
         target=_akshare_timeout_worker,
         args=(child_conn, func, args, kwargs),
         name=f"akshare-{call_name}",
@@ -398,6 +400,18 @@ def _akshare_call_with_timeout(
     if ok:
         return value
     raise value
+
+
+def _sector_frame(fetch: Callable[..., pd.DataFrame], *, auth: bool, deadline: float, **params: str) -> pd.DataFrame:
+    """spawn 不继承父进程的 HTTP 预算和可选东财补丁。"""
+    from src.patches.eastmoney_patch import request_deadline
+
+    eastmoney_patch(budget_only=not auth)
+    token = request_deadline.set(deadline)
+    try:
+        return fetch(**params)
+    finally:
+        request_deadline.reset(token)
 
 
 def _akshare_timeout_worker(conn, func, args, kwargs) -> None:
@@ -597,7 +611,8 @@ class AkshareFetcher(BaseFetcher):
         self._last_request_time: Optional[float] = None
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        self._eastmoney_auth = get_config().enable_eastmoney_patch
+        if self._eastmoney_auth:
             eastmoney_patch()
 
     def _set_random_user_agent(self) -> None:
@@ -617,7 +632,7 @@ class AkshareFetcher(BaseFetcher):
         except Exception as e:
             logger.debug(f"设置 User-Agent 失败: {e}")
 
-    def _enforce_rate_limit(self) -> None:
+    def _enforce_rate_limit(self, *, deadline: Optional[float] = None) -> bool:
         """
         强制执行速率限制
 
@@ -632,11 +647,20 @@ class AkshareFetcher(BaseFetcher):
             if elapsed < min_interval:
                 additional_sleep = min_interval - elapsed
                 logger.debug(f"补充休眠 {additional_sleep:.2f} 秒")
+                if deadline is not None and time.monotonic() + additional_sleep >= deadline:
+                    return False
                 time.sleep(additional_sleep)
 
         # 执行随机 jitter 休眠
-        self.random_sleep(self.sleep_min, self.sleep_max)
+        if deadline is None:
+            self.random_sleep(self.sleep_min, self.sleep_max)
+        else:
+            pause = random.uniform(self.sleep_min, self.sleep_max)
+            if time.monotonic() + pause >= deadline:
+                return False
+            time.sleep(pause)
         self._last_request_time = time.time()
+        return True
 
     @retry(
         stop=stop_after_attempt(3),  # 最多重试3次
@@ -2130,6 +2154,17 @@ class AkshareFetcher(BaseFetcher):
         2. 新浪接口 (ak.stock_sector_spot)
         """
         import akshare as ak
+        from src.core.research_run import current_research
+        from src.patches.eastmoney_patch import request_deadline
+
+        # 东财、新浪共享一次等待预算，保留第二路机会。SDK 内部可能无限等待读取。
+        deadline = time.monotonic() + _SECTOR_RANKINGS_TIMEOUT
+        outer = request_deadline.get()
+        run = current_research.get()
+        if outer is not None:
+            deadline = min(deadline, outer)
+        if run is not None:
+            deadline = min(deadline, run.deadline)
 
         def _get_rank_top_n(
             df: pd.DataFrame, change_col: str, industry_name: str, n: int
@@ -2151,37 +2186,30 @@ class AkshareFetcher(BaseFetcher):
             ]
             return top_sectors, bottom_sectors
 
-        # 优先东财接口
-        try:
+        for endpoint, column in (("stock_board_industry_name_em", "板块名称"), ("stock_sector_spot", "板块")):
+            if not _sector_dispatch_allowed() or time.monotonic() >= deadline:
+                break
             self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            logger.info("[API调用] ak.stock_board_industry_name_em() 获取板块排行...")
-            df = ak.stock_board_industry_name_em()
-            if df is not None and not df.empty:
-                change_col = "涨跌幅"
-                name = "板块名称"
-                return _get_rank_top_n(df, change_col, name, n)
-
-        except Exception as e:
-            logger.warning(f"[Akshare] 东财接口获取行业板块排行失败: {e}，尝试新浪接口")
-
-        # 东财失败后，尝试新浪接口
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            logger.info("[API调用] ak.stock_sector_spot() 获取行业板块排行(新浪)...")
-            df = ak.stock_sector_spot(indicator="行业")
-            if df is None or df.empty:
-                return None
-            change_col = "涨跌幅"
-            name = "板块"
-            return _get_rank_top_n(df, change_col, name, n)
-
-        except Exception as e:
-            logger.error(f"[Akshare] 新浪接口获取板块排行也失败: {e}")
-            return None
+            # 预算不足以完成最小限速时直接放弃，不绕过限速发起请求。
+            if not self._enforce_rate_limit(deadline=deadline) or not _sector_dispatch_allowed():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            params = {"indicator": "行业"} if endpoint == "stock_sector_spot" else {}
+            if endpoint == "stock_board_industry_name_em":
+                remaining = min(remaining, _SECTOR_RANKINGS_TIMEOUT / 2)
+            try:
+                logger.info("[API调用] ak.%s 获取行业板块排行，等待上限 %.2fs", endpoint, remaining)
+                df = _akshare_call_with_timeout(
+                    _sector_frame, getattr(ak, endpoint), auth=self._eastmoney_auth, deadline=deadline,
+                    call_name=f"ak.{endpoint}", timeout=remaining, **params,
+                )
+                if df is not None and not df.empty:
+                    return _get_rank_top_n(df, "涨跌幅", column, n)
+            except Exception as exc:
+                logger.warning("[Akshare] %s 获取行业板块排行失败: %s", endpoint, exc)
+        return None
 
     def get_concept_rankings(
         self, n: int = 5

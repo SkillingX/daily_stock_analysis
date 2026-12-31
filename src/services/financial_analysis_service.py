@@ -1302,7 +1302,8 @@ def generate_report(
             }
         rid, md_path = claimed
         try:
-            md = _render(name, code, as_of, rid, analysis)
+            # 披露提示只写入正文，保持旧版同日复用的严格数据契约。
+            md = _render(name, code, as_of, rid, {**analysis, "pending_annual_year": series.get("pending_annual_year")})
             md_path.write_text(md, encoding="utf-8")
         except OSError as exc:
             logger.warning("[FinAnalysis] 报告文件写入失败（%s）: %s", rid, exc)

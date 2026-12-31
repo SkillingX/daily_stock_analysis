@@ -779,11 +779,31 @@ class TestReuseAndHistory:
         downloaded = client.get("/api/v1/financial-analysis/reports/fa_20251101090000/markdown?download=1")
         assert downloaded.text == legacy_md
 
-    def test_api_generate_detail_download_consistent(self, specialist_env, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("pending", [False, True])
+    def test_api_generate_detail_download_consistent(self, specialist_env, monkeypatch, tmp_path, pending):
         """AC4：生成 → 详情 → Markdown 下载同一份报告（正文/状态/证据一致）。"""
         from fastapi.testclient import TestClient
         from api.app import create_app
         _mount_ifind_specialist(monkeypatch)
+        if pending:
+            class January(date):
+                @classmethod
+                def today(cls):
+                    return cls(2027, 1, 1)
+
+            monkeypatch.setattr(A, "_date", January)
+            original = A._http_api_curl_post
+
+            def with_blank_year(url, headers, body, *, label):
+                status, raw = original(url, headers, body, label=label)
+                if json.loads(body)["indipara"][0]["indiparams"][0] != "20261231":
+                    return status, raw
+                data = json.loads(raw)
+                row = data["tables"][0]
+                row["table"] = {key: [None] for key in row["table"]}
+                return status, json.dumps(data).encode()
+
+            monkeypatch.setattr(A, "_http_api_curl_post", with_blank_year)
         monkeypatch.setenv("ADMIN_AUTH_ENABLED", "false")
         app = create_app(static_dir=tmp_path / "static")
         client = TestClient(app)
@@ -794,10 +814,18 @@ class TestReuseAndHistory:
         analysis = report["analysis"]
         assert analysis["annual_source"] == "ifind"
         assert analysis["health_score"] is None
+        if pending:
+            assert "pending_annual_year" not in analysis
+            assert "2026 年报披露情况待确认" in report["markdown"]
+            assert "2025、2024、2023、2022" in report["markdown"]
+            assert "invalid_response" not in report["markdown"]
+        else:
+            assert "披露情况待确认" not in report["markdown"]
         detail = client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}").json()["data"]
         download = client.get(f"/api/v1/financial-analysis/reports/{report['report_id']}/markdown?download=1")
         assert report["markdown"] == detail["markdown"] == download.text
         assert detail["analysis_json"]["gaps"] == analysis["gaps"]
+        assert "pending_annual_year" not in detail["analysis_json"]
         # 完整报告普通生成复用 → already_exists
         repeated = client.post("/api/v1/financial-analysis/generate?stock_code=300260")
         assert repeated.json()["status"] == "already_exists"
@@ -830,13 +858,15 @@ class TestCancellation:
 class TestAcceptanceEdges:
     """验收收敛反例：候选窗、预算缺口、同资格复用、显式交易所身份。"""
 
-    def test_january_pending_latest_year_does_not_drop_older_reports(self, annual_env, monkeypatch):
+    @pytest.mark.parametrize("month,case", [(1, "pending"), (4, "pending"), (5, "late"),
+                                            (1, "amount"), (1, "missing"), (1, "wrong_code")])
+    def test_january_pending_latest_year_does_not_drop_older_reports(self, annual_env, monkeypatch, month, case):
         """1~4 月最新财年披露空白：候选窗扩展到 limit+2 不漏取更早年；
-        未知状态记缺口（无供应商正证据不宣称确定未披露），四份已披露仍取得。"""
+        仅常规窗口内的完整空行标识为待确认，异常响应保留缺口。"""
         class FakeDate(date):
             @classmethod
             def today(cls):
-                return cls(2027, 1, 15)
+                return cls(2027, month, 30)
         monkeypatch.setattr(A, "_date", FakeDate)
         calls, handler = _annual_curl(values_by_period={
             "20261231": {},
@@ -849,13 +879,28 @@ class TestAcceptanceEdges:
                 status, payload_bytes = handler(url, headers, body, label=label)
                 data = json.loads(payload_bytes)
                 data["tables"][0]["table"][A._FINANCE_DISCLOSED_AT_INDICATOR] = [None]
+                table = data["tables"][0]["table"]
+                if case == "amount":
+                    table["ths_revenue_stock"] = [0]
+                elif case == "missing":
+                    del table["ths_revenue_stock"]
+                elif case == "wrong_code":
+                    data["tables"][0]["thscode"] = "000001.SZ"
                 return status, json.dumps(data).encode("utf-8")
             return handler(url, headers, body, label=label)
         monkeypatch.setattr(A, "_http_api_curl_post", handler_with_pending)
         series = A.ifind_http_annual_series(CODE, 4, deadline=_real_deadline(10))
         assert [row["year"] for row in series["years"]] == [2025, 2024, 2023, 2022]
-        assert series["missing"] == [{"period": "2026-12-31", "reason": "invalid_response"}]
-        assert series["status"] == "partial"
+        from src.services.financial_analysis_service import _annuals_completeness
+        if case == "pending":
+            assert series["pending_annual_year"] == 2026
+            assert not series["missing"]
+            assert series["status"] == "ok"
+            assert _annuals_completeness(series)["completeness"] == "complete"
+        else:
+            assert series["pending_annual_year"] is None
+            assert series["missing"] == [{"period": "2026-12-31", "reason": "invalid_response"}]
+            assert series["status"] == "partial"
         assert len(calls) == 5, "2026 未知后应继续请求 2022 补足四份"
 
     def test_budget_exhausted_gap_is_not_saved_complete(self, annual_env, monkeypatch):
