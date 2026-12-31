@@ -1145,7 +1145,10 @@ class SystemConfigService:
 
             def _dispatch(kwargs: Dict[str, Any]) -> Any:
                 params = apply_minimax_reasoning_params(kwargs, wire_models, config.minimax_reasoning_effort)
-                return dispatch_analysis(plan, params)
+                from src.llm.attempt import ENTRY_CHANNEL_TEST, attempt_scope
+
+                with attempt_scope(ENTRY_CHANNEL_TEST, "capability_probe"):
+                    return dispatch_analysis(plan, params)
 
             started_at = time.perf_counter()
             response = _dispatch(call_kwargs)

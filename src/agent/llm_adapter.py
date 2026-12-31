@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from src.llm.native_transport import NativeRateLimitError
 
 from src.llm.attempt import (
+    ENTRY_AGENT,
+    attempt_scope_if_unbound,
     STATUS_OK,
     STATUS_PARSE_ERROR,
     last_attempt,
@@ -576,14 +578,16 @@ class LLMToolAdapter:
                     )
                     break
             try:
-                return self._call_litellm_model(
-                    messages,
-                    tools or [],
-                    model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout=remaining_timeout,
-                )
+                # Direct tool, research and bot callers can bypass the Agent runner.
+                with attempt_scope_if_unbound(ENTRY_AGENT, "direct_completion"):
+                    return self._call_litellm_model(
+                        messages,
+                        tools or [],
+                        model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout=remaining_timeout,
+                    )
             except Exception as e:
                 if isinstance(e, ResearchStopped):
                     last_error = e

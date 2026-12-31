@@ -1466,3 +1466,35 @@ def test_invalid_sibling_blocks_the_whole_agent_alias(native_env) -> None:
     result = LLMToolAdapter(config).call_text([{"role": "user", "content": "test"}])
     assert result.provider == "error"
     assert state["count"] == 0
+
+
+def test_unbound_summary_and_manual_fallback_do_not_double_bill(
+    native_env: tuple[dict[str, Any], dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.agent import chat_context
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import last_attempt
+    from src.storage import get_db
+    from tests.test_chat_context import _add_messages, _config
+
+    env, state = native_env
+    state["script_queue"] = [
+        {"frames": [
+            {"choices": [{"index": 0, "delta": {"content": "摘要"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+        ]} for _ in range(2)
+    ]
+    adapter = LLMToolAdapter(env["config"])
+    adapter.call_text([{"role": "user", "content": "direct"}])
+    prior = last_attempt.get()
+    assert prior is not None and prior.usage_record_id is not None
+    _add_messages(get_db(), "compression", [
+        ("user", "u1"), ("assistant", "a1"), ("user", "u2"), ("assistant", "a2"), ("user", "u3"),
+    ])
+    monkeypatch.setattr(chat_context, "estimate_messages_tokens", lambda *a, **k: 999999)
+    chat_context.build_visible_chat_history("compression", adapter, _config(trigger=1))
+    assert get_db().get_conversation_summary("compression") is not None
+    assert last_attempt.get() is prior
+    assert state["count"] == 2
+    assert [(r["call_type"], r["total_tokens"]) for r in _audit_rows()] == [("agent", 5)] * 2

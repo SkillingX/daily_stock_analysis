@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 
 class CallTypeBreakdown(BaseModel):
-    call_type: str = Field(..., description="Usage category, e.g. analysis, agent, market_review, screen_rerank or vision")
+    call_type: str = Field(..., description="Usage category, e.g. analysis, agent, market_review, screen_rerank, vision, sector_analysis or channel_test")
     calls: int
     prompt_tokens: int = 0
     completion_tokens: int = 0

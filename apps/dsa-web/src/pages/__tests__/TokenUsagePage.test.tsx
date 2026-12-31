@@ -113,13 +113,17 @@ describe('TokenUsagePage', () => {
     });
   });
 
-  it.each([['zh', '图片识股'], ['en', 'Image stock extraction']])(
-    'labels vision usage in the %s breakdown and recent calls',
-    async (language, label) => {
+  it.each([
+    ['zh', '图片识股', 'vision'], ['en', 'Image stock extraction', 'vision'],
+    ['zh', '行业专项', 'sector_analysis'], ['en', 'Sector analysis', 'sector_analysis'],
+    ['zh', '渠道测试', 'channel_test'], ['en', 'Channel test', 'channel_test'],
+  ])(
+    'labels %s usage as %s in breakdown and recent calls',
+    async (language, label, callType) => {
       window.localStorage.setItem('dsa.uiLanguage', language);
       get.mockResolvedValueOnce({ data: makeDashboardResponse({
-        by_call_type: [{ ...dashboardResponse.by_call_type[0], call_type: 'vision' }],
-        recent_calls: [{ ...dashboardResponse.recent_calls[0], call_type: 'vision', stock_code: '' }],
+        by_call_type: [{ ...dashboardResponse.by_call_type[0], call_type: callType }],
+        recent_calls: [{ ...dashboardResponse.recent_calls[0], call_type: callType, stock_code: '' }],
       }) });
       renderPage();
       expect(await screen.findAllByText(label)).toHaveLength(2);

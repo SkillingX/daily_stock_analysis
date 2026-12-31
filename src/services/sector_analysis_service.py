@@ -4543,6 +4543,7 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         return out
 
     from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import ENTRY_SECTOR, attempt_scope
     from src.llm.native_transport import NativeTransportError
 
     adapter = LLMToolAdapter()
@@ -4575,14 +4576,16 @@ def _synthesis_pillar(stock_name: str, code: str, ident: Dict[str, Any],
         token_run = current_research.set(run)
         token_deadline = request_deadline.set(budget.fetch_deadline)
         try:
-            return adapter.call_text(
-                messages,
-                timeout=max(budget.fetch_remaining(), 0.001),
-                max_tokens=sector_research.SYNTHESIS_MAX_TOKENS,
-                # root 批准的唯一共享边界变更：程序契约错误保留原样身份
-                # 上抛（默认 False 完全保持既有消费者行为）
-                propagate_program_errors=True,
-            )
+            # Bind inside the worker: standalone and linked reports own the same specialty.
+            with attempt_scope(ENTRY_SECTOR, "sector_synthesis", stock_code=code):
+                return adapter.call_text(
+                    messages,
+                    timeout=max(budget.fetch_remaining(), 0.001),
+                    max_tokens=sector_research.SYNTHESIS_MAX_TOKENS,
+                    # root 批准的唯一共享边界变更：程序契约错误保留原样身份
+                    # 上抛（默认 False 完全保持既有消费者行为）
+                    propagate_program_errors=True,
+                )
         finally:
             request_deadline.reset(token_deadline)
             current_research.reset(token_run)
