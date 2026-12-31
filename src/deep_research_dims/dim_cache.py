@@ -123,6 +123,11 @@ def _cache_path(stock_code: str, dim: str) -> str:
     # 键形状不变（legacy/choice 主源与独立专项零失效）。
     if dim == "business" and _ifind_deep_research_scope():
         suffix += "_deepscope"
+    # Raw financial and sector projections are independent of narration and tool history.
+    from src.core.research_run import current_research
+    run = current_research.get()
+    if run is not None and run.model_scope and dim not in {"fundamental", "sector"}:
+        suffix += "_" + run.model_scope
     return os.path.join(_CACHE_DIR, f"{stock_code}{suffix}_{dim}.json")
 
 

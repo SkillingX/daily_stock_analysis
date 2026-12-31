@@ -63,19 +63,31 @@ def main() -> int:
     args = parser.parse_args()
     report = preflight()
     if args.routes:
-        from src.config import Config
+        from src.config import Config, model_attempt_config
+        from src.llm.analysis_transport import analysis_plan_ready, preflight_research_text
         from src.llm.native_transport import resolve_opted_in_native_plan
 
         for role, load in (("API", Config.get_instance), ("Scheduler", Config.reload_for_scheduler)):
             config = load()
+            if config.research_deployments is not None:
+                try:
+                    report["research_responses"] = preflight_research_text(config)
+                except ValueError:
+                    print("Invalid DEEP_RESEARCH_LITELLM_CONFIG", file=sys.stderr)
+                    return 1
             if config.litellm_config_path and config.llm_models_source != "litellm_config":
                 print(f"{role}: configured model YAML did not load", file=sys.stderr)
                 return 1
             models = [config.litellm_model, *config.litellm_fallback_models]
             if role == "API":
-                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model])
-            for model in models:
-                if model and resolve_opted_in_native_plan(model, config) is None:
+                models.extend([config.agent_litellm_model, config.vision_model or config.openai_vision_model or ""])
+            routes = [(model, config) for model in models if model]
+            if config.quota_fallback_deployment:
+                reserve = config.quota_fallback_deployment["model_name"]
+                routes.append((reserve, model_attempt_config(config, reserve)))
+            for model, route_config in routes:
+                plan = resolve_opted_in_native_plan(model, route_config)
+                if not analysis_plan_ready(plan):
                     print(f"{role}: unsupported deployment for {model}. Configure openai/<model> with api_base.", file=sys.stderr)
                     return 1
     if args.json:
@@ -85,6 +97,8 @@ def main() -> int:
             status = check["status"]
             suffix = "" if status == "ok" else f" — {check['error']}"
             print(f"  [{status}] {check['check']}{suffix}")
+        if "research_responses" in report:
+            print(f"  research responses: {report['research_responses']} (offline)")
         print(f"  versions: {report['versions']}")
         print(f"  preflight: {report['status']}")
     return 0 if report["status"] == "ok" else 1

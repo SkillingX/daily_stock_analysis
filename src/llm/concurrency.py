@@ -19,6 +19,7 @@ from src.llm.attempt import (
     ENTRY_ANALYSIS,
     ENTRY_MARKET_REVIEW,
     ENTRY_SCREEN_RERANK,
+    ENTRY_VISION,
     STATUS_CANCELLED_IN_FLIGHT,
     STATUS_IN_FLIGHT,
     STATUS_OK,
@@ -429,8 +430,8 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
 
     Exactly one row per attempt: rows with real provider usage (including
     failures that carried provider usage and each parameter-recovery/
-    fallback retry) keep their normalized fields; for the ordinary report
-    and market review entries an actual outbound whose provider never
+    fallback retry) keep their normalized fields; for report, market review, rerank
+    and image extraction entries an actual outbound whose provider never
     reported usage still owns one unknown row — the numeric compatibility
     columns keep the legacy 0 representation while the normalized columns
     stay NULL and cache_observation stays ``no_usage``, so dashboards can
@@ -480,9 +481,9 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     # reported usage still gets its row at final state — never earlier, so
     # late raw usage adoption (stream tail, error body) cannot be masked by
     # the usage_record_id guard. Ordinary report, market review and screening
-    # rerank (#187) share the same rule (one row per physical attempt);
+    # rerank (#187) and image extraction share the same rule (one row per physical attempt);
     # other entries keep usage-only rows.
-    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK) or not attempt.outbound:
+    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK, ENTRY_VISION) or not attempt.outbound:
         return
     if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
         return
@@ -522,7 +523,7 @@ def adopt_raw_stream_usage(
     with attempt.persist_lock:
         if attempt.usage_presence != "unset":
             return
-        if not raw_usage:
+        if raw_usage is None:  # An explicit empty object carries no counts but was observed.
             attempt.usage_presence = "absent"
             return
         attempt.usage_presence = "provided"
@@ -597,8 +598,11 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         if run is not None:
             from src.config import get_config
 
-            response_cap = get_config().llm_stream_response_timeout
-            if agent_budget and remaining is not None and remaining < response_cap:
+            config = run.report_config if run.model_scope and run.report_config else get_config()
+            response_cap = config.llm_stream_response_timeout
+            if run.model_scope and deadline == run.deadline:
+                budget_phase = "report_budget"
+            elif agent_budget and remaining is not None and remaining < response_cap:
                 budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
             kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
         release = _start_request(slots, kwargs, started, attempt)

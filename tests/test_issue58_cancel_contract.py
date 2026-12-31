@@ -15,7 +15,6 @@ import asyncio
 import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -184,9 +183,10 @@ def _run_endpoint_stream(side_effect, *, expect_eof: bool = True) -> dict:
     事件数并断言清理/门禁释放跟随真实 service finally。
     """
     from api.v1.endpoints import deep_research as endpoint
+    from src.config import Config
 
     run_id = uuid4().hex
-    config = SimpleNamespace(deep_research_timeout_seconds=30, is_agent_available=lambda: True)
+    config = Config(deep_research_timeout_seconds=30, agent_mode=True, _agent_mode_explicit=True)
     with (
         patch.object(endpoint, "get_config", return_value=config),
         patch.object(endpoint.deep_research_service, "_generate_report", side_effect=side_effect),

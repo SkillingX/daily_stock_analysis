@@ -635,3 +635,39 @@ def test_pilot_missing_qualified_material_never_dispatches_models_and_saves_hone
     assert detail["run_id"] == run_id
     for dim in ("technical", "capital"):
         assert detail["dimensions"][dim] == payload["dimensions"][dim]
+
+
+def test_refresh_keeps_failed_and_corrected_usage_with_dimension(report_http, choice_transport) -> None:
+    from datetime import datetime
+    from src.services import deep_research_service as service
+
+    base, observed, reports = report_http
+    observed["corrected_usage"] = True
+    [primary] = choice_transport.llm_model_list
+    params = primary["litellm_params"]
+    choice_transport.llm_model_list.insert(0, {
+        **primary, "litellm_params": {**params, "api_base": params["api_base"].replace("/v1", "/reject/v1")},
+    })
+    run_id = uuid4().hex
+    done, payload, detail, _ = _run_generate_and_read(base, reports, run_id, ["fundamental", "intel"])
+    usage = done["model_usage"]
+    assert usage == payload["model_usage"] == detail["model_usage"]
+    assert observed["count"] == usage["outbound"] == 2
+    assert usage["known"]["total_tokens"] == 12
+    failed, success = usage["attempt_records"]
+    assert failed["status"] == "provider_error" and success["status"] == "ok"
+    rows = service.get_db().get_llm_usage_records(datetime(2000, 1, 1), datetime(2100, 1, 1), limit=10)
+    assert len(rows) == 2
+    for attempt, total in [(failed, 7), (success, 5)]:
+        assert attempt["dim"] == "intel" and attempt["run_id"] == run_id
+        assert attempt["usage_provided"]["total_tokens"] == total
+        [row] = [r for r in rows if r["id"] == attempt["usage_record_id"]]
+        assert row["total_tokens"] == total
+    assert done["available_dim_reports"] == detail["available_dim_reports"]
+    assert "intel" in done["available_dim_reports"]
+    with httpx.Client(base_url=base, timeout=10, trust_env=False) as client:
+        url = f"/reports/{done['report_id']}/dims/intel"
+        view = client.get(url)
+        assert view.status_code == 200 and view.text
+        assert client.get(url, params={"download": 1}).text == view.text
+    assert observed["count"] == 2

@@ -574,7 +574,9 @@ def test_deep_report_retries_failed_verification_instead_of_day_cache(ifind_tran
     assert first['status'] == 'success'
     assert not service._report_cache
     # A success-shaped entry retained from older code must also be rejected on read.
-    service._report_cache[service._date_key('300260', ['fundamental'])] = (first['report_id'], 0, first)
+    from src.llm.analysis_transport import chat_research_scope
+    cache_key = service._date_key('300260', ['fundamental']) + ":" + chat_research_scope(service.get_config())
+    service._report_cache[cache_key] = (first['report_id'], 0, first)
     monkeypatch.setattr(IfindFetcher, '_async_query', query)
     recovered = service.DeepResearchService().generate_report('300260', '新莱应材', dims=['fundamental'])
     assert not recovered.get('cache_hit')

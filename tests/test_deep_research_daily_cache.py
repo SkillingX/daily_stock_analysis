@@ -254,8 +254,13 @@ class TestCachedDoneDimReports:
             "available_dim_reports": ["ghost"],
             "error": None,
         }
+        from src.llm.analysis_transport import chat_research_scope
+        config = service_module.get_config()
+        monkeypatch.setattr(config, "deep_research_engine", "dual_track")
+        monkeypatch.setattr(config, "research_deployments", None)
+        key = _date_key("600519") + ":" + chat_research_scope(config)
         with _cache_lock:
-            _report_cache[_date_key("600519")] = (report_id, time.time(), cached_data)
+            _report_cache[key] = (report_id, time.time(), cached_data)
 
         events: list = []
         out = DeepResearchService().generate_report(

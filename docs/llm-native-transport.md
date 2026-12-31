@@ -1,13 +1,92 @@
 # 原生模型传输与升级
 
-普通分析、大盘复盘、投研与专项、问股工具、图片识股、热点摘要、候选重排和渠道测试使用同一套 HTTPX/SSE 请求。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
+普通分析、大盘复盘、渠道测试、Agent 工具及纯文本调用共用上游 HTTPX 发送和解码。产业链提取、研究评分直调、图片识股、热点摘要和候选重排也使用同一引擎。问股上下文压缩按 UTF-8 字节数除以 3 向上取整，离线估算，不作为计费用量。普通工具无需 MCP，iFinD 的 MCP 客户端仍单独检查。
+
+## 共享模型入口
+
+[来源清单](model-engine-source.json)固定 [ZhuLinsen 主分支快照](https://github.com/ZhuLinsen/daily_stock_analysis/tree/f697714e94d5c9715a06282d2960ef4da29dd4ae)。用独立远端 `zhulinsen/main` 跟踪原作者，保留已有 `origin` 和 `upstream`。不合并整条主分支。清单按本地路径记录源路径和 Git blob。上游 errors 和 generation_params 在本地加 `upstream_` 前缀，本地 generation_params 保留 Kimi 温度及 MiniMax 推理规则。原错误恢复包装器已删除。
+
+- `src/llm/analysis_transport.py` 从本地已授权部署组逐项调用上游解析器，核对协议、地址、模型和凭据。显式配置的无密钥 YAML 网关不借用环境密钥，引用缺失的密钥则拒绝该组。预检命令为 `python scripts/check_tool_deps.py --routes`，不会向模型发送请求。
+- 上游构造请求、发送 HTTP、解码 JSON 和 SSE。本地调用固定版本的 `_prepare_protocol_request` 复用部署参数规则，升级时检查此内部接口。每次只传入一个候选、独立客户端和零次池内重试。本地控制取消、共享预算、备用授权和逐请求审计。流式默认请求 `include_usage`，按最后一次实报记账，保留部分字段和明确零值。
+- 参数明确被拒且更正会改变实际请求体时，当前部署可再试一次。流式需完整消费、正常 stop 并通过调用方校验才学习。按端点、凭据、附加头、请求模式及部署参数隔离进程内缓存。已交付正文或工具片段后不重放。
+- Agent 将原始温度交给每个实际部署处理。同一别名的首选部署省略或固定温度时，备用仍按自己的模型规则处理原值。
+- 工具分片可省略类型或使用 `function`。参数必须是 JSON 对象，非有限数值（含指数溢出）或非法工具类型会使整轮工具调用失败。Agent 收到非法类型、空白、错误或取消结束原因时，即使已有正文也判为失败，已交付后不重放。工具只接受 `stop`、`tool_calls` 或旧版 `function_call` 成功终态。流式响应一旦报告 `length` 或 `content_filter`，后续成功帧不能清除截断状态，仍接收用量修正。
+- 新增云认证依赖只装入 CI 类型检查环境，未启用新供应商。回滚时恢复迁移前的代码及对应依赖，沿用原配置和历史库，无需数据迁移。
+
+业务推理请求经 `dispatch_analysis` 进入同一引擎。双轨专用 Responses 直接复用其单次准入和发送层，跳过 Chat 的纠参及备用逻辑。入口清单按业务验收分组。
+
+| 入口 | 调用与授权 | 交叉核对 |
+| --- | --- | --- |
+| 设置向导、渠道测试、个股与大盘、调度 | 设置探测只发到指定部署。`GeminiAnalyzer` 使用当前角色，手动任务走 API，定时任务按调度配置 | `tests/test_llm_native_transport.py`、`tests/test_llm_channel_credentials.py`、`tests/test_scheduler_llm_routing.py` |
+| 问股、Bot、深研、专项、工具及上下文压缩 | `LLMToolAdapter` 按回合选择授权部署，区分断线和主动取消 | `tests/test_agent_native_transport.py`、`tests/test_agent_model_probe.py`、`tests/test_deep_research_lifecycle.py` |
+| 产业链与评分直调、识图、热点和重排 | `native_completion_text` 按入口决定是否允许限额备用，详见下文 | `tests/test_report_native_direct_calls.py`、`tests/test_specialty_model_consumers.py`、`tests/test_screening_rerank.py` |
+| 用量、缓存、历史、导出 | 查阅已有记录不触发生成。核对尝试 ID、审计行及固定版本 | `tests/test_report_usage_attribution.py`、`tests/test_usage_api.py`、`tests/test_issue124_specialty_e2e.py`、`tests/test_issue125_specialty_e2e.py` |
+
+MiniMax 搜索仍由搜索服务调用。行情、通知、任务时间不受引擎更新影响。
+
+### Agent 工具历史与流式回答
+
+问股、深研、产业链、政策排雷和价值评分通过 `LLMToolAdapter` 使用同一个 `dispatch_analysis`。上下文压缩、Bot 意图解析、深研评分、叙述、经理撰写和最终结论也经由该适配器发送。问股断线会停止后续调用。关闭深研页面仍可回看报告，主动取消才会停止研究并保留已取得的有效资料。
+
+- 选择性移植[上游工具历史配对](https://github.com/ZhuLinsen/daily_stock_analysis/blob/f697714e94d5c9715a06282d2960ef4da29dd4ae/src/agent/llm_adapter.py#L1176-L1309)。本地 `src/agent/llm_adapter.py` 在每次选择部署后按 ID 配对相邻的调用与结果。同轮换模型可转交成对的通用内容，过滤孤立结果和仅适用于旧模型的历史。
+- 只有模型与部署身份均匹配时才将推理内容和工具扩展交给上游协议过滤。旧历史缺少账号来源时保留可配对的通用内容。普通 Chat 端点不发送内部 `provider_specific_fields` 或裸签名。部署标识只用于历史匹配，不发送给模型。
+- SSE 解码后、标准化前检查每个工具分片的非负整数序号。交错调用按序号合并，ID 必须唯一，参数须组成 JSON 对象。工具或正文出现后断流不重放。Agent 需要供应商结束原因，单独的 `[DONE]` 不足以执行工具，长度截断时运行器拒绝执行。
+
+回环验证用 `python -m pytest tests/test_agent_native_transport.py tests/test_agent_stream_lifecycle.py tests/test_deep_research_lifecycle.py tests/test_report_usage_attribution.py`。
+
+### 同步与本地差异
+
+17 个文件中 12 个与来源字节一致。以下 5 个在清单中另记 `local_blob`，没有关闭类型检查。可用 `git diff <blob> <local_blob>` 查看已入库的对象差异；工作区尚未提交时，用 `git show <commit>:<source> | diff -u - <本地路径>`。
+
+| 文件 | 本地最小差异 |
+| --- | --- |
+| anthropic_transport.py | 工具块列表中的赋值表达式使用独立变量，避免沿用前一个非空字典的类型 |
+| native_engine.py | 唯一行为差异。流式请求收到 HTTP 200 普通 JSON 时，声明或探测到的 JSON 沿用非流式 32 MiB 上限，从已解码对象提取白名单用量随协议错误交给现有审计入口。流式与非流式 HTTP 错误仅在声明 JSON 时使用相同上限 |
+| native_resolve.py | 推断函数返回类型包含原有的 None，调用方继续过滤空结果 |
+| openai_transport.py | 两处先读取 extra_body 再判断 Mapping，让检查器识别同一个值 |
+| vertex_auth.py | 文件路径先初始化为空，验证存在后使用 |
+
+HTTP 400 及以上响应声明 `application/json`、`text/json` 或 `+json` 时最多读取 32 MiB，超限拒绝解析，不从截断前缀计费。HTML 和其他类型仍限 64 KiB。超过 64 KiB 的 JSON 原文只解析一次，提取白名单用量和简短错误字段后重新编码，交给上游分类器统一脱敏，避免将整个原文写入异常。仍按实际 HTTP 状态和明确的额度代码决定是否切换，401 不启用额度备用，429 不因错误文字触发参数纠正。
+
+普通 JSON 不作为流式交付。首笔失败请求优先记顶层 `usage`，缺少对象时读取 `choices[0].usage`。普通分析在剩余预算内回退时单独记账。例如首笔上报 7、回退上报 5，两个尝试分别关联 7 和 5 的审计行。无法转换为整数的明细不影响其他有效计数。显式 0 保留，缺报或无有效计数时归一化总量为 NULL。
+
+非流式请求即使收到 HTTP 200，也可能因响应字段格式错误而解析失败。此时仍按本次尝试记录解析前已取得的白名单用量，保留失败状态，不因记账增加请求。例如大盘复盘收到 `choices[0].index=null` 且供应商实报 7 Token 时，生成失败，用量记录为 7。
+
+上游能传递等价证据后，移除 `native_engine.py` 本地差异及其清单中的 `local_blob` 和 `scope`，更新来源测试中的差异列表，复跑 `test_analysis_json_instead_of_stream_falls_back_once_without_delivery` 和 `test_analysis_long_http_error_usage`。如需提前撤销，整体回退本次用量修复提交，无需改库，首笔用量将重新缺失。
+
+后续同步先核对上游提交与源对象，优先移除上游已解决的差异，再更新清单。离线运行 `python -m pytest tests/test_analysis_engine_source.py tests/test_llm_native_transport.py` 核对本地对象和回环行为，同时运行 Pyright、mypy。回环验证不代表真实供应商已开通或线上已切换。
+
+升级在独立干净工作树进行，先运行 `python -m pytest tests/test_analysis_engine_source.py`，确认本地与上一版清单一致，再固定候选提交。下列命令需要本地已有两版 Git 对象及 jq，先设 `NEW` 为待审提交的完整 SHA。
+
+```bash
+M=docs/model-engine-source.json
+OLD=$(jq -r .commit "$M")
+git diff -M --name-status "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
+git diff "$OLD" "$NEW" -- src/llm src/core/stock_execution_context.py src/agent/llm_adapter.py 'requirements*' pyproject.toml
+```
+
+检查新增导入、依赖声明、接口及增删改名，未解释的差异先停止。仅在临时目录按 `files` 映射从 `git show "$NEW:$source"` 取源文件，逐项核对 `git rev-parse "$NEW:$source"`，重审四处类型调整和一处用量审计差异，再与工作树比较。禁止整目录覆盖。`selective` 只手工复核移植片段，`local` 由本项目维护。同步更新清单的提交、源对象、本地差异及片段出处，重跑清单中的测试、类型检查和业务验收。同版重跑应无差异。
 
 ## 配置与迁移
 
 - YAML 的 `LITELLM_CONFIG`、`model_list`、`litellm_params`、渠道和旧密钥配置继续有效。模型别名可自定，实际模型需为 `openai/<模型名>`，同时提供 OpenAI Chat Completions 兼容的绝对 HTTP(S) 地址 `api_base`。未指定主模型时，取生效列表的首个别名。旧 OpenAI 地址优先级为 `OPENAI_BASE_URL`、AIHubMix 专用默认地址、`OPENAI_API_BASE`。切换时保留套餐专用地址、密钥和附加头。
 - 一个别名下的部署须全部兼容。其他原生协议和缺失地址的部署不自动猜测端点。先向服务商确认兼容地址和协议，再使用设置页测试。未提供兼容接口时请保留上版环境。Gemini 暂不支持。
 - `LLM_NATIVE_TRANSPORT` 旧值不再切换实现。渠道测试兼容旧客户端的 `transport=litellm`，实际路由返回 `native`，无法接管的草稿返回 `unsupported_transport`，不会发送请求。
+- 渠道测试只探测本次指定的目标，不使用普通备用或限额备用。已保存渠道的名称、模型、地址和非空密钥匹配时，复用对应部署的附加头和参数。若同一别名下其他部署缺少引用的密钥，已匹配的探测也会在发送前失败。新地址或新密钥不会继承原账号的附加头。基础探测使用非流式请求，按需检查 JSON、工具、流式和视觉能力。工具探测只检查返回的调用名，不执行工具。流式探测声明用量，收到首段有效内容即可关闭，不等待用量尾帧，也不通过早关流学习参数。
+- 同一别名混用模型时，每个部署按实际模型处理温度。Moonshot 的 `kimi-k3.1-pro` 省略温度，Kimi Code 的 `k3.1-pro` 不受此规则影响。仅全组匹配 MiniMax M3.1-Flash 时附加对应的推理参数。
 - 独立 Scheduler 的 `SCHEDULER_LITELLM_CONFIG` 启动及任务前重载，主配置仍为单部署，不继承 API 常规备用列表。Kimi YAML 的 `allowed_openai_params` 仅供旧配置兼容，实际请求携带 `reasoning_effort`。API 手动触发沿用 API 配置。参见 [Scheduler 路由](scheduler-model-routing.md)。
+
+## 专项与直接调用
+
+| 入口 | 发送与结果处理 |
+| --- | --- |
+| 产业链基础提取、研究评分 | `SupplyChainDataService` 基础提取和 `ResearchScoringService` 的基本面、年报提取经 `native_completion_text` 发送非流式请求。前两者用于报告，年报方法保留独立调用。按剩余预算允许一次限额备用。 |
+| 产业链工具、板块综合、评分 Agent | 六个产业链深度工具和板块综合复用 `LLMToolAdapter.call_text`。板块没有合格事实时跳过，模型故障保留事实并披露缺口，程序错误上抛。评分服务的产业链与价值 Agent 分别消费结构化意见，单项失败不覆盖已有结果。未新增评分任务。 |
+| 图片识股、热点摘要、候选重排 | 三者均通过非流式文本入口发送，不使用专用限额备用。图片保留 MIME 和原始字节，独立识图在用量页归为图片识股（`vision`），每次实际出站单独记账。供应商未报用量时归一计数为空，已有调用上下文保留原归属。热点失败返回本地摘要，重排失败保留规则顺序。读取历史不重跑模型。 |
+
+非流式请求遇到 HTTP 200 错误响应时，优先从顶层 `usage` 读取用量，缺失时读取 `choices[0].usage`。失败和备用请求分别记账。
+
+上述直接调用和结果消费由 #208 覆盖，Agent 的文本与工具发送由 #207 覆盖。休眠的主观评分服务仅保留既有入口。深研关联专项遵循[固定版本约定](adr/0004-deep-research-specialty-report-versions.md)，版本缺失不跳到新报告。可用 `python -m pytest tests/test_report_native_direct_calls.py tests/test_specialty_model_consumers.py tests/test_screening_rerank.py tests/test_issue124_specialty_e2e.py tests/test_issue125_specialty_e2e.py` 验证。
 
 ## 限额备用模型
 
@@ -42,118 +121,61 @@ model_list:
 
 ## 传输与记账
 
-- **请求/用量回执**：每个物理 HTTP 请求恰好一条逐请求审计事实（复用
-  `src.llm.concurrency` 的 admission 与 `src.llm.attempt` 账本）；供应商
-  显式零用量（usage 键存在且全零）与缺报（无 usage 键）严格区分，缺报
-  永不补零。usage 尾帧顶层优先、choice 级兜底（当前 Kimi 形态）；已观测
-  的用量（含显式零值）在流终结（自然完成/早关/错误）统一采纳一次，早关
-  与后续失败都不丢失。
-- **共享单调预算**：一次逻辑调用（跨别名、跨部署、含参数恢复重试与
-  流式读取）共享一个单调截止时间。背景泵线程搬运字节，消费侧在每次取块
-  时执行绝对预算——持续滴合法元数据帧、未完成 SSE 行的字节滴流、近截止
-  帧后的间隔都同样受限。
-- **Agent 阶段窗口（#185）**：Agent 调用（含工具回合与纯文本）经共享边
-  界注入两个阶段窗口：header 等待
-  与首个 SSE 帧共享 `LLM_STREAM_FIRST_CHUNK_TIMEOUT` 一个窗口（从该次物理
-  出站的单调时钟起算，慢头部无法用只到 header 的响应重置窗口），其后每次
-  读间隔受 `LLM_STREAM_IDLE_CHUNK_TIMEOUT` 约束，overall 共享预算仍由调用
-  方预算派生——到期按实际受限窗口归属 `first_response`/`idle_chunk`/
-  `response_total`（attempt 账本 `timeout_phase` 保留）。
-- **共享 owning 泵与 header 绝对截止**：所有原生物理请求（Agent 窗口路
-  径与普通分析/渠道测试路径共用同一 owning send+body 泵）的物理 `send`
-  都在泵线程内执行，header 等待的截止由消费侧的**绝对单调截止**强制执
-  行：httpx read 是不活动超时，逐字节滴灌的半截 header 会不断重置它，
-  只有绝对截止能终结请求——Agent 按上述配置窗口，普通路径按共享调用总
-  预算（header 等待与响应体读取同受总体预算，超时统一归属
-  `response_total`）。header 等待的停止核对策略随流式与否显式声明：流
-  式请求在轮询切片核对停止事实（send 在途零出站及时终局）；非流式不核
-  对——已 admitted 的调用跨 header/body 边界一致地跑完并按取消事实记
-  账。传输层
-  read 上限在 header 期取首帧窗口、header 后放宽到两窗之上（httpcore 经
-  `network_stream` 扩展按次读取 `request.extensions['timeout']['read']`，
-  httpx 0.27.0/httpcore 1.0.2 与 0.29.0/httpcore 1.0.9 环回实证），消费
-  者窗口恒先到期，传输上限只在消费侧停摆时兜底；未来版本若不再按引用读
-  取该扩展，退化方向是更紧的 body 读上限，不是无界流。
-- **早关与超时收尾**：泵线程 `stop()` 幂等（终结出口与既有 close 收尾
-  先后到达只 join 一次）；仅当泵线程仍阻塞时中止传输——body 期经 httpx
-  公开扩展 `network_stream` 取原始 socket 先 `shutdown(SHUT_RDWR)` 再关
-  fd（`close()` 只关 fd 不会打断另一线程已阻塞的 `recv`，macOS/BSD 实测
-  停到读超时）；send 在途（header 未到）时优先 shutdown 经 trace 扩展
-  捕获的已完成连接流，连接未完成则先关 client/连接池再 join——收敛顺序
-  保证先物理关闭再释放名额/进入回退，晚到的 send 线程不与后续模型竞争
-  （有界 join 是最后防线）。自然耗尽路径不触碰低层 socket。
-  `http11.send_request_headers.complete` 里程碑（httpx 官方 trace 契约，
-  回调只记录事实、不落任何日志——请求可能携带凭据）是 header 等待期截止
-  /停止时的出站记账依据：请求字节已完整写出才算出站，连接未完成或未写出
-  不计。`connection.connect_tcp.complete`/`connection.start_tls.complete`
-  的已完成连接流按官方契约取自 `info["return_value"]`；owning 泵停止后
-  迟到完成的连接立即 shutdown、不留悬挂传输，`send_request_headers.started`
-  事件同时作为写前栅栏——停止态不再写出任何请求字节（解析器阻塞下断开
-  停止、放行后连接迟到完成的序列零物理出站）。
-- **排队取消零出站**：名额等待超时/取消发生在请求出站前，审计行
-  `outbound=false`，零物理请求。请求级停止探针同样在准入边界核对——已关
-  闭的请求不在共享名额上空等（同步与异步准入共用同一有界轮询核对），
-  获准后、任何一次物理派发（含部署/模型回退与参数恢复重试）前最后核对
-  一次，零新出站；请求级停止在出站已建立但尚未交付有意义文本/工具 delta
-  时审计落 `cancelled_in_flight`（出站前保持 `stopped_pre_outbound`；
-  已有意义交付后保持部分交付截断终态、零重放）；run 级停止保持取消
-  优先——经既有 `classify_call_error` 单点归类，send 失败路径
-  （`_fail_attempt`）与流消费（`_LimitedStream`）两处一致，结构化
-  `timeout_phase` 随超时错误保留；名额仅在传输关闭/所有权结束后归还。
-- **终结裁定收敛一处**：流迭代器只做观测（usage/finish_reason/交付
-  事实），终结状态由 `_LimitedStream` 单点裁定，优先级为 owning-run
-  取消 > 供应商截断（`finish_reason` 为 `length`/`content_filter`）>
-  未见终结帧的流（未完成响应，即使零交付也不是 ok）> 正常完成。
-- **结构化部分交付**：已交付有意义内容（文本字符或工具 delta）后遭遇
-  abrupt EOF / 预算超时 / 传输错误，抛 `NativePartialDeliveryError`
-  （`delivered_chars`、`delivered_tool_calls`、`cause`=
-  `eof_without_terminal`/`timeout`/`transport_error`、超时附
-  `timeout_phase`），独立于 attempt 捕获（无审计 attempt 的直通消费同样
-  上报）。异常 `failoverable=False`：已有意义交付后不存在跨部署安全
-  重试的默认语义，工具 delta 绝不可被下游重放；边界自身从不重试已交付
-  调用——重试决策属于调用方适配层（#185 复用该信号）。流已终结
-  （[DONE] 或 finish 帧已见）但终态不可重放时，Agent 适配层把同一异常
-  结构用于两类事实：`cause=done_without_finish`（[DONE] 到达但无供应商
-  finish 帧）与 `cause=invalid_payload`（终结后聚合/校验失败，如分片拼
-  出的最终工具参数非法 JSON）——已交付回合以失败终局、零回退，元数据
-  only（零交付）仍按剩余预算回退。
-- **重试语义（#194 起含同别名部署推进）**：预流显式传输失败直接进入
-  部署/模型回退（按剩余预算），不对同一模型再发一次仅切换流模式的
-  请求；body 读取阶段（流式 SSE 与非流式 JSON 共用同一共享读边界）的
-  httpx 传输失败——对端在声明 Content-Length 前关闭的半截响应、协议层
-  截断等——统一归一为既有可回退 native 错误，不把原始 httpx 异常漏过
-  部署循环（header 等待期的 send/连接归因仍由
-  `wait_for_headers` → `_raise_for_send_failure` 专用路径持有：connect
-  族不记出站、超时按 header 阶段归属）。纯元数据流（零交付）干净结束
-  或流内零交付可回退失败（含上述截断归一）在部署循环
-  内先推进**同别名下一部署**（共享预算、逐部署独立消费，失败部署的
-  元数据帧不进入下一部署的消费结果），同别名部署机会用尽后普通分析
-  保持既有预算内同模型非流式安全回退（预算耗尽则零出站快速失败）、
-  Agent 保持既有终结证据失败终局；已交付有意义内容（文本或工具 delta）
-  后的中断抛结构化部分交付终局（见上），部署/别名/非流式都不再重发
-  同一请求。普通分析的原生流在派发线程内联聚合（逐块文本/用量归一与
-  legacy 消费者同源、阶段窗口取同一 Config 快照），不经 legacy 队列泵
-  二次计时。流式用量选择：供应商已报用量（含显式零值）不被估算覆盖；
-  既有估算器只在真缺席时运行。
-- **请求构造与凭据安全**：`api_base` 携带网关 query（如 `?key=...`）时
-  请求 URL 在 path 上拼接 `/chat/completions`、query 原样保留；已显式
-  含 completion 路径的 base（含尾部斜杠形态）先归一尾部斜杠再判定，
-  不重复追加后缀；`Authorization` 与 `extra_headers` 大小写不敏感合并，
-  同名配置头覆盖规范头，每端点恰好一个有效值；`api_key` 仅进入
-  `Authorization` 头；错误与日志不回显凭据，部署 dataclass 的凭据字段
-  （`api_base` 的 query/userinfo、`api_key`/`extra_headers`/
-  `entry_params`）不进 repr；httpx 记录中的 URL 参数仅在原生 send
-  作用域内无条件去 query/userinfo（request-local 作用域，不依赖原文
-  子串比对，不改全局日志
-  行为）。
-- **普通入口记账**：普通个股
-  分析入口（`GeminiAnalyzer.analyze`）的每个物理出站经既有 attempt/usage
-  机制各写一行审计事实：供应商已报用量的尝试写已知行（含失败但已报
-  用量的尝试），供应商未报用量的出站在终态补一行未知事实（numeric
-  兼容列保持既有 0 表示，normalized 列 NULL 且
-  `cache_observation=no_usage`，与显式已知零可区分）；行带 stock_code
-  与消息指纹，winner 不重复写第二行；预出站终结（排队超时/取消）与
-  在途取消不插行。大盘复盘的 `generate_text`（非流式文本生成，走同一
-  非流式 JSON 响应体读边界，不是流式）以 `market_review`
-  入口套用同一逐物理请求规则：已报用量各写已知行，未报用量的被拒出站
-  同样补未知行，winner 不重复写第二行。
+- 上游负责 HTTP、JSON 和 SSE 解码。本地从同一事件提取原始用量，检查工具片段后消费标准块。请求头写完的 HTTPX trace 标记出站。排队、获准、建立连接不计为出站。响应头未到时取消，已经写出的请求仍记入尝试。
+- 同次调用共享单调截止时间。配置阶段窗口时，等响应头和首块共用 `LLM_STREAM_FIRST_CHUNK_TIMEOUT`，随后用 `LLM_STREAM_IDLE_CHUNK_TIMEOUT`。消费方按绝对截止退出，必要时中断连接，迟到的连接在写入请求头之前再次检查停止信号。
+- 取消已连接的请求时，先中断底层连接，等待读取线程退出（最多 0.5 秒），再清理响应和连接池。并发关闭同一流时也遵守这个顺序。跨线程关闭正在等待下一帧的流时，消费方在轮询时发现关闭并终止，即使没有截止时间也不会无限等待。早关不触发部署回退或参数学习。
+- 流结束、早关或报错时采纳最后一次已观测的供应商用量。顶层 `usage` 优先，缺失时查 `choices[0].usage`。缺报、部分实报、明确零值及推算总数分开核对。个股与大盘按既有规则补未知行，其他入口沿用各自的缺报规则。见[逐次归因](model-attribution-usage.md)。
+- 只有元数据时可以按授权和剩余预算回退。交付文本或工具片段后中断、工具载荷无效、截断等情况不得重放。问股需要供应商结束原因，单独的 `[DONE]` 不代表可以执行工具。
+
+## 离线预检与工作流基线
+
+在独立环境执行。路由检查使用待验证的私有配置，核对 API、Scheduler、Agent 和识图实际选用的别名及组内全部部署。识图预检不会借用同名的限额备用。旧变量名继续有效。回环命令使用空环境文件、冻结资料、模拟账号及独立临时数据库。
+
+```bash
+python scripts/check_tool_deps.py --routes
+ENV_FILE=/dev/null python scripts/model_workflow_baseline.py --provider fixture --runs 1 --label new --expect-commit "$(git rev-parse HEAD)"
+```
+
+核对输出的源码身份和工作区差异。逐样本对照 `model_transport.loopback_requests`、`ledger_outbound`、`ledger_transport_observed` 与 `effective_request_controls.wire_observed_loopback`。后者是实际收包，`config.effective_controls` 只推导部署策略应用前的参数。缺关键事实的样本允许部分完成，必须复核降级原因。旧版需在其独立源码树重跑，`--label old` 只改变标签。预检和回环都无法验证真实供应商的结束帧、用量、工具或报告质量。
+
+回滚同时恢复上版引擎、业务代码、来源清单、依赖、配置和 Web 产物。保留候选写入后的库、报告及缓存，复核用量页面、历史报告、专项固定版本、导出和计划时间，并确认缓存命中没有新增模型请求。
+
+## 双轨深研 Responses
+
+可选变量 `DEEP_RESEARCH_LITELLM_CONFIG` 指向[单部署 YAML](examples/litellm_deep_research.example.yaml)，相对路径从仓库根目录解析。显式设置后，`DEEP_RESEARCH_ENGINE=dual_track` 的新任务使用这一部署。不会改动普通主模型、备用列表或继承其他账号。清空变量并重载即可关闭。
+
+1. 在隔离环境中设置示例引用的 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。地址使用渠道 API 根路径（如 `https://example.org/v1`）或完整的 `/responses` 端点，不含查询、片段、用户信息或 Chat 路径。模型名首个 `openai/` 是协议前缀，其余部分原样发送。示例实际发送 `openai/gpt-6-luna`，请按渠道调整。
+2. 仅允许示例字段及可选的 `store: false`。`reasoning_effort` 省略时为 `medium`，也可指定 `high`。加载配置时读取文件，修改后重新加载或重启验证进程。不要加采样参数、工具、请求覆盖或参数过滤。禁止重复键。配置错误时专用入口拒绝发送，也会阻断使用 `--routes` 的部署预检。
+3. 运行 `python scripts/check_tool_deps.py --routes --json`，检查所有已配置路由和 `research_responses` 档位。离线预检不验证权限、额度或网络。
+4. 只有在允许计费且已设置独立 `DATABASE_PATH` 时才执行下面的真实请求。沿用流式超时与并发限制，单次发送，不做参数纠正、重试或切换。深研按实际收到的用量写入 `llm_usage`，包括失败时已收到的实报。按字段保留最近实报，同一事件顶层优先于 `response.usage`，空对象不清除已知值。缺报不补零入库。HTTP 200 后仍可能出现流内失败，限流证据不能定位具体故障层。
+
+```python
+from src.config import Config
+from src.llm.analysis_transport import generate_research_text
+
+print(generate_research_text(Config.get_instance(), "Reply only OK", max_output_tokens=1024))
+```
+
+### 生成、回读与升级
+
+切档只改同一份 YAML 的 `reasoning_effort`，按上文预检并重载 API 配置。切回 `medium` 或删除该字段可恢复默认。预检失败时先恢复旧文件再重载。若必须重启进程，先等在途任务完成。进程内重载保留已受理任务的原档位。更换部署别名也会隔离模型生成缓存，升级前缺少该身份的维度需重新生成。
+
+`model_usage.route.reasoning_effort` 表示请求档位。专用请求的 `attempt_records[].effort_echo` 取自 Responses 事件的 `response.reasoning.effort`。`matched` 表示回显相符，`missing` 表示未回显、实际档位未经确认，`mismatch` 表示出现冲突。冲突时丢弃本轮正文与工具调用，保留已收到的用量。旧记录无此字段时不能据此确认档位。日缓存命中时上述字段属于原报告。
+
+升级前检查运行环境中是否已设置本变量。此前只用于隔离验证的文件现在会影响正式双轨生成。希望保留原路径时先移除该变量。启用时 API 与 Scheduler 必须[分进程启动](scheduler-model-routing.md)，避免调度重载替换 API 配置。完成离线预检后重载 API 进程，按需使用独立测试库，切勿把测试凭据提交到仓库。`AGENT_MODE=false` 的显式关停仍然生效。仅配置专用部署不会启用问股等其他 Agent。
+
+专用部署别名 `error` 为内部失败标记，预检会拒绝。撤销绑定后，普通双轨 Chat 同样固定受理时的模型、凭据与备用顺序，并按授权路由区分日缓存和模型生成维度。升级后旧 Chat 生成缓存不再命中，首次生成可能新增模型用量。纯数据缓存、独立专项和按 ID 读取已存报告不受影响。
+
+Responses 优先核对流式正文与明确给出的终帧正文，只在终帧提供的正文也可使用。拒答、正文冲突或推理项身份冲突会阻止本轮结果和工具调用被采纳。仅在当前对话中保留推理项，允许同一位置同一身份的密文更新。错误 JSON 和 SSE 都按字段合并已报告的用量，顶层值优先，缺报不会补零。
+
+- 通过 `POST /api/v1/deep-research/generate/stream` 受理时固定本次配置，先检查部署再读取缓存。完整、快速及自选模式按原范围执行。探索、无工具解读、补充评分、终读与经理三波在满足各自条件时共用本次部署。每个探索维度独立管理对话。当前技术、资金用无工具单轮解读。数据透视直接使用规则叙述，历史已有叙述时也不额外请求。补充评分只填缺项，证据不全时终读和经理终稿沿用模板。专用调用默认最多 8192 个输出 Token（包括推理），保留请求时限、总预算和收尾预留。模型截断或失败不能作为完整解读。
+- 角色、协议、模型、地址、账号和档位隔离日缓存与模型生成维度。原始数据快照仍可复用。`force_refresh=true` 沿用强刷规则。同股运行中或重复运行 ID 仍返回 409。旧引擎、独立专项、普通分析、问股、搜索、图片、调度不继承专用配置。完整报告关联的基本面、财务和板块专项按原授权与固定版本规则独立处理。
+- 在 Web 历史或 `GET /api/v1/deep-research/reports/{report_id}` 回读，核对 Markdown 与 `/dims`。专用报告的 `model_usage.route` 给出协议、模型和档位，`attempt_records` 可按 `usage_record_id` 对账，缺报不会伪造记录。命中日缓存时 `cache_hit=true`，用量归属原始 `origin_run_id`，本次没有新增模型出站。取消、部分报告或历史缺少来源时，不从当前环境推断历史档位。移除配置并重载不会改写已存报告。
+
+### 受控验证探索工具
+
+独立验收可在隔离任务内创建 `ResponsesExploration(config, max_output_tokens=...)` 并显式传给深研 `_run_explore`。每个任务单独创建，结束即释放，禁止放入共享适配器缓存。工具仍由探索维度的注册表筛选，最终收尾和禁止取数的追问不提供工具。不要在 YAML 中定义工具。
+
+复用现有 Agent 循环、历史转换、上游流解码及无状态请求构造。执行之前整批检查工具名、参数、调用编号及重复操作。按编号配对执行结果，按供应商输出位置恢复加密推理项。密文只在同一任务、消息列表和授权部署内回传，不进入公开消息、报告或用量记录。中途失败、截断和限流不自动重放。
+
+离线运行 `python -m pytest tests/test_research_response_tools.py tests/test_research_responses.py`。真实验证另需计费授权和隔离数据库。按 [#214 冻结样本](https://github.com/SkillingX/daily_stock_analysis/issues/214) 分别核对两档的四次请求、两次工具执行、续轮回传顺序与逐笔实报。只记录加密项数量和内存比对结果。

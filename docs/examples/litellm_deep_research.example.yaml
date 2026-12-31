@@ -1,0 +1,10 @@
+# DEEP_RESEARCH_LITELLM_CONFIG only. Enables Responses for new dual-track reports.
+# The first openai/ selects the protocol. Keep the gateway's own model prefix.
+model_list:
+  - model_name: research-text
+    litellm_params:
+      model: openai/openai/gpt-6-luna
+      api_surface: responses
+      api_base: os.environ/LLM_GPT_BASE_URL
+      api_key: os.environ/LLM_GPT_API_KEY
+      reasoning_effort: medium  # optional, medium (default) or high

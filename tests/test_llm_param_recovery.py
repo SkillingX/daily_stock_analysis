@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for LiteLLM generation-parameter recovery."""
 
-from src.llm.errors import (
+from src.llm.upstream_errors import (
     call_litellm_with_param_recovery,
     classify_litellm_generation_param_error,
 )
@@ -230,3 +230,20 @@ def test_streaming_retry_does_not_cache_before_stream_is_consumed() -> None:
 
     assert "temperature" not in calls[1]
     assert future_kwargs["temperature"] == 0.7
+
+
+def test_legacy_http_error_still_allows_one_parameter_correction() -> None:
+    from src.llm.native_transport import NativeHTTPStatusError
+
+    calls = []
+
+    def request(kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise NativeHTTPStatusError("Unsupported parameter: temperature", status_code=400)
+        return "ok"
+
+    assert call_litellm_with_param_recovery(
+        request, model="legacy", call_kwargs={"temperature": 0.5}, cache_recovery=False
+    ) == "ok"
+    assert len(calls) == 2 and "temperature" not in calls[1]

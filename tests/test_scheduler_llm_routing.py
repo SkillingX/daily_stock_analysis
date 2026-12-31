@@ -117,7 +117,7 @@ def write_config(tmp_path: Path, base: str) -> Path:
 
 
 def write_kimi_profile(path: Path, base: str, segment: str) -> None:
-    """docs/examples/litellm_kimi_code.example.yaml 的配置形状（端点指向本机 fixture）。"""
+    """旧 Kimi 专用 YAML 带参数白名单的兼容形态，端点指向本机 fixture。"""
     path.write_text(
         "model_list:\n"
         "  - model_name: openai/kimi-coding-plan\n"
@@ -249,14 +249,17 @@ assert response.provider == "error"
     assert paths and all(path.startswith("/scheduler/") for path in paths)
 
 
-@pytest.mark.parametrize("invalid", ["missing", "empty", "missing_key", "two_models"])
+@pytest.mark.parametrize("invalid", ["missing", "empty", "missing_key", "two_models", "unknown", "invalid_allowlist"])
 def test_invalid_scheduler_config_fails_before_provider_fallback(
     tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]], invalid: str,
 ) -> None:
     base, paths, _state = model_server
     env_file = write_config(tmp_path, base)
     profile = tmp_path / "scheduler.yaml"
-    if invalid == "missing":
+    if invalid in ("unknown", "invalid_allowlist"):
+        key = "unknown_param: true" if invalid == "unknown" else "allowed_openai_params: [unknown_param]"
+        profile.write_text(profile.read_text() + "      " + key + "\n")
+    elif invalid == "missing":
         profile.unlink()
     elif invalid == "empty":
         profile.write_text("model_list: []\n")
@@ -277,11 +280,14 @@ else:
     assert paths == []
 
 
+@pytest.mark.parametrize("profile", ["scheduler", "research"])
 def test_shared_process_is_rejected_before_http_server_start(
-    tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]],
+    profile: str, tmp_path: Path, model_server: tuple[str, list[str], dict[str, bool]],
 ) -> None:
     base, _paths, _state = model_server
     env_file = write_config(tmp_path, base)
+    if profile == "research":
+        env_file.write_text(env_file.read_text().replace("SCHEDULER_LITELLM_CONFIG=", "DEEP_RESEARCH_LITELLM_CONFIG="))
     result = run_process(env_file, '''
 import sys
 from unittest.mock import patch
@@ -638,6 +644,10 @@ assert entries[0]["run_immediately"] is False
 # 任务前重载：改写专用 YAML 端点后，回调内的 reload 必须生效。
 yaml_path = Path(os.environ["ENV_FILE"]).with_name("scheduler.yaml")
 yaml_path.write_text(yaml_path.read_text().replace("/scheduler/v1", "/scheduler-reloaded/v1"))
+save_loss = os.getenv("FIXTURE_SAVE_LOSS") == "true"
+if save_loss:
+    from src.storage import DatabaseManager
+    DatabaseManager.save_analysis_history = lambda self, *args, **kwargs: 0
 entries[0]["task"]()
 
 db = sqlite3.connect(os.environ["DATABASE_PATH"])
@@ -645,7 +655,7 @@ status = db.execute(
     "SELECT status FROM scheduled_task_log WHERE task_name = 'watchlist_analysis' "
     "ORDER BY id DESC LIMIT 1"
 ).fetchone()
-assert status and status[0] == "success", status
+assert status and status[0] == ("failed" if save_loss else "success"), status
 usage = db.execute(
     "SELECT stock_code, total_tokens FROM llm_usage WHERE call_type = 'analysis' ORDER BY id"
 ).fetchall()
@@ -656,6 +666,9 @@ assert usage == expected, usage
 rows = db.execute(
     "SELECT code, raw_result, query_id FROM analysis_history WHERE code = '600519'"
 ).fetchall()
+if save_loss:
+    assert not rows and not serenity_calls
+    sys.exit(0)
 assert len(rows) == 1 and "候选联动的本机验收报告" in rows[0][1], rows
 assert get_config().litellm_model == "openai/kimi-coding-plan"
 
@@ -667,9 +680,9 @@ assert serenity_calls == [
 '''
 
 
-@pytest.mark.parametrize("quota", [False, True])
+@pytest.mark.parametrize(("quota", "save_loss"), [(False, False), (True, False), (False, True)])
 def test_scheduler_registered_callback_runs_batch_through_reload(
-    quota: bool,
+    quota: bool, save_loss: bool,
     tmp_path: Path, model_server: tuple[str, list[str], dict[str, Any]],
 ) -> None:
     """真实注册回调（issue #184）：Kimi 套餐形状专用 YAML 在任务前重载后生效，
@@ -684,6 +697,9 @@ def test_scheduler_registered_callback_runs_batch_through_reload(
         state["quota"] = True
         with env_file.open("a") as f:
             f.write(f"\nSCHEDULER_LLM_QUOTA_FALLBACK_CONFIG={tmp_path / 'api.yaml'}\n")
+    if save_loss:
+        with env_file.open("a") as f:
+            f.write("\nFIXTURE_SAVE_LOSS=true\n")
     result = run_process(env_file, _SCHEDULER_CALLBACK_BATCH_SCRIPT, timeout=240)
     assert result.returncode == 0, result.stdout + result.stderr
     wire = state["requests"]
@@ -698,3 +714,18 @@ def test_scheduler_registered_callback_runs_batch_through_reload(
         assert paths == ["/scheduler-reloaded/v1/chat/completions", "/api/v1/chat/completions"]
     else:
         assert paths == ["/scheduler-reloaded/v1/chat/completions"]
+
+
+@pytest.mark.parametrize("filename", ["litellm_config.example.yaml", "litellm_kimi_code.example.yaml"])
+def test_documented_model_deployments_pass_offline_preflight(filename: str) -> None:
+    from src.config import Config
+    from src.llm.analysis_transport import analysis_plan_ready
+    from src.llm.native_transport import resolve_native_plan
+
+    path = Path(__file__).resolve().parents[1] / "docs" / "examples" / filename
+    entries = Config._parse_litellm_yaml(
+        str(path), env={"LITELLM_API_KEY": _FIXTURE_KEY, "LLM_KIMI_API_KEY": _FIXTURE_KEY}
+    )
+    assert entries
+    for entry in entries:
+        assert analysis_plan_ready(resolve_native_plan(entry["model_name"], entries))

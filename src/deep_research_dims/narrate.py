@@ -101,7 +101,7 @@ def narrate(
         "禁止输出标题/列表/JSON；引用输入中的数字与结论时必须保持原义，不得修改、不得新增数字。"
     )
     user = f"## 分区职责\n{prompt}\n\n## 已算好的事实（JSON）\n```json\n{json.dumps(facts, ensure_ascii=False, default=str)[:3000]}\n```"
-    from src.llm.attempt import ENTRY_NARRATE, attempt_scope
+    from src.llm.attempt import ENTRY_NARRATE, attempt_scope, refine_attempt_parse_error
 
     try:
         with attempt_scope(ENTRY_NARRATE, dim_id):
@@ -121,6 +121,7 @@ def narrate(
         # 只取首段（prompt 要求 200 字内一段；模型偶发多段/编号列表）
         text = text.split("\n\n")[0].strip()
         if len(text) < 20:
+            refine_attempt_parse_error()
             return default_sentence
         logger.info(
             "[DualTrack][perf] narrate dim=%s elapsed=%.1fs out=%dB",

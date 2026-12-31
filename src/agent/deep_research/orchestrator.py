@@ -72,7 +72,9 @@ from src.schemas.report_schema import Intelligence
 from src.schemas.supply_chain import SupplyChain
 
 from src.core.research_run import ResearchRun, ResearchStopped, current_research, research_dimension
-from src.llm.attempt import attempts_detail, known_total_tokens, summarize_attempts
+from src.llm.attempt import (
+    ENTRY_AGENT, STATUS_OK, attempts_detail, known_total_tokens, refine_attempt_parse_error, summarize_attempts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -551,6 +553,7 @@ def _generate_final_conclusion(
             r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.DOTALL | re.IGNORECASE
         ).strip()
         if len(text) < 30:
+            refine_attempt_parse_error()
             return ""
         return text
     except Exception as exc:  # noqa: BLE001 - 结论失败只回退
@@ -861,7 +864,8 @@ def _run_dual_track(
                 if run is not None:
                     run.check()
                 start_dim(dim_id)
-                return runner(stock_code, stock_name, llm_adapter, progress_callback, explore_max_steps, **({"research": ctx.fundamental.get("research")} if dim_id == "business" else {}))
+                adapter = llm_adapter.new_exploration() if run and run.model_route else llm_adapter
+                return runner(stock_code, stock_name, adapter, progress_callback, explore_max_steps, **({"research": ctx.fundamental.get("research")} if dim_id == "business" else {}))
             finally:
                 research_dimension.reset(dim_token)
                 if token is not None:
@@ -1194,6 +1198,15 @@ def _run_dual_track(
     valid = _has_useful_data(dims)
     status = "success" if not degraded else "partial" if valid else "failed"
 
+    if status == "success" and run.model_route:
+        # A JSON repair supersedes the preceding parse failure in the same
+        # exploration. Text stages can fall back to template prose independently.
+        outcomes = {
+            (a.entry, a.dim, "" if a.entry == ENTRY_AGENT else a.purpose): a.status
+            for a in run.attempts
+        }
+        if any(outcome != STATUS_OK for outcome in outcomes.values()):
+            status = "partial" if valid else "failed"
     result.success = status != "failed" and bool(markdown.strip())
     result.status = status
     result.markdown = markdown

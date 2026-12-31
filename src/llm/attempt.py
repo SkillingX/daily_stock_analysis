@@ -55,6 +55,7 @@ ENTRY_MARKET_REVIEW = "market_review"
 # requests, each keeping its own audit row — attributed outside the
 # ordinary-report and market-review ledgers.
 ENTRY_SCREEN_RERANK = "screen_rerank"
+ENTRY_VISION = "vision"
 
 # The in-progress attempt is exposed so post-transport layers (runner parse,
 # truncation checks) can refine the terminal state of the same attempt.
@@ -141,6 +142,7 @@ class ModelAttempt:
     # report budget cancelled the same coroutine). Queue waits and user
     # cancels keep their own statuses and stay empty here.
     timeout_phase: str = ""
+    effort_echo: str = ""  # Only dedicated Responses attempts carry provider verification.
     # Only the usage keys the provider actually supplied (sanitized); absent
     # keys stay absent and must never be filled with zero.
     usage_provided: dict[str, Any] = field(default_factory=dict)
@@ -341,6 +343,7 @@ def attempts_detail(attempts: list[ModelAttempt]) -> list[dict[str, Any]]:
             "status": a.status, "timeout_phase": a.timeout_phase, "finish_reason": a.finish_reason,
             "usage_presence": a.usage_presence, "usage_provided": dict(a.usage_provided),
             "usage_record_id": a.usage_record_id,
+            **({"effort_echo": a.effort_echo} if a.effort_echo and a.outbound else {}),
         }
         for a in attempts
     ]

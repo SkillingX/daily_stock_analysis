@@ -600,12 +600,10 @@ def test_report_budget_exhaustion_keeps_run_cause_and_releases_permit(
     assert follow_attempt.status == STATUS_OK
 
 
-def test_streamed_tool_call_roundtrip_carries_provider_fields(
+def test_streamed_tool_call_roundtrip_keeps_unscoped_signature_private(
     stream_env: tuple[Any, dict[str, Any]],
 ) -> None:
-    """A streamed tool call with provider roundtrip fields is executed and
-    the follow-up request carries the full assistant message back: the tool
-    result, the thought signature and the original content."""
+    """An unscoped signature is parsed locally but not sent to the Chat endpoint."""
     adapter, state = stream_env
     opinion = '{"signal":"hold","confidence":0.5,"reasoning":"工具数据充分"}'
     state["script_queue"] = [
@@ -636,8 +634,8 @@ def test_streamed_tool_call_roundtrip_carries_provider_fields(
         assert tool_call.thought_signature == "sig-roundtrip"
         # The provider-required roundtrip field survives the aggregation.
         assert tool_call.provider_specific_fields.get("thought_signature") == "sig-roundtrip"
-        # Execute the tool and send the second round with the full assistant
-        # message: the executed result and the roundtrip field go back out.
+        # This hand-built history has no deployment scope. Only the neutral
+        # tool call and result may go back out.
         tool_result = {"name": "贵州茅台", "price": 50.0}
         follow_messages = _messages() + [
             {"role": "assistant", "content": first.content,
@@ -655,14 +653,15 @@ def test_streamed_tool_call_roundtrip_carries_provider_fields(
     [assistant_message] = [m for m in wire["messages"] if m.get("role") == "assistant"]
     [sent_tool_call] = assistant_message["tool_calls"]
     assert sent_tool_call["function"]["name"] == "get_stock_info"
-    psf = sent_tool_call.get("provider_specific_fields") or {}
-    assert psf.get("thought_signature") == "sig-roundtrip"
+    assert "provider_specific_fields" not in sent_tool_call
+    assert "sig-roundtrip" not in json.dumps(wire)
     [tool_message] = [m for m in wire["messages"] if m.get("role") == "tool"]
     assert json.loads(tool_message["content"])["name"] == "贵州茅台"
 
 
+@pytest.mark.parametrize("agent", ["supply_chain", "value"])
 def test_async_scoring_entries_keep_blocking_agent_off_the_loop(
-    stream_env: tuple[Any, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    stream_env: tuple[Any, dict[str, Any]], agent: str,
 ) -> None:
     """The async research scoring entries hand the blocking Agent run to a
     worker thread: the adapter's local asyncio.run works inside a running
@@ -683,27 +682,34 @@ def test_async_scoring_entries_keep_blocking_agent_off_the_loop(
             {"empty_choices": True, "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}},
         ],
     ]
-    from src.agent.agents import SupplyChainAgent
-    from src.agent.factory import get_tool_registry
+    from src.agent.agents import SupplyChainAgent, ValueAgent
+    from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolRegistry
     from src.core.research_run import ResearchRun
     from src.services.research_scoring_service import ResearchScoringService
 
     service = ResearchScoringService.__new__(ResearchScoringService)
     service._agents_initialized = True
-    registry = get_tool_registry()
-    # External tool data only: the Agent, runner, admission and adapter stay real.
-    monkeypatch.setattr(registry, "execute", lambda name, **kwargs: {
-        "name": "贵州茅台", "industry": "白酒", "source": "fixture",
-    })
-    service._supply_chain_agent = SupplyChainAgent(
-        tool_registry=registry, llm_adapter=adapter,
-    )
-    service._value_agent = None
+    # BaseAgent filters definitions into a fresh registry. Register only the
+    # fixture data source so no copied tool can reach a live market service.
+    seen: list[str] = []
+
+    def stock_info(stock_code: str) -> dict[str, str]:
+        seen.append(stock_code)
+        return {"name": "贵州茅台", "industry": "白酒", "source": "fixture"}
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(
+        "get_stock_info", "stock info", [ToolParameter("stock_code", "string", "code")], stock_info
+    ))
+    service._supply_chain_agent = SupplyChainAgent(tool_registry=registry, llm_adapter=adapter)
+    service._value_agent = ValueAgent(tool_registry=registry, llm_adapter=adapter)
 
     async def main() -> Any:
         # A running event loop is exactly the production context of these
         # scoring entries; before to_thread the adapter's local asyncio.run
         # raised here.
+        if agent == "value":
+            return await service.analyze_value_agent("600519", "贵州茅台")
         return await service.analyze_supply_chain_agent("600519", "贵州茅台")
 
     run = ResearchRun(30)
@@ -711,4 +717,5 @@ def test_async_scoring_entries_keep_blocking_agent_off_the_loop(
         result = asyncio.run(main())
     assert result["success"] is True, result
     assert result["signal"] == "hold"
+    assert seen == ["600519"]
     assert state["count"] == 2

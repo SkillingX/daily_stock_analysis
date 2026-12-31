@@ -8,8 +8,8 @@ interface consumed by the AgentExecutor via native Chat Completions.
 
 import json
 import logging
+import math
 import time
-import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,11 +37,8 @@ from src.agent.provider_trace import (
     trace_model_matches,
 )
 from src.core.research_run import ResearchStopped, current_research
-from src.llm.errors import (
-    call_litellm_with_param_recovery,
-)
+from src.llm.analysis_transport import dispatch_analysis
 from src.llm.generation_params import (
-    apply_litellm_generation_params,
     apply_minimax_reasoning_params,
     resolve_litellm_wire_model,
 )
@@ -49,7 +46,6 @@ from src.llm.native_transport import (
     NativePartialDeliveryError,
     NativeStreamIncompleteError,
     NativeStreamStopRequested,
-    dispatch_native_plan,
     resolve_opted_in_native_plan,
     stream_stop_probe_scope,
 )
@@ -73,11 +69,7 @@ OpenAIError → APIConnectionError → __cause__ TypeError）；上限只防伪�
 def _find_program_error(exc: BaseException) -> Optional[BaseException]:
     """在真实异常**对象链**上定位底层程序契约错误（TypeError/AssertionError）。
 
-    仅 opt-in（``propagate_program_errors=True``）路径调用：SDK（LiteLLM/
-    OpenAI）会把 httpx 终端程序错误包装成 InternalServerError 等远端异常，
-    外层 isinstance 挡不住——真实对象仍记录在 ``__cause__``/``__context__``
-    与 SDK 保留的 ``original_exception`` 属性上（root 实录链：
-    ``InternalServerError.__context__.__context__.__cause__`` 是原 TypeError）。
+    仅在 ``propagate_program_errors=True`` 时检查被传输层包装的异常。
 
     - 只对真实异常对象做 ``isinstance`` 检查，不匹配错误文本/类名子串：
       远端 HTTP500/JSON 消息提到「TypeError」但链上无真实对象时不误判。
@@ -137,6 +129,7 @@ class LLMResponse:
     )
     raw: Any = None  # raw provider response for debugging
     finish_reason: Optional[str] = None
+    deployment_scope: Optional[str] = None
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -326,22 +319,34 @@ def _refine_parse_error(error: BaseException) -> None:
 _NON_STREAM_USAGE = object()
 
 
+def _finite_tool_number(value: str) -> float:
+    """Reject explicit non-finite constants and overflow in JSON exponents."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number in tool arguments")
+    return number
+
+
 def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
     """Join fragmented Chat Completions tool arguments by their wire index."""
     content: List[str] = []
     reasoning: List[str] = []
     calls: Dict[int, SimpleNamespace] = {}
+    finish_reasons: set[str] = set()
     for chunk in chunks:
         choices = chunk.get("choices") or []
         if not choices:
             continue
+        reason = choices[0].get("finish_reason")
+        if reason is not None:
+            if not isinstance(reason, str) or reason.strip().lower() in {"", "error", "failed", "cancelled", "canceled"}:
+                raise ValueError("invalid or failed agent completion")
+            finish_reasons.add(reason)
         delta = choices[0].get("delta") or {}
         content.append(delta.get("content") or "")
         reasoning.append(delta.get("reasoning_content") or "")
         for part in delta.get("tool_calls") or []:
             index = part["index"]
-            if type(index) is not int or index < 0:
-                raise ValueError("invalid tool index")
             if index not in calls:
                 calls[index] = SimpleNamespace(
                     id="", function=SimpleNamespace(name="", arguments=""), provider_specific_fields={}
@@ -357,9 +362,16 @@ def _aggregate_stream(chunks: List[Any], finish: str) -> SimpleNamespace:
                     _provider_specific_fields_from(fragment.get("provider_specific_fields"))
                 )
             call.function.name += function.get("name") or ""
-            call.function.arguments += function.get("arguments") or ""
+            argument_part = function.get("arguments")
+            if argument_part is not None:
+                if not isinstance(argument_part, str):
+                    raise ValueError("invalid tool argument fragment")
+                call.function.arguments += argument_part
+    # Keep provider-specific text endings, but execute tools only on recognized completions.
+    if calls and not finish_reasons <= {"stop", "tool_calls", "function_call", "length", "content_filter"}:
+        raise ValueError("unknown tool finish reason")
     if any(not isinstance(call.id, str) or not call.id.strip() or not call.function.name.strip()
-           for call in calls.values()):
+           or not call.function.arguments.strip() for call in calls.values()):
         raise ValueError("incomplete tool call")
     if len({call.id for call in calls.values()}) != len(calls):
         raise ValueError("duplicate tool call id")
@@ -377,11 +389,8 @@ def _collect_native_stream(
 ) -> Tuple[List[Any], Optional[str], Optional[Dict[str, Any]]]:
     """Consume one native agent stream inline on the caller thread.
 
-    供应商块按原样收集（dict 形态，不复制进第二套响应模型）；聚合交给
-    按 index 聚合交错工具分片和推理文本，保留供应商用量。
-    合并（按 index 处理交错分片）、reasoning_content 原样拼接与最终工具
-    JSON 校验。本层只额外观察终结证据（finish_reason）与供应商实际用量
-    （顶层 usage 尾帧，最后值生效）。
+    保留标准化分片、供应商结束原因和最后一次实报用量。
+    工具分片与推理文本在完整消费后统一合并。
 
     流内停止由共享泵轮询抛出：owning run 停止保持既有
     :class:`ResearchStopped` 回退语义（边界把停止转成部分交付/传输错误时
@@ -389,7 +398,6 @@ def _collect_native_stream(
     上抛——重试决策属于 :meth:`LLMToolAdapter.call_completion`。
     """
     chunks: List[Any] = []
-    finish: Optional[str] = None
     raw_usage: Optional[Dict[str, Any]] = None
     try:
         for chunk in stream:
@@ -399,11 +407,6 @@ def _collect_native_stream(
             usage = chunk.get("usage")
             if isinstance(usage, Mapping):
                 raw_usage = dict(usage)
-            choices = chunk.get("choices") or []
-            if choices and isinstance(choices[0], Mapping):
-                chunk_finish = choices[0].get("finish_reason")
-                if chunk_finish:
-                    finish = str(chunk_finish)
     except Exception as exc:
         if isinstance(exc, ResearchStopped):
             raise
@@ -414,7 +417,7 @@ def _collect_native_stream(
                 run.reason_text, stop_reason=run.stop_reason or "report_budget"
             ) from None
         raise
-    return chunks, finish, raw_usage
+    return chunks, stream.finish_reason, raw_usage
 
 
 def _meaningful_stream_delivery(stream: Any) -> bool:
@@ -443,12 +446,8 @@ class LLMToolAdapter:
         """Bind a request-scoped stop probe for in-flight streams.
 
         问股 SSE 端点在生成器关闭（客户端断开）时置位共享标志并绑定到此
-        适配器实例；探针经 :func:`stream_stop_probe_scope` 绑定到派发边界
-        （原生与 LiteLLM 路径共用）：原生流在共享泵的有界取块轮询上及时
-        收尾——物理连接关闭、名额归还、不产生任何回退出站；两条路径的
-        准入排队轮询读同一停止事实——排队等待期间断开的请求同样零出站
-        及时终局。探针同时在模型回退循环的每个别名派发前核对：请求已关闭
-        时，即使下一个配置的是 LiteLLM 协议别名也不得再出站。只作用于本次
+        适配器实例。派发、准入排队、流读取和备用切换共用停止探针，
+        客户端断开后关闭连接、归还名额并停止后续出站。只作用于本次
         请求新建的适配器实例，不进入全局状态。
         """
         self._stream_stop_check = check
@@ -534,7 +533,7 @@ class LLMToolAdapter:
         为 True 时，fallback 循环内出现的 ``TypeError``/``AssertionError`` 不再
         被吞成 ``provider="error"`` 响应，而是原样 re-raise——调用方（如板块
         研判）必须显式区分「已识别模型/传输失败」与「程序契约错误」，后者不得
-        伪装成数据缺失或模型失败。真实 SDK（LiteLLM）会把 httpx 终端程序错误
+        伪装成数据缺失或模型失败。传输层可能把底层程序错误
         包装成 InternalServerError 等远端异常：此时对真实异常对象链（``__cause__``
         /``__context__``/``original_exception``，有界环安全遍历）定位底层
         TypeError/AssertionError 对象并 re-raise 原对象；只查对象不匹配错误
@@ -556,9 +555,7 @@ class LLMToolAdapter:
         hit_rate_limit = False
         for idx, model in enumerate(models_to_try):
             if self._request_stop_requested():
-                # 请求级停止跨别名生效：绑定探针的请求（问股 SSE 客户端断
-                # 开）在任何后续配置模型——包括 LiteLLM 协议的备用别名——
-                # 上不得再产生任何物理出站；重试与退避同样被拦下。
+                # 客户端断开后不再向后续别名派发。
                 logger.info(
                     "Agent LLM stream stop requested before %s; ending call "
                     "without further dispatch",
@@ -588,13 +585,11 @@ class LLMToolAdapter:
                     timeout=remaining_timeout,
                 )
             except Exception as e:
+                if isinstance(e, ResearchStopped):
+                    last_error = e
+                    break
                 if propagate_program_errors:
-                    # Opt-in（默认 False）：SDK 包装链上的真实程序契约错误
-                    # （TypeError/AssertionError 对象，含 LiteLLM
-                    # InternalServerError 等远端异常壳内经 __cause__/
-                    # __context__/original_exception 保留的底层对象）保留
-                    # 原样身份上抛，不进入「All LLM models failed」聚合，
-                    # 不伪装 provider=error。仅查真实异常对象链（不匹配
+                    # 保留异常对象身份，只查真实异常链（不匹配
                     # 错误文本）；链上无真实对象（真远端失败）走既有分支。
                     underlying = _find_program_error(e)
                     if underlying is not None:
@@ -682,7 +677,6 @@ class LLMToolAdapter:
         timeout: Optional[float] = None,
     ) -> LLMResponse:
         """Call a configured model with OpenAI-format messages and tools."""
-        openai_messages = self._convert_messages(messages, target_model=model)
 
         # Use short model name (without provider prefix) for thinking model lookup
         model_short = model.split("/")[-1] if "/" in model else model
@@ -690,12 +684,10 @@ class LLMToolAdapter:
 
         call_kwargs: Dict[str, Any] = {
             "model": model,
-            "messages": openai_messages,
-            # One streamed upstream response for Router, direct and fallback
-            # calls alike; aggregated below into the original full-response
-            # contract before the existing parser runs.
             "stream": True,
             "stream_options": {"include_usage": True},
+            # Fixed/omitted temperatures are applied per wire deployment.
+            "temperature": self._get_temperature() if temperature is None else float(temperature),
         }
         if max_tokens is not None:
             call_kwargs["max_tokens"] = max_tokens
@@ -717,19 +709,10 @@ class LLMToolAdapter:
             wire_models,
             self._config.minimax_reasoning_effort,
         )
-        call_kwargs = apply_litellm_generation_params(
-            call_kwargs,
-            model,
-            self._get_temperature() if temperature is None else temperature,
-            model_list=recovery_model_list,
-        )
         native_plan = resolve_opted_in_native_plan(
             model, config, labels_seen=self._native_plan_labels_seen
         )
-        # 请求级停止探针绑定到派发边界（原生与 LiteLLM 共用同一绑定，typed
-        # 且 scoped）：准入排队的轮询切片与传输收尾读同一停止事实——排队等
-        # 待期间断开的请求零出站及时终局；未绑定探针（普通报告/渠道测试）
-        # 行为不变。
+        # 准入排队与流式读取共享请求停止探针，断线后不再派发。
         with stream_stop_probe_scope(
             self._stream_stop_check if callable(self._stream_stop_check) else None
         ):
@@ -738,7 +721,7 @@ class LLMToolAdapter:
                     return self._native_call_round(
                         native_plan,
                         call_kwargs,
-                        openai_messages,
+                        messages,
                         model=model,
                         model_list=recovery_model_list,
                     )
@@ -757,126 +740,55 @@ class LLMToolAdapter:
         model: str,
         model_list: Optional[List[Dict[str, Any]]],
     ) -> LLMResponse:
-        """Run one agent round over the shared native transport boundary.
-
-        准入与逐请求审计在边界内部完成（每个物理请求恰好一条事实；排队
-        等待受剩余预算约束，请求级停止与运行取消零出站）。流在调用方线程
-        内联消费：``_PumpedByteStream.chunks`` 的取块轮询自带停止核对、
-        阶段窗口与共享单调预算，不另起监视线程。运行取消保持既有
-        ResearchStopped 语义；已交付内容后中断抛结构化
-        :class:`NativePartialDeliveryError`（调用方不得回退重放，由
-        :meth:`call_completion` 终局）；纯元数据帧后的失败按剩余预算走
-        既有部署/模型回退。参数恢复沿用共享的单次恢复机制。
-
-        与 legacy ``_streamed_completion`` 同一阶段窗口语义：header+首帧
-        共享 ``llm_stream_first_chunk_timeout`` 一个窗口，其后逐读受
-        ``llm_stream_idle_chunk_timeout`` 约束，均随调用注入共享原生边界。
-
-        返回值与 litellm 聚合路径同一解析契约（:meth:`_parse_litellm_response`）。
-        """
+        """Validate each deployment's stream before learning parameter corrections."""
         run = current_research.get()
-        # 阶段窗口与派发共用同一 adapter Config 快照（不读全局 get_config）。
         windows = (
             float(self._config.llm_stream_first_chunk_timeout),
             float(self._config.llm_stream_idle_chunk_timeout),
         )
-        # 逐部署独立消费在派发方调用线程内完成（dispatch 循环边界）：失败
-        # 部署的纯元数据帧不进入下一部署的消费结果。流引用经 box 供胜者
-        # 交付事实与部分交付终局构造读取（与 _streamed_completion 的
-        # attempt_box 同一模式）。
-        stream_box: Dict[str, Any] = {}
+        deployment_scope = ""
+        sent_messages: list[dict[str, Any]] = []
 
-        def _dispatch(kwargs: Dict[str, Any]) -> Any:
-            def _consume(stream: Any) -> Any:
-                stream_box["stream"] = stream
-                chunks, finish, raw_usage = _collect_native_stream(stream, run)
-                if (
-                    finish is None
-                    and not bool(getattr(stream, "terminal_seen", True))
-                    and not _meaningful_stream_delivery(stream)
-                ):
-                    # 纯元数据流干净结束（无终结帧、零交付）：交还 dispatch
-                    # 部署推进——失败部署的元数据帧不进入下一部署的消费结果；
-                    # [DONE] 已到但无 finish 的零交付流不在此推进，保持既有
-                    # 终结证据回退语义。
-                    raise NativeStreamIncompleteError(
-                        "native stream ended without terminal frame",
-                        failoverable=True,
-                    )
-                return chunks, finish, raw_usage
+        def messages_for_deployment(scope: str) -> list[dict[str, Any]]:
+            nonlocal deployment_scope, sent_messages
+            deployment_scope = scope
+            sent_messages = self._convert_messages(messages, target_model=model, deployment_scope=scope)
+            return sent_messages
 
-            return dispatch_native_plan(
-                native_plan,
-                kwargs,
-                stream_windows=windows,
-                stream_consumer=_consume,
-            )
-
-        collected = call_litellm_with_param_recovery(
-            _dispatch,
-            model=model,
-            call_kwargs=call_kwargs,
-            model_list=model_list,
-            logger=logger,
-            log_label="[NativeTransport]",
-        )
-        chunks, finish, raw_usage = collected
-        winner_stream = stream_box.get("stream")
-        try:
+        def consume(stream: Any) -> LLMResponse:
+            chunks, finish, raw_usage = _collect_native_stream(stream, run)
             if finish is None:
-                # 与 litellm 路径同一终结证据规则：未见供应商 finish 的流不是
-                # 成功响应（attempt 终态由边界裁定为截断/取消）。
-                error = ValueError("model stream ended without finish evidence")
-                _refine_parse_error(error)
-                raise error
-            aggregated = _aggregate_stream(chunks, finish)
-            if aggregated is None or not getattr(aggregated, "choices", None):
-                error = ValueError("model stream produced no aggregated response")
-                _refine_parse_error(error)
-                raise error
-            return self._parse_litellm_response(
-                aggregated,
+                if _meaningful_stream_delivery(stream):
+                    raise NativePartialDeliveryError(
+                        "Model stream ended without finish evidence",
+                        delivered_chars=stream.delivered_chars,
+                        delivered_tool_calls=stream.delivered_tool_calls,
+                        cause="done_without_finish" if stream.terminal_seen else "eof_without_terminal",
+                    )
+                if not stream.terminal_seen:
+                    # Metadata-only EOF may advance to another authorized deployment.
+                    raise NativeStreamIncompleteError(
+                        "native stream ended without terminal frame", failoverable=True
+                    )
+                raise ValueError("model stream ended without finish evidence")
+            response = self._parse_litellm_response(
+                _aggregate_stream(chunks, finish),
                 model,
-                messages,
+                sent_messages,
                 model_list=model_list,
                 stream_raw_usage=raw_usage,
             )
-        except Exception as exc:
-            if getattr(exc, "partial_delivery", False):
-                raise
-            if not _meaningful_stream_delivery(winner_stream):
-                # 纯元数据流（零内容、零工具 delta）：照旧允许按剩余预算
-                # 回退，已交付事实不构成重放风险。
-                raise
-            # 已交付有意义内容（文本或工具 delta）而终态不可重放（[DONE] 无
-            # 供应商 finish、或终结后聚合/解析失败）：跨部署/跨模型回退会把
-            # 已交付回合当可重放——转成结构化部分交付终局，调用方零回退、
-            # 零执行已交付 delta。
-            _refine_parse_error(exc)
-            delivered_chars = int(getattr(winner_stream, "delivered_chars", 0) or 0)
-            delivered_tool_calls = bool(
-                getattr(winner_stream, "delivered_tool_calls", False)
-            )
-            if finish is None:
-                cause = (
-                    "done_without_finish"
-                    if getattr(winner_stream, "terminal_seen", False)
-                    else "eof_without_terminal"
-                )
-                detail = "provider finish evidence missing"
-            else:
-                cause = "invalid_payload"
-                detail = "aggregated payload failed validation"
-            raise NativePartialDeliveryError(
-                "native stream delivered "
-                f"{delivered_chars} chars"
-                + (" with tool deltas" if delivered_tool_calls else "")
-                + f" but reached no replayable terminal state ({detail}); "
-                "ending without fallback",
-                delivered_chars=delivered_chars,
-                delivered_tool_calls=delivered_tool_calls,
-                cause=cause,
-            ) from exc
+            response.deployment_scope = deployment_scope
+            return response
+
+        result: LLMResponse = dispatch_analysis(
+            native_plan,
+            call_kwargs,
+            stream_windows=windows,
+            stream_consumer=consume,
+            messages_for_deployment=messages_for_deployment,
+        )
+        return result
 
     def _get_temperature(self) -> float:
         """Return the raw configured temperature before per-model normalization."""
@@ -887,69 +799,78 @@ class LLMToolAdapter:
         messages: List[Dict[str, Any]],
         *,
         target_model: Optional[str] = None,
+        deployment_scope: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Convert internal message format to OpenAI-compatible format for the model endpoint."""
-        openai_messages: List[Dict[str, Any]] = []
+        """Pair adjacent tool results by ID, following ZhuLinsen f697714e."""
+        converted: List[Dict[str, Any]] = []
         target_provider = self._trace_provider_for_target(target_model)
-        for msg in messages:
-            trace_matches_target = _message_trace_matches_target(
-                msg,
-                target_model,
-                target_provider=target_provider,
-            )
-            if not trace_matches_target:
+        open_ids: set[str] = set()
+
+        def matches(message: Dict[str, Any]) -> bool:
+            return _message_trace_matches_target(message, target_model, target_provider=target_provider)
+
+        for index, msg in enumerate(messages):
+            role = msg["role"]
+            if role == "tool":
+                call_id = msg.get("tool_call_id")
+                if not matches(msg) or call_id not in open_ids:
+                    continue
+                open_ids.remove(call_id)
+                content = msg["content"]
+                converted.append({
+                    "role": "tool", "tool_call_id": call_id,
+                    "content": content if isinstance(content, str) else json.dumps(content),
+                })
                 continue
-            if msg["role"] == "tool":
-                openai_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": msg.get("tool_call_id", ""),
-                        "content": msg["content"]
-                        if isinstance(msg["content"], str)
-                        else json.dumps(msg["content"]),
-                    }
-                )
-            elif msg["role"] == "assistant" and msg.get("tool_calls"):
-                openai_tc = []
-                for tc in msg["tool_calls"]:
-                    tc_dict: Dict[str, Any] = {
-                        "id": tc.get("id", str(uuid.uuid4())[:8]),
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": json.dumps(tc["arguments"]),
-                        },
-                    }
-                    provider_specific_fields = dict(
-                        tc.get("provider_specific_fields") or {}
-                    )
-                    sig = tc.get("thought_signature")
-                    if sig is not None:
-                        provider_specific_fields.setdefault("thought_signature", sig)
-                    if provider_specific_fields:
-                        tc_dict["provider_specific_fields"] = provider_specific_fields
-                    openai_tc.append(tc_dict)
-                content = (
-                    msg.get("provider_blocks")
-                    if msg.get("provider_blocks")
-                    else msg.get("content")
-                )
-                openai_msg: Dict[str, Any] = {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": openai_tc,
+
+            open_ids.clear()
+            if role != "assistant" or not msg.get("tool_calls"):
+                if matches(msg):
+                    converted.append({"role": role, "content": msg["content"]})
+                continue
+
+            # A live runner tags only the assistant. Persisted turns tag both
+            # sides, so their results cannot authorize replay to another model.
+            private = matches(msg) and (deployment_scope is None or msg.get("_dsa_deployment") == deployment_scope)
+            paired: set[str] = set()
+            for pos in range(index + 1, len(messages)):
+                result = messages[pos]
+                if result.get("role") != "tool":
+                    break
+                if matches(result) and result.get("tool_call_id"):
+                    paired.add(result["tool_call_id"])
+
+            calls: list[dict[str, Any]] = []
+            for tc in msg["tool_calls"]:
+                call_id = tc.get("id")
+                if not call_id or call_id in open_ids:
+                    continue
+                if (deployment_scope is not None or not private) and call_id not in paired:
+                    continue
+                open_ids.add(call_id)
+                wire: Dict[str, Any] = {
+                    "id": call_id, "type": "function",
+                    "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"])},
                 }
-                if msg.get("reasoning_content") is not None:
-                    openai_msg["reasoning_content"] = msg["reasoning_content"]
-                openai_messages.append(openai_msg)
-            else:
-                openai_messages.append(
-                    {
-                        "role": msg["role"],
-                        "content": msg["content"],
-                    }
-                )
-        return openai_messages
+                if private:
+                    fields = dict(tc.get("provider_specific_fields") or {})
+                    if tc.get("thought_signature") is not None:
+                        fields.setdefault("thought_signature", tc["thought_signature"])
+                    if fields:
+                        wire["provider_specific_fields"] = fields
+                calls.append(wire)
+            if not calls:
+                continue
+            content = msg.get("content")
+            if private:
+                content = msg.get("provider_blocks") or content
+            elif not isinstance(content, str):
+                content = None
+            assistant = {"role": "assistant", "content": content, "tool_calls": calls}
+            if private and msg.get("reasoning_content") is not None:
+                assistant["reasoning_content"] = msg["reasoning_content"]
+            converted.append(assistant)
+        return converted
 
     def _trace_provider_for_target(self, target_model: Optional[str]) -> str:
         if not target_model:
@@ -994,7 +915,9 @@ class LLMToolAdapter:
                 raw_arguments = tc.function.arguments or ""
                 if raw_arguments.strip():
                     try:
-                        args: Dict[str, Any] = json.loads(raw_arguments)
+                        args: Dict[str, Any] = json.loads(
+                            raw_arguments, parse_float=_finite_tool_number, parse_constant=_finite_tool_number
+                        )
                     except json.JSONDecodeError as exc:
                         raise ValueError(
                             f"model returned malformed tool arguments for "
@@ -1041,11 +964,7 @@ class LLMToolAdapter:
         if stream_raw_usage is _NON_STREAM_USAGE:
             usage_payload = extract_usage_payload(response)
         else:
-            # Streamed responses: only the usage keys observed on the raw
-            # provider chunks count. LiteLLM fills an aggregated stream
-            # response with synthesized estimates when the provider sent no
-            # tail, and those must never pass as provider actuals — absent
-            # provider usage stays unknown.
+            # Only raw provider chunks can establish reported stream usage.
             usage_payload = stream_raw_usage or None
         if usage_payload:
             usage = normalize_litellm_usage(

@@ -4,6 +4,8 @@
 `LITELLM_CONFIG` / `LLM_CHANNELS` / legacy 模型配置，Scheduler 可单独指定模型 YAML。
 本机 API 可保留 GLM 等开发配置，线上 API 可继续使用 MiniMax。
 
+启用双轨专用 `DEEP_RESEARCH_LITELLM_CONFIG` 时也须分别启动 API 与 Scheduler。同进程启动会被拒绝，防止调度重载清空 API 的专用部署。调度进程不加载该部署。
+
 ## 配置
 
 在项目根目录私有 `.env`（或当前 `ENV_FILE`）中新增：
@@ -12,6 +14,8 @@
 LLM_KIMI_API_KEY=填写Kimi_Code控制台创建的套餐Key
 SCHEDULER_LITELLM_CONFIG=docs/examples/litellm_kimi_code.example.yaml
 ```
+
+旧模板中的 `allowed_openai_params: ["reasoning_effort"]` 可以保留。新模板直接设置 `reasoning_effort`。若自定义白名单排除了该字段，删除白名单会改变请求。
 
 密钥不进入 YAML。示例 YAML 使用 `https://api.kimi.com/coding/v1`、
 模型 ID `k3.1-pro` 和 `low` 推理强度。K3.1 Pro 只支持 `low`、`high`、`max`；
@@ -24,7 +28,7 @@ Kimi Code 套餐 Key 与 Moonshot 开放平台按量计费 Key 不通用。
 Scheduler YAML 必须只有一个 deployment，包含非空 `model_name`、
 `litellm_params.model`、HTTP(S) `api_base` 和有效密钥引用。
 该 deployment 同时用于 Scheduler 的普通分析和 Agent，常规备用列表为空。若授权在限额时切换，另设 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指向单独的单部署 YAML，见[限额备用模型](llm-native-transport.md#限额备用模型)。
-配置文件缺失、为空、多个 deployment 或密钥未解析时明确失败，避免退回 API 模型。
+配置文件缺失、为空、多个 deployment、密钥未解析或部署参数不受支持时明确失败，避免退回 API 模型。
 未设置 `SCHEDULER_LITELLM_CONFIG` 时保留原有行为。
 
 ## 启动与重载
@@ -52,7 +56,7 @@ Web 设置页的普通模型设置只管理 API 模型，不管理 Scheduler YAM
 重载 API 进程全局（Web 设置页保存已负责 API 配置重载；本次执行内重读
 最新持久化自选）。任务锁保持到任务日志终态落库后释放；队列状态与任务
 日志一致：成功必须落库真实报告，无结果、无任何股票报告或执行失败一律
-记失败。手动大盘复盘共用同一 API 角色全局，同样不读取专用配置。
+记失败。手动大盘复盘共用同一 API 角色全局，同样不读取专用配置。手动大盘复盘将已保存的结果返回任务队列，手动和定时大盘任务在历史保存失败时记为失败，保留原通知流程。独立定时自选批次也按股票代码与查询 ID 复核历史，至少能回读一份报告才记成功。
 搜索服务、Choice、iFinD、任务时间、通知和报告规则沿用各自现有配置。
 
 ## 验证与回滚

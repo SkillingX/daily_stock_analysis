@@ -1083,6 +1083,22 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
     header_sent: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _stop_after_outbound(native_env, header_sent, monkeypatch)
+
+
+def test_native_request_stop_with_paused_reader(
+    native_env: tuple[dict[str, Any], dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stop_after_outbound(native_env, True, monkeypatch, pause_reader=True)
+
+
+def _stop_after_outbound(
+    native_env: tuple[dict[str, Any], dict[str, Any]],
+    header_sent: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pause_reader: bool = False,
+) -> None:
     """请求级停止（无 run 上下文）且物理出站已成：账本落 cancelled_in_flight。
 
     同一静默 header 夹具参数化两种真实形态：响应 header 未到（header 等
@@ -1102,11 +1118,44 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
     answers: list[Any] = []
     attempts: list[Any] = []
 
+    requests: list[str] = []
+    reader_open: list[bool] = []
+    if pause_reader:
+        # 模拟 shutdown 唤醒后读线程尚未重新获得调度。真实 recv 和 join
+        # 均照常执行，核对调用方等待回收时没有抢先关闭仍在读取的 fd。
+        reading = threading.Event()
+        joining = threading.Event()
+        headers = bytearray()
+        recv = socket_module.socket.recv
+        join = threading.Thread.join
+
+        def observed_recv(sock: socket.socket, *args: Any) -> bytes:
+            if threading.current_thread().name != "native-transport-pump":
+                return recv(sock, *args)
+            if not headers.endswith(b"\r\n\r\n"):
+                data = recv(sock, *args)
+                headers.extend(data)
+                return data
+            reading.set()
+            try:
+                return recv(sock, *args)
+            finally:
+                reader_open.append(joining.wait(1) and sock.fileno() >= 0)
+
+        def observed_join(thread: threading.Thread, timeout: float | None = None) -> None:
+            if thread.name == "native-transport-pump":
+                joining.set()
+            join(thread, timeout)
+
+        monkeypatch.setattr(socket_module.socket, "recv", observed_recv)
+        monkeypatch.setattr(threading.Thread, "join", observed_join)
+
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             pass
 
         def do_POST(self) -> None:  # noqa: N802 - http.server 协议
+            requests.append(self.path)
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if header_sent:
                 self.send_response(200)
@@ -1168,6 +1217,8 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
         if header_sent:
             # 确定性握手：流消费已真实进入 __next__ 后再置停止。
             assert next_entered.wait(3)
+        if pause_reader:
+            assert reading.wait(3)
         stopped.set()
         worker.join(timeout=2)
         live_pumps = [
@@ -1184,10 +1235,36 @@ def test_native_request_stop_after_outbound_reports_cancelled_in_flight(
             [thread.name for thread in live_pumps],
             drained.is_set(),
         )
+        assert len(requests) == 1 and state["count"] == 0
+        if pause_reader:
+            assert reader_open == [True]
     finally:
         latch.set()
         primary.shutdown()
         primary.server_close()
+
+
+@pytest.mark.parametrize(("first", "expected"), [("kimi-k3.1-pro", None), ("kimi-k2.6", 1.0)])
+def test_agent_restores_requested_temperature_after_alias_failover(
+    native_env: tuple[dict[str, Any], dict[str, Any]], first: str, expected: float | None,
+) -> None:
+    """The first deployment's fixed or omitted temperature must not leak to the second."""
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.litellm_fallback_models = []
+    for row, model in zip(config.llm_model_list, (first, "other")):
+        row["model_name"] = config.agent_litellm_model
+        row["litellm_params"].update(model=f"openai/{model}", temperature=0.41)
+    state["script_queue"] = [{"frames": [{"choices": []}], "done": False}, {"frames": _tool_frames()}]
+    response = LLMToolAdapter(config).call_completion(
+        [{"role": "user", "content": "hi"}], tools=[], temperature=0.23,
+    )
+    assert response.provider != "error"
+    primary, backup = [request["body"] for request in state["requests"]]
+    assert (primary["model"], primary.get("temperature")) == (first, expected)
+    assert (backup["model"], backup["temperature"]) == ("other", 0.23)
 
 
 @pytest.mark.parametrize(("wire", "expected"), [
@@ -1231,3 +1308,161 @@ def test_bad_tool_identity_is_not_executable_or_replayed(native_env, second_id: 
     assert response.provider == "error"
     assert not response.tool_calls
     assert len(state["requests"]) == 1
+
+
+def test_agent_text_uses_deployed_gpt_policy(native_env) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.llm_model_list[0]["litellm_params"]["model"] = "openai/gpt-6.3-astra"
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]},
+    ], "done": False}]
+    result = LLMToolAdapter(config).call_text([{"role": "user", "content": "hi"}], max_tokens=128)
+    assert result.content == "answer"
+    [request] = state["requests"]
+    assert request["body"]["max_completion_tokens"] == 128
+    assert "temperature" not in request["body"]
+    assert "max_tokens" not in request["body"]
+
+
+def _run_tools(config: Any, executed: list[str], history: list[dict[str, Any]]) -> Any:
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.agent.runner import run_agent_loop
+    from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolRegistry
+
+    registry = ToolRegistry()
+
+    def lookup(stock_code: str) -> str:
+        executed.append(stock_code)
+        return "sample data"
+
+    registry.register(ToolDefinition("get_stock_backtest_summary", "sample", [
+        ToolParameter("stock_code", "string", "stock")
+    ], lookup))
+    return run_agent_loop(
+        messages=history + [{"role": "user", "content": "查询"}],
+        tool_registry=registry, llm_adapter=LLMToolAdapter(config),
+        max_steps=3, max_wall_clock_seconds=10,
+    )
+
+
+@pytest.mark.parametrize("invalid", [
+    None, False, "0", -1, "duplicate", "arguments", "empty", "length", "length_then_success", "filter_then_success",
+    "function", "nonfinite", "overflow", "type", "finish", "error_finish", "unknown_finish", "choice", "text_choice",
+])
+def test_invalid_fragment_never_executes_or_replays(native_env, invalid: object) -> None:
+    env, state = native_env
+    frames = _tool_frames()
+    calls = frames[1]["choices"][0]["delta"]["tool_calls"]
+    if invalid == "duplicate":
+        calls.append({**calls[0], "index": 1, "function": {"name": "other", "arguments": "{}"}})
+    elif invalid == "arguments":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = ""
+    elif invalid == "type":
+        calls[0]["type"] = "invalid"
+    elif invalid == "unknown_finish":
+        frames[4]["choices"][0]["finish_reason"] = "unknown"
+    elif invalid in ("finish", "error_finish"):
+        frames[4]["choices"][0]["finish_reason"] = True if invalid == "finish" else "error"
+    elif invalid == "function":
+        calls.append({"index": 0, "function": "invalid"})
+    elif invalid == "overflow":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '_code":1e999}'
+    elif invalid == "nonfinite":
+        frames[3]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '_code":NaN}'
+    elif invalid == "text_choice":
+        frames[0]["choices"][0].update(index="invalid", delta={"content": "partial"})
+    elif invalid == "choice":
+        frames[1]["choices"][0]["index"] = "invalid"
+    elif invalid == "empty":
+        del frames[2:4]
+    elif invalid in ("length_then_success", "filter_then_success"):
+        reason = "length" if invalid == "length_then_success" else "content_filter"
+        frames.insert(4, {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    elif invalid == "length":
+        frames[4]["choices"][0]["finish_reason"] = "length"
+    elif invalid is None:
+        calls[0].pop("index")
+    else:
+        calls[0]["index"] = invalid
+    state["script_queue"] = [{"frames": frames}]
+    executed: list[str] = []
+    result = _run_tools(env["config"], executed, [])
+    assert not result.success
+    assert executed == []
+    assert state["count"] == 1
+
+
+@pytest.mark.parametrize("reason", [True, "error", "failed", "cancelled", "canceled", " "])
+def test_agent_rejects_error_after_text_without_replay(
+    native_env: tuple[dict[str, Any], dict[str, Any]], reason: object,
+) -> None:
+    """Delivered text cannot turn an invalid or failed completion into a successful answer."""
+    env, state = native_env
+    state["script_queue"] = [{"frames": [
+        {"choices": [{"delta": {"content": "partial"}, "finish_reason": reason}]},
+    ]}]
+    result = _run_tools(env["config"], [], [])
+    assert not result.success
+    assert state["count"] == 1
+
+
+@pytest.mark.parametrize("route", ["same", "model", "account"])
+def test_runner_preserves_only_paired_tool_history(native_env, route: str) -> None:
+    env, state = native_env
+    config = env["config"]
+    frames = _tool_frames()
+    frames[1]["choices"][0]["delta"]["tool_calls"][0]["extra_content"] = {"opaque": "private"}
+    if route == "same":
+        frames[1]["choices"][0]["delta"]["tool_calls"].append({
+            "index": 1, "id": "second", "type": "function",
+            "function": {"name": "get_stock_backtest_summary", "arguments": '{"stock_code":"'},
+        })
+        frames[2]["choices"][0]["delta"]["tool_calls"].insert(0, {
+            "index": 1, "function": {"arguments": '600001"}'},
+        })
+    if route == "account":
+        backup = config.llm_model_list[1]
+        backup["model_name"] = config.agent_litellm_model
+        backup["litellm_params"].update(model=config.agent_litellm_model, api_key="fixture-second", api_base=env["base"])
+        config.litellm_fallback_models = []
+    state["script_queue"] = [{"frames": frames}]
+    if route != "same":
+        state["script_queue"].append({"frames": [{"choices": [{"delta": {"role": "assistant"}}]}], "done": False})
+    state["script_queue"].append({"frames": [{"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]}]})
+    executed: list[str] = []
+    old = {"_trace_provider": "openai", "_trace_model": "openai/older"}
+    result = _run_tools(config, executed, [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old", "name": "echo", "arguments": {}}], **old},
+        {"role": "tool", "tool_call_id": "old", "content": "private", **old},
+        {"role": "tool", "tool_call_id": "orphan", "content": "orphan"},
+    ])
+    assert result.success, result.error
+    assert sorted(executed) == (["600001", "600002"] if route == "same" else ["600002"])
+    assert state["count"] == (2 if route == "same" else 3)
+    sent = state["requests"][-1]["body"]["messages"]
+    [assistant] = [m for m in sent if m["role"] == "assistant"]
+    ids = [tc["id"] for tc in assistant["tool_calls"]]
+    assert ids == (["call_native_1", "second"] if route == "same" else ["call_native_1"])
+    assert sorted(m["tool_call_id"] for m in sent if m["role"] == "tool") == ids
+    assert assistant.get("reasoning_content") == ("  先想  " if route == "same" else None)
+    assert assistant["tool_calls"][0].get("extra_content") == ({"opaque": "private"} if route == "same" else None)
+    assert "_dsa_deployment" not in json.dumps(sent)
+    if route == "account":
+        assert state["requests"][-1]["auth"] == "Bearer fixture-second"
+
+
+def test_invalid_sibling_blocks_the_whole_agent_alias(native_env) -> None:
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    config.litellm_fallback_models = []
+    sibling = config.llm_model_list[1]
+    sibling["model_name"] = config.agent_litellm_model
+    sibling["litellm_params"]["unsupported_fixture"] = True
+    result = LLMToolAdapter(config).call_text([{"role": "user", "content": "test"}])
+    assert result.provider == "error"
+    assert state["count"] == 0

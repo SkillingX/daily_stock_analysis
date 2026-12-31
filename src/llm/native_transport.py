@@ -7,17 +7,16 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import socket
 import threading
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
 from time import monotonic
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -27,33 +26,8 @@ if TYPE_CHECKING:  # 避免运行期配置导入环；from __future__ annotation
 
 logger = logging.getLogger(__name__)
 
-# LiteLLM 专属参数不外发；显式支持的字段见 _FORWARDED_CALL_KEYS。
-_FORWARDED_CALL_KEYS = (
-    "max_tokens",
-    "temperature",
-    "top_p",
-    "stop",
-    "n",
-    "seed",
-    "presence_penalty",
-    "frequency_penalty",
-    "tools",
-    "tool_choice",
-    "response_format",
-    "user",
-    "parallel_tool_calls",
-    "logit_bias",
-)
-
 # 与上游参考一致的 fail-fast 状态码：确定性请求/配置错误跨部署重试无意义。
 _NO_FAILOVER_STATUSES = frozenset({400, 404, 413, 422})
-
-_CONNECT_READ_CAP_SECONDS = 10.0
-_WRITE_CAP_SECONDS = 30.0
-# body 逐读传输上限相对消费者窗口的有界松弛：传输层 socket 读无法被中途
-# 打断，松弛保证消费者精确窗口（首帧/闲时/overall）恒先到期，传输上限
-# 只在消费侧停摆时兜底。
-_BODY_READ_SLACK_SECONDS = 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +131,7 @@ class NativePartialDeliveryError(NativeProviderError):
 
 
 class NativeStreamIncompleteError(NativeProviderError):
-    """纯元数据流干净结束：零交付（无文本、无工具 delta）且无终结帧。
+    """流式响应仅含元数据或返回 JSON，未交付文本、工具增量或终结帧。
 
     与 :class:`NativePartialDeliveryError` 互斥：本类只描述零交付——失败
     部署的元数据帧不构成任何可重放内容，``failoverable=True``，经
@@ -166,8 +140,11 @@ class NativeStreamIncompleteError(NativeProviderError):
     预算内同模型非流式安全回退；Agent 保持既有终结证据失败终局。
     """
 
-    def __init__(self, message: str, *, failoverable: bool = True) -> None:
+    def __init__(
+        self, message: str, *, failoverable: bool = True, body: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(message, failoverable=failoverable)
+        self.body = body
         # 消费阶段事实：该错误由流消费边界产生（区别于预流出站失败），
         # 调用方据此裁定部署机会用尽后的安全回退路径。
         self.stream_phase = "consumed"
@@ -341,7 +318,7 @@ def native_draft_block_reason(*, model: str, base_url: str) -> str | None:
 
 
 def native_kept_reason(model: str, model_list: Any | None) -> str:
-    """`LLM_NATIVE_TRANSPORT=native` 下别名拒绝请求 的明确原因。"""
+    """说明模型别名无法解析为原生部署的原因。"""
     entries = [
         entry
         for entry in model_list or []
@@ -371,6 +348,7 @@ def resolve_opted_in_native_plan(
         and getattr(config, "openai_api_keys", None)
         and getattr(config, "openai_base_url", None)
         and not _resolve_litellm_model_list_entries(model, model_list)
+        and not _resolve_litellm_model_list_entries("__legacy_openai__", model_list)
     ):
         from src.config import Config
 
@@ -385,7 +363,7 @@ def resolve_opted_in_native_plan(
         if labels_seen is not None:
             labels_seen.add(model)
         logger.warning(
-            "[NativeTransport] LLM_NATIVE_TRANSPORT=native but model %s has no "
+            "[NativeTransport] Model %s has no "
             "supported deployment: %s",
             model,
             reason,
@@ -436,83 +414,6 @@ def build_chat_completions_url(api_base: str) -> str:
     if not path.startswith("/"):
         path = "/" + path
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
-
-
-def build_chat_completions_request(
-    deployment: NativeDeployment,
-    call_kwargs: Mapping[str, Any],
-) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """返回 (url, headers, body)；headers 含凭据，调用方不得记录。
-
-    最终 header 大小写不敏感合并：同名（任意大小写）配置头覆盖规范头，
-    每个端点恰好一个有效 ``Authorization``。
-    """
-    url = build_chat_completions_url(deployment.api_base)
-    final_headers: dict[str, str] = {}
-    header_keys: dict[str, str] = {}
-
-    def _set_header(name: str, value: str) -> None:
-        lowered = name.lower()
-        existing = header_keys.get(lowered)
-        if existing is not None:
-            final_headers[existing] = value
-            return
-        header_keys[lowered] = name
-        final_headers[name] = value
-
-    _set_header("Content-Type", "application/json")
-    if deployment.api_key:
-        _set_header("Authorization", f"Bearer {deployment.api_key}")
-    for key, value in deployment.extra_headers.items():
-        _set_header(str(key), str(value))
-
-    body: dict[str, Any] = {
-        "model": deployment.wire_model,
-        "messages": call_kwargs.get("messages") or [],
-    }
-    for key in _FORWARDED_CALL_KEYS:
-        if call_kwargs.get(key) is not None:
-            body[key] = call_kwargs[key]
-    if call_kwargs.get("stream"):
-        body["stream"] = True
-        body["stream_options"] = {"include_usage": True}
-
-    entry = deployment.entry_params
-    entry_extra_body = entry.get("extra_body")
-    call_extra_body = call_kwargs.get("extra_body")
-    merged_extra: dict[str, Any] = {}
-    if isinstance(entry_extra_body, Mapping):
-        merged_extra.update(entry_extra_body)
-    if isinstance(call_extra_body, Mapping):
-        merged_extra.update(call_extra_body)
-    body.update(merged_extra)
-
-    effort = entry.get("reasoning_effort")
-    if effort and (
-        "allowed_openai_params" not in entry
-        or "reasoning_effort" in (entry.get("allowed_openai_params") or [])
-    ):
-        body["reasoning_effort"] = effort
-    return url, final_headers, body
-
-
-def _httpx_timeout(
-    remaining: float | None, *, read_cap: float | None = None
-) -> httpx.Timeout | None:
-    """read 保留全部剩余预算（可被更紧的阶段窗口覆盖）；connect/pool 快速
-    失败上限，write 30s 上限。"""
-    effective = remaining
-    if read_cap is not None and (effective is None or read_cap < effective):
-        effective = read_cap
-    if effective is None:
-        return None
-    capped = max(effective, 0.05)
-    return httpx.Timeout(
-        connect=min(_CONNECT_READ_CAP_SECONDS, capped),
-        read=capped,
-        write=min(_WRITE_CAP_SECONDS, capped),
-        pool=min(_CONNECT_READ_CAP_SECONDS, capped),
-    )
 
 
 def _current_attempt() -> Any:
@@ -620,212 +521,8 @@ def _install_sensitive_url_filter() -> None:
         return
     httpx_logger = logging.getLogger("httpx")
     if not any(isinstance(f, _SensitiveUrlLogFilter) for f in httpx_logger.filters):
-        # 插到 filter 列表最前：litellm 在 import 时给 httpx logger 装了
-        # SecretRedactionFilter，它会把 record.args 塌缩进 msg 并清空 args
-        # ——排在其后时本模块在途 send 的 URL 已塌缩成整行字符串，脱敏
-        # 失效。logger 级 filter 按列表顺序执行，必须先于它重写 URL 参数。
         httpx_logger.filters.insert(0, _SensitiveUrlLogFilter())
     _redact_filter_installed = True
-
-
-# ---------------------------------------------------------------------------
-# 一次物理请求（非流式 JSON 或 SSE 流），作为 limited_completion 的调用目标。
-# ---------------------------------------------------------------------------
-
-
-def native_completion(deployment: NativeDeployment, **call_kwargs: Any) -> Any:
-    """发送一次物理 HTTP 请求；流式返回可迭代 SSE 块（dict 形状）。
-
-    物理 send 统一在 owning 泵线程内执行，header 等待由消费侧绝对单调
-    截止约束（滴灌的半截 header 无法重置总体预算）。
-
-    ``_native_stream_windows``（私有注入，随 ``dispatch_native_plan`` 的
-    ``stream_windows`` 进入，不落出站请求体）：Agent 语义的两个阶段窗口
-    ``(首帧窗口, 闲时窗口)``。header 等待与首个 SSE 帧共享首帧窗口（与
-    legacy ``_streamed_completion`` 的 header+首帧同窗一致），其后每次读
-    间隔受闲时窗口约束；两窗都从本次物理出站的单调时钟派生，overall 共享
-    预算仍由调用方 ``timeout`` 派生。未注入时（普通 #183 分析/渠道测试）
-    header 等待与响应体读取同受共享调用预算约束，阶段归属
-    ``response_total``。
-    """
-    windows = call_kwargs.pop("_native_stream_windows", None)
-    first_timeout: float | None = None
-    idle_timeout: float | None = None
-    if windows is not None:
-        first_timeout = max(float(windows[0]), 0.001)
-        idle_timeout = max(float(windows[1]), 0.001)
-    timeout = call_kwargs.get("timeout")
-    remaining = (
-        float(timeout)
-        if isinstance(timeout, (int, float)) and float(timeout) > 0
-        else None
-    )
-    deadline = monotonic() + remaining if remaining is not None else None
-    attempt = _current_attempt()
-    if attempt is not None:
-        attempt.wire_model = deployment.wire_model
-    url, headers, body = build_chat_completions_request(deployment, call_kwargs)
-    _install_sensitive_url_filter()
-    logger.debug(
-        "[NativeTransport] POST %s model=%s stream=%s",
-        _safe_url_for_log(url),
-        deployment.wire_model,
-        bool(call_kwargs.get("stream")),
-    )
-    send_started = monotonic()
-    read_cap: float | None = None
-    # header 阶段超时归属：普通路径（无注入窗口）没有比共享预算更紧的
-    # 阶段窗口，header 等待与响应体同受总体预算——绝对截止与传输层超时
-    # 统一归 response_total；Agent 窗口路径按首帧窗口归属（overall 更紧
-    # 时仍归 response_total）。
-    header_phase = "response_total"
-    if first_timeout is not None:
-        read_cap = first_timeout
-        header_phase = "first_response"
-        if remaining is not None and remaining <= first_timeout:
-            read_cap = remaining
-            header_phase = "response_total"
-    body_cap: float | None = None
-    if call_kwargs.get("stream") and first_timeout is not None:
-        # body 逐读的传输上限放宽到两个消费者窗口之上（精确窗口由
-        # NativeStreamIterator 的绝对截止执行，永不早于消费者窗口触发）。
-        body_cap = max(first_timeout, idle_timeout or 0.0) + _BODY_READ_SLACK_SECONDS
-        if remaining is not None:
-            body_cap = min(body_cap, remaining)
-    client = httpx.Client(timeout=_httpx_timeout(remaining, read_cap=read_cap))
-    request = client.build_request("POST", url, json=body, headers=headers)
-    first_frame_deadline = (
-        send_started + first_timeout if first_timeout is not None else None
-    )
-
-    # 所有物理请求共用同一 owning 泵：send 在泵线程内执行，header 等待由
-    # 消费侧的绝对单调截止约束——httpx read 是不活动超时，逐字节滴灌的
-    # 半截 header 会不断重置它，只有绝对截止能终结请求（Agent 按配置的
-    # send→header→首帧一窗，普通路径按共享调用预算）。到期先 stop
-    # （shutdown 唤醒阻塞的 header 读、物理关闭完成后）才释放名额/进入
-    # 回退，无并发遗留 attempt。
-    # header 等待的停止核对策略随流式与否显式声明：流式（Agent 与普通
-    # 分析共用）在每次轮询切片核对停止事实，send 在途的请求零出站及时
-    # 终局；非流式不核对——已 admitted 的调用跨 header/body 边界一致地
-    # 跑完并按取消事实记账（与 ``_read_body_bounded`` 的
-    # ``check_stop=False`` 同一语义，取消只阻止新工作）。
-    pump = _PumpedByteStream(client=client, request=request, body_read_cap=body_cap)
-    header_window = (
-        (lambda: (first_frame_deadline, "first_response"))
-        if first_timeout is not None
-        else None
-    )
-    try:
-        response = pump.wait_for_headers(
-            deadline,
-            check_stop=bool(call_kwargs.get("stream")),
-            window=header_window,
-        )
-    except httpx.HTTPError as exc:
-        pump.stop()
-        client.close()
-        _raise_for_send_failure(exc, attempt, header_phase)
-    except BaseException:
-        if pump.headers_sent:
-            # header 字节已完整写出后等到期的停止/截止是已出站事实；
-            # 连接未完成或请求未写出不算出站（取消排队/无连接不计）。
-            _mark_attempt_outbound(attempt)
-        pump.stop()
-        client.close()
-        raise
-
-    _mark_attempt_outbound(attempt)
-    if response.status_code != 200:
-        try:
-            error_body_text = _read_body_bounded(pump, deadline, attempt)
-        finally:
-            pump.stop()
-            client.close()
-        parsed = _parse_json_object(error_body_text)
-        _raise_if_quota(response.status_code, parsed)
-        error_cls: type[NativeHTTPError]
-        if response.status_code == 401:
-            error_cls = NativeAuthenticationError
-        else:
-            error_cls = NativeHTTPStatusError
-        raise error_cls(
-            f"native transport HTTP {response.status_code}",
-            status_code=response.status_code,
-            body=parsed,
-            failoverable=response.status_code not in _NO_FAILOVER_STATUSES,
-        )
-
-    if call_kwargs.get("stream"):
-        return NativeStreamIterator(
-            pump=pump,
-            client=client,
-            attempt=attempt,
-            deadline=deadline,
-            wire_model=deployment.wire_model,
-            first_frame_deadline=(
-                send_started + first_timeout if first_timeout is not None else None
-            ),
-            idle_chunk_timeout=idle_timeout,
-        )
-
-    try:
-        payload_text = _read_body_bounded(pump, deadline, attempt)
-    finally:
-        pump.stop()
-        client.close()
-    payload = _parse_json_object(payload_text)
-    if payload is None:
-        raise NativeProviderError(
-            "native transport returned a non-JSON body",
-            failoverable=True,
-        )
-    _raise_if_quota(200, payload)
-    _adopt_non_stream_response(attempt, payload)
-    return payload
-
-
-def _raise_for_send_failure(
-    exc: BaseException,
-    attempt: Any,
-    header_phase: str,
-) -> NoReturn:
-    """send 阶段失败的既有归类：connect 族不记出站，其余记出站。
-
-    同步 send 与泵线程 send 的失败事件共用同一映射（connect 未出进程只
-    记 transport_observed；读写失败记出站事实；超时按 header 阶段归属），
-    恒以结构化传输错误抛出。
-    """
-    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
-        # 连接未建立：请求未出进程，不记出站事实。
-        if attempt is not None:
-            attempt.transport_observed = True
-        if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
-            _note_attempt_timeout_phase(attempt, header_phase)
-            raise NativeTimeoutError(
-                f"native transport connect failed: {type(exc).__name__}",
-                failoverable=True,
-                timeout_phase=header_phase,
-            ) from exc
-        raise NativeProviderError(
-            f"native transport connection failed: {type(exc).__name__}"
-        ) from exc
-    # 请求已写出（读等待/写中失败）：记出站事实。
-    _mark_attempt_outbound(attempt)
-    if isinstance(exc, httpx.TimeoutException):
-        _note_attempt_timeout_phase(attempt, header_phase)
-        raise NativeTimeoutError(
-            f"native transport read timeout: {type(exc).__name__}",
-            failoverable=True,
-            timeout_phase=header_phase,
-        ) from exc
-    raise NativeProviderError(
-        f"native transport request failed: {type(exc).__name__}"
-    ) from exc
-
-
-def _note_attempt_timeout_phase(attempt: Any, phase: str) -> None:
-    if attempt is not None and not getattr(attempt, "timeout_phase", ""):
-        attempt.timeout_phase = phase
 
 
 def _effective_window_phase(
@@ -875,47 +572,31 @@ def _unblock_response_reader(response: httpx.Response) -> None:
         pass
 
 
-class _PumpedByteStream:
-    """后台线程泵响应字节，消费侧按共享单调预算限时取块。
-
-    ``iter_lines``/阻塞读会被未完成的 SSE 行或断续的字节间隔困住：泵线程
-    负责物理 send 与字节搬运（受 httpx 每次读超时约束），绝对预算由消费
-    侧 ``wait_for_headers``/``chunks(deadline)`` 在每次取块时强制执行——
-    滴灌的半截 header、未完成行的滴流、近截止帧之后的间隔都同样受限。
-    与 ``_consume_litellm_stream`` 的 pump+queue 先例同构。
-
-    ``send`` 在泵线程内执行：header 等待与首帧的绝对截止由消费侧
-    ``wait_for_headers`` 强制执行——httpx read 是不活动超时，逐字节滴灌
-    的半截 header 会不断重置它，只有消费者侧的绝对单调截止能按配置窗口
-    （Agent）或共享调用预算（普通路径）终结请求。到期先 ``stop()``
-    （shutdown 唤醒阻塞读）再抛错，物理关闭完成后才释放名额/进入回退，
-    无并发遗留 attempt。
-    """
+class _ResponsePump:
+    """消费线程按绝对预算读取上游解析结果，取消时先关闭连接再释放名额。"""
 
     def __init__(
-        self,
-        *,
-        client: httpx.Client,
-        request: httpx.Request,
-        body_read_cap: float | None = None,
+        self, client: httpx.Client, run: Callable[[], None],
+        deadline: float | None, first: float | None,
     ) -> None:
+        # Read live run/probe state from the caller even between consumer polls.
+        self._owner = copy_context()
+        self._send_deadline = deadline
+        self._send_phase = "response_total"
+        if first is not None and (deadline is None or first < deadline):
+            self._send_deadline = first
+            self._send_phase = "first_response"
+        self.latest: dict[str, Any] | None = None
+        self.done = False
         self._response: httpx.Response | None = None
         self._client = client
-        self._request = request
-        self._body_read_cap = body_read_cap
         self._wire_stream: Any = None
-        self._headers_sent = False
         self._attempt = _current_attempt()
-        # 物理发里程碑（httpx 文档化的 trace 扩展）：header 字节完整
-        # 写出→出站事实；TCP/TLS 完成→可 shutdown 的底层流（header
-        # 等待期收尾用）。回调只记录事实，不落任何日志/请求内容
-        # （请求可能携带凭据）。
-        request.extensions["trace"] = self._trace_send_milestone
         self._queue: Queue[Any] = Queue(maxsize=512)
         self._stop = threading.Event()
         self._joined = False
         self._thread = threading.Thread(
-            target=self._pump, daemon=True, name="native-transport-pump"
+            target=run, daemon=True, name="native-transport-pump"
         )
         self._thread.start()
 
@@ -936,8 +617,16 @@ class _PumpedByteStream:
             if self._stop.is_set():
                 self._shutdown_wire_stream()
                 raise _SendFencedAfterStop()
+            stopped = self._owner.run(_current_run_stop)
+            if stopped is not None:
+                self._shutdown_wire_stream()
+                raise stopped
+            if self._send_deadline is not None and monotonic() >= self._send_deadline:
+                self._shutdown_wire_stream()
+                raise NativeTimeoutError(
+                    "Model deadline expired before send", timeout_phase=self._send_phase,
+                )
         elif name.endswith(".send_request_headers.complete"):
-            self._headers_sent = True
             # A cancellation snapshot can be published before response headers arrive.
             _mark_attempt_outbound(self._attempt)
         elif name.endswith(".connect_tcp.complete") or name.endswith(
@@ -949,42 +638,6 @@ class _PumpedByteStream:
                 # stop 之后才完成的连接：立即 shutdown，不留悬挂传输；
                 # 后续写请求也会被写前栅栏拦截。
                 self._shutdown_wire_stream()
-
-    @property
-    def headers_sent(self) -> bool:
-        """物理请求字节已完整写出（``send_request_headers.complete``）。"""
-        return self._headers_sent
-
-    def _pump(self) -> None:
-        try:
-            # send 在泵线程内执行：headers 事件先入队，随后线程内把
-            # body 逐读上限放宽（必须发生在首次 body 读之前——
-            # httpcore 在 body 读生成器首次迭代时读取该值）。请求行
-            # 日志在 send 内同步记录：脱敏开关须覆盖本线程的 send
-            # 作用域（新线程不继承调用方 context）。
-            redact_token = _native_send_redact.set(True)
-            try:
-                self._response = self._client.send(self._request, stream=True)
-            finally:
-                _native_send_redact.reset(redact_token)
-            if self._body_read_cap is not None:
-                timeout_extension = self._request.extensions.get("timeout")
-                if isinstance(timeout_extension, dict):
-                    timeout_extension["read"] = self._body_read_cap
-            self._offer(("headers", self._response))
-            for chunk in self._response.iter_bytes():
-                if self._stop.is_set():
-                    break
-                self._offer(("bytes", chunk))
-            self._offer(("eof", None))
-        except BaseException as exc:  # noqa: BLE001 - 错误类型由消费侧分类
-            self._offer(("error", exc))
-        finally:
-            try:
-                if self._response is not None:
-                    self._response.close()
-            except Exception:  # noqa: BLE001 - 清理失败不掩盖原始结果
-                pass
 
     def _events(
         self,
@@ -1002,7 +655,8 @@ class _PumpedByteStream:
         ``idle_chunk``，overall 绑定时 ``response_total``）。泵的传输层
         ReadTimeout 也在同一供应器上如实归属，不会越过消费者窗口先触发。
         """
-        while True:
+        # 跨线程 close 会停止泵投递，不能再依赖队列中的终结事件。
+        while not self._stop.is_set():
             if check_stop:
                 run_stop = _current_run_stop()
                 if run_stop is not None:
@@ -1034,6 +688,8 @@ class _PumpedByteStream:
                 )
             except Empty:
                 continue
+            if self._stop.is_set():
+                break
             if kind == "error":
                 if window is not None and isinstance(payload, httpx.TimeoutException):
                     raise NativeTimeoutError(
@@ -1044,6 +700,7 @@ class _PumpedByteStream:
                     ) from payload
                 raise payload
             yield kind, payload
+        raise NativeStreamStopRequested("native stream closed during read")
 
     def wait_for_headers(
         self,
@@ -1051,77 +708,14 @@ class _PumpedByteStream:
         *,
         check_stop: bool = True,
         window: Callable[[], tuple[float | None, str]] | None = None,
-    ) -> httpx.Response:
-        """等待泵线程完成物理 send 并返回响应（headers 已到）。
-
-        绝对截止与阶段窗口在消费侧执行（逐字节滴灌的半截 header 无法重置
-        它）；到期由调用方 ``stop()`` 关闭物理传输后传播
-        :class:`NativeTimeoutError`。对端在 header 前干净断开按供应商错误
-        处理。``check_stop`` 显式声明 header 等待期的停止核对策略：流式
-        请求核对（send 在途零出站及时终局），非流式不核对（已 admitted
-        的调用与后续 body 读同一记账语义）。
-        """
+    ) -> dict[str, Any] | None:
+        """非流式等待完整响应，流式等待引擎交回迭代器。"""
         for kind, payload in self._events(
             deadline, check_stop=check_stop, window=window
         ):
             if kind == "headers":
-                # 泵线程只以 ("headers", httpx.Response) 入队；队列载荷是宽
-                # Any，显式收窄到声明返回类型。
-                return cast(httpx.Response, payload)
-            if kind == "eof":
-                raise NativeProviderError(
-                    "native transport closed before response headers"
-                )
-            # bytes 不会先于 headers 出现；防御性跳过。
+                return cast(dict[str, Any] | None, payload)
         raise NativeProviderError("native transport closed before response headers")
-
-    def chunks(
-        self,
-        deadline: float | None,
-        *,
-        check_stop: bool = True,
-        window: Callable[[], tuple[float | None, str]] | None = None,
-    ) -> Iterator[bytes]:
-        """按绝对预算产出字节块；预算耗尽抛 :class:`NativeTimeoutError`。
-
-        流消费（默认）在每次取块前核对停止事实——owning run 的停止或请求
-        级探针；``_LimitedStream.__next__`` 既有分类随后落终态并归还名额。
-        非流式响应体读取（``check_stop=False``）不在途中中断：#183 语义是
-        已出站的完整响应返回后按取消事实记账，取消只阻止新工作。
-
-        body 读取阶段（流式 SSE 与非流式 JSON 共用的唯一 body 边界）的
-        传输失败在这里归一为既有可回退 native 错误，不再把 httpx 原始
-        异常漏过部署循环（对端在声明 Content-Length 前断开、半截响应等）：
-        header 等待期的 send/连接归因仍由 ``wait_for_headers`` →
-        ``_raise_for_send_failure`` 专用路径持有，出站事实已在 header
-        成功后记账。零交付时 ``failoverable=True`` 交还部署推进；已有
-        交付事实的部分交付终局优先级由 ``NativeStreamIterator``
-        ``_finalize_stop`` 既有裁定保持。
-        """
-        try:
-            for kind, payload in self._events(
-                deadline, check_stop=check_stop, window=window
-            ):
-                if kind == "eof":
-                    return
-                if kind == "headers":
-                    # headers 已被 wait_for_headers 消费；body 模式不会出现。
-                    continue
-                yield payload
-        except httpx.TimeoutException as exc:
-            # 传输层超时：有窗口路径已在 _events 按阶段归属转换（到不了
-            # 这里）；无窗口（普通路径）body 读同受共享总体预算。
-            raise NativeTimeoutError(
-                "native transport read timeout while bytes were "
-                "still arriving",
-                failoverable=True,
-                timeout_phase="response_total",
-            ) from exc
-        except httpx.HTTPError as exc:
-            # 类型化保持与 send 失败同一文案家族（只含异常类名，无请求内容）。
-            raise NativeProviderError(
-                f"native transport request failed: {type(exc).__name__}"
-            ) from exc
 
     def stop(self) -> None:
         # 幂等：终结出口（_finalize_stop 与既有 close 收尾）会先后到达，
@@ -1147,12 +741,14 @@ class _PumpedByteStream:
                     self._client.close()
                 except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
                     pass
+        # shutdown 后让阻塞的 recv 先返回。macOS 上抢先 close 可能使
+        # 读线程错过唤醒，直到 socket 读超时才退出。
+        self._thread.join(timeout=0.5)
         try:
             if self._response is not None:
                 self._response.close()
         except Exception:  # noqa: BLE001 - 关闭失败不影响名额释放
             pass
-        self._thread.join(timeout=0.5)
 
     def _shutdown_wire_stream(self) -> None:
         """shutdown send 在途连接的底层 socket（唤醒阻塞的 header 读）。"""
@@ -1171,28 +767,6 @@ class _PumpedByteStream:
             pass
 
 
-def _read_body_bounded(
-    pump: _PumpedByteStream, deadline: float | None, attempt: Any
-) -> str:
-    """有界读取完整响应体；预算耗尽标记 attempt 超时后抛错。
-
-    非流式响应体不在途中核对停止：#183 语义是已出站的完整响应返回后按
-    取消事实记账（``cancelled_in_flight``），取消只阻止新工作。
-    """
-    from src.llm.attempt import STATUS_TIMEOUT
-
-    chunks: list[bytes] = []
-    try:
-        for chunk in pump.chunks(deadline, check_stop=False):
-            chunks.append(chunk)
-    except NativeTimeoutError:
-        if attempt is not None and attempt.status == "in_flight":
-            attempt.status = STATUS_TIMEOUT
-            attempt.timeout_phase = "response_total"
-        raise
-    return b"".join(chunks).decode("utf-8", errors="replace")
-
-
 def _raise_if_quota(status: int, payload: dict[str, Any] | None) -> None:
     """Only explicit provider errors can authorize quota failover, never generated text."""
     error = (payload or {}).get("error")
@@ -1206,17 +780,6 @@ def _raise_if_quota(status: int, payload: dict[str, Any] | None) -> None:
     raise NativeRateLimitError(
         f"model quota or rate limit reached (HTTP {status})", status_code=status, body=payload
     )
-
-
-def _parse_json_object(text: str) -> dict[str, Any] | None:
-    stripped = text.strip()
-    if not stripped or stripped[:1] in {"<", "["}:
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except (TypeError, ValueError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def _adopt_non_stream_response(attempt: Any, payload: Mapping[str, Any]) -> None:
@@ -1312,14 +875,14 @@ class NativeStreamIterator:
       EOF/超时/传输错误，抛 :class:`NativePartialDeliveryError`（结构化
       cause/phase/delivery 事实），独立于 attempt 捕获。
 
-    字节经 :class:`_PumpedByteStream` 泵入，绝对共享预算在每次取块时执行，
+    解码后的事件经 :class:`_ResponsePump` 泵入，绝对共享预算在每次取块时执行，
     不依赖逐行返回（未完成行的滴流同样受限）。
     """
 
     def __init__(
         self,
         *,
-        pump: _PumpedByteStream,
+        pump: _ResponsePump,
         client: httpx.Client,
         attempt: Any,
         deadline: float | None,
@@ -1328,11 +891,11 @@ class NativeStreamIterator:
         idle_chunk_timeout: float | None = None,
     ) -> None:
         self._pump = pump
+        self._shutdown_lock = threading.Lock()
         self._client = client
         self._attempt = attempt
         self._deadline = deadline
         self._wire_model = wire_model
-        self._first_frame_deadline = first_frame_deadline
         self._idle_chunk_timeout = idle_chunk_timeout
         self._phase_windows = first_frame_deadline is not None
         self._window_deadline = first_frame_deadline
@@ -1340,10 +903,10 @@ class NativeStreamIterator:
         self._delivered_chars = 0
         self._delivered_tool_calls = False
         self._usage: dict[str, Any] | None = None
-        self._finish: str | None = None
+        self.finish_reason: str | None = None
         self._terminal_seen = False
         self._exhausted = False
-        self._line_buffer = b""
+        self.consumed = False
         self._frame_iter = self._produce_chunks()
 
     def __iter__(self) -> NativeStreamIterator:
@@ -1403,41 +966,19 @@ class NativeStreamIterator:
     # -- 内部 ------------------------------------------------------------
 
     def _produce_chunks(self) -> Iterator[dict[str, Any]]:
-        for raw in self._pump.chunks(
-            self._deadline,
-            window=self._window if self._phase_windows else None,
-        ):
-            self._line_buffer += raw
-            if self._line_buffer.lstrip().startswith(b"{"):
-                # A JSON error body can span lines and network chunks.
-                continue
-            while True:
-                newline = self._line_buffer.find(b"\n")
-                if newline < 0:
-                    break
-                line = self._line_buffer[:newline].decode(
-                    "utf-8", errors="replace"
-                )
-                self._line_buffer = self._line_buffer[newline + 1 :]
-                chunk = self._handle_line(line)
-                if chunk is not None:
-                    if self._idle_chunk_timeout is not None:
-                        # 绝对截止在产出时刻定格：轮询切片与消费耗时都不延展。
-                        self._window_deadline = (
-                            monotonic() + self._idle_chunk_timeout
-                        )
-                    self._window_phase = "idle_chunk"
-                    yield chunk
-                elif self._exhausted:
-                    # _handle_line 遇到 [DONE] 时置位：立即结束。
-                    return
-        # 有些网关对流式请求直接返回一个无换行的 JSON 错误体。
-        if self._line_buffer:
-            tail = self._line_buffer.decode("utf-8", errors="replace").strip()
-            frame = _parse_json_object(tail.removeprefix("data:"))
-            if frame and "error" in frame:
-                self._chunk_from_frame(frame)
-        # 干净 EOF 无终结帧的终结判定在 _finalize_stop 统一执行。
+        for kind, data in self._pump._events(self._deadline, window=self._window):
+            if kind == "eof":
+                self._terminal_seen |= self._pump.done
+                if self._pump.latest is not None:
+                    yield {"choices": [], "usage": self._pump.latest}
+                self.consumed = True
+                return
+            chunk = self._chunk_from_frame(data)
+            if self._idle_chunk_timeout is not None:
+                self._window_deadline = monotonic() + self._idle_chunk_timeout
+            self._window_phase = "idle_chunk"
+            if chunk is not None:
+                yield chunk
 
     def _finalize_stop(self, exc: BaseException | None) -> None:
         """统一流终结出口：采纳观测、释放传输、判定部分交付。
@@ -1480,41 +1021,16 @@ class NativeStreamIterator:
             return
         from src.llm.concurrency import adopt_raw_stream_usage
 
+        if self._pump.latest is not None:
+            self._usage = self._pump.latest
         if self._usage is not None:
             adopt_raw_stream_usage(self._attempt, self._usage, observed=True)
         elif natural:
             # include_usage 已请求且流完整耗尽而无 usage 帧：观测到的缺席。
             adopt_raw_stream_usage(self._attempt, None, observed=True)
 
-    def _handle_line(self, line: str) -> dict[str, Any] | None:
-        stripped = line.strip().lstrip("\ufeff")
-        if not stripped or stripped.startswith(":"):
-            return None
-        if not stripped.startswith("data:"):
-            return None
-        payload = stripped[len("data:") :].strip()
-        if payload == "[DONE]":
-            self._terminal_seen = True
-            self._exhausted = True
-            return None
-        frame = _parse_json_object(payload)
-        if frame is None:
-            return None
-        return self._chunk_from_frame(frame)
-
     def _chunk_from_frame(self, frame: dict[str, Any]) -> dict[str, Any] | None:
         raw_usage = frame.get("usage")
-        if not isinstance(raw_usage, Mapping):
-            # 部分供应商把 usage 尾帧放在 choice 上（当前 Kimi 形态）；
-            # 顶层保持优先，与 legacy raw 观察器同一规则。
-            probe = frame.get("choices") or []
-            candidate = (
-                probe[0].get("usage")
-                if probe and isinstance(probe[0], Mapping)
-                else None
-            )
-            if isinstance(candidate, Mapping):
-                raw_usage = candidate
         choices = frame.get("choices") or []
         chunk: dict[str, Any] = {
             "id": frame.get("id"),
@@ -1529,15 +1045,15 @@ class NativeStreamIterator:
             # 首写守卫锁死；chunk 仍携带原始 usage 供消费方可见。
             self._usage = dict(raw_usage)
             chunk["usage"] = dict(raw_usage)
-        _raise_if_quota(200, frame)
         if choices and isinstance(choices[0], Mapping):
             finish = choices[0].get("finish_reason")
-            if finish:
-                self._finish = str(finish)
+            # 后续结束帧不能清除已观测的截断，仍继续消费用量修正。
+            if finish and self.finish_reason not in {"length", "content_filter"}:
+                self.finish_reason = str(finish)
                 self._terminal_seen = True
                 # 观测事实先写 attempt：截断优先级由 _LimitedStream 裁定。
                 if self._attempt is not None:
-                    self._attempt.finish_reason = str(finish)
+                    self._attempt.finish_reason = self.finish_reason
             delta = choices[0].get("delta")
             self._delivered_chars += len(extract_stream_text(chunk))
             tool_deltas = delta.get("tool_calls") if isinstance(delta, Mapping) else None
@@ -1546,10 +1062,12 @@ class NativeStreamIterator:
         return chunk
 
     def _shutdown_transport(self) -> None:
-        try:
-            self._pump.stop()
-        finally:
-            self._client.close()
+        # 并发 close 不得在另一线程等待泵退出时提前关闭连接池。
+        with self._shutdown_lock:
+            try:
+                self._pump.stop()
+            finally:
+                self._client.close()
 
     def close(self) -> None:
         """早关：终结状态由外层 ``_LimitedStream`` 裁定；采纳观测并释放传输。"""
@@ -1569,6 +1087,7 @@ def dispatch_native_plan(
     *,
     stream_windows: tuple[float, float] | None = None,
     stream_consumer: Callable[[Any], Any] | None = None,
+    send: Callable[[int, dict[str, Any]], Any],
 ) -> Any:
     """按配置次序尝试部署；每个物理请求一个审计事实，预算跨尝试共享。
 
@@ -1596,7 +1115,6 @@ def dispatch_native_plan(
     )
 
     def _dispatch_deployment(index: int) -> Any:
-        deployment = plan.deployments[index]
         attempt_kwargs = dict(call_kwargs)
         if stream_windows is not None:
             attempt_kwargs["_native_stream_windows"] = stream_windows
@@ -1610,13 +1128,7 @@ def dispatch_native_plan(
                     timeout_phase="call_budget",
                 )
             attempt_kwargs["timeout"] = remaining
-        from functools import partial
-
-        from src.llm.concurrency import limited_completion
-
-        return limited_completion(
-            partial(native_completion, deployment), **attempt_kwargs
-        )
+        return send(index, attempt_kwargs)
 
     def _consume(stream: Any) -> Any:
         assert stream_consumer is not None
@@ -1651,32 +1163,11 @@ def native_completion_text(
     call_kwargs: dict[str, Any],
     *,
     config: "Config",
-    logger: Any | None = None,
     allow_quota_backup: bool = False,
 ) -> str:
-    """非流式原生请求的共享文本 shim（issue #186）。
-
-    产业链/研究评分等既有 ``limited_completion(litellm.completion)``
-    直调点在原生 opt-in 下的统一出口：经 :func:`dispatch_native_plan`
-    发送一次物理请求（admission、逐请求审计与预算语义与 #183 完全一致），
-    再按响应字典契约提取首个 choice 的文本内容。``config`` 是调用方解析
-    别名/计划时所用的同一份快照，贯穿预算、MiniMax effort、生成参数与
-    恢复缓存键——别名解析与实际发送之间即使发生设置保存也不错配。请求
-    准备与 Agent/分析路径同源：按计划部署的 wire 模型做 MiniMax
-    thinking/effort 整形，生成参数（温度指令 + 已学习的参数恢复缓存）由
-    :func:`apply_litellm_generation_params` 统一套用；生成参数被网关拒绝
-    时经 :func:`call_litellm_with_param_recovery` 按共享恢复机制重试一次
-    并按 ``config.llm_model_list`` 键记忆。调用方未给显式正 ``timeout``
-    时套用配置的 ``llm_stream_response_timeout`` 每调用硬上限，避免无界
-    请求占住并发名额；显式预算原样保留。
-    返回空字符串表示响应无文本内容（与既有 ``content or ""`` 语义一致），
-    结构失败原样抛出，由调用方既有异常分支兜底。
-    """
-    from src.llm.errors import call_litellm_with_param_recovery
-    from src.llm.generation_params import (
-        apply_litellm_generation_params,
-        apply_minimax_reasoning_params,
-    )
+    """共享报告、摘要和重排的非流式文本出口。仅显式授权的请求允许一次限额备用。"""
+    from src.llm.analysis_transport import dispatch_analysis
+    from src.llm.generation_params import apply_minimax_reasoning_params
 
     effective_kwargs = dict(call_kwargs)
     timeout = effective_kwargs.get("timeout")
@@ -1686,10 +1177,6 @@ def native_completion_text(
         # LiteLLM 路径自身有默认请求超时）。显式正预算原样保留；该值经
         # dispatch 的共享预算传导到参数恢复重试与备用部署。
         effective_kwargs["timeout"] = float(config.llm_stream_response_timeout)
-    # 共享既有 Agent/分析路径的 MiniMax/generation 准备：整形对象是别名
-    # 解析出的各部署 wire 模型（entry_params.model 自带 provider 限定，
-    # 别名本身不含模型名——直传会漏掉匹配）；生成参数随后统一套用，
-    # 进程内已学习的参数恢复经此读取，重复提取不再重发已知被拒参数。
     wire_models = [
         str(deployment.entry_params.get("model") or deployment.wire_model)
         for deployment in plan.deployments
@@ -1697,22 +1184,9 @@ def native_completion_text(
     effective_kwargs = apply_minimax_reasoning_params(
         effective_kwargs, wire_models, config.minimax_reasoning_effort
     )
-    effective_kwargs = apply_litellm_generation_params(
-        effective_kwargs,
-        plan.alias,
-        effective_kwargs.get("temperature"),
-        model_list=config.llm_model_list,
-    )
     started_at = monotonic()
     try:
-        payload = call_litellm_with_param_recovery(
-            lambda kwargs: dispatch_native_plan(plan, kwargs),
-            model=plan.alias,
-            call_kwargs=effective_kwargs,
-            model_list=config.llm_model_list,
-            logger=logger,
-            log_label="[NativeTransport]",
-        )
+        payload = dispatch_analysis(plan, effective_kwargs)
     except NativeRateLimitError:
         backup = getattr(config, "quota_fallback_deployment", None)
         if not allow_quota_backup or not isinstance(backup, dict) or backup["model_name"] == plan.alias:
@@ -1727,7 +1201,7 @@ def native_completion_text(
 
         return native_completion_text(
             reserve, dict(call_kwargs, model=reserve.alias, timeout=remaining),
-            config=model_attempt_config(config, reserve.alias), logger=logger,
+            config=model_attempt_config(config, reserve.alias),
         )
     choices = payload.get("choices") if isinstance(payload, dict) else None
     if choices and isinstance(choices[0], dict):

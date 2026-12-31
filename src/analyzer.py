@@ -5,7 +5,7 @@ A股自选股智能分析系统 - AI分析层
 ===================================
 
 职责：
-1. 封装 LLM 调用逻辑（通过 LiteLLM 统一调用 Gemini/Anthropic/OpenAI 等）
+1. 通过原生传输调用配置的 OpenAI 兼容部署
 2. 结合技术面和消息面生成分析报告
 3. 解析 LLM 响应为结构化 AnalysisResult
 """
@@ -20,12 +20,13 @@ from typing import Optional, Dict, Any, List, Tuple, Callable, cast
 
 from json_repair import repair_json
 
+from src.core.research_run import ResearchStopped
 from src.llm.native_transport import (
+    NativeStreamStopRequested,
     NativePartialDeliveryError,
     NativeRateLimitError,
     NativeStreamIncompleteError,
     NativeTransportError,
-    dispatch_native_plan,
     extract_stream_text,
 )
 from src.agent.llm_adapter import (
@@ -42,10 +43,8 @@ from src.config import (
     queue_quota_backup,
 )
 from src.llm.generation_params import (
-    apply_litellm_generation_params,
     apply_minimax_reasoning_params,
 )
-from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.usage import (
     attach_message_hmacs,
     extract_usage_payload,
@@ -2452,7 +2451,7 @@ class GeminiAnalyzer:
         default_skill_policy: Optional[str] = None,
         use_legacy_default_prompt: Optional[bool] = None,
     ):
-        """Initialize LLM Analyzer via LiteLLM.
+        """Initialize the analyzer with the configured native deployments.
 
         Args:
             api_key: Ignored (kept for backward compatibility). Keys are loaded from config.
@@ -2595,6 +2594,7 @@ class GeminiAnalyzer:
         config: Config,
         stream_consumer: Optional[Callable[[Any], Any]] = None,
         stream_windows: Optional[Tuple[float, float]] = None,
+        after_validation: Optional[List[Callable[[], None]]] = None,
     ) -> Any:
         """Use the same deployment and reasoning parameters for JSON and SSE."""
         wire_models = resolve_fallback_litellm_wire_models(model, config.llm_model_list)
@@ -2605,14 +2605,12 @@ class GeminiAnalyzer:
         )
         native_plan = self._resolve_native_transport_plan(model, config)
         if native_plan is not None:
-            if stream_consumer is not None:
-                return dispatch_native_plan(
-                    native_plan,
-                    effective_kwargs,
-                    stream_windows=stream_windows,
-                    stream_consumer=stream_consumer,
-                )
-            return dispatch_native_plan(native_plan, effective_kwargs)
+            from src.llm.analysis_transport import dispatch_analysis
+
+            return dispatch_analysis(
+                native_plan, effective_kwargs, stream_windows=stream_windows, stream_consumer=stream_consumer,
+                after_validation=after_validation,
+            )
         raise ValueError(f"No supported native deployment for {model}")
 
     def _normalize_usage(
@@ -2623,7 +2621,7 @@ class GeminiAnalyzer:
         provider: Optional[str] = None,
         messages: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Normalize usage objects from LiteLLM responses/chunks."""
+        """Normalize usage objects from provider responses/chunks."""
         if not usage_obj:
             return attach_message_hmacs({}, messages) if messages is not None else {}
         usage = normalize_litellm_usage(usage_obj, model=model, provider=provider)
@@ -2639,7 +2637,7 @@ class GeminiAnalyzer:
         """流失败后把非流式回退的预算收缩到共享调用预算的剩余值。
 
         原生流边界经 ``remaining_timeout`` 暴露单调预算余量（元数据帧滴流
-        或断流后剩余可能为 0）；LiteLLM 流没有该属性，行为保持不变。
+        或断流后剩余可能为 0）。
         """
         remaining = getattr(stream_response, "remaining_timeout", None)
         if not isinstance(remaining, (int, float)) or remaining < 0:
@@ -2650,7 +2648,7 @@ class GeminiAnalyzer:
 
     @staticmethod
     def _get_response_field(obj: Any, key: str) -> Any:
-        """Read a field from dict-like or object-like LiteLLM payloads."""
+        """Read a field from dict-like or object-like response payloads."""
         if isinstance(obj, dict):
             return obj.get(key)
         return getattr(obj, key, None)
@@ -2682,7 +2680,7 @@ class GeminiAnalyzer:
         return "".join(parts).strip()
 
     def _extract_completion_text(self, response: Any) -> str:
-        """Extract text from non-stream LiteLLM completion responses."""
+        """Extract text from non-stream completion responses."""
         choices = self._get_response_field(response, "choices")
         if not choices:
             return ""
@@ -2717,7 +2715,7 @@ class GeminiAnalyzer:
         usage_model: Optional[str] = None,
         provider: Optional[str] = None,
         progress_callback: Optional[Callable[[int], None]] = None,
-        min_response_chars: int = 200,
+        min_response_chars: int,
     ) -> Tuple[str, Dict[str, Any]]:
         """原生流的内联聚合（调用线程直接迭代，不另起队列泵线程）。
 
@@ -2728,8 +2726,7 @@ class GeminiAnalyzer:
         闲时中断经原生边界抛 :class:`NativePartialDeliveryError`（结构化
         cause/phase/交付事实），零交付的中断与纯元数据流干净结束按可回退
         传输失败交还部署推进。取消（``ResearchStopped``/请求级停止）原样
-        上抛。文本长度守卫与 legacy 消费者一致（终结完整的过短响应按既有
-        fake-SSE 语义失败，交由调用方非流式回退裁定）。
+        上抛。已经交付的短正文由发送边界判为部分交付，不重放。
         """
         chunks: List[str] = []
         usage: Dict[str, Any] = {}
@@ -2784,7 +2781,7 @@ class GeminiAnalyzer:
                 partial_received=False,
             )
 
-        # "Fake success" guard: 与 legacy 消费者同一阈值与语义。
+        # 已交付的短正文由发送边界判为部分交付，禁止重放。
         if len(response_text) < min_response_chars:
             raise _LiteLLMStreamError(
                 f"{model} stream returned suspiciously short response "
@@ -2804,12 +2801,7 @@ class GeminiAnalyzer:
         stream_progress_callback: Optional[Callable[[int], None]] = None,
         response_validator: Optional[Callable[[str], None]] = None,
     ) -> Tuple[str, str, Dict[str, Any]]:
-        """Call LLM via litellm with fallback across configured models.
-
-        When channels/YAML are configured, every model goes through the Router
-        (which handles per-model key selection, load balancing, and retries).
-        In legacy mode, the primary model may use the Router while fallback
-        models fall back to direct litellm.completion().
+        """Run analysis with authorized deployments sharing one request budget.
 
         Args:
             prompt: User prompt text.
@@ -2833,7 +2825,7 @@ class GeminiAnalyzer:
         requested_temperature = generation_config.get("temperature", 0.7)
 
         # 原生模式下由本次调用持有单一单调预算：跨别名、跨部署与参数恢复
-        # 尝试共享（legacy 路径保持逐模型完整超时的既有行为不变）。
+        # 尝试共享。
         native_call_deadline: Optional[float] = None
         if getattr(config, "llm_native_transport", "") == "native":
             call_budget_seconds = generation_config.get("timeout_seconds")
@@ -2859,6 +2851,7 @@ class GeminiAnalyzer:
         base_config = config
         for index, model in enumerate(models_to_try):
             config = model_attempt_config(base_config, model)
+            stream_box: Dict[str, Any] = {}
             recovery_model_list = config.llm_model_list
             usage_model, usage_provider = resolved_model_provider_identity(
                 model, recovery_model_list
@@ -2883,12 +2876,8 @@ class GeminiAnalyzer:
                 call_kwargs["timeout"] = float(request_timeout_seconds)
                 if extra:
                     call_kwargs["extra_body"] = extra
-                call_kwargs = apply_litellm_generation_params(
-                    call_kwargs,
-                    model,
-                    requested_temperature,
-                    model_list=recovery_model_list,
-                )
+                # Each wire deployment applies its own fixed/omitted temperature.
+                call_kwargs["temperature"] = 0.7 if requested_temperature is None else float(requested_temperature)
                 if native_call_deadline is not None:
                     # 单一预算所有者：本别名（含其部署与恢复尝试）只拿剩余值。
                     remaining_budget = native_call_deadline - time.monotonic()
@@ -2902,9 +2891,8 @@ class GeminiAnalyzer:
 
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
-                # 流引用统一经 box 供失败分支的预算收缩读取（原生派发与
-                # legacy 直调两个分支都登记，失败时可能尚未绑定）。
-                stream_box: Dict[str, Any] = {}
+                # 参数纠正只在业务校验通过后写入缓存。
+                after_validation: List[Callable[[], None]] = []
 
                 if stream:
                     try:
@@ -2918,27 +2906,22 @@ class GeminiAnalyzer:
                                 usage_model=usage_model,
                                 provider=usage_provider,
                                 progress_callback=stream_progress_callback,
+                                min_response_chars=config.llm_stream_min_response_chars,
                             )
 
-                        _stream_text, _stream_usage = (
-                            call_litellm_with_param_recovery(
-                                lambda kwargs: self._dispatch_litellm_completion(
-                                    model,
-                                    kwargs,
-                                    config=config,
-                                    stream_consumer=_consume_native_stream,
-                                    stream_windows=(
-                                        float(config.llm_stream_first_chunk_timeout),
-                                        float(config.llm_stream_idle_chunk_timeout),
-                                    ),
-                                ),
-                                model=model,
-                                call_kwargs={**call_kwargs, "stream": True},
-                                model_list=recovery_model_list,
-                                cache_recovery=False,
-                                logger=logger,
-                            )
+                        _stream_text, _stream_usage = self._dispatch_litellm_completion(
+                            model,
+                            {**call_kwargs, "stream": True},
+                            config=config,
+                            stream_consumer=_consume_native_stream,
+                            after_validation=after_validation,
+                            stream_windows=(
+                                float(config.llm_stream_first_chunk_timeout),
+                                float(config.llm_stream_idle_chunk_timeout),
+                            ),
                         )
+                    except (ResearchStopped, NativeStreamStopRequested):
+                        raise
                     except NativePartialDeliveryError:
                         # 已交付有意义内容后的结构化部分交付终局：零回退零
                         # 重放（部署/别名/非流式都不再重发同一请求），交付
@@ -3003,16 +2986,6 @@ class GeminiAnalyzer:
                         )
 
                 if _stream_text is not None:
-                    # P0-2 fix: MiniMax-M3 (and some other providers) return
-                    # a "fake SSE" stream that delivers the full payload in
-                    # one chunk and never pushes the usage object. To capture
-                    # usage without doubling latency, we extract usage from
-                    # the chunks we already received (MiniMax's hidden_params
-                    # may carry it) and otherwise mark the call as
-                    # "usage_unknown" so dashboards can still distinguish
-                    # "billable but unaccounted" from "free". A follow-up
-                    # call would double the latency, so we don't auto-fire
-                    # one here.
                     stream_had_usage = bool(
                         _stream_usage
                         and (
@@ -3021,14 +2994,7 @@ class GeminiAnalyzer:
                             or _stream_usage.get("total_tokens")
                         )
                     )
-                    # LiteLLM synthesizes an all-zero Usage object for
-                    # streams, so a zero estimate trigger alone cannot
-                    # distinguish "provider explicitly reported zero" from
-                    # "usage absent". The per-attempt raw observation
-                    # decides: a provided payload (even all-zero) is a
-                    # provider fact and must never be replaced by an
-                    # estimate; only a genuine absence stays on the legacy
-                    # estimator.
+                    # Explicit zero usage is authoritative. Estimate only when usage is absent.
                     stream_usage_observed = False
                     if not stream_had_usage:
                         try:
@@ -3112,18 +3078,17 @@ class GeminiAnalyzer:
                     last_usage = _stream_usage
                     if response_validator is not None:
                         response_validator(_stream_text)
+                    for learn in after_validation:
+                        learn()
                     return _stream_text, model, _stream_usage
 
-                response = call_litellm_with_param_recovery(
-                    lambda kwargs: self._dispatch_litellm_completion(
-                        model,
-                        kwargs,
-                        config=config,
-                    ),
-                    model=model,
-                    call_kwargs=call_kwargs,
-                    model_list=recovery_model_list,
-                    logger=logger,
+                if stream and native_call_deadline is not None:
+                    # A rejected JSON response may leave no stream to query for remaining time.
+                    # Preserve admission's queue_timeout audit on exhausted budgets.
+                    remaining_budget = max(0.0, native_call_deadline - time.monotonic())
+                    call_kwargs["timeout"] = min(call_kwargs["timeout"], remaining_budget)
+                response = self._dispatch_litellm_completion(
+                    model, call_kwargs, config=config, after_validation=after_validation,
                 )
 
                 content = self._extract_completion_text(response)
@@ -3139,9 +3104,14 @@ class GeminiAnalyzer:
                     last_usage = usage
                     if response_validator is not None:
                         response_validator(content)
+                    for learn in after_validation:
+                        learn()
                     return (content, model, usage)
                 raise ValueError("LLM returned empty response")
 
+            except (ResearchStopped, NativeStreamStopRequested) as exc:
+                last_error = exc
+                break
             except NativePartialDeliveryError:
                 # 部分交付终局穿越别名循环：已交付有意义内容的回合不可被
                 # 下一别名（或非流式重试）当作可重放。
@@ -3153,6 +3123,8 @@ class GeminiAnalyzer:
             except Exception as e:
                 logger.warning(f"[NativeTransport] {model} failed: {e}")
                 last_error = e
+                if stream and stream_box.get("stream") is not None and stream_box["stream"].delivered_chars:
+                    break
                 continue
 
         raise _AllModelsFailedError(
@@ -3170,9 +3142,7 @@ class GeminiAnalyzer:
     ) -> Optional[str]:
         """Public entry point for free-form text generation.
 
-        External callers (e.g. MarketAnalyzer) must use this method instead of
-        calling _call_litellm() directly or accessing private attributes such as
-        _litellm_available, _router, _model, _use_openai, or _use_anthropic.
+        Market review callers use this entry point for request attribution.
 
         Args:
             prompt:      Text prompt to send to the LLM.

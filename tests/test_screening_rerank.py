@@ -1149,6 +1149,26 @@ class LoopbackNativeRerankTest(unittest.TestCase):
         # 读回行序不承诺稳定：按用量值核对两条物理尝试各自记账。
         self.assertEqual({5, 18}, {row["total_tokens"] for row in rows})
 
+    def test_quota_rejection_keeps_rules_without_reserve_or_history_replay(self) -> None:
+        self.config.quota_fallback_deployment = {
+            "model_name": "reserve",
+            "litellm_params": {
+                "model": "openai/alternate",
+                "api_base": f"http://127.0.0.1:{self.server.server_port}/reserve",
+                "api_key": "reserve-fixture",
+            },
+        }
+        self.respond = lambda path: (b'{"error":{"message":"quota"}}', 429)  # type: ignore[method-assign]
+        result = self._screen(enable_model_rerank=True)
+        self.assertFalse(result["llm_ranked"])
+        self.assertFalse(result["rerank"]["attempts"][0]["usage_known"])
+        svc = screening_service.BuiltinScreeningService(self.config, db_manager=self.db)
+        stored = svc.get_run(result["run_id"])
+        assert stored is not None
+        self.assertEqual(stored["result"]["candidates"], result["candidates"])
+        self.assertEqual([r["path"] for r in self.requests], ["/v1/chat/completions"])
+        self.assertEqual([row["completeness"] for row in self._rerank_rows()], ["unknown"])
+
     def test_native_disabled_falls_back_without_any_send(self) -> None:
         # 未启用原生传输：同轮规则结果 + unavailable 原因，回环零请求。
         self.config.llm_native_transport = ""

@@ -537,9 +537,11 @@ class TestReportDayCache:
 
 
 def _date_key_of(code: str) -> str:
+    from src.config import get_config
+    from src.llm.analysis_transport import chat_research_scope
     from src.services.deep_research_service import _date_key
 
-    return _date_key(code)
+    return _date_key(code) + ":" + chat_research_scope(get_config())
 
 
 class TestDimCache:

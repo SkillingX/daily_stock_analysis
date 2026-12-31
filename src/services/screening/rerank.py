@@ -5,7 +5,7 @@
 本模块只对**同一轮**已通过全部硬过滤、软风险叠加与组合约束的最终候选
 做可选重排，不改成员、不查新数据、不发明分数。契约：
 
-- 请求沿统一原生生成入口（``LLM_NATIVE_TRANSPORT=native`` 的已验证形态，
+- 请求沿统一原生生成入口（OpenAI 兼容部署，
   经 :func:`resolve_opted_in_native_plan` + :func:`native_completion_text`），
   共享既有并发名额、逐请求审计（entry=``screen_rerank``）与调用预算；
   路由不可用时不出站，返回同轮规则结果并披露原因（无 LiteLLM 回退路径）。
@@ -218,7 +218,7 @@ def _resolve_rerank_plan(config: Config) -> NativePlan:
         raise _RerankUnavailable("未配置模型（LITELLM_MODEL 为空），重排不可用")
     if getattr(config, "llm_native_transport", "") != "native":
         raise _RerankUnavailable(
-            "原生模型传输未启用（LLM_NATIVE_TRANSPORT=native），重排不可用"
+            "当前配置不支持原生模型传输（native），重排不可用"
         )
     plan = resolve_opted_in_native_plan(model, config)
     if plan is None:
@@ -254,7 +254,6 @@ def _send_rerank_content(
                 "max_tokens": max_tokens,
             },
             config=config,
-            logger=logger,
         )
 
 

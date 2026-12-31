@@ -867,6 +867,7 @@ def test_industry_hint_prefers_ifind_then_choice_then_boards():
 def test_choice_policy_primary_keeps_choice_capital_flow(choice_transport, monkeypatch):
     """主源 choice 保持既有资金路径：NETINFLOW 单源语义不变。"""
     choice_transport.financial_primary_source = "choice"
+    monkeypatch.setattr(ChoiceAdapter, "completed_day", staticmethod(lambda: date(2026, 10, 30)))
     dates = ["2026-10-30", "2026-10-29", "2026-10-28"]
 
     def native(method, args, options, deadline):
