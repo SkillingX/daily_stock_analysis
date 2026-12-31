@@ -8,7 +8,6 @@ Tools:
 
 import logging
 import math
-from datetime import date
 from decimal import Decimal, DecimalException
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -18,6 +17,7 @@ if TYPE_CHECKING:
 import pandas as pd
 
 from src.agent.tools.registry import ToolParameter, ToolDefinition
+from src.core.intraday_volume import concat_aligned_daily_frames, normalize_daily_bar_dates
 from src.utils.data_processing import finite_nonnegative_volume
 
 logger = logging.getLogger(__name__)
@@ -50,14 +50,11 @@ def _merge_today_realtime_bar(
     if df is None or df.empty or "date" not in df.columns:
         return df
 
-    try:
-        last_date_raw = pd.Timestamp(df.iloc[-1]["date"]).date()
-    except (ValueError, TypeError):
+    dates = normalize_daily_bar_dates(df["date"])
+    if pd.isna(dates.iloc[-1]):
+        # 无法确定末根日期时不补齐，不能把无效行情当成昨日行情。
         return df
-    if not isinstance(last_date_raw, date) or pd.isna(last_date_raw):
-        # NaT/畸形日期行无法判定库内窗口，保守不合并。
-        return df
-    last_date: date = last_date_raw
+    last_date = dates.max().date()
 
     # Issue #169 复审：market 与时钟只解析一次，陈旧库判据、交易日判据、
     # session 准入与当日 bar 日期全程使用市场本地日期。宿主时区的
@@ -170,7 +167,7 @@ def _merge_today_realtime_bar(
         new_row["volume"] = volume_value
     # 只填充 df 已有的列，缺失列自动 NaN
     row_for_df = {k: v for k, v in new_row.items() if k in df.columns}
-    merged = pd.concat([df, pd.DataFrame([row_for_df])], ignore_index=True)
+    merged = concat_aligned_daily_frames(df, pd.DataFrame([row_for_df]))
     if volume_unverified:
         # 与主管线同一 attrs 哨兵：量类指标（量比/量能趋势）据此置 null，
         # 避免 analyzer 把缺失量当成正常数值输出。

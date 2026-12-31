@@ -1,0 +1,13 @@
+model_list:
+- model_name: openai/gpt-6-luna
+  litellm_params:
+    model: openai/openai/gpt-6-luna
+    api_base: os.environ/LLM_GPT_BASE_URL
+    api_key: os.environ/LLM_GPT_API_KEY
+    reasoning_effort: medium
+- model_name: luna-agent
+  litellm_params:
+    model: openai/openai/gpt-6-luna
+    api_base: os.environ/LLM_GPT_BASE_URL
+    api_key: os.environ/LLM_GPT_API_KEY
+    reasoning_effort: none

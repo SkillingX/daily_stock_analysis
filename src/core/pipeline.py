@@ -102,6 +102,7 @@ from src.services.decision_signal_extractor import (
 )
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
+from src.core.intraday_volume import concat_aligned_daily_frames, ordered_daily_bars
 from src.utils.data_processing import (
     finite_nonnegative_volume,
     finite_price_change_ratio,
@@ -2714,7 +2715,7 @@ class StockAnalysisPipeline:
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
         Issue #234：技术指标使用实时价格，而不是沿用昨日收盘价。
         """
-        if df is None or df.empty or "close" not in df.columns:
+        if df is None or df.empty or "close" not in df.columns or "date" not in df.columns:
             return df
         if realtime_quote is None:
             return df
@@ -2734,23 +2735,12 @@ class StockAnalysisPipeline:
         if market and not is_market_open(market, market_today):
             return df
 
-        last_val_raw: Any = df["date"].max()
-        last_val_scalar: Any = (
-            last_val_raw.iloc[0] if hasattr(last_val_raw, "iloc") else last_val_raw
-        )
-        last_date_raw: Any = (
-            last_val_scalar.date()
-            if hasattr(last_val_scalar, "date")
-            else (
-                last_val_scalar
-                if isinstance(last_val_scalar, date)
-                else pd.Timestamp(last_val_scalar).date()
-            )
-        )
-        if not isinstance(last_date_raw, date) or pd.isna(last_date_raw):
+        df = ordered_daily_bars(df)
+        if df.empty:
             return df
-        last_date: date = last_date_raw
-        yesterday_close = float(df.iloc[-1]["close"]) if len(df) > 0 else price
+        df["date"] = df["date"].dt.date
+        last_date = df.iloc[-1]["date"]
+        yesterday_close = float(df.iloc[-1]["close"])
         open_p = (
             getattr(realtime_quote, "open_price", None)
             or getattr(realtime_quote, "pre_close", None)
@@ -2841,7 +2831,7 @@ class StockAnalysisPipeline:
                 "pct_chg": pct if pct is not None else 0,
             }
             new_df = pd.DataFrame([new_row])
-            df = pd.concat([df, new_df], ignore_index=True)
+            df = concat_aligned_daily_frames(df, new_df)
         if volume_unverified:
             df.attrs["volume_unverified"] = True
         return df
