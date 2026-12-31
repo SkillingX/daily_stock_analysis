@@ -857,6 +857,12 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "validation": {"multi_value": True, "delimiter": ","},
         "display_order": 53,
     },
+    "NEWS_VERIFY_SOURCE_DATES": {
+        "title": "核对新闻发布日期", "description": "仅检查允许的公开资讯站点，最多两篇，共用三秒。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 18,
+    },
     "CODING_PLAN_SEARCH_PROVIDER": {
         "title": "套餐搜索提供方",
         "description": "选择套餐搜索提供方。zhipu 复用 LLM_ZHIPU_API_KEY，走 Coding Plan 专属 MCP；修改后重启服务。",

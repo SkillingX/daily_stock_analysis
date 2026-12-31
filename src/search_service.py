@@ -18,7 +18,8 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Annotated, List, Dict, Any, Literal, Optional, Tuple, cast
@@ -775,6 +776,15 @@ class MiniMaxSearchProvider(BaseSearchProvider):
             return "未知来源"
 
 
+def _article_allowed(url: str) -> bool:
+    """只对已知公开资讯站点的 HTTPS 文章核验，跳转同样受限。"""
+    parsed = urlparse(url)
+    return (parsed.scheme == "https" and parsed.port in (443, None)
+            and parsed.hostname in {"finance.sina.com.cn", "finance.eastmoney.com", "stock.eastmoney.com",
+                                    "www.cnstock.com", "www.stcn.com", "www.cls.cn", "news.cnstock.com"}
+            and not parsed.query and not parsed.path.lower().endswith(".pdf"))
+
+
 class SearchService:
     """
     搜索服务
@@ -1144,6 +1154,7 @@ class SearchService:
         news_strategy_profile: str = "short",
         coding_plan_search_provider: Literal["minimax", "zhipu"] = "minimax",
         zhipu_api_key: Optional[str] = None,
+        verify_source_dates: bool = False,
     ):
         """
         初始化搜索服务
@@ -1159,6 +1170,7 @@ class SearchService:
             coding_plan_search_provider: 套餐搜索提供方，minimax（默认）或 zhipu
             zhipu_api_key: 选择 zhipu 时必填，复用 LLM_ZHIPU_API_KEY
         """
+        self.verify_source_dates = verify_source_dates
         self._providers: List[BaseSearchProvider] = []
         self.news_max_age_days = max(1, news_max_age_days)
         raw_profile = (news_strategy_profile or "short").strip().lower()
@@ -1287,14 +1299,7 @@ class SearchService:
                 other_results.append(item)
 
         return (
-            SearchResponse(
-                query=response.query,
-                results=chinese_results + other_results,
-                provider=response.provider,
-                success=response.success,
-                error_message=response.error_message,
-                search_time=response.search_time,
-            ),
+            replace(response, results=chinese_results + other_results),
             len(chinese_results),
         )
 
@@ -2034,16 +2039,7 @@ class SearchService:
                 "；".join(top.relevance_reasons or []),
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=limited_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        return replace(response, results=limited_results)
 
     @classmethod
     def _filter_ranked_news_for_context(
@@ -2098,16 +2094,7 @@ class SearchService:
                 dropped_zero_relevance,
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=filtered_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        return replace(response, results=filtered_results)
 
     @classmethod
     def _news_relevance_stats(
@@ -2248,7 +2235,10 @@ class SearchService:
         now = datetime.now()
         local_tz = now.astimezone().tzinfo or timezone.utc
 
-        relative_date = cls._parse_relative_news_date(text, now)
+        try:
+            relative_date = cls._parse_relative_news_date(text, now)
+        except (OverflowError, ValueError):
+            return None
         if relative_date:
             return relative_date
 
@@ -2326,6 +2316,147 @@ class SearchService:
 
         return None
 
+    def _verify_publication_dates(
+        self, response: SearchResponse, probes: list[float],
+    ) -> SearchResponse:
+        """每次个股或综合搜索共享两篇、三秒上限。只用文章明确声明的发布日期。"""
+        if not self.verify_source_dates or not response.success or not response.results:
+            return response
+        from src.services.sector_analysis_service import BudgetExhausted, ReportBudget, _probe_article_date_evidence
+        from src.services.sector_research import qualifies_article_declared_date, validate_public_http_url
+        from src.patches.eastmoney_patch import request_deadline
+
+        run = current_research.get()
+        checked = []
+        for item in response.results:
+            if not validate_public_http_url(item.url)[0]:
+                continue
+            published = self._normalize_news_publish_date(item.published_date)
+            if len(probes) < 2 and _article_allowed(item.url) and not published:
+                if run:
+                    run.check()
+                now = time.monotonic()
+                stop = (probes[0] if probes else now) + 3.0
+                outer = request_deadline.get()
+                if outer is not None:
+                    stop = min(stop, outer)
+                if run:
+                    stop = min(stop, run.deadline)
+                if stop > now:
+                    probes.append(now)
+                    budget = ReportBudget(stop - now, cancel_check=run.check if run else None)
+                    try:
+                        evidence, failure, _ = _probe_article_date_evidence(item.url, budget, allow_url=_article_allowed)
+                        if not failure and not budget.fetch_expired():
+                            declared, _ = qualifies_article_declared_date(evidence, date.min, datetime.now().date())
+                            if declared is not None:
+                                item = replace(item, published_date=declared.isoformat())
+                    except BudgetExhausted:
+                        pass
+            checked.append(item)
+        return replace(response, results=checked)
+
+    @staticmethod
+    def _dedup_title_key(title: Any) -> str:
+        text = unicodedata.normalize("NFKC", str(title or "")).strip().casefold()
+        text = text.replace("−", "-").replace("﹣", "-").replace("－", "-")
+        text = re.sub(r"([+-])\s+(?=\d|\.\d)", r"\1", text)
+        text = re.sub(r"(?<!\d)\.(?=\d)", "0.", text)
+        if not text:
+            return ""
+        compact: List[str] = []
+        for index, char in enumerate(text):
+            if char.isalnum() or "\u4e00" <= char <= "\u9fff" or char in "%↑↓▲▼":
+                compact.append(char)
+                continue
+            if char in "+-" and (
+                (index > 0 and text[index - 1].isdigit())
+                or (index + 1 < len(text) and text[index + 1].isdigit())
+            ):
+                compact.append(char)
+                continue
+            if char == "." and index > 0 and index + 1 < len(text):
+                if text[index - 1].isdigit() and text[index + 1].isdigit():
+                    compact.append(char)
+        return "".join(compact) or text
+
+    def _deduplicate_news_response(
+        self,
+        response: SearchResponse,
+        *,
+        max_results: int,
+    ) -> SearchResponse:
+        """Collapse equivalent titles without letting a weak copy win.
+
+        This is intentionally applied after freshness filtering and, where
+        possible, after relevance/admission filtering.  The provider result
+        order is not a quality signal: an undated download page can precede a
+        dated exchange announcement with the same title.
+        """
+        if not response.success or not response.results:
+            return response
+
+        selected: List[SearchResult] = []
+        selected_indexes: Dict[str, Dict[Optional[date], int]] = {}
+        for item in response.results:
+            key = self._dedup_title_key(item.title)
+            if not key:
+                selected.append(item)
+                continue
+
+            current_date = self._normalize_news_publish_date(item.published_date)
+            editions = selected_indexes.setdefault(key, {})
+            if current_date is None and editions and None not in editions:
+                # An undated copy cannot erase a dated edition.
+                continue
+            previous_date = current_date if current_date in editions else None
+            previous_index = editions.get(previous_date)
+            if previous_index is None:
+                editions[current_date] = len(selected)
+                selected.append(item)
+                continue
+
+            previous = selected[previous_index]
+            previous_official = self._is_trusted_official_news_source(previous)
+            current_official = self._is_trusted_official_news_source(item)
+            previous_bad = (
+                self._has_low_quality_news_page_signal(previous)
+                or self._has_adult_service_spam_news_page_signal(previous)
+            )
+            current_bad = (
+                self._has_low_quality_news_page_signal(item)
+                or self._has_adult_service_spam_news_page_signal(item)
+            )
+            previous_score = previous.relevance_score or 0
+            current_score = item.relevance_score or 0
+            if current_bad != previous_bad:
+                current_wins = not current_bad
+            elif previous.relevance_category != item.relevance_category and self._DIRECT_NEWS_CATEGORY in (
+                previous.relevance_category, item.relevance_category,
+            ):
+                current_wins = item.relevance_category == self._DIRECT_NEWS_CATEGORY
+            elif previous_date is None and current_date is not None:
+                current_wins = not current_bad
+            else:
+                current_wins = (
+                    (not previous_official and current_official)
+                    or (
+                        previous_score == 0
+                        and current_score > 0
+                        and not current_bad
+                    )
+                )
+            if current_wins:
+                selected[previous_index] = item
+                if previous_date != current_date:
+                    del editions[previous_date]
+                    editions[current_date] = previous_index
+
+        limited = selected[:max_results]
+        if len(limited) == len(response.results):
+            return response
+        return replace(response, results=limited)
+
     def _filter_news_response(
         self,
         response: SearchResponse,
@@ -2334,6 +2465,7 @@ class SearchService:
         max_results: int,
         log_scope: str,
         keep_unknown: bool = False,
+        deduplicate: bool = True,
     ) -> SearchResponse:
         """Hard-filter results by published_date recency and normalize date strings."""
         if not response.success or not response.results:
@@ -2364,8 +2496,6 @@ class SearchService:
                             relevance_reasons=item.relevance_reasons,
                         )
                     )
-                    if len(filtered) >= max_results:
-                        break
                     continue
                 dropped_unknown += 1
                 continue
@@ -2388,8 +2518,6 @@ class SearchService:
                     relevance_reasons=item.relevance_reasons,
                 )
             )
-            if len(filtered) >= max_results:
-                break
 
         if dropped_unknown or dropped_old or dropped_future:
             logger.info(
@@ -2405,82 +2533,24 @@ class SearchService:
                 latest.isoformat(),
             )
 
-        return SearchResponse(
-            query=response.query,
-            results=filtered,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        result = replace(response, results=filtered)
+        if deduplicate:
+            return self._deduplicate_news_response(result, max_results=max_results)
+        return result
 
     def _normalize_and_limit_response(
-        self,
-        response: SearchResponse,
-        *,
-        max_results: int,
+        self, response: SearchResponse, *, max_results: int, deduplicate: bool = True,
     ) -> SearchResponse:
-        """Normalize parseable dates without enforcing freshness filtering."""
         if not response.success or not response.results:
             return response
-
-        normalized_results: List[SearchResult] = []
-        for item in response.results[:max_results]:
-            normalized_date = self._normalize_news_publish_date(item.published_date)
-            normalized_results.append(
-                SearchResult(
-                    title=item.title,
-                    snippet=item.snippet,
-                    url=item.url,
-                    source=item.source,
-                    published_date=(
-                        normalized_date.isoformat()
-                        if normalized_date is not None
-                        else item.published_date
-                    ),
-                    relevance_score=item.relevance_score,
-                    relevance_category=item.relevance_category,
-                    relevance_reasons=item.relevance_reasons,
-                )
-            )
-
-        return SearchResponse(
-            query=response.query,
-            results=normalized_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
-
-    @staticmethod
-    def _limit_search_response(
-        response: SearchResponse,
-        *,
-        max_results: int,
-    ) -> SearchResponse:
-        """Trim response results without changing the rest of the metadata."""
-        if not response.success or not response.results:
-            return response
-
-        limited_results = response.results[:max_results]
-        if len(limited_results) == len(response.results):
-            return response
-
-        return SearchResponse(
-            query=response.query,
-            results=limited_results,
-            provider=response.provider,
-            success=response.success,
-            error_message=response.error_message,
-            error_category=response.error_category,
-            search_time=response.search_time,
-            malformed_rows=response.malformed_rows,
-        )
+        normalized = []
+        for item in response.results:
+            parsed = self._normalize_news_publish_date(item.published_date)
+            normalized.append(replace(item, published_date=parsed.isoformat() if parsed else item.published_date))
+        result = replace(response, results=normalized)
+        if deduplicate:
+            return self._deduplicate_news_response(result, max_results=max_results)
+        return result
 
     @staticmethod
     def _elapsed_ms(started_at: float) -> int:
@@ -2644,11 +2714,13 @@ class SearchService:
 
         try:
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
+            rejected_rows = 0
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
             # issue #173 复审：与综合情报同一套有界尝试证据
             news_attempts: List[Dict[str, Any]] = []
+            probes: list[float] = []
             for provider in self._providers:
                 if run := current_research.get():
                     run.check()
@@ -2678,16 +2750,20 @@ class SearchService:
                         error_message=exc,
                     )
                     raise
+                response = self._verify_publication_dates(response, probes)
                 filtered_response = self._filter_news_response(
                     response,
+                    deduplicate=False,
                     search_days=search_days,
                     max_results=provider_max_results,
                     log_scope=f"{stock_code}:{provider.name}:stock_news",
                 )
                 had_provider_success = had_provider_success or bool(response.success)
+                rejected_rows += response.malformed_rows
+                news_attempts.extend(response.attempts[:-1])
                 news_attempts.append(
                     {
-                        "provider": str(provider.name),
+                        "provider": str(response.provider),
                         "success": bool(response.success),
                         "result_count": len(filtered_response.results or []),
                         "error_category": (
@@ -2717,7 +2793,7 @@ class SearchService:
                         ranked_response,
                         log_scope=f"{stock_code}:{provider.name}:stock_news",
                     )
-                    limited_response = self._limit_search_response(
+                    limited_response = self._deduplicate_news_response(
                         admitted_response,
                         max_results=max_results,
                     )
@@ -2840,6 +2916,7 @@ class SearchService:
                     query=query,
                     results=[],
                     provider="Filtered",
+                    malformed_rows=rejected_rows,
                     success=True,
                     error_message=None,
                     attempts=news_attempts,
@@ -2852,7 +2929,8 @@ class SearchService:
                 provider="None",
                 success=False,
                 error_message="所有搜索引擎都不可用或搜索失败",
-                error_category="provider_error",
+                error_category=(news_attempts[-1]["error_category"] if news_attempts else "provider_error"),
+                malformed_rows=rejected_rows,
                 attempts=news_attempts,
             )
         finally:
@@ -2892,6 +2970,7 @@ class SearchService:
         logger.info(f"搜索股票事件: {stock_name}({stock_code}) - {event_types}")
 
         # 依次尝试各个搜索引擎
+        last_failure = None
         for provider in self._providers:
             if run := current_research.get():
                 run.check()
@@ -2901,9 +2980,13 @@ class SearchService:
             response = provider.search(query, max_results=5)
 
             if response.success:
-                return response
+                return self._deduplicate_news_response(
+                    self._verify_publication_dates(response, []), max_results=5
+                )
 
-        return SearchResponse(
+            last_failure = response
+
+        return last_failure or SearchResponse(
             query=query,
             results=[],
             provider="None",
@@ -3071,6 +3154,7 @@ class SearchService:
 
         from src.patches.eastmoney_patch import request_deadline
         deadline = request_deadline.get()
+        probes: list[float] = []
         for dim_raw in search_dimensions:
             if run := current_research.get():
                 run.check()
@@ -3108,9 +3192,11 @@ class SearchService:
                     max_results=provider_max_results,
                     days=request_days,
                 )
+                response = self._verify_publication_dates(response, probes)
                 if dim["strict_freshness"]:
                     filtered_response = self._filter_news_response(
                         response,
+                        deduplicate=False,
                         search_days=search_days,
                         max_results=provider_max_results,
                         log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
@@ -3118,6 +3204,7 @@ class SearchService:
                 elif profile == "business" or dim["name"] in self.ANALYTICAL_INTEL_DIMENSIONS:
                     filtered_response = self._filter_news_response(
                         response,
+                        deduplicate=False,
                         search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
                         max_results=provider_max_results,
                         keep_unknown=True,
@@ -3126,6 +3213,7 @@ class SearchService:
                 else:
                     filtered_response = self._normalize_and_limit_response(
                         response,
+                        deduplicate=False,
                         max_results=provider_max_results,
                     )
                 filtered_response = self._rank_news_response(
@@ -3140,14 +3228,15 @@ class SearchService:
                     filtered_response,
                     log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
                 )
-                filtered_response = self._limit_search_response(
+                filtered_response = self._deduplicate_news_response(
                     filtered_response,
                     max_results=target_per_dimension,
                 )
                 results[dim["name"]] = filtered_response
+                dim_attempts.extend(response.attempts[:-1])
                 dim_attempts.append(
                     {
-                        "provider": str(provider.name),
+                        "provider": str(response.provider),
                         "success": bool(filtered_response.success),
                         "result_count": len(filtered_response.results or []),
                         "error_category": (
@@ -3508,6 +3597,7 @@ def get_search_service() -> SearchService:
                     brave_keys=config.brave_api_keys,
                     serpapi_keys=config.serpapi_keys,
                     minimax_keys=config.minimax_api_keys,
+                    verify_source_dates=getattr(config, "news_verify_source_dates", False),
                     coding_plan_search_provider=config.coding_plan_search_provider,
                     zhipu_api_key=config.zhipu_api_key,
                     searxng_base_urls=config.searxng_base_urls,

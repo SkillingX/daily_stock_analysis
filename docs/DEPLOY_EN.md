@@ -503,3 +503,5 @@ A: Each run takes about 2-5 minutes, 22 workdays per month = 44-110 minutes, wel
 **Wishing you a smooth deployment!**
 
 For local announcement metadata only, enable the choice profile and standard iFinD HTTP credentials, set `IFIND_HTTP_ANNOUNCEMENTS=true` and restart. Disabled by default. No PDF download or forwarding to models.
+
+News deduplication follows upstream f697714e after relevance checks, retaining local diagnostics, windows, dates and signed figures. Set `NEWS_VERIFY_SOURCE_DATES=true` and restart to check missing dates on approved HTTPS hosts (two articles, shared three-second budget per search). Conflicts, forbidden redirects and 403 responses do not supply dates. Disable to roll back.

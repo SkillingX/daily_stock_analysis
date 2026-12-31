@@ -1183,6 +1183,7 @@ class Config:
 
     # === 新闻与分析筛选配置 ===
     news_max_age_days: int = 3  # 新闻最大时效（天）
+    news_verify_source_dates: bool = False
     news_strategy_profile: str = (
         "short"  # 新闻窗口策略档位：ultra_short/short/medium/long
     )
@@ -2331,6 +2332,7 @@ class Config:
                 field_name="NEWS_MAX_AGE_DAYS",
                 minimum=1,
             ),
+            news_verify_source_dates=parse_env_bool(os.getenv("NEWS_VERIFY_SOURCE_DATES"), default=False),
             news_strategy_profile=cls._parse_news_strategy_profile(
                 os.getenv("NEWS_STRATEGY_PROFILE", "short")
             ),

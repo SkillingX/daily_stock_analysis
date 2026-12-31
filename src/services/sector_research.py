@@ -484,10 +484,12 @@ def _locate_publish_meta_basis(doc: Any, extractor: Any,
             continue
         content = extractor.parser.getAttribute(tags[0], "content") or ""
         try:
-            parsed = date_parser.parse(str(content))
+            # A partial date must not inherit the fetch day from dateutil.
+            parsed = date_parser.parse(str(content), default=datetime(2000, 1, 1))
+            other = date_parser.parse(str(content), default=datetime(2001, 2, 2))
         except (ValueError, OverflowError, AttributeError, TypeError):
             continue
-        if parsed.date() == metadata_date:
+        if parsed.date() == other.date() == metadata_date:
             return f'<meta {attr}="{value}" content="{str(content)[:80]}">'
     return None
 

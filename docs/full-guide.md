@@ -1675,3 +1675,5 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 若风险块生成失败，快照仍会返回；若当前环境未启用持仓模块，工具会返回结构化 `not_supported`。
 
 启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。
+
+新闻去重复用 ZhuLinsen/daily_stock_analysis 的 `f697714e` 标题规则，本地保留渠道诊断和行业窗口。相关性过滤后再合并同日副本，保留不同日期、数值和涨跌方向。可选 `NEWS_VERIFY_SOURCE_DATES=true` 并重启，仅为缺日期的白名单 HTTPS 文章补证，每次搜索最多两篇、共用 3 秒预算。冲突、403 或非许可跳转不补日期。恢复默认 false 可停用探查。

@@ -520,3 +520,5 @@ A: 每次运行约 2-5 分钟，一个月 22 个工作日 = 44-110 分钟，远�
 **祝部署顺利！🎉**
 
 启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。
+
+新闻去重复用 ZhuLinsen/daily_stock_analysis 的 `f697714e` 标题规则，本地保留渠道诊断和行业窗口。相关性过滤后再合并同日副本，保留不同日期、数值和涨跌方向。可选 `NEWS_VERIFY_SOURCE_DATES=true` 并重启，仅为缺日期的白名单 HTTPS 文章补证，每次搜索最多两篇、共用 3 秒预算。冲突、403 或非许可跳转不补日期。恢复默认 false 可停用探查。
