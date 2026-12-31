@@ -96,7 +96,7 @@ def propagate_if_control_exhausted(exc: BaseException) -> None:
 
 # ---------------------------------------------------------------------------
 # issue #86：当前股票任务窗口作用域（ContextVar，随 frozen_target_date 生命周期）。
-# 启用范围内（choice + ENABLE_IFIND_MCP + 合格沪深普通股）的一次股票任务共享
+# 启用 iFinD 日线的合格沪深普通股在一次股票任务内共享
 # 一个完整同源窗口：消费读副本、扩窗整窗重取、失败/迟到结果不覆盖已采用帧。
 # ---------------------------------------------------------------------------
 @dataclass
@@ -114,9 +114,10 @@ class _WindowFrame:
 class _StockWindowScope:
     """一个股票任务的共享窗口持有者；锁保护下的发布/读取/失败/单飞。"""
 
-    def __init__(self, stock: str, as_of: str, refresh: str) -> None:
+    def __init__(self, stock: str, as_of: str, refresh: str, *, http_daily_first: bool = False) -> None:
         self.stock = stock
         self.as_of = as_of
+        self.http_daily_first = http_daily_first
         self.refresh = refresh
         self._lock = RLock()
         self._frame: Optional[_WindowFrame] = None
@@ -321,19 +322,32 @@ _current_stock_window: contextvars.ContextVar[Optional[_StockWindowScope]] = con
 
 
 def open_current_stock_scope(
-    stock_code: str, *, target_date: Optional[date] = None, refresh: str = ""
+    stock_code: str, *, target_date: Optional[date] = None, refresh: str = "",
+    http_daily_first: bool = False,
 ) -> Tuple[contextvars.Token[Any], _StockWindowScope]:
     """随 frozen_target_date 生命周期打开当前股票任务窗口作用域。"""
     scope = _StockWindowScope(
         _history_code_candidates(stock_code)[1],
         cache_session_date(stock_code, target_date).isoformat(),
         refresh,
+        http_daily_first=http_daily_first,
     )
     return _current_stock_window.set(scope), scope
 
 
 def close_current_stock_scope(token: contextvars.Token[Any]) -> None:
     _current_stock_window.reset(token)
+
+
+def ordinary_http_daily_scope(stock_code: str) -> bool:
+    """只授权本次普通分析的目标证券，不扩展到临时补窗或其他证券。"""
+    from src.config import get_config
+
+    scope = _current_stock_window.get()
+    return bool(
+        scope and scope.http_daily_first and get_config().ifind_http_daily_first
+        and scope.stock == _history_code_candidates(stock_code)[1]
+    )
 
 
 def _matching_scope(stock_code: str, required: date) -> Optional[_StockWindowScope]:
@@ -748,6 +762,7 @@ def load_history_df(
         result: Tuple[pd.DataFrame, str] = _get_fetcher_manager().get_daily_data(
             stock_code, days=days, end_date=required.isoformat(),
             constraint_source=constraint_source,
+            **({"from_stock_window": True} if scope and scope.http_daily_first else {}),
         )
         return result
 

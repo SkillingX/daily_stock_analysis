@@ -2031,6 +2031,8 @@ class DataFetcherManager:
         end_date: Optional[str] = None,
         days: int = 30,
         constraint_source: Optional[str] = None,
+        *,
+        from_stock_window: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2047,9 +2049,10 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            from_stock_window: 仅当前个股共享窗口取数传入，同股罗盘等直接调用不继承授权。
             constraint_source: 来源约束（issue #94）。已采用日线窗口未被替换前，
                 换源候选注定被上层跨源整窗一致性保护拒绝；约束生效时只有同名
-                数据源（含 iFinD 预置尝试仅当约束为 ``IfindDailyFetcher``）出站，
+                数据源（含 MCP 或 HTTP 各自的日线来源名）出站，
                 其余候选跳过并在错误摘要中如实记录「未出站」。尝试级预算预留、
                 fallback_to / 数据源切换 / 剩余未尝试计数等预算与诊断均按受约束
                 后的真实候选链计算，不为被排除候选预留或报告。不改变任何候选
@@ -2245,81 +2248,43 @@ class DataFetcherManager:
             )
             raise DataFetchError(error_summary)
 
-        # issue #86：启用且合格（证券 + 日历 + 当前最新已完成交易日口径）时，
-        # iFinD 现金分红前复权日线在既有候选链之前尝试一次；失败/不合格/日历
-        # 不可用/历史目标均不打乱既有候选相对次序，真实原因保留在 errors。
-        # issue #94：来源约束为 IfindDailyFetcher 时才参与，其余约束跳过预置尝试。
-        # issue #91：MCP 预置尝试失败后，标准 HTTP 同口径候选在既有候选链
-        # （东财优先）之前作为第二预置尝试；约束语义与预算诊断与 MCP 相同。
-        # 第十三轮：HTTP 候选的 prepare 提前到 MCP 尝试之前——MCP 失败诊断
-        # 的下一跳按**当前证券（第十九轮段级后为沪深普通股资格段）+ 截止日
-        # 期 + 实际候选可用性（含健康熔断）**计算，非资格证券不误写「下一跳
-        # HTTP」。
-        # 第十四轮：可用性观察改用 `peek_available`（纯读、不消耗 HALF_OPEN
-        # 探测名额）——诊断不得为观察预消费有副作用的出站配额；真正出站的
-        # 取号只发生在 `_attempt_preset_daily_source` 内的一次 `is_available`。
-        http_attempt = None
+        # 日线专用授权不改变财务等深研入口。先过滤固定来源，再按策略排序，
+        # 让实际出站、整窗扩展和失败诊断共同使用同一候选顺序。
         from .ifind_http_daily_adapter import http_preset_scope_active
+        from src.config import get_config
+        from src.services.history_loader import ordinary_http_daily_scope
 
-        # 第二十二轮：HTTP 预置仅个股深研执行上下文参与（`current_research`
-        # 活跃；预警/回测/罗盘/定时任务等非深研调用保持既有候选顺序，零
-        # HTTP 出站）。MCP 预置保持既有行为不动；扩窗换源约束只发生在深研
-        # 上下文内，无「非深研 + 显式约束」的生产调用（已核实），门不构成
-        # 约束路径绕过。
-        if (
-            market == "cn"
-            and http_preset_scope_active()
-            and (
-                not constraint_source or constraint_source == "IfindHttpDailyFetcher"
-            )
-        ):
-            http_attempt = self._prepare_ifind_http_daily_attempt(raw_stock_code, end_date)
-        http_ready = (
-            http_attempt is not None
-            and self._daily_source_health.peek_available(
-                self._daily_health_key(http_attempt[0], market)
-            )
-        )
+        presets: List[Tuple[BaseFetcher, str, str]] = []
         if market == "cn" and (
             not constraint_source or constraint_source == "IfindDailyFetcher"
         ):
-            ifind_attempt = self._prepare_ifind_daily_attempt(raw_stock_code, end_date)
-            if ifind_attempt is not None:
-                # MCP 失败后的实际下一跳（第五轮修正 + 第十三轮精确化）：无
-                # 约束且 HTTP 候选真实可参与（深研上下文 + prepare 通过 +
-                # 熔断可用）时是 HTTP 预置尝试，否则是通用链首源（HTTP 关闭/
-                # 非资格/非深研/熔断时的既有语义）；约束生效时无兜底，不虚构
-                # fallback。
-                if not constraint_source:
-                    mcp_fallback = (
-                        "IfindHttpDailyFetcher"
-                        if http_ready
-                        else (fetchers[0].name if fetchers else None)
-                    )
-                else:
-                    mcp_fallback = None
-                adopted = self._attempt_preset_daily_source(
-                    ifind_attempt[0], ifind_attempt[1], start_date, ifind_attempt[2],
-                    days, errors, market, outer_daily_deadline, fetchers=fetchers,
-                    has_fallback=not constraint_source,
-                    attempt_label=f"现金分红前复权日线（窗口截止 {ifind_attempt[2]}）",
-                    fallback_to=mcp_fallback,
-                )
-                if adopted is not None:
-                    return adopted
-        if http_attempt is not None:
-            # HTTP 失败后的实际下一跳是通用链首源；约束生效时无兜底。
-            http_fallback = (
-                (fetchers[0].name if fetchers else None)
-                if not constraint_source
-                else None
+            mcp_daily = self._prepare_ifind_daily_attempt(raw_stock_code, end_date)
+            if mcp_daily is not None:
+                presets.append(mcp_daily)
+        if (
+            market == "cn"
+            and (not constraint_source or constraint_source == "IfindHttpDailyFetcher")
+            and (http_preset_scope_active() or (from_stock_window and ordinary_http_daily_scope(raw_stock_code)))
+        ):
+            http_daily = self._prepare_ifind_http_daily_attempt(raw_stock_code, end_date)
+            if http_daily is not None:
+                presets.append(http_daily)
+                if getattr(get_config(), "ifind_http_daily_first", False):
+                    presets.reverse()
+
+        for index, (preset, identity, clamped_end) in enumerate(presets):
+            # 诊断只读熔断状态，不消耗 HALF_OPEN 探测名额。
+            next_source = next(
+                (candidate.name for candidate, _, _ in presets[index + 1:]
+                 if self._daily_source_health.peek_available(self._daily_health_key(candidate, market))),
+                fetchers[0].name if fetchers and not constraint_source else None,
             )
+            prefix = "标准 HTTP " if preset.name == "IfindHttpDailyFetcher" else ""
             adopted = self._attempt_preset_daily_source(
-                http_attempt[0], http_attempt[1], start_date, http_attempt[2],
-                days, errors, market, outer_daily_deadline, fetchers=fetchers,
-                has_fallback=not constraint_source,
-                attempt_label=f"标准 HTTP 现金分红前复权日线（窗口截止 {http_attempt[2]}）",
-                fallback_to=http_fallback,
+                preset, identity, start_date, clamped_end, days, errors, market,
+                outer_daily_deadline, fetchers=fetchers, has_fallback=next_source is not None,
+                attempt_label=f"{prefix}现金分红前复权日线（窗口截止 {clamped_end}）",
+                fallback_to=next_source,
             )
             if adopted is not None:
                 return adopted

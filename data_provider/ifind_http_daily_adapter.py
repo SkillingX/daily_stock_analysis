@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """iFinD 标准 HTTP API 现金分红前复权日线候选（issue #91 施工边界）。
 
-在既有 MCP 日线（issue #86）不可用或失败时，于东财等既有候选链之前提供
-标准 HTTP 同口径整窗候选，减少深研日线对东财公开接口的依赖。与 MCP 路径
+默认深研 MCP 失败时提供同口径 HTTP 整窗候选。显式启用日线优先策略后，
+普通个股任务及深研先尝试 HTTP，再按既有资格回退。与 MCP 路径
 复用同一套资格边界（证券身份、严格交易日历全窗口、Decimal 金融口径、
 跨字段不变式、空值/停牌不放宽），差异仅在传输与元数据来源：
 
@@ -394,17 +394,7 @@ def http_financial_participation_active() -> bool:
 
 
 def http_preset_scope_active() -> bool:
-    """HTTP 候选（manager 预置与读取范围贡献）仅个股深研执行上下文参与。
-
-    判定复用 ``current_research``（ResearchRun 上下文变量，第二十二轮）：
-    个股深研编排经 ``run.bind()`` 设置并随线程/任务传播（扩窗换源约束同在
-    该上下文内）。设置点核实清单——个股深研编排器（``orchestrator.bind``）
-    与深研服务入口是个股深研语境；板块分析在 LLM 调用线程内 set
-    （``sector_analysis_service``），与日线获取线程隔离，不把板块分析误判
-    为个股深研；预警/回测/罗盘/定时任务等非深研链路无 ResearchRun。新增
-    ResearchRun 设置点时须复审本判定。非深研调用返回 False：HTTP 预置不
-    出站、读取范围不由 HTTP 贡献（MCP 语义独立、保持原样）。
-    """
+    """原有深研范围，亦供财务等非日线入口使用。"""
     from src.core.research_run import current_research
 
     return current_research.get() is not None

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 新增默认关闭的 `IFIND_HTTP_DAILY_FIRST`，手动普通个股分析和个股深研可优先用 iFinD 标准 HTTP 日线，保留同源扩窗和原有降级顺序。
+
 - [修复] 普通个股与 Agent 趋势分析按交易所本地日期对齐历史日线和盘中报价，避免混合日期类型导致均线计算中断。
 - [文档] 补充 Luna 共用账号和独立深研配置示例，区分智谱套餐搜索与按次计费接口。
 - [修复] 双轨深研拒绝采用拒答和冲突终稿，校验工具续轮推理项，补记嵌套错误用量，并隔离回滚 Chat 后的在途任务与生成缓存。

@@ -2540,3 +2540,35 @@ def test_disabled_mode_rejects_http_ifind_contaminated_cache(monkeypatch, offlin
     _df, source = H.load_history_df("600519", days=30, target_date=LATEST_SESSION)
     assert source == "LegacyOneFetcher"
     assert len(manager.calls) == 1
+
+
+@pytest.mark.parametrize("http_first", [False, True])
+def test_short_history_still_reaches_trend_analyzer(monkeypatch, offline, http_first):
+    from src.config import get_config
+    from src.stock_analyzer import StockTrendAnalyzer
+
+    pipeline = _pipeline(monkeypatch, _FakeDb([]), _FakeManager([]), http_only=http_first)
+    pipeline.config = get_config()
+    pipeline.config.ifind_http_daily_first = http_first
+    pipeline.trend_analyzer = StockTrendAnalyzer()
+    token, scope = H.open_current_stock_scope(
+        "600519", target_date=LATEST_SESSION, http_daily_first=http_first
+    )
+    try:
+        source = "IfindHttpDailyFetcher" if http_first else "IfindDailyFetcher"
+        scope.adopt_and_serve(H._history_records(std_frame(30)), source)
+        assert pipeline._compute_trend("600519", "sample", None) is not None
+    finally:
+        H.close_current_stock_scope(token)
+
+
+def test_short_legacy_mcp_window_keeps_original_prefetch_cost(monkeypatch, offline):
+    manager = _FakeManager([])
+    pipeline = _pipeline(monkeypatch, _FakeDb([]), manager)
+    token, scope = _open_scope()
+    try:
+        scope.adopt_and_serve(H._history_records(std_frame(123)), "IfindDailyFetcher")
+        pipeline._ensure_agent_history("600519", min_days=240)
+        assert not manager.calls
+    finally:
+        H.close_current_stock_scope(token)

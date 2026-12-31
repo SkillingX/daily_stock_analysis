@@ -164,6 +164,7 @@ class StockAnalysisPipeline:
         daily_market_context_enabled: Optional[bool] = None,
         daily_market_context_allow_generate: bool = True,
         compass_snapshot_write: bool = False,
+        scheduled_run: bool = False,
     ):
         """
         初始化调度器
@@ -177,6 +178,7 @@ class StockAnalysisPipeline:
         self.source_message = source_message
         self.query_id = query_id
         self.trace_id = trace_id or query_id
+        self.scheduled_run = scheduled_run
         self.query_source = self._resolve_query_source(query_source)
         self.save_context_snapshot = (
             self.config.save_context_snapshot
@@ -305,9 +307,7 @@ class StockAnalysisPipeline:
                 code, current_time=current_time
             )
 
-            # issue #86：启用范围内（choice + ENABLE_IFIND_MCP + 合格沪深普通股）
-            # 不再做「DB 有当日数据就跳过」的断点续传捷径——整个完整同源窗口经
-            # 共享入口一次取得并照常落库存档；未启用/不合格标的保持原行为。
+            # iFinD 使用任务内完整同源窗口，不走 DB 断点捷径。存储层排除 HTTP 日线。
             from data_provider.ifind_daily_adapter import ifind_daily_read_scope
 
             if ifind_daily_read_scope(code):
@@ -1352,7 +1352,16 @@ class StockAnalysisPipeline:
 
         if ifind_daily_read_scope(code):
             try:
-                if current_window_frame(code, min_rows=min_days) is not None:
+                from data_provider.ifind_http_daily_adapter import is_ifind_http_daily_source
+
+                window = current_window_frame(code, min_rows=min_days)
+                # 趋势允许短历史。仅 HTTP 优先的 Agent 补足请求交给
+                # load_history_df 按真实需求跨度判断，不能把跨过昨天当成已覆盖。
+                if window is not None and (
+                    len(window[0]) >= min_days
+                    or not getattr(self.config, "ifind_http_daily_first", False)
+                    or not is_ifind_http_daily_source(window[1])
+                ):
                     logger.debug("[%s] Agent history: shared window covers %d rows", code, min_days)
                     return
             except ResearchStopped:
@@ -3412,8 +3421,16 @@ class StockAnalysisPipeline:
         from data_provider.ifind_daily_adapter import ifind_daily_read_scope
 
         scope_token = None
-        if ifind_daily_read_scope(code):
-            scope_token = open_current_stock_scope(code, target_date=frozen_td)[0]
+        # 定时入口同样标记为 cli，需要单独排除。未知入口不扩大出站范围。
+        ordinary_http = (
+            getattr(self, "query_source", None) in ("web", "api", "bot", "cli")
+            and not getattr(self, "scheduled_run", False)
+            and bool(getattr(self.config, "ifind_http_daily_first", False))
+        )
+        if ifind_daily_read_scope(code, opening_http_analysis=ordinary_http):
+            scope_token = open_current_stock_scope(
+                code, target_date=frozen_td, http_daily_first=ordinary_http
+            )[0]
         effective_query_id = (
             analysis_query_id or getattr(self, "query_id", None) or uuid.uuid4().hex
         )

@@ -128,6 +128,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": True, "is_required": False, "is_editable": False,
         "default_value": "", "options": [], "validation": {}, "display_order": 16,
     },
+    "ENABLE_IFIND_HTTP_API": {
+        "title": "启用 iFinD 标准 HTTP API",
+        "description": "需 Choice 策略和 HTTP 刷新令牌。启用既有 HTTP 候选，普通个股日线优先策略另行选择。修改后重启进程。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 16,
+    },
+    "IFIND_HTTP_DAILY_FIRST": {
+        "title": "个股日线优先使用 iFinD HTTP",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。仅手动普通个股分析与深研日线优先 HTTP，调度和财务不变。修改后重启进程。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 16,
+    },
     "IFIND_HTTP_REFRESH_TOKEN": {
         "title": "iFinD标准HTTP刷新令牌", "description": "标准 HTTP 日线候选凭据（issue #91；候选默认不出站）。长期有效（网页版超级命令账号详情可获取）；配置后进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。仅本机私有.env或部署凭据注入，修改后重启进程。",
         "category": "data_source", "data_type": "string", "ui_control": "password",
@@ -147,7 +161,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "default_value": "30", "options": [], "validation": {"min": 0.1}, "display_order": 17,
     },
     "DATA_SOURCE_PROFILE": {
-        "title": "研究数据来源策略", "description": "legacy 保持上游兼容；choice 使用原生 SDK，停止 MX/Choice MCP/Fuyao；iFinD需显式ENABLE_IFIND_MCP启用。安装 SDK 后配置账号密码（服务器推荐）；未配置账密时使用本机已激活设备文件。修改后重启进程。",
+        "title": "研究数据来源策略", "description": "legacy 保持上游兼容；choice 使用原生 SDK，停止 MX/Choice MCP/Fuyao；iFinD MCP 与标准 HTTP 分别由 ENABLE_IFIND_MCP、ENABLE_IFIND_HTTP_API 启用。安装 SDK 后配置账号密码（服务器推荐）；未配置账密时使用本机已激活设备文件。修改后重启进程。",
         "category": "data_source", "data_type": "string", "ui_control": "select",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "legacy", "options": [{"value": "legacy", "label": "上游兼容"}, {"value": "choice", "label": "Choice 原生"}],

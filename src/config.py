@@ -1049,10 +1049,11 @@ class Config:
     ifind_mcp_endpoint: Optional[str] = None  # 同花顺 iFinD MCP endpoint
     ifind_mcp_token: Optional[str] = None  # iFinD MCP Authorization token
     ifind_mcp_timeout_seconds: float = 30.0  # iFinD MCP 调用超时
-    # iFinD 标准 HTTP API 日线候选（issue #91）：MCP 日线失败后、东财兜底之前
-    # 的同口径整窗候选。凭据与 MCP token 独立，互不混用；默认关。唯一凭据
+    # 默认保留深研 MCP → HTTP 日线顺序。显式选择 HTTP 优先才扩展到手动普通任务。
+    # 凭据与 MCP token 独立，互不混用。唯一凭据
     # IFIND_HTTP_REFRESH_TOKEN（长期有效，网页版超级命令账号详情可获取）：
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
+    ifind_http_daily_first: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1604,6 +1605,8 @@ class Config:
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_daily_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_DAILY_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.enable_ifind_http_api:
             if self.data_source_profile != "choice":
                 raise ValueError("ENABLE_IFIND_HTTP_API requires DATA_SOURCE_PROFILE=choice")
@@ -2144,6 +2147,7 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
             enable_ifind_http_api=parse_env_bool(os.getenv("ENABLE_IFIND_HTTP_API"), default=False),
             ifind_http_refresh_token=os.getenv("IFIND_HTTP_REFRESH_TOKEN") or None,
             ifind_http_timeout_seconds=float(
@@ -3383,6 +3387,8 @@ class Config:
             # 第二十四轮：该 HTTP 段仅保留在全局契约（深研报告/维度缓存身份
             # 不变）；与日线口径无关的普通财务缓存身份见
             # ``financial_cache_contract``，不再随 HTTP 开关翻转失效。
+            if self.enable_ifind_http_api and self.ifind_http_daily_first:
+                return contract + "-ifind-http-daily-first-v1"
             return contract + ("-ifind-http-daily-v1" if self.enable_ifind_http_api else "")
         return "legacy"
 
