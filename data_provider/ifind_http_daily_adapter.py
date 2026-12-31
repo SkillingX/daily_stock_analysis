@@ -1519,6 +1519,10 @@ def _parse_finance_table(
     # （供应商对未披露期可能回退旧值，值本身不可信；没有供应商正证据不得
     # 宣称「确定未披露」，issue #109 复审）；晚于今日/不晚于报告期同样拒绝。
     if disclosed_at is None:
+        # 仅年报专项的完整空行。缺列、占位符或有数值却缺披露日仍属异常。
+        if (specs == _ANNUAL_FIELD_SPECS and disclosed_raw == [None]
+                and all(table.get(indicator) == [None] for _, indicator, *_ in specs)):
+            raise SourceReadError("ifind", "period_unknown")
         logger.warning(
             "ifind http finance %s %s 披露日缺失，该期按未知拒绝采纳", identity, period,
         )
@@ -1913,6 +1917,7 @@ def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> D
 
     - **候选窗取 ``limit+2`` 期**（沿用既有 Choice 年报候选窗），取得满
       ``limit`` 份已披露年报即止——1~4 月最新财年确未披露时不漏取更早年；
+      1~4 月上一年披露日及七项指标均明确返回 [None] 时仅标记待确认。
       取满四份后不再把多余候选记为预期缺口；
     - **期次级响应矛盾（含回显 FDREPORT/FL 不符、证券归属错乱、披露未知、
       整期无值）**：该期按 ``invalid_response`` 记缺口并继续更早候选；
@@ -1950,6 +1955,7 @@ def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> D
     floor = api_deadline - _HTTP_PARSE_STAGE_SECONDS
     years: List[Dict[str, Any]] = []
     missing: List[Dict[str, str]] = []
+    pending_year: Optional[int] = None
     listing: List[str] = []
     deadline_token = request_deadline.set(api_deadline)
     try:
@@ -1985,10 +1991,14 @@ def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> D
             except SourceReadError as exc:
                 if exc.reason_code == "pre_listing":
                     continue
-                if exc.reason_code == "invalid_response":
+                if exc.reason_code == "period_unknown" and offset == 0 and today.month <= 4:
+                    # 常规窗口仅决定是否必须覆盖，不推断已披露或未披露。
+                    pending_year = today.year - 1
+                    continue
+                if exc.reason_code in ("invalid_response", "period_unknown"):
                     # 期次级响应矛盾（回显/身份/披露未知/无值）：记缺口并
                     # 继续更早候选。
-                    missing.append({"period": report_date, "reason": exc.reason_code})
+                    missing.append({"period": report_date, "reason": "invalid_response"})
                     continue
                 if years:
                     # 已有合格年度后遭遇供应商硬失败（配额/认证/权限等）：
@@ -2046,6 +2056,7 @@ def ifind_http_annual_series(code: str, limit: int = 4, *, deadline: float) -> D
         )
         return {
             "years": years,
+            "pending_annual_year": pending_year,
             "missing": missing,
             "status": status,
             "listed_at": listing[0] if listing else None,
