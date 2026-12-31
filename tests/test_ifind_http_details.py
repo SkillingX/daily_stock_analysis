@@ -34,6 +34,11 @@ def sample(monkeypatch):
     monkeypatch.setattr(IfindFetcher, "query", lambda *a, **kw: pytest.fail("disabled MCP"))
     state = SimpleNamespace(cfg=cfg, calls=[], mutate=None, manager=DataFetcherManager())
 
+    # This manager already owns its AkShare adapter before _stub_capital_chain
+    # replaces the constructor. Keep unrelated earnings/dividend calls offline.
+    monkeypatch.setattr(state.manager._fundamental_adapter, "_call_df_candidates",
+                        lambda candidates: (None, None, ["test:offline"]))
+
     def wire(url, headers, body, *, label):
         params = json.loads(body)
         request = {v["indicator"]: v["indiparams"] for v in params["indipara"]}

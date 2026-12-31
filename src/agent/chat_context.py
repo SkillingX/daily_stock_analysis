@@ -21,6 +21,7 @@ from src.agent.provider_trace import (
     strip_trace_metadata,
     trace_model_matches,
 )
+from src.llm.attempt import ENTRY_AGENT, attempt_scope_if_unbound, last_attempt
 from src.llm.usage import should_persist_usage_telemetry
 from src.storage import get_db, persist_llm_usage
 
@@ -292,13 +293,18 @@ def _build_visible_history_state(
         candidate_tokens,
         trigger_tokens,
     )
-    summary_text, response = _generate_summary(
-        llm_adapter=llm_adapter,
-        config=config,
-        previous_summary=previous_summary,
-        to_summarize=to_summarize,
-        max_tokens=preset.summary_target_tokens,
-    )
+    previous = last_attempt.set(None)
+    try:
+        summary_text, response = _generate_summary(
+            llm_adapter=llm_adapter,
+            config=config,
+            previous_summary=previous_summary,
+            to_summarize=to_summarize,
+            max_tokens=preset.summary_target_tokens,
+        )
+        summary_attempt = last_attempt.get()
+    finally:
+        last_attempt.reset(previous)
     if summary_text:
         new_covered_message_id = max(msg.id for msg in to_summarize)
         estimated_tokens = estimate_text_tokens(summary_text, config)
@@ -310,7 +316,8 @@ def _build_visible_history_state(
             estimated_tokens=estimated_tokens,
         )
         usage = getattr(response, "usage", {}) or {}
-        if should_persist_usage_telemetry(usage):
+        # Keep the compatibility write only when this call has no native audit row.
+        if (summary_attempt is None or summary_attempt.usage_record_id is None) and should_persist_usage_telemetry(usage):
             persist_llm_usage(
                 usage,
                 getattr(response, "model", "") or get_effective_agent_primary_model(config) or "unknown",
@@ -390,12 +397,13 @@ def _generate_summary(
     max_tokens: int,
 ) -> Tuple[Optional[str], Any]:
     try:
-        response = llm_adapter.call_text(
-            build_summary_messages(previous_summary, to_summarize),
-            temperature=0,
-            max_tokens=max_tokens,
-            timeout=SUMMARY_LLM_TIMEOUT_SECONDS,
-        )
+        with attempt_scope_if_unbound(ENTRY_AGENT, "chat_summary"):
+            response = llm_adapter.call_text(
+                build_summary_messages(previous_summary, to_summarize),
+                temperature=0,
+                max_tokens=max_tokens,
+                timeout=SUMMARY_LLM_TIMEOUT_SECONDS,
+            )
     except Exception as exc:
         logger.warning("Conversation summary LLM call raised: %s", exc)
         return None, None
