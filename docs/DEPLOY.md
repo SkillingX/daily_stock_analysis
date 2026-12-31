@@ -518,3 +518,5 @@ A: 每次运行约 2-5 分钟，一个月 22 个工作日 = 44-110 分钟，远�
 ---
 
 **祝部署顺利！🎉**
+
+启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。

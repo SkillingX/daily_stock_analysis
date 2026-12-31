@@ -501,3 +501,5 @@ A: Each run takes about 2-5 minutes, 22 workdays per month = 44-110 minutes, wel
 ---
 
 **Wishing you a smooth deployment!**
+
+For local announcement metadata only, enable the choice profile and standard iFinD HTTP credentials, set `IFIND_HTTP_ANNOUNCEMENTS=true` and restart. Disabled by default. No PDF download or forwarding to models.

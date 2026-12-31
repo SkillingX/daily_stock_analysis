@@ -1060,6 +1060,7 @@ class Config:
     ifind_http_financial_first: bool = False
     ifind_http_profile_first: bool = False
     ifind_http_details_first: bool = False
+    ifind_http_announcements: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1621,6 +1622,8 @@ class Config:
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_announcements and not self.ifind_http_eligible:
+            raise ValueError("IFIND_HTTP_ANNOUNCEMENTS requires choice profile and configured iFinD HTTP")
         if self.ifind_http_details_first and not self.enable_ifind_http_api:
             raise ValueError("IFIND_HTTP_DETAILS_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_profile_first and not self.enable_ifind_http_api:
@@ -2178,6 +2181,7 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_announcements=parse_env_bool(os.getenv("IFIND_HTTP_ANNOUNCEMENTS"), default=False),
             ifind_http_details_first=parse_env_bool(os.getenv("IFIND_HTTP_DETAILS_FIRST"), default=False),
             ifind_http_profile_first=parse_env_bool(os.getenv("IFIND_HTTP_PROFILE_FIRST"), default=False),
             ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),

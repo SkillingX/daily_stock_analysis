@@ -945,6 +945,7 @@ def compose_report_run_metadata(
     query_id: Optional[str],
     stock_code: Optional[str],
     adopted_news: Optional[List[Dict[str, Any]]] = None,
+    announcements: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """组合 version=1 的 run_metadata 信封（本模块契约的持久化形状）。
 
@@ -958,6 +959,7 @@ def compose_report_run_metadata(
         "news": dict(news_outcome),
         "adopted_quote_fields": quote_provenance,
         "adopted_news": list(adopted_news or []),
+        **({"announcements": announcements} if announcements is not None else {}),
         "generated_at": _utc_now_iso(),
     }
 

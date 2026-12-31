@@ -53,7 +53,7 @@ def business_stream(*, usage: bool = True, finish: str = "completed") -> dict[st
     ]}
 
 
-def test_report_admission_history_and_cache(isolated_report: Route, tmp_path: Path) -> None:
+def test_report_admission_history_and_cache(isolated_report: Route, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real SSE report and subsequent reads share a single provider receipt."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -62,6 +62,19 @@ def test_report_admission_history_and_cache(isolated_report: Route, tmp_path: Pa
 
     load, state = isolated_report
     config = load()
+    config.ifind_http_announcements = True
+    config.enable_ifind_http_api = True
+    config.ifind_http_refresh_token = "fixture"
+    config.data_source_profile = "choice"
+    from data_provider import ifind_http_daily_adapter as http
+    posts = []
+    monkeypatch.setattr(http, "_resolve_access_token", lambda *a, **kw: "fixture")
+
+    def catalog(*args, **kw):
+        posts.append(kw["label"])
+        return 200, b'{"errorcode":0,"tables":[],"dataVol":0}'
+
+    monkeypatch.setattr(http, "_http_api_curl_post", catalog)
     config.litellm_model = config.agent_litellm_model = ""
     config._agent_mode_explicit = False
     assert not config.is_agent_available()
@@ -83,6 +96,9 @@ def test_report_admission_history_and_cache(isolated_report: Route, tmp_path: Pa
         assert client.get(path + "/dims").json()["data"]["model_usage"] == usage
         cached = _sse_events(client.post("/generate/stream", json=body))[-1]
         assert cached["cache_hit"] and cached["model_usage"] == usage
+        assert posts == ["announcements"]
+        assert cached["announcements"] == done["announcements"] == client.get(path).json()["data"]["announcements"]
+        assert done["announcements"]["status"] == "empty"
         assert cached["run_id"] != usage["origin_run_id"] and state["count"] == 1
         load(api_key="")
         rejected = _sse_events(client.post("/generate/stream", json=body))

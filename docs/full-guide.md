@@ -1673,3 +1673,5 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - Agent 可通过 `get_portfolio_snapshot` 获取面向账户的紧凑持仓摘要，默认包含精简风险块，适合控制 Token 开销。
 - 可选参数包括 `account_id`、`cost_method`、`as_of`、`include_positions`、`include_risk`。
 - 若风险块生成失败，快照仍会返回；若当前环境未启用持仓模块，工具会返回结构化 `not_supported`。
+
+启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。

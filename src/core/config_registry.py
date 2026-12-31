@@ -156,6 +156,12 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,
     },
+    "IFIND_HTTP_ANNOUNCEMENTS": {
+        "title": "iFinD 公告目录", "description": "仅报告目录，需配置标准 HTTP，不下载正文或转发模型。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 16,
+    },
     "IFIND_HTTP_DETAILS_FIRST": {
         "title": "主营分产品与十大股东优先使用 iFinD HTTP",
         "description": "需启用 ENABLE_IFIND_HTTP_API。核对同财期合并报表、股东排名和披露日。修改后重启进程。",
