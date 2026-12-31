@@ -231,7 +231,7 @@ journalctl -u stock-analyzer -f
 | `MARKET_REVIEW_ENABLED` | `true` | 是否启用大盘复盘 |
 | `ANSPIRE_API_KEYS` | - | Anspire 大模型网关（推荐） |
 | `AIHUBMIX_KEY` | - | AIHubMix 一 Key 多模型（推荐） |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `MINIMAX_API_KEYS` | - | MiniMax Coding Plan Web Search（可选） |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | - | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求（仅指搜索；`ANSPIRE_API_KEYS` 仍用于 Anspire 大模型网关） |
 
@@ -432,7 +432,7 @@ git push -u origin main
 | `CUSTOM_WEBHOOK_URLS` | 自定义 Webhook（多个逗号分隔） | 可选* |
 | `STOCK_LIST` | 自选股列表，如 `600519,300750` | ✅ |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | 可选 |
-| `CODING_PLAN_SEARCH_PROVIDER` / `LLM_ZHIPU_API_KEY` | `minimax`（默认）或 `zhipu`；`zhipu` 复用 `LLM_ZHIPU_API_KEY`，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` / `LLM_ZHIPU_API_KEY` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求（仅指搜索；`ANSPIRE_API_KEYS` 仍用于 Anspire 大模型网关） | 已停用 |
 | `TUSHARE_TOKEN` | Tushare Token | 可选 |
 | `GEMINI_MODEL` | 模型名称（默认 gemini-2.0-flash） | 可选 |
@@ -518,3 +518,9 @@ A: 每次运行约 2-5 分钟，一个月 22 个工作日 = 44-110 分钟，远�
 ---
 
 **祝部署顺利！🎉**
+
+启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。
+
+新闻去重复用 ZhuLinsen/daily_stock_analysis 的 `f697714e` 标题规则，本地保留渠道诊断和行业窗口。相关性过滤后再合并同日副本，保留不同日期、数值和涨跌方向。可选 `NEWS_VERIFY_SOURCE_DATES=true` 并重启，仅为缺日期的白名单 HTTPS 文章补证，每次搜索最多两篇、共用 3 秒预算。冲突、403 或非许可跳转不补日期。恢复默认 false 可停用探查。
+
+仅 volc 需要 VOLC_SEARCH_API_KEY 和正数 VOLC_SEARCH_DAILY_LIMIT。ZHIPU_FALLBACK_DAILY_LIMIT 与 LLM_ZHIPU_API_KEY 可授权瞬时失败后备一次。两项日上限默认 0，各进程需共用 SQLite 文件和限额。回滚先清零、恢复原渠道并重启全部进程。

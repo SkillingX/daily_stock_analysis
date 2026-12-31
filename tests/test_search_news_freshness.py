@@ -15,13 +15,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-# Mock newspaper before search_service import (optional dependency)
-if "newspaper" not in sys.modules:
-    mock_np = MagicMock()
-    mock_np.Article = MagicMock()
-    mock_np.Config = MagicMock()
-    sys.modules["newspaper"] = mock_np
-
 from src.search_service import SearchResponse, SearchResult, SearchService
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,

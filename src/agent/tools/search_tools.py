@@ -31,6 +31,19 @@ def _get_search_service():
     return get_search_service()
 
 
+def _web_unavailable() -> dict[str, Any]:
+    # 只告知能力边界，不把目录标题、序号或临时链接带回模型。
+    from src.config import get_config
+
+    result: dict[str, Any] = {
+        "error": "No search engine available (no API keys configured)",
+        "error_category": "unavailable", "success": False,
+    }
+    if getattr(get_config(), "ifind_http_announcements", False):
+        result["announcement_scope"] = "local_report_only"
+    return result
+
+
 def _canonical_search_code(stock_code: str) -> str:
     from data_provider.base import canonical_stock_code, normalize_stock_code
 
@@ -96,11 +109,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict[str, Any
     service = _get_search_service()
 
     if not service.is_available:
-        return {
-            "error": "No search engine available (no API keys configured)",
-            "error_category": "unavailable",
-            "success": False,
-        }
+        return _web_unavailable()
 
     response = service.search_stock_news(stock_code, stock_name, max_results=5)
 
@@ -201,11 +210,7 @@ def _handle_search_comprehensive_intel(
     service = _get_search_service()
 
     if not service.is_available:
-        return {
-            "error": "No search engine available (no API keys configured)",
-            "error_category": "unavailable",
-            "success": False,
-        }
+        return _web_unavailable()
 
     intel_results = service.search_comprehensive_intel(
         stock_code=stock_code,

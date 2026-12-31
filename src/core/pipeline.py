@@ -65,6 +65,7 @@ from src.report_language import (
 )
 from src.schemas.decision_action import localize_action_label
 from src.search_service import SearchService
+from data_provider.ifind_announcements import report_catalog
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import (
@@ -221,6 +222,8 @@ class StockAnalysisPipeline:
                 brave_keys=self.config.brave_api_keys,
                 serpapi_keys=self.config.serpapi_keys,
                 minimax_keys=self.config.minimax_api_keys,
+                search_config=self.config,
+                verify_source_dates=getattr(self.config, "news_verify_source_dates", False),
                 coding_plan_search_provider=self.config.coding_plan_search_provider,
                 zhipu_api_key=self.config.zhipu_api_key,
                 searxng_base_urls=self.config.searxng_base_urls,
@@ -850,6 +853,7 @@ class StockAnalysisPipeline:
                     # issue #175：同时冻结本次采用的资讯证据（adopted_news），
                     # 原子地随报告一次写入；零采用为空列表（已知），非缺键。
                     report_run_metadata = compose_report_run_metadata(
+                        announcements=report_catalog(code, self.config),
                         news_outcome=news_outcome,
                         quote_provenance=build_adopted_quote_provenance(
                             enhanced_context.get("realtime"),
@@ -1797,6 +1801,7 @@ class StockAnalysisPipeline:
                         stock_code=code,
                     )
                     agent_run_metadata = compose_report_run_metadata(
+                        announcements=report_catalog(code, self.config),
                         news_outcome=build_news_outcome_from_agent_log(
                             agent_tool_calls_log
                         ),

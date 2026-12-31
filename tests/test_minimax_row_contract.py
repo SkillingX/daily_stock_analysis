@@ -265,3 +265,9 @@ class TestSearchResponseMetadataPreservation:
             ranked, log_scope="t",
         )
         assert ctx.malformed_rows == 5
+
+
+def test_signed_result_rejected_on_rollback(monkeypatch):
+    response = _run_minimax(monkeypatch, [_good("公告", "https://www.sse.com.cn/a?sig=private")])
+    assert not response.success and response.malformed_rows == 1
+    assert "private" not in str(response)

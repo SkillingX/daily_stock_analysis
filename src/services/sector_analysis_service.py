@@ -3455,7 +3455,8 @@ def _probe_no_evidence(url: str) -> "ArticleDateEvidence":
     )
 
 
-def _probe_article_date_evidence(url: str, budget: ReportBudget
+def _probe_article_date_evidence(url: str, budget: ReportBudget, *,
+                                 allow_url: Optional[Callable[[str], bool]] = None,
                                  ) -> Tuple["ArticleDateEvidence", Optional[str],
                                             Optional[str]]:
     """有界文章日期证据探查（显式错误分类；同一线程同一取数截止）。
@@ -3516,8 +3517,18 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
         response: Optional[requests.Response] = None
         while True:
             budget.require_fetch()
+            if allow_url is not None and not allow_url(current_url):
+                return _probe_no_evidence(url), "source_invalid:unapproved_host", None
+            # Suppress requests' eager Response.next body read on redirects.
+            locations: list[str] = []
+
+            def take_location(reply: requests.Response, **kwargs: Any) -> None:
+                if reply.is_redirect:
+                    locations.append(reply.headers.pop("Location"))
+
             response = requests.get(
                 current_url,
+                hooks={"response": take_location},
                 stream=True,
                 timeout=max(min(5.0, budget.fetch_remaining()), 0.1),
                 allow_redirects=False,
@@ -3529,7 +3540,7 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
                 },
             )
             if response.status_code in (301, 302, 303, 307, 308):
-                location = str(response.headers.get("Location", "") or "")
+                location = locations[0] if locations else str(response.headers.get("Location", "") or "")
                 response.close()
                 hops += 1
                 if hops > 5:
@@ -3540,7 +3551,10 @@ def _probe_article_date_evidence(url: str, budget: ReportBudget
                         "redirect_escaped:missing_location"), None
                 from urllib.parse import urljoin
 
-                current_url = urljoin(response.url, location)
+                try:
+                    current_url = urljoin(response.url, location)
+                except ValueError:
+                    return _probe_no_evidence(url), "redirect_escaped:invalid_location", None
                 hop_ok, hop_reason = sector_research.validate_public_http_url(
                     current_url,
                 )
@@ -3745,6 +3759,7 @@ def _catalysts_pillar(board_name: str, *, budget: ReportBudget,
                         query, sector_research.CATALYST_SEARCH_LIMIT,
                         days=search_days,
                     )
+                    provider_name = getattr(resp, "provider", None) or provider_name
                 except BudgetExhausted:
                     raise
                 except requests.RequestException as exc:

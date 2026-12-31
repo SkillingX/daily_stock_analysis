@@ -154,7 +154,7 @@ daily_stock_analysis/
 | Secret 名称 | 说明 | 必填 |
 |------------|------|:----:|
 | `STOCK_LIST` | 自选股代码，如 `600519,300750,002594` | ✅ |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search（结构化搜索结果） | 可选 |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求，不再按可用搜索渠道展示 | 已停用 |
 | `TUSHARE_TOKEN` | [Tushare Pro](https://tushare.pro/weborder/#/login?reg=834638 ) Token | 可选 |
@@ -324,7 +324,7 @@ daily_stock_analysis/
 
 | 变量名 | 说明 | 必填 |
 |--------|------|:----:|
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）或 `zhipu`；仅替代套餐搜索位置，详见 [套餐搜索配置](coding-plan-search.md) | 可选 |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax`（默认）、`zhipu` 或 `volc`，详见[搜索配置](coding-plan-search.md) | 可选 |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search（结构化搜索结果） | 可选 |
 | `SOCIAL_SENTIMENT_API_KEY` / `SOCIAL_SENTIMENT_API_URL` | 已停用（社区评价关闭，残留配置仅兼容读取，不触发请求） | 已停用 |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 已停用：搜索渠道已收敛为套餐入口，残留配置仅兼容读取，不触发请求，不再按可用搜索渠道展示 | 已停用 |
@@ -1673,3 +1673,9 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - Agent 可通过 `get_portfolio_snapshot` 获取面向账户的紧凑持仓摘要，默认包含精简风险块，适合控制 Token 开销。
 - 可选参数包括 `account_id`、`cost_method`、`as_of`、`include_positions`、`include_risk`。
 - 若风险块生成失败，快照仍会返回；若当前环境未启用持仓模块，工具会返回结构化 `not_supported`。
+
+启用本地公告目录需显式配置 `IFIND_HTTP_ANNOUNCEMENTS=true` 并重启，默认关闭，详见 [iFinD 接入说明](ifind-mcp-integration.md)。
+
+新闻去重复用 ZhuLinsen/daily_stock_analysis 的 `f697714e` 标题规则，本地保留渠道诊断和行业窗口。相关性过滤后再合并同日副本，保留不同日期、数值和涨跌方向。可选 `NEWS_VERIFY_SOURCE_DATES=true` 并重启，仅为缺日期的白名单 HTTPS 文章补证，每次搜索最多两篇、共用 3 秒预算。冲突、403 或非许可跳转不补日期。恢复默认 false 可停用探查。
+
+仅 volc 需要 VOLC_SEARCH_API_KEY 和正数 VOLC_SEARCH_DAILY_LIMIT。ZHIPU_FALLBACK_DAILY_LIMIT 与 LLM_ZHIPU_API_KEY 可授权瞬时失败后备一次。两项日上限默认 0，各进程需共用 SQLite 文件和限额。回滚先清零、恢复原渠道并重启全部进程。

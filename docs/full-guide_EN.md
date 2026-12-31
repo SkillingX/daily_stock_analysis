@@ -146,7 +146,7 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | Secret Name | Description | Required |
 |------------|------|:----:|
 | `STOCK_LIST` | Watchlist codes, e.g., `600519,300750,002594` | ✅ |
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. [Setup](coding-plan-search.md). | Optional |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` (default), `zhipu` or `volc`. [Setup](coding-plan-search.md) | Optional |
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search (structured search results) | Optional |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and does not trigger requests | Retired |
 | `TUSHARE_TOKEN` | [Tushare Pro](https://tushare.pro/weborder/#/login?reg=834638) Token | Optional |
@@ -285,7 +285,7 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 
 | Variable | Description | Required |
 |--------|------|:----:|
-| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` or `zhipu`; replaces the subscription-search slot only, reuses `LLM_ZHIPU_API_KEY`. [Setup](coding-plan-search.md). | Optional |
+| `CODING_PLAN_SEARCH_PROVIDER` | `minimax` (default), `zhipu` or `volc`. [Setup](coding-plan-search.md) | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search (structured results) | Optional |
 | `SOCIAL_SENTIMENT_API_KEY` / `SOCIAL_SENTIMENT_API_URL` | Retired (community evaluation closed; residual config is read for compatibility only, no requests). | Retired |
 | `ANSPIRE_API_KEYS` / `SERPAPI_API_KEYS` / `BOCHA_API_KEYS` / `BRAVE_API_KEYS` / `SEARXNG_BASE_URLS` / `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Retired: search converged to the coding-plan entry; residual config is read for compatibility only and does not trigger requests | Retired |
@@ -1481,3 +1481,9 @@ Within deep research, each admitted model call is additionally capped by the exi
 Deep research accepts an optional 32-character lowercase hex `run_id`, returned in `X-Research-Run-Id` and the first SSE `accepted` event. `GET /api/v1/deep-research/runs/{run_id}` exposes the process-local lifecycle; `POST /api/v1/deep-research/runs/{run_id}/cancel` idempotently stops subsequent work. A pending request retains its model capacity and canonical stock deduplication until actual cleanup. `partial_ready` can expose a saved partial artifact before final `done`; cancellation without useful evidence creates no empty report. Closing the page or SSE only detaches the listener: the original accepted job continues into history. Event buffers (128) and terminal receipts (256) are bounded; global authentication applies. There is no restart recovery, cross-process coordination or event replay.
 
 Report chapter counts describe actual completed, incomplete and unselected research, never data accuracy or stock quality. Historical reports without reliable dimension states do not infer completion from `quality_score`; legacy scores retain their structural-validator meaning. “Analysis scope” replaces “economy mode”. Useful facts and citations precede limitations. Missing scoring inputs do not imply an unconnected source; neutral scores and signal eligibility remain unchanged. Missing periods or adjustment conventions mean evidence is not directly comparable, not that an acquired number is wrong. Shared financial templates translate known status/period/unit codes for readers, while original values, reason codes and eligibility remain in dimension JSON. Valuation and independent technical-reference restrictions are unchanged. Page, history, subreports, Markdown and PDF share presentation; known historical formatting is adapted without rewriting files or inventing failure causes. Use `scripts/check_choice_reports.py` with an explicit local `--base-url`, `--code 300260`, `--kind deep-research`, `--timeout 2700` and ignored `--output-dir`; omit `--dims` for full forced-refresh acceptance. It records progress timing and verifies generated/read/downloaded content agrees.
+
+For local announcement metadata only, enable the choice profile and standard iFinD HTTP credentials, set `IFIND_HTTP_ANNOUNCEMENTS=true` and restart. Disabled by default. No PDF download or forwarding to models.
+
+News deduplication follows upstream f697714e after relevance checks, retaining local diagnostics, windows, dates and signed figures. Set `NEWS_VERIFY_SOURCE_DATES=true` and restart to check missing dates on approved HTTPS hosts (two articles, shared three-second budget per search). Conflicts, forbidden redirects and 403 responses do not supply dates. Disable to roll back.
+
+For volc only, configure VOLC_SEARCH_API_KEY and a positive VOLC_SEARCH_DAILY_LIMIT. ZHIPU_FALLBACK_DAILY_LIMIT and LLM_ZHIPU_API_KEY allow one transient-error fallback. Both limits default to zero. Share the same SQLite file and limits across processes. Set both to zero, restore the previous provider and restart all workers to roll back.

@@ -286,14 +286,14 @@ def _handle_search_semianalysis(
 ) -> Dict[str, Any]:
     """检索 SemiAnalysis（semianalysis.com）半导体/AI 一级研究文章，返回带原文 url 的结果。
 
-    复用共享 ``SearchService`` 的 provider（配置 MiniMax 或智谱 Coding Plan 套餐搜索后可用），query
+    复用共享 ``SearchService`` 的 provider（配置 MiniMax、智谱套餐或已授权的火山 Web 搜索后可用），query
     前缀 ``site:semianalysis.com`` 做站点限定；每条结果含 ``url``（可直接填入证据）。
     服务不可用 / 检索失败时返回 ``error``，agent 据此标注「待核验」而非编造。
     """
     provider = _pick_search_provider(_get_search_service())
     if provider is None:
         return {
-            "error": "搜索引擎不可用（未配置 MiniMax 或智谱 Coding Plan 套餐搜索），无法检索 SemiAnalysis，请将相关判断标注「待核验」",
+            "error": "搜索引擎不可用（未配置 MiniMax、智谱套餐或已授权的火山 Web 搜索），无法检索 SemiAnalysis，请将相关判断标注「待核验」",
             "keywords": keywords,
         }
 
@@ -346,7 +346,7 @@ search_semianalysis_tool = ToolDefinition(
         "返回标题/摘要/**原文地址 url**/来源/日期。**半导体 / AI 主题必调**（芯片/SoC、HBM/存储、"
         "先进封装/CoWoS、光刻/设备/材料、晶圆代工、GPU/AI 加速卡、数据中心 AI 硬件、硅光子/CPO/"
         "薄膜铌酸锂、电源/散热等），按主题或卡点环节构造关键词（如『HBM3E supply』『CoWoS capacity』"
-        "『Blackwell GB200』『薄膜铌酸锂 CPO』）。配置 MiniMax 或智谱 Coding Plan 套餐搜索后可用。"
+        "『Blackwell GB200』『薄膜铌酸锂 CPO』）。配置 MiniMax、智谱套餐或已授权的火山 Web 搜索后可用。"
     ),
     parameters=[
         ToolParameter(
@@ -423,7 +423,7 @@ def _handle_search_clue_hype(
 ) -> Dict[str, Any]:
     """跨国内财经媒体检索「供应链线索」，返回每源提及情况 + 题材炒作信号强度。
 
-    复用共享 ``SearchService`` provider（配置 MiniMax 或智谱 Coding Plan 套餐搜索后可用）。逐源用
+    复用共享 ``SearchService`` provider（配置 MiniMax、智谱套餐或已授权的火山 Web 搜索后可用）。逐源用
     ``site:`` 限定（全网源不限）调用 ``provider.search()``；**单源异常/失败不拖垮整体**，
     该源计 0 提及、继续其它源。任一源提及线索即题材炒作加分项；提及源越多 hype_signal 越强。
     服务不可用时返回 ``error``，agent 据此标注「待核验」。
@@ -432,10 +432,15 @@ def _handle_search_clue_hype(
     provider = _pick_search_provider(_get_search_service())
     if provider is None:
         return {
-            "error": "搜索引擎不可用（未配置 MiniMax 或智谱 Coding Plan 套餐搜索），无法跨源检索线索，请将炒作信号标注「待核验」",
+            "error": "搜索引擎不可用（未配置 MiniMax、智谱套餐或已授权的火山 Web 搜索），无法跨源检索线索，请将炒作信号标注「待核验」",
             "clue": clue_text,
         }
 
+    if getattr(provider, "name", "") == "Volc":
+        from src.data.stock_mapping import STOCK_NAME_MAP
+        # The clue originates in free-form user input. Only send a public identifier.
+        if clue_text not in STOCK_NAME_MAP and clue_text not in STOCK_NAME_MAP.values():
+            return {"error": "原始线索未外发，请使用公开证券代码或简称，炒作信号待核验"}
     cap = max(1, int(max_results_per_source or _CLUE_HYPE_MAX_PER_SOURCE))
     queried: List[Dict[str, Any]] = []
     mention_sources: List[str] = []
@@ -466,6 +471,10 @@ def _handle_search_clue_hype(
         items = []
         for result in getattr(response, "results", None) or []:
             url = getattr(result, "url", "")
+            if getattr(provider, "name", "") == "Volc":
+                from src.search_service import SearchService
+                if SearchService._normalize_news_publish_date(result.published_date) is None:
+                    continue
             if _is_community_mention(url):
                 continue
             items.append({
