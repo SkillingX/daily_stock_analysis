@@ -310,6 +310,8 @@ def install_real_mcp_mock_http(monkeypatch, *, slow_tool=False, slow_delete=Fals
 
 
 def test_ifind_requested_period_hint_keeps_actual_other_period(monkeypatch):
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     from data_provider.ifind_fundamental_adapter import IfindFetcher, IfindSource
     install_real_mcp_mock_http(monkeypatch)
     adapter = TushareIfindFundamentalAdapter(ifind_source=IfindSource(IfindFetcher(endpoint="https://fixture.invalid", token="fixture", timeout_seconds=1)))

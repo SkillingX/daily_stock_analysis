@@ -149,15 +149,18 @@ def build_sector_dim(
     if (isinstance(industry_record, dict) and industry_record.get("name")
             and hint == str(industry_record["name"]).strip()
             and not industry_record.get("errors")):
+        version = industry_record.get("classification_version")
+        provenance_parts = [f"分类目录 {version}，查询观察日" if version else "分类版本未回显"]
+        if industry_record.get("index_code"):
+            provenance_parts.append(f"行业指数 {industry_record['index_code']}")
         retained_facts.append(RetainedFact(
             tool="industry_ifind",
             label="正式申万行业",
             value=f"{industry_record['name']}（级别 {industry_record.get('level') or '未知'}，代码 {industry_record.get('code') or '未回显'}）",
             source="ifind",
             period=str(industry_record.get("as_of") or ""),
-            qualification="单源事实；分类版本未回显，按未知处理；未独立核验",
+            qualification=f"单源事实；{'，'.join(provenance_parts)}；未独立核验",
         ))
-        provenance_parts = ["分类版本未回显"]
         if not industry_record.get("code"):
             provenance_parts.append("行业代码未回显")
         provenance_note = (

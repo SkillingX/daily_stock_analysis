@@ -137,6 +137,7 @@ class TestGetValidatorConfigGate(unittest.TestCase):
 
     def test_build_sources_with_ifind(self):
         class _Cfg:
+            enable_ifind_mcp = True
             ifind_mcp_endpoint = "https://x"
             ifind_mcp_token = "t"
             ifind_mcp_timeout_seconds = 5.0

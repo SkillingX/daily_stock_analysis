@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlparse
 
 from src.config import Config, get_config
-from src.services.stock_code_utils import normalize_code
+from src.services.stock_code_utils import normalize_research_code
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
@@ -226,7 +226,8 @@ def _date_key(code: str, dims: Optional[List[str]] = None) -> str:
         dims_fp = "full"
     else:
         dims_fp = ",".join(sorted(resolved))
-    return f"{get_config().data_source_contract}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
+    config = get_config()
+    return f"{config.data_source_contract}{config.profile_cache_suffix}:{SCORING_VERSION_V2}:{code}:{datetime.now().strftime('%Y%m%d')}:{dims_fp}"
 
 
 # 报告产物目录：项目根/reports/deep_research/（对齐 notification.py 的 reports/ 约定）
@@ -364,7 +365,7 @@ def normalize_a_share(raw_code: str) -> str:
     if not raw_code or not str(raw_code).strip():
         raise DeepResearchInputError("股票代码不能为空")
 
-    normalized = normalize_code(str(raw_code).strip())
+    normalized = normalize_research_code(str(raw_code).strip())
     if not normalized:
         raise DeepResearchInputError(f"无法识别的股票代码：{raw_code}")
 

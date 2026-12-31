@@ -100,3 +100,18 @@ def normalize_code(raw: str) -> Optional[str]:
     if stripped is not None:
         return stripped
     return None
+
+
+def normalize_research_code(raw: str) -> Optional[str]:
+    """启用 HTTP 资料时，先核对显式交易所，避免指数或错股命中裸码缓存。"""
+    code = normalize_code(raw)
+    if code and raw.strip() != code:
+        from src.config import get_config
+        from data_provider.ifind_daily_adapter import qualified_daily_identity
+        if get_config().http_profile_enabled and qualified_daily_identity(code):
+            identity = raw.strip().upper().replace(" ", "")
+            if identity.startswith("SS"):
+                identity = "SH" + identity[2:]
+            if qualified_daily_identity(identity) != qualified_daily_identity(code):
+                return None
+    return code

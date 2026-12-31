@@ -283,13 +283,13 @@ def ensure_specialty_for_deep_research(
     from src.core.research_run import standalone_specialty_scope, specialty_deadline
 
     from src.config import get_config
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     from src.storage import get_db
 
     if run is not None:
         run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
-    normalized = normalize_code(str(code or "").strip())
+    normalized = normalize_research_code(str(code or "").strip())
     if not normalized or not normalized.isdigit() or len(normalized) != 6:
         return {"status": "not_generated", "reason": "股票代码不适用于基本面专项"}
     deadline = specialty_deadline(get_config().fundamentals_report_timeout_seconds, run)
@@ -383,10 +383,10 @@ def generate_fundamentals_report(
         deadline = min(deadline, outer_deadline)
 
     # 归一化：兼容 300260.SZ / SH600519 / 文本中夹代码 等输入（与深度投研 normalize_a_share 同口径）
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     raw = str(raw_code or "").strip()
-    code = normalize_code(raw) if raw else ""
+    code = normalize_research_code(raw) if raw else ""
     if not code or not code.isdigit() or len(code) != 6:
         raise ValueError(f"仅支持 A 股 6 位代码：{raw_code}")
     created_at = datetime.now()

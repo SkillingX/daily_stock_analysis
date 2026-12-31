@@ -517,8 +517,8 @@ class StockAnalysisPipeline:
             # - 失败时返回 partial/failed，不影响既有技术面/新闻链路
             # - 关闭开关时仍返回 not_supported 结构
             fundamental_context = None
+            from src.config import ordinary_financial_scope
             try:
-                from src.config import ordinary_financial_scope
                 with ordinary_financial_scope(self._manual_stock_analysis()):
                     fundamental_context = self.fetcher_manager.get_fundamental_context(
                         code,
@@ -534,10 +534,10 @@ class StockAnalysisPipeline:
                     self.fetcher_manager.build_failed_fundamental_context(code, str(e))
                 )
 
-            fundamental_context = self._attach_belong_boards_to_fundamental_context(
-                code,
-                fundamental_context,
-            )
+            with ordinary_financial_scope(self._manual_stock_analysis()):
+                fundamental_context = self._attach_belong_boards_to_fundamental_context(
+                    code, fundamental_context,
+                )
 
             # P0: write-only snapshot, fail-open, no read dependency on this table.
             try:
@@ -1603,7 +1603,9 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "agent_litellm_model", None),
                     call_type="agent_analysis",
                 )
-                agent_result = executor.run(message, context=initial_context)
+                from src.config import agent_profile_scope
+                with agent_profile_scope(self._manual_stock_analysis()):
+                    agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
                     success=False,

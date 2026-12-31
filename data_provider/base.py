@@ -1210,7 +1210,7 @@ class DataFetcherManager:
         choice_profile = get_config().data_source_profile == "choice"
         ifind_source: Optional[Any] = None
         try:
-            if not choice_profile and os.getenv("IFIND_MCP_TOKEN") and os.getenv("IFIND_MCP_ENDPOINT"):
+            if not choice_profile and get_config().enable_ifind_mcp and os.getenv("IFIND_MCP_TOKEN") and os.getenv("IFIND_MCP_ENDPOINT"):
                 ifind_source = IfindSource(fetcher=IfindFetcher.get_instance())
         except Exception:  # noqa: BLE001
             ifind_source = None
@@ -4596,6 +4596,11 @@ class DataFetcherManager:
                 reason="fundamental pipeline disabled",
             )
 
+        if getattr(config, "http_profile_active", False):
+            from data_provider.ifind_http_daily_adapter import http_qualified_identity
+            # 规范化可能把 000001.SH 变为深圳股票。缓存查询之前先检查原始身份。
+            if http_qualified_identity(stock_code) is None and http_qualified_identity(normalize_stock_code(stock_code)):
+                return self._build_market_not_supported("cn", "iFinD security identity mismatch")
         stock_code = normalize_stock_code(stock_code)
         market = _market_tag(stock_code)
         is_etf = _is_etf_code(stock_code)
@@ -5290,6 +5295,7 @@ class DataFetcherManager:
         ifind_capital_flow: Dict[str, Any] | None = None
         ifind_info_error: str | None = None
         research_omit: tuple[str, ...] = ()
+        http_profile = config.http_profile_active
         info_batch_attempted = False
         if prefer_ifind and time.monotonic() < deadline and not (run and (run.stop_reason or run.finalized)):
             info_batch_attempted = True
@@ -5298,9 +5304,14 @@ class DataFetcherManager:
             # 给资金窗口留有界机会；不重置全局截止时间，不加队列。
             flow_budget = min(config.fundamental_fetch_timeout_seconds, budget / 3)
             try:
-                info = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds).current_info_snapshot(
-                    code, deadline=deadline - flow_budget,
-                )
+                if http_profile:
+                    from data_provider.ifind_http_daily_adapter import ifind_http_current_info
+                    info = ifind_http_current_info(code, deadline=deadline - flow_budget)
+                    valuation_rejections.update(info["rejections"])
+                else:
+                    info = IfindFetcher(config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds).current_info_snapshot(
+                        code, deadline=deadline - flow_budget,
+                    )
             except SourceReadError as exc:
                 ifind_info_error = f"ifind:current_info:{exc.reason_code}"
             except ResearchStopped:
@@ -5374,7 +5385,7 @@ class DataFetcherManager:
         # participation_active``，与公司 API 出站同资格）：HTTP 关闭/缺凭据
         # 时公司 HTTP 不出站、预留无受益方，PB/主营保持原阶段截止；非深研
         # 消费者不套用（公司资料走 Choice 可选补查，基线行为不变）。
-        reserve_scope = deep_scope and http_financial_participation_active()
+        reserve_scope = deep_scope and (http_financial_participation_active() or http_profile)
         company_reserve = 0.0
         optional_deadline = deadline
         if reserve_scope:
@@ -5384,7 +5395,8 @@ class DataFetcherManager:
                     8.0, remaining_for_optional * 0.3,
                     float(config.fundamental_fetch_timeout_seconds))
                 optional_deadline = deadline - company_reserve
-        if deep_scope and "pb_ratio" not in valuation_records and time.monotonic() < optional_deadline and not (run and (run.stop_reason or run.finalized)):
+        # 专用 MRQ 不以 MCP 最新 PB 代填。
+        if deep_scope and not http_profile and "pb_ratio" not in valuation_records and time.monotonic() < optional_deadline and not (run and (run.stop_reason or run.finalized)):
             # issue #73（返修）：聚合批次未取得合格 PB（含已知中证/% 误映射变体）
             # 时，用 root 已捕获验证过的单指标定向问句做每报告至多一次有界补全：
             # 同绝对预算（不新增预算，可选前序截止内既有 single_fetch 共享——同

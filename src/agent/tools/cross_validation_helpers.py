@@ -66,7 +66,7 @@ def _build_sources(config: Any, primary_mx_source: Optional[SourceAdapter] = Non
 
     sources: List[SourceAdapter] = [primary_mx_source if primary_mx_source is not None else MXSource()]
     # Reuse the acquired MX response, including this refresh's scoped cache identity.
-    if getattr(config, "ifind_mcp_endpoint", None) and getattr(
+    if getattr(config, "enable_ifind_mcp", False) and getattr(config, "ifind_mcp_endpoint", None) and getattr(
         config, "ifind_mcp_token", None
     ):
         from data_provider.ifind_fundamental_adapter import IfindFetcher, IfindSource

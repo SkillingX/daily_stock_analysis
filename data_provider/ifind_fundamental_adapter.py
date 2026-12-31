@@ -1550,7 +1550,9 @@ class IfindSource:
             raise SourceReadError("ifind", self._error)
         if self._readings is not None:
             return self._readings.get(field)
-        if self._fetcher is None:
+        from src.config import get_config
+        # 旧 validator 也可能仍持有已关闭的 MCP 客户端；内存快照无需出站。
+        if self._fetcher is None or (isinstance(self._fetcher, IfindFetcher) and not get_config().enable_ifind_mcp):
             return None
         if field not in _IFIND_ANCHOR_QUERIES:
             return None

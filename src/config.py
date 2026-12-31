@@ -1058,6 +1058,7 @@ class Config:
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
     ifind_http_daily_first: bool = False
     ifind_http_financial_first: bool = False
+    ifind_http_profile_first: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1609,6 +1610,8 @@ class Config:
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_profile_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_PROFILE_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_financial_first and not self.enable_ifind_http_api:
             raise ValueError("IFIND_HTTP_FINANCIAL_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_daily_first and not self.enable_ifind_http_api:
@@ -2153,6 +2156,7 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_profile_first=parse_env_bool(os.getenv("IFIND_HTTP_PROFILE_FIRST"), default=False),
             ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),
             ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
             enable_ifind_http_api=parse_env_bool(os.getenv("ENABLE_IFIND_HTTP_API"), default=False),
@@ -3402,6 +3406,26 @@ class Config:
         return "legacy"
 
     @property
+    def http_profile_enabled(self) -> bool:
+        return self.ifind_http_profile_first and self.ifind_http_eligible
+
+    @property
+    def http_profile_active(self) -> bool:
+        """共享基本面聚合只授权手动个股、专项和个股深研。"""
+        if not self.http_profile_enabled:
+            return False
+        from src.core.research_run import current_research
+        return _ordinary_financial.get() or current_research.get() is not None or _agent_profile.get() is True
+
+    @property
+    def profile_cache_suffix(self) -> str:
+        if not self.http_profile_enabled:
+            return ""
+        from data_provider.ifind_http_daily_adapter import profile_trade_day
+        day = profile_trade_day()
+        return f"-profile1-{day:%Y%m%d}" if day else "-profile1-unknown"
+
+    @property
     def ordinary_http_financial_active(self) -> bool:
         return (
             self.ifind_http_financial_first and _ordinary_financial.get()
@@ -3421,7 +3445,8 @@ class Config:
     def financial_cache_contract(self) -> str:
         """普通快照和专项按实际策略隔离，深研仍在原消费键中分段。"""
         if self.data_source_profile == "choice":
-            return self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
+            contract = self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
+            return contract + (self.profile_cache_suffix if self.http_profile_active else "")
         return "legacy"
 
     def get_effective_news_window_days(self) -> int:
@@ -4143,6 +4168,17 @@ class Config:
 
 # === 便捷的配置访问函数 ===
 _ordinary_financial = ContextVar("ordinary_financial", default=False)
+_agent_profile: ContextVar[Optional[bool]] = ContextVar("agent_profile", default=None)
+
+
+@contextmanager
+def agent_profile_scope(enabled: bool = True) -> Iterator[None]:
+    """独立问股仅获资料权限，调度禁用向嵌套工具传递。"""
+    token = _agent_profile.set(enabled and _agent_profile.get() is not False)
+    try:
+        yield
+    finally:
+        _agent_profile.reset(token)
 
 
 @contextmanager

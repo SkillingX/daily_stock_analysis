@@ -93,6 +93,15 @@ FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=90
 
 预算与诊断同样按受约束后的真实候选链计算，不为被排除候选预留或报告：约束为 `IfindDailyFetcher` 时通用链不存在任何同源候选，iFinD 预置尝试不再为幻影 fallback 预留尝试预算（否则仅剩 iFinD 可尝试且外层剩 20 秒时，预留 `min(8, 20×0.3)`=6 秒会把本可在 16 秒完成的请求提前截断到约 14 秒），失败诊断的 `fallback_to` 也不再报告将被跳过的来源；约束为某个普通候选时，该候选之后没有同源候选，同样不预留预算、不报告虚假 fallback、不出现指向被跳过源的「数据源切换」日志，「预算耗尽剩余 N 个数据源未尝试」的 N 只计入真实可尝试候选。无约束路径的上述预算与诊断逐位保持既有行为（非末位候选预留、末位候选不预留、fallback 链照旧）。
 
+## 标准 HTTP 估值、公司和概念
+
+在 Choice 部署开启 `ENABLE_IFIND_HTTP_API` 并配置刷新令牌后，可独立设置 `IFIND_HTTP_PROFILE_FIRST=true`。不要求同时启用普通财务或日线优先开关。重启使用该配置的进程后生效。
+
+- 现有 iFinD 主源的手动个股、财务与基本面专项、个股深研在最近已完成交易日用不复权日线核对收盘价、成交量及金额。仅有报价、请求日期或停牌时重复的旧值不能证明实际成交。估值基础函数要求证券和日期逐项匹配，PE TTM 用公告日基准 101，PB 只采纳专用 `ths_pb_mrq_stock`，不以最新 PB 补缺。总市值和流通市值为人民币元。无法证明的项保留缺口及原有 Choice 补缺边界，不放宽零 Choice 深研限制。
+- 同步复用板块服务的申万 2021 一级目录。观察日来自查询条件，指数代码独立标注。概念只代表查询时最新归属，不能推断历史行业。公司批次增加无参股票简称，缺项仍按 MCP 开关及预算补缺。主营明细和股东查询保持原路由。
+- Agent 和行业报告共用 HTTP 概念入口。Choice 主源的估值仍走 Choice。iFinD 主源仍要求 MCP 启用，尚不能据此停用 MCP。关闭 MCP 后交叉验证不使用残留凭据。
+- 关闭 `IFIND_HTTP_PROFILE_FIRST` 并重启恢复原路由，旧报告保留可读，相关报告与快照按策略分隔。内置调度不进入手动个股聚合作用域。外部定时器直接使用手动 CLI 时应为其进程关闭新策略。
+
 ## 标准 HTTP 财务和主力资金
 
 在 `DATA_SOURCE_PROFILE=choice` 下启用 `ENABLE_IFIND_HTTP_API`、配置刷新令牌并显式设置 `IFIND_HTTP_FINANCIAL_FIRST=true`，重启后对手动普通个股、财务分析和基本面专项生效。内置调度、预警、回测和罗盘不增加请求。外部定时器直接调用手动 CLI 时应单独关闭。深研、年报和季报已有的 HTTP 路由独立于此开关。
@@ -113,6 +122,7 @@ FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=90
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
+| `IFIND_HTTP_PROFILE_FIRST` | `false` | 启用 iFinD 估值、公司、行业及概念 HTTP 策略，需要总开关开启 |
 | `IFIND_HTTP_FINANCIAL_FIRST` | `false` | 普通财务及历史资金 HTTP 优先，需要总开关开启 |
 | `IFIND_HTTP_DAILY_FIRST` | `false` | 显式启用手动普通个股与深研的 HTTP 日线优先策略，需要下方总开关开启 |
 | `ENABLE_IFIND_HTTP_API` | `false` | 总开关；启用要求 `DATA_SOURCE_PROFILE=choice` + 有效凭据 + 有限正超时，缺任一项启动校验显式失败 |
@@ -167,7 +177,7 @@ FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=90
 
 ### 回滚
 
-1. 只回滚日线优先策略时，关闭 `IFIND_HTTP_DAILY_FIRST` 并重启。要完全关闭个股 HTTP，先关闭日线和财务优先开关，**同时将 `ENABLE_IFIND_HTTP_API` 设为 `false`** 并重启——恢复既有链路（MCP/东财兜底）。注意不能只移除 `IFIND_HTTP_REFRESH_TOKEN`：开关仍为 true 时缺凭据会被启动校验拒绝。
+1. 只回滚日线优先策略时，关闭 `IFIND_HTTP_DAILY_FIRST` 并重启。要完全关闭个股 HTTP，先关闭日线、财务和公司资料优先开关，**同时将 `ENABLE_IFIND_HTTP_API` 设为 `false`** 并重启——恢复既有链路（MCP/东财兜底）。注意不能只移除 `IFIND_HTTP_REFRESH_TOKEN`：开关仍为 true 时缺凭据会被启动校验拒绝。
 2. 确认回滚稳定后，可按需移除 `IFIND_HTTP_REFRESH_TOKEN` 并再次重启。
 3. 缓存身份：HTTP 启用期生成的成功报告/维度缓存带上述对应策略身份段，回滚关闭后**保留可读但不再作为当前身份命中**（同日需按原身份重新获取或等次日）；HTTP 引入前的历史报告命中行为不变；无数据库迁移。
 

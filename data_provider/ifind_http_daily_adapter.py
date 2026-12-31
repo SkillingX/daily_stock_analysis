@@ -2536,6 +2536,9 @@ def _company_profile_indiparams(today: str) -> List[Dict[str, object]]:
         ("ths_actual_controller_stock", [today]),
         ("ths_actual_controller_type_stock", [today]),
     ]
+    from src.config import get_config
+    if get_config().http_profile_enabled:
+        spec.append(("ths_stock_short_name_stock", []))
     return [{"indicator": indicator, "indiparams": params} for indicator, params in spec]
 
 
@@ -2571,13 +2574,12 @@ def _post_authorized_generic(
 
 
 def ifind_http_company_profile(code: str, *, deadline: float) -> Dict[str, str]:
-    """标准 API 公司资料批次（第五十五轮）：五字段单值文本（空=该字段缺失）。
+    """标准 API 公司资料批次：五字段与可选证券简称，空值按字段缺失。
 
     字段→指标映射（官方模板逐指标核实）：corp_profile/profile 无参、
     main_businuess/main_products D=查询基准日（main_businuess 缺 D 返回空
     ——第五十五轮实测）、controller/controller_type D=查询基准日。
-    证券归属精确匹配；空值字段缺（CompanyProfile 允许部分 facts，name 由
-    消费层既有 stock_name 承载——API 无独立名称指标，缺口如实）。
+    证券归属精确匹配。启用资料策略后，同批请求无参证券简称，不标注历史日期。
     """
     from data_provider.cross_source_validator import SourceReadError
     from src.config import get_config
@@ -2615,14 +2617,17 @@ def ifind_http_company_profile(code: str, *, deadline: float) -> Dict[str, str]:
             raise DataFetchError(f"ifind http company_profile {identity} missing table")
         facts: Dict[str, str] = {}
         for key, indicator, *_ in (
+            ("name", "ths_stock_short_name_stock",),
             ("profile", "ths_corp_profile_stock",),
             ("main_business", "ths_main_businuess_stock",),
             ("main_products", "ths_mo_product_name_stock",),
             ("controller", "ths_actual_controller_stock",),
             ("controller_type", "ths_actual_controller_type_stock",),
         ):
+            if key == "name" and not config.http_profile_enabled:
+                continue
             cells = table.get(indicator)
-            raw = (cells or [None])[0] if isinstance(cells, list) and cells else None
+            raw = cells[0] if isinstance(cells, list) and len(cells) == 1 else None
             # 仅接受非空字符串（第五十八轮：布尔/数字/对象/数组不得经 str()
             # 伪装成资料文本）；[None]/占位符如实缺失不补造。
             if not isinstance(raw, str):
@@ -2747,7 +2752,7 @@ def company_profile_with_fallback(
     - 预算预留按实际可用计算（``_finance_api_deadline``：API 阶段为 MCP
       兜底留正剩余份额，总 deadline/取消语义不变）；
     - MCP 兜底/补缺参与按**显式开关+实际配置**同时判定（``mcp_ready``）；
-    - **部分资料补缺**：API 部分字段非空但缺字段（含 name——API 无独立名称
+    - **部分资料补缺**：API 部分字段非空但缺字段（含 name——旧配置不请求名称
       指标，深研 scope stock_name 由 company.NAME 承载）时，MCP 同字段补入
       并保留 MCP CompanyFact **原对象**（value/observed_at/raw_column 均为
       MCP 真实元数据，渠道标注不伪装同一来源）；
@@ -2812,8 +2817,10 @@ def company_profile_with_fallback(
     }
     mcp_errors: List[str] = []
     mcp_profile: Optional[CompanyProfile] = None
+    if config.http_profile_enabled:
+        indicator_by_key["name"] = "ths_stock_short_name_stock"
     # MCP 兜底：API 整体失败 → MCP 快照整批；API 部分字段（含 name）→ MCP 同字段补缺。
-    # name 缺失（API 无独立名称指标）也触发 MCP 兜底——深研 scope stock_name
+    # 未选择 HTTP 简称或简称缺失时仍按旧策略补缺，深研 scope stock_name
     # 由 company.NAME 承载（base.py:5423-5428）。
     if (api_readings is None or missing_fields(api_readings, indicator_by_key)
             or "name" not in api_readings) and mcp_ready:
@@ -2859,7 +2866,7 @@ def company_profile_with_fallback(
         # MCP errors 随补缺合并进最终 CompanyProfile（原错误披露不丢失）。
         fill_targets = missing_fields(api_readings, indicator_by_key)
         if "name" not in api_readings and current_research.get() is not None:
-            # name 契约（第六十轮）：API 无独立名称指标——深研 scope stock_name
+            # 深研 scope stock_name
             # 由 company.NAME 承载（base.py:5423-5428），name 缺失必然 → MCP
             # 同批补 name fact（需名称时利用原 MCP，不凭空造值）；非深研无该
             # 消费、不多出站。
@@ -3298,3 +3305,130 @@ def ifind_http_main_inflow_series(
         return series
     finally:
         request_deadline.reset(deadline_token)
+
+
+# PE 用公告日基准，防止历史观察日提前看到尚未披露的报表。PB 只认专用 MRQ。
+_VALUATION_INDICATORS = {
+    "pe_ratio": "ths_pe_ttm_stock",
+    "pb_ratio": "ths_pb_mrq_stock",
+    "total_mv": "ths_market_value_stock",
+    "circ_mv": "ths_current_mv_stock",
+}
+
+
+def _dated_valuation(identity: str, day: _date, refresh: str, deadline: float) -> Tuple[Dict[str, Any], Dict[str, Tuple[str, ...]]]:
+    """不复权日线证明当日确有成交，基础函数逐列核对交易日及口径回显。"""
+    from data_provider.cross_source_validator import AnchorReading, SourceReadError
+
+    payload, token = _post_history_query_authorized(identity, day, day, cps=_UNADJUSTED_CPS, refresh_token=refresh)
+    rows = _parse_history_rows(payload, identity, access_token=token, extra_secrets=_redaction_secrets(refresh, token))
+    row = rows.get(day, {})
+    if not all((value := _decimal_or_none(row.get(key, ""))) is not None and value > 0
+               for key in ("成交量", "成交额", "收盘价")):
+        return {}, {field: ("time_unknown",) for field in _VALUATION_INDICATORS}
+    compact = day.strftime("%Y%m%d")
+    params: List[Dict[str, object]] = [
+        {"indicator": indicator, "indiparams": [compact, "101"] if field == "pe_ratio" else [compact]}
+        for field, indicator in _VALUATION_INDICATORS.items()
+    ]
+    payload, token = _post_authorized_generic(
+        identity, params, label="valuation", access_token=token, refresh_token=refresh, deadline=deadline,
+    )
+    _require_zero_errorcode(payload, identity, access_token=token, extra_secrets=_redaction_secrets(refresh, token))
+    tables = payload.get("tables")
+    if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
+        raise SourceReadError("ifind", "invalid_response")
+    entry = tables[0]
+    table = entry.get("table")
+    if not _same_security_identity(entry.get("thscode"), identity) or not isinstance(table, dict):
+        raise SourceReadError("ifind", "invalid_response")
+    inputs = payload.get("inputParams")
+    groups = inputs.get("params") if isinstance(inputs, dict) else None
+    if not isinstance(groups, list):
+        raise SourceReadError("ifind", "invalid_response")
+    readings: Dict[str, AnchorReading] = {}
+    rejected: Dict[str, Tuple[str, ...]] = {}
+    for field, indicator in _VALUATION_INDICATORS.items():
+        echoes = [g.get("params") for g in groups if isinstance(g, dict) and g.get("function") == indicator]
+        if len(echoes) != 1 or not isinstance(echoes[0], list):
+            rejected[field] = ("time_unknown",)
+            continue
+        expected = {"FD0" if field == "pb_ratio" else "FTRADEDATE": compact}
+        if field == "pe_ratio":
+            expected["TTMBD"] = "101"
+        if any([str(p.get("value")) for p in echoes[0] if isinstance(p, dict) and p.get("name") == key] != [v]
+               for key, v in expected.items()):
+            rejected[field] = ("invalid_response",)
+            continue
+        money = field in ("total_mv", "circ_mv")
+        if ((money and _money_unit_conflict(payload, entry)) or
+                (not money and any(m.get("unit") not in (None, "倍", "multiple") for m in (payload, entry)))):
+            rejected[field] = ("unit_incompatible",)
+            continue
+        cells = table.get(indicator)
+        raw = cells[0] if isinstance(cells, list) and len(cells) == 1 else None
+        if not isinstance(raw, Decimal) or not raw.is_finite() or not math.isfinite(float(raw)) or (money and raw <= 0):
+            rejected[field] = ("invalid_value",)
+            continue
+        readings[field] = AnchorReading(
+            "ifind", float(raw), caliber={"pe_ratio": "TTM", "pb_ratio": "MRQ"}.get(field),
+            unit="currency_base" if money else "multiple", currency="CNY" if money else None,
+            observed_at=day.isoformat(), raw_label=indicator,
+        )
+    return readings, rejected
+
+
+def profile_trade_day(current_time: Optional[_datetime] = None) -> Optional[_date]:
+    """观察日不晚于最近收盘或本次冻结日，缓存与出站共用。"""
+    from src.core.trading_calendar import recent_completed_trading_sessions
+    from src.services.history_loader import get_frozen_target_date
+
+    sessions = recent_completed_trading_sessions("cn", 1, current_time=current_time)
+    frozen = get_frozen_target_date()
+    if sessions and frozen and frozen < sessions[0]:
+        sessions = recent_completed_trading_sessions("cn", 1, current_time=_datetime.combine(frozen, _datetime.max.time()))
+    return sessions[0] if sessions else None
+
+
+def ifind_http_current_info(code: str, *, deadline: float, current_time: Optional[_datetime] = None) -> Dict[str, Any]:
+    """个股估值与申万一级各自取证，某一路缺数不抹掉另一路。"""
+    from data_provider.cross_source_validator import SourceReadError
+    from src.config import get_config
+    from src.core.research_run import ResearchStopped
+    from src.patches.eastmoney_patch import request_deadline
+    from src.services.sector_sw_market import resolve_sw_main_industry
+
+    cfg = get_config()
+    identity = http_qualified_identity(code)
+    if not cfg.http_profile_enabled or not identity:
+        raise SourceReadError("ifind", "invalid_configuration" if not cfg.http_profile_enabled else "permission_denied")
+    day = profile_trade_day(current_time)
+    if day is None:
+        raise SourceReadError("ifind", "calendar_unavailable")
+    refresh = (cfg.ifind_http_refresh_token or "").strip()
+    outer = request_deadline.get()
+    deadline = min(deadline, outer if outer is not None else deadline, monotonic() + cfg.ifind_http_timeout_seconds)
+    if deadline <= monotonic():
+        raise SourceReadError("ifind", "timeout")
+    scope = request_deadline.set(deadline)
+    try:
+        try:
+            valuation, reasons = _dated_valuation(identity, day, refresh, deadline)
+        except ResearchStopped:
+            raise
+        except (SourceReadError, DataFetchError, TimeoutError) as exc:
+            valuation = {}
+            reasons = {field: (_finance_failure_code(exc),) for field in _VALUATION_INDICATORS}
+        industry: Dict[str, Any] = {"errors": ["timeout"]}
+        if monotonic() < deadline:
+            sw = resolve_sw_main_industry(identity, observation_date=day.isoformat(), refresh_token=refresh,
+                                          timeout_seconds=cfg.ifind_http_timeout_seconds, deadline=deadline)
+            if sw["status"] == "confirmed":
+                industry = {"name": sw["index_name"], "index_code": sw["index_code"], "source": "ifind",
+                            "system": "sw", "level": "一级行业", "classification_version": sw["classification_version"],
+                            "as_of": sw["vendor_as_of"], "date_basis": "requested", "errors": []}
+            else:
+                industry = {"errors": sw["gaps"] or ["no_sw_industry"]}
+        return {"valuation": valuation, "industry": industry, "rejections": reasons, "requested_date": day.isoformat()}
+    finally:
+        request_deadline.reset(scope)

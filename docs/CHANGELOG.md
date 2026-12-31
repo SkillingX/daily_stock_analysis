@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 新增默认关闭的 `IFIND_HTTP_PROFILE_FIRST`，按已完成交易日核验 iFinD PE TTM、PB MRQ 和市值，复用申万一级目录、公司资料及概念查询，关闭 MCP 时阻止交叉验证使用遗留凭据。
+
 - [改进] 新增默认关闭的 `IFIND_HTTP_FINANCIAL_FIRST`，手动个股及专项可优先用 iFinD HTTP 读取财务快照和历史主力资金，仅 HTTP 时未定稿的资金窗口不参与当日评分。
 - [改进] 新增默认关闭的 `IFIND_HTTP_DAILY_FIRST`，手动普通个股分析和个股深研可优先用 iFinD 标准 HTTP 日线，保留同源扩窗和原有降级顺序。
 

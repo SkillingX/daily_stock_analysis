@@ -184,7 +184,7 @@ def stage0_fundamental_cache_key(config: Any, code: str) -> str:
     http_participating = http_financial_participation_active()
     ordinary = "_ordinary" if getattr(config, "ordinary_http_financial_active", False) else ""
     return (
-        f"stage0_fund_{config.data_source_contract}"
+        f"stage0_fund_{config.data_source_contract}{config.profile_cache_suffix if config.http_profile_active else ''}"
         f"_v{FUNDAMENTAL_MAPPING_VERSION}_cv{int(bool(config.deep_research_cross_validate))}"
         f"_d{int(deep_scope_cached)}_h{int(http_participating)}{ordinary}_{code}"
     )

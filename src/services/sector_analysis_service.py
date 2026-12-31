@@ -4679,20 +4679,26 @@ def _concepts_pillar(code: str, *, budget: ReportBudget) -> Dict[str, Any]:
     from src.config import get_config
 
     config = get_config()
-    if not config.enable_ifind_mcp:
+    if not config.enable_ifind_mcp and not config.http_profile_enabled:
         out["gaps"].append("相关概念：iFinD 概念入口未启用，本次未列示")
         return out
     try:
         from data_provider.ifind_fundamental_adapter import IfindFetcher
+        from data_provider.ifind_http_daily_adapter import concept_membership_with_fallback
 
-        fetcher = IfindFetcher(
-            config.ifind_mcp_endpoint, config.ifind_mcp_token,
-            config.ifind_mcp_timeout_seconds,
-        )
-        membership = bounded_call(
-            fetcher.concept_membership, code, budget=budget,
-            deadline=budget.fetch_deadline,
-        )
+        if config.http_profile_enabled:
+            membership = bounded_call(
+                concept_membership_with_fallback, code, budget=budget, deadline=budget.fetch_deadline,
+                mcp_endpoint=config.ifind_mcp_endpoint, mcp_token=config.ifind_mcp_token,
+                mcp_timeout=config.ifind_mcp_timeout_seconds,
+            )
+        else:
+            fetcher = IfindFetcher(
+                config.ifind_mcp_endpoint, config.ifind_mcp_token, config.ifind_mcp_timeout_seconds,
+            )
+            membership = bounded_call(
+                fetcher.concept_membership, code, budget=budget, deadline=budget.fetch_deadline,
+            )
         raw_names = list(membership.concepts)
         out["total_returned"] = len(raw_names)
         items: List[Dict[str, Any]] = []
@@ -7510,10 +7516,10 @@ def generate_report(raw_code: str, raw_name: Optional[str] = None) -> Dict[str, 
     原样传播走通用 500。
     """
     from src.config import get_config
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     raw = str(raw_code or "").strip()
-    code = normalize_code(raw) if raw else ""
+    code = normalize_research_code(raw) if raw else ""
     if not code or not code.isdigit() or len(code) != 6:
         raise SectorInputError(f"仅支持 A 股 6 位代码：{raw_code}")
     name = (raw_name or "").strip()
@@ -7716,13 +7722,13 @@ def ensure_specialty_for_deep_research(
     from src.core.research_run import ResearchStopped, standalone_specialty_scope, specialty_deadline
 
     from src.config import get_config
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     from src.storage import get_db
 
     if run is not None:
         run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
-    normalized = normalize_code(str(code or "").strip())
+    normalized = normalize_research_code(str(code or "").strip())
     if not normalized or not normalized.isdigit() or len(normalized) != 6:
         return {"status": "not_generated", "reason": "股票代码不适用于板块专项"}
     deadline = specialty_deadline(

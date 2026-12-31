@@ -101,7 +101,8 @@ def _mapping_version_scoped(dim: str) -> bool:
 
 def _cache_path(stock_code: str, dim: str) -> str:
     from src.config import get_config
-    contract = get_config().data_source_contract
+    config = get_config()
+    contract = config.data_source_contract + (config.profile_cache_suffix if config.http_profile_active else "")
     suffix = "" if contract == "legacy" else f"_{contract}"
     # 本轮审查收敛：HTTP 财务参与形态进入持久维度缓存身份——iFinD 主源下
     # 深研与普通业务的财务来源可能不同，与阶段 0 快照
