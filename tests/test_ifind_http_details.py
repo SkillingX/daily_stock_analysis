@@ -305,3 +305,23 @@ def test_only_empty_column_keeps_proven_income(sample):
     assert result["errors"] == ["cost_unconfirmed"]
     assert [item["revenue"]["value"] for item in result["items"]] == [100, 200]
     assert all(item["cost"] is None and item["gross_profit"] is None for item in result["items"])
+
+
+@pytest.mark.parametrize("case", ["unit", "table_unit", "fractional_capital", "overflow", "aggregate"])
+def test_holders_units_and_exact_share_total(sample, case):
+    def mutate(payload, table, rank):
+        if case in {"unit", "table_unit"}:
+            (payload if case == "unit" else payload["tables"][0])["unit"] = "万股"
+        elif case == "fractional_capital":
+            table[detail._CAPITAL] = [10000.1]
+        elif case == "overflow":
+            table[detail._CAPITAL] = [100000]
+            table[detail._HOLDERS[1]] = [10001]
+            table[detail._HOLDERS[2]] = [10]
+            table[detail._TOP_TEN] = [100]
+        else:
+            table[detail._TOP_TEN] = [9.59]
+
+    sample.mutate = mutate
+    result = read(sample, "holders")
+    assert not result["items"] and result["errors"]

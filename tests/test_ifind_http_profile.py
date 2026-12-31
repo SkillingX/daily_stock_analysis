@@ -176,7 +176,7 @@ def test_pipeline_concepts_scope(sample, scheduled):
     pipeline.query_source = "cli"
     pipeline.fetcher_manager.get_fundamental_context.return_value = {"belong_boards": []}
     pipeline.analyze_stock(CODE, ReportType.SIMPLE, "profile")
-    assert [k for k, _ in sample.calls] == ([] if scheduled else ["concepts"])
+    assert [k for k, _ in sample.calls] == ["concepts"]
 
 
 def test_agent_profile_does_not_enable_finance(sample, monkeypatch):

@@ -22,7 +22,7 @@ v3 深度小节工具（5 个）：
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlparse
 
@@ -37,8 +37,7 @@ _STOCK_INFO_CACHE_TTL = 300.0  # 5 分钟，同一会话内复用
 import threading as _threading
 
 _STOCK_INFO_LOCK = _threading.Lock()
-_STOCK_INFO_INFLIGHT: Dict[str, _threading.Event] = {}  # ticker → 事件
-_STOCK_INFO_PAYLOAD: Dict[str, Dict[str, Any]] = {}  # in-flight 期间共享结果
+_STOCK_INFO_INFLIGHT: Dict[str, Future[Dict[str, Any]]] = {}
 
 
 def _json_safe(obj: Any) -> Any:
@@ -683,60 +682,74 @@ def _fetch_real_stock_info(ticker: str) -> Dict[str, Any]:
     ThreadPoolExecutor 并发执行；同 ticker 在 TTL 内复用缓存结果（避免 5 个 handler
     各调一次造成 5 倍冗余请求，70s+ → 5.4s）。
 
-    [v3 P6 修复竞态] 用 threading.Lock + in-flight set 保证同 ticker 并发请求
-    只触发一次网络调用（5 个 handler 同时进入时只有一个真正执行，其余等待结果）。
+    同一研究内合并并发请求，避免不同研究相互传递取消。完成后的缓存仍按授权共享。
     """
     from src.core.market_policy import require_stock_market
     require_stock_market(ticker)
-    from src.config import get_config
+    from src.config import agent_profile_scope, get_config
     from data_provider.mx_data_adapter import financial_refresh
     config = get_config()
+    # 按嵌套工具的实际财务授权隔离结果和在途请求。
     cache_key = f"{config.data_source_contract}:{ticker}"
+    if config.ifind_http_financial_first or config.http_profile_enabled or config.http_details_enabled:
+        with agent_profile_scope():
+            cache_key += f":{config.financial_cache_contract}"
     refresh = financial_refresh.get()
     if refresh and refresh[0] == ticker:
         return _fetch_real_stock_info_uncached(ticker)
-    # 1) 快路径：缓存命中直接返回
-    cached = _STOCK_INFO_CACHE.get(cache_key)
-    if cached is not None:
-        cached_at, payload = cached
-        if (time.monotonic() - cached_at) < _STOCK_INFO_CACHE_TTL:
-            return payload
-
-    # 2) 慢路径：加锁防止并发重复请求
-    waiter: Optional[_threading.Event] = None
+    from src.core.research_run import ResearchStopped, current_research
+    run = current_research.get()
+    if run is not None:
+        run.check()
+    flight_key = f"{cache_key}:{run.run_id}" if run else cache_key
     with _STOCK_INFO_LOCK:
-        # 双重检查：拿锁期间其他线程可能已完成
+        now = time.monotonic()
+        # 按写入顺序淘汰过期日期，命中不延长 TTL。
+        while _STOCK_INFO_CACHE:
+            oldest = next(iter(_STOCK_INFO_CACHE))
+            if now - _STOCK_INFO_CACHE[oldest][0] < _STOCK_INFO_CACHE_TTL:
+                break
+            del _STOCK_INFO_CACHE[oldest]
         cached = _STOCK_INFO_CACHE.get(cache_key)
         if cached is not None:
-            cached_at, payload = cached
-            if (time.monotonic() - cached_at) < _STOCK_INFO_CACHE_TTL:
-                return payload
-        # 如果别的线程正在 fetch，则等待它完成并复用其结果
-        if cache_key in _STOCK_INFO_INFLIGHT:
-            waiter = _STOCK_INFO_INFLIGHT[cache_key]
-        else:
-            # 自己成为 fetcher：注册事件
-            _STOCK_INFO_INFLIGHT[cache_key] = _threading.Event()
+            return cached[1]
+        future = _STOCK_INFO_INFLIGHT.get(flight_key)
+        owner = future is None
+        if future is None:
+            future = Future()
+            _STOCK_INFO_INFLIGHT[flight_key] = future
 
-    if waiter is not None:
-        # 等待别的线程完成
-        waiter.wait(timeout=_STOCK_INFO_CACHE_TTL)
-        with _STOCK_INFO_LOCK:
-            return _STOCK_INFO_PAYLOAD.get(cache_key) or {}
-        # fallback（极端情况：等待超时）
+    if not owner:
+        from src.patches.eastmoney_patch import request_deadline
 
+        try:
+            if run is not None:
+                result = run.wait_for(future, timeout=_STOCK_INFO_CACHE_TTL)
+                run.check()
+                return cast(Dict[str, Any], result)
+            timeout = _STOCK_INFO_CACHE_TTL
+            if (deadline := request_deadline.get()) is not None:
+                timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+            return future.result(timeout=timeout)
+        except ResearchStopped:
+            raise
+        except TimeoutError:
+            logger.warning("供应链资料等待超时，跳过本次资料")
+            return {}
     try:
         payload = _fetch_real_stock_info_uncached(ticker)
-        with _STOCK_INFO_LOCK:
-            if config.data_source_profile != "choice" or not (payload.get("fundamental_context") or {}).get("errors"):
+        if config.data_source_profile != "choice" or not (payload.get("fundamental_context") or {}).get("errors"):
+            with _STOCK_INFO_LOCK:
+                _STOCK_INFO_CACHE.pop(cache_key, None)
                 _STOCK_INFO_CACHE[cache_key] = (time.monotonic(), payload)
-            _STOCK_INFO_PAYLOAD[cache_key] = payload
+        future.set_result(payload)
         return payload
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
     finally:
         with _STOCK_INFO_LOCK:
-            evt = _STOCK_INFO_INFLIGHT.pop(cache_key, None)
-            if evt is not None:
-                evt.set()
+            _STOCK_INFO_INFLIGHT.pop(flight_key, None)
 
 
 def _fetch_real_stock_info_uncached(ticker: str) -> Dict[str, Any]:

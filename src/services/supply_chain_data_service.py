@@ -10,6 +10,10 @@
 import logging
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import cast, Any, Dict, List, Optional, Tuple
 
@@ -21,6 +25,43 @@ from src.llm.native_transport import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 普通报告落库前的可选提取共用截止时间。独立专项不受此预算影响。
+_extraction_deadline: ContextVar[float | None] = ContextVar("supply_chain_extraction_deadline", default=None)
+
+
+@contextmanager
+def report_extraction_budget() -> Iterator[None]:
+    limit = monotonic() + min(30.0, get_config().llm_stream_response_timeout)
+    outer = _extraction_deadline.get()
+    token = _extraction_deadline.set(limit if outer is None else min(outer, limit))
+    try:
+        yield
+    finally:
+        _extraction_deadline.reset(token)
+
+
+@contextmanager
+def extraction_attempt(stage: str, kwargs: Dict[str, Any]) -> Iterator[None]:
+    deadline = _extraction_deadline.get()
+    if deadline is None:
+        yield
+        return
+    start = monotonic()
+    remaining = deadline - start
+    if remaining <= 0:
+        raise TimeoutError("report supply-chain budget exhausted")
+    kwargs["timeout"] = remaining
+    try:
+        yield
+    except TimeoutError:
+        # 传输可能提前报超时。展示阶段不能重新派发同一超时请求。
+        _extraction_deadline.set(start)
+        logger.warning("供应链提取超时，降级使用已有资料 stage=%s elapsed=%.2fs", stage, monotonic() - start)
+        raise
+    else:
+        logger.info("供应链提取完成 stage=%s elapsed=%.2fs", stage, monotonic() - start)
+
 
 # 原生 opt-in 下保持 LiteLLM 路径的一次性原因标签（与 analyzer/adapter 同语义）。
 _NATIVE_LABELS: set[str] = set()
@@ -569,18 +610,6 @@ class SupplyChainDataService:
         if not fundamental_analysis or len(fundamental_analysis) < 30:
             return {}
 
-        # 清除代理设置（保存原值，finally 恢复）
-        _saved_env: dict[str, str | None] = {}
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ]:
-            _saved_env[key] = os.environ.pop(key, None)
-
         prompt = f"""从以下基本面分析文本中提取供应链信息：
 
 股票：{stock_name}（{stock_code}）
@@ -621,7 +650,10 @@ class SupplyChainDataService:
                 "temperature": 0.3,
                 "max_tokens": 800,
             }
-            with attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_base_extraction", stock_code=stock_code):
+            with (
+                attempt_scope_if_unbound(ENTRY_ANALYSIS, "supply_chain_base_extraction", stock_code=stock_code),
+                extraction_attempt("base", base_kwargs),
+            ):
                 content: str = native_completion_text(
                     native_plan, base_kwargs, config=config, allow_quota_backup=True
                 )
@@ -649,11 +681,6 @@ class SupplyChainDataService:
         except Exception as e:
             logger.warning(f"[SupplyChainDataService] LLM fetch failed: {e}")
             return {}
-        finally:
-            # 恢复被清除的代理环境变量
-            for key, val in _saved_env.items():
-                if val is not None:
-                    os.environ[key] = val
 
     @staticmethod
     def _llm_result_has_evidence(llm_data: Dict[str, Any]) -> bool:

@@ -87,15 +87,14 @@ def _read(identity: str, day: str, rank: int, refresh: str, deadline: float) -> 
     table = entry.get("table")
     if not http._same_security_identity(entry.get("thscode"), identity) or not isinstance(table, dict):
         raise SourceReadError("ifind", "invalid_response")
+    if rank and any(item.get("unit") not in (None, "股", "shares") for item in (payload, entry)):
+        raise SourceReadError("ifind", "invalid_response")
     if not rank and http._money_unit_conflict(payload, entry):
         raise SourceReadError("ifind", "invalid_response")
     values = {}
     for indicator, expected in params.items():
-        groups = [g.get("params") for g in echoes if isinstance(g, dict) and g.get("function") == indicator]
         cells = table.get(indicator)
-        if (len(groups) != 1 or not isinstance(groups[0], list) or not isinstance(cells, list) or len(cells) != 1
-                or any([str(p.get("value")) for p in groups[0] if isinstance(p, dict) and p.get("name") == k] != [v]
-                       for k, v in expected.items())):
+        if not isinstance(cells, list) or len(cells) != 1 or http._indicator_echo_error(echoes, indicator, expected):
             raise SourceReadError("ifind", "invalid_response")
         values[indicator] = cells[0]
     return values
@@ -169,10 +168,11 @@ def _holders(identity: str, rows: list[dict[str, Any]], period: str, disclosed: 
     """只接纳同一截止期的全名单，股数按总股本验证百分比，名单重排不作个人增减。"""
     capital = _number(rows[0][_CAPITAL])
     aggregate = _number(rows[0][_TOP_TEN])
-    if not capital or capital < 0 or aggregate is None or not 0 <= aggregate <= 100:
+    if not capital or capital < 0 or capital != capital.to_integral_value() or aggregate is None or not 0 <= aggregate <= 100:
         raise SourceReadError("ifind", "invalid_response")
     items: list[IfindHolder] = []
     total = Decimal(0)
+    held = Decimal(0)
     last = capital
     for rank, row in enumerate(rows, 1):
         name = row[_HOLDERS[0]]
@@ -184,11 +184,14 @@ def _holders(identity: str, rows: list[dict[str, Any]], period: str, disclosed: 
                 or ratio is None or not 0 <= ratio <= 100 or abs(shares * 100 / capital - ratio) > Decimal("0.005")):
             raise SourceReadError("ifind", "invalid_response")
         total += ratio
+        held += shares
         last = shares
         items.append(IfindHolder(name=name.strip(), rank=rank, report_date=period,
                                  shares=_anchor(shares, period, disclosed, _HOLDERS[1]),
                                  ratio=_anchor(ratio, period, disclosed, _HOLDERS[2])))
-    if len(items) != 10 or total > 100 or abs(total - aggregate) > Decimal("0.05"):
+    if (len(items) != 10 or held > capital or total > 100
+            or abs(total - aggregate) > Decimal("0.05")
+            or abs(held * 100 / capital - aggregate) > Decimal("0.005")):
         raise SourceReadError("ifind", "invalid_response")
     return IfindShareholders(security=identity, items=items, coverage="complete", disclosed_at=disclosed)
 

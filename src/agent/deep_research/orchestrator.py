@@ -1405,7 +1405,6 @@ def _qualitative_evidence_pack(dims: Dict[str, DimEnvelope]) -> Dict[str, Any]:
     ifind_primary_deep_policy = (
         _policy.data_source_profile == "choice"
         and _policy.financial_primary_source == "ifind"
-        and _policy.enable_ifind_mcp
     )
     for core in ("fundamental", "capital"):
         core_dim = dims.get(core)

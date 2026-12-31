@@ -60,12 +60,18 @@ def get_main_inflow_cumulative(
     供应商失败按缺口如实披露，不登录 Choice 补窗；其余消费者默认 True 保持
     既有有界回退。"""
     from src.config import get_config
+    from data_provider.base import stock_identity_mismatch
+
+    if stock_identity_mismatch(code):
+        return {"status": "not_supported", "errors": ["security identity mismatch"]}
     if get_config().data_source_profile == "choice":
         if get_config().financial_primary_source == "ifind":
             from data_provider.ifind_http_daily_adapter import http_financial_participation_active
             from src.core.research_run import current_research
 
             run = current_research.get()
+            if not get_config().enable_ifind_mcp and not http_financial_participation_active() and allow_choice_fallback:
+                return _choice_main_inflow_cumulative(code, days, deadline=deadline)
             if http_financial_participation_active():
                 if deadline is None:
                     deadline = monotonic() + get_config().fundamental_fetch_timeout_seconds
@@ -89,6 +95,8 @@ def get_main_inflow_cumulative(
 
     from data_provider.ifind_fundamental_adapter import IfindFetcher
     from data_provider.cross_source_validator import AnchorReading, adopted_field_record
+    if not get_config().enable_ifind_mcp:
+        return {}
     fetcher = IfindFetcher.get_instance()
     if not fetcher.available or (deadline is not None and deadline <= monotonic()):
         return {}
@@ -190,8 +198,8 @@ def _ifind_main_inflow_cumulative(
     from src.config import get_config
 
     use_http = http_financial_participation_active()
-    fetcher = IfindFetcher.get_instance()
-    mcp_ready = fetcher.available and (not use_http or get_config().enable_ifind_mcp)
+    fetcher = IfindFetcher.get_instance() if get_config().enable_ifind_mcp else None
+    mcp_ready = fetcher is not None and fetcher.available
     if not (use_http or mcp_ready):
         result["status"] = "failed"
         result["errors"].append("ifind:invalid_configuration")
@@ -246,7 +254,7 @@ def _ifind_main_inflow_cumulative(
             result["errors"].append("ifind:timeout")
             return result
         today = expected[0] >= _ref_day
-        if today and mcp_ready:
+        if today and fetcher is not None and mcp_ready:
             # --- 当日 T：MCP 优先（至多一次）---
             # ``recent_completed_trading_sessions`` 只证明交易所已收盘——
             # 收盘后供应商可能返回尚会修订的 T 日值（官方手册无定稿时效说
@@ -344,11 +352,14 @@ def _ifind_main_inflow_cumulative(
                     return result
                 result["http_failure"] = failure
     if series is None:
+        assert fetcher is not None and mcp_ready
         try:
             series = fetcher.fetch_main_inflow_series(
                 code, max(days + 8, _IFIND_FLOW_FETCH_ROWS),
                 **({"deadline": _mcp_fallback_deadline} if _mcp_fallback_deadline is not None else {}),
             )
+            if use_http:
+                _adopted_channel = "mcp"
         except SourceReadError as exc:
             result["status"] = "failed"
             if result.get("http_failure"):
@@ -365,10 +376,14 @@ def _ifind_main_inflow_cumulative(
             sum(1 for _d, v in series if v is None))
     # 归一供应商日期并丢弃无法证明实际日期的行；空白/无法解析的金额不补零。
     normalized: list[tuple[str, float | None]] = []
+    trim_export = _adopted_channel == "mcp" and get_config().ifind_http_financial_first
     for raw_day, raw_value in series or ():
         day, _basis = normalize_report_period(raw_day)
         if day is None:
             result["errors"].append("ifind:row_date_unknown")
+            continue
+        # MCP 导出覆盖较长日历区间，只保留本次窗口，不让盘中数据污染最新日期。
+        if trim_export and day not in expected:
             continue
         normalized.append((day, raw_value))
     normalized.sort(key=lambda item: item[0], reverse=True)
@@ -392,8 +407,7 @@ def _ifind_main_inflow_cumulative(
             f"资金数据截至{as_of}（最近完整交易日）；{expected[0]}资金窗口尚未完整，"
             f"单日及近5/10交易日均截至{as_of}。"
         )
-    # 仅 HTTP 不具备当日定稿能力。双开原策略仍允许按最近完整日评分（#64/#73）。
-    if offset and _adopted_channel == "api" and not mcp_ready:
+        # 最近完整窗口仅供展示；渠道是否可用不能替代实际交易日证据。
         result["requires_fresh_data"] = True
     if result["main_net_inflow"] is not None:
         reading = AnchorReading("ifind", result["main_net_inflow"], observed_at=as_of,
@@ -403,7 +417,7 @@ def _ifind_main_inflow_cumulative(
             result["field_meta"]["main_inflow"]["rule_eligible"] = False
     else:
         result["field_meta"] = {"main_inflow": {"value": None, "rule_eligible": False, "quality": {"status": "missing", "reason_codes": ["window_incomplete"]}}}
-    result["status"] = "ok" if not result["errors"] else "partial"
+    result["status"] = "partial" if offset or result["errors"] else "ok"
     return result
 
 

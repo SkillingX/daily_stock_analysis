@@ -98,7 +98,7 @@ def _mapping_version_scoped(dim: str) -> bool:
     if dim == "business" and config.http_details_active:
         return True
     return (dim in _MAPPING_VERSION_DIMS and config.data_source_profile == "choice"
-            and config.enable_ifind_mcp and config.financial_primary_source == "ifind")
+            and config.financial_primary_source == "ifind")
 
 
 def _cache_path(stock_code: str, dim: str) -> str:
@@ -155,7 +155,7 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
     if not isinstance(flow, dict):
         return False
     # CapitalDim 序列化后实际截至日字段名随 Pydantic 契约；兼容历史已保存载荷。
-    as_of = str(flow.get("as_of_date") or flow.get("as_of_date") or "")
+    as_of = str(flow.get("as_of_date") or "")
     expected = str(flow.get("expected_date") or "")
     if not as_of or not expected:
         return False
@@ -166,23 +166,19 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
         expected_day = _date.fromisoformat(expected[:10])
     except (ValueError, TypeError):
         return False
-    # 深研维度和整份报告不保存渠道，iFinD 主源启用 HTTP 时同样按收盘边界复核。
     from src.config import get_config
-    config = get_config()
-    if flow.get("channel") == "api" or (
-        not flow.get("source") and config.financial_primary_source == "ifind" and config.ifind_http_eligible
+    from src.core.trading_calendar import recent_completed_trading_sessions
+
+    if flow.get("requires_fresh_data"):
+        return False
+    # CapitalDim 不持久化渠道；旧的双开报告也须复核最新收盘日。
+    if flow.get("source") == "ifind" or flow.get("channel") in ("api", "mcp") or (
+        not flow.get("source") and get_config().financial_primary_source == "ifind"
     ):
-        from src.core.trading_calendar import recent_completed_trading_sessions
-        if now is not None and not isinstance(now, _datetime):
-            return False  # 只有日期，无法确定收盘边界。
+        if as_of_day != expected_day or (now is not None and not isinstance(now, _datetime)):
+            return False
         sessions = recent_completed_trading_sessions("cn", 1, current_time=now)
-        if not sessions or expected_day != sessions[0]:
-            return False
-        if as_of_day == expected_day:
-            return True
-        # 双开时保留原有最近完整日资格，仍须通过下方 T−1 时效校验。
-        if not config.enable_ifind_mcp or flow.get("requires_fresh_data"):
-            return False
+        return bool(sessions and expected_day == sessions[0])
     today = now.date() if isinstance(now, _datetime) else now or _datetime.now().date()
     if as_of_day > expected_day or expected_day > today:
         return False
@@ -196,7 +192,12 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
     if as_of_day == expected_day:
         return True
     # 保存时 T-1 回退采用：仅当证据日 == 今天（T_now 仍 == T_save，as_of 仍合法）
-    return expected_day == today
+    if expected_day != today:
+        return False
+    # Choice 仍允许 T-1，但必须紧邻 T，不能接受任意更早的日期。
+    anchor = _datetime.combine(expected_day, _datetime.max.time())
+    pair = recent_completed_trading_sessions("cn", 2, current_time=anchor)
+    return pair == [expected_day, as_of_day]
 
 
 def valid_quote_price(price: Any) -> bool:
@@ -304,7 +305,10 @@ def load_cached_dim(
         return None  # 基本面及依赖维度的旧载荷可能含已丢失的零值/市值；本次迁移前载荷缺同财期资产负债/行业，重算
     if dim in _FUNDAMENTAL_MAPPING_DIMS:
         from src.config import get_config
-        if get_config().deep_research_cross_validate or (get_config().data_source_profile == "choice" and get_config().enable_ifind_mcp):
+        config = get_config()
+        if config.deep_research_cross_validate or (
+            config.data_source_profile == "choice" and (config.enable_ifind_mcp or config.financial_primary_source == "ifind")
+        ):
             return None  # 本次核验依赖当前读数，不能复用以前的high或派生评分
         if record.get("cross_validation_enabled") != bool(get_config().deep_research_cross_validate):
             return None

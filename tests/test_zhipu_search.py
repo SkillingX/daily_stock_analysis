@@ -225,6 +225,8 @@ def test_http_mcp_handshake_and_ifind_use_same_bounded_transport(monkeypatch):
         return httpx.Response(200, json={'jsonrpc':'2.0','id':data['id'],'result':result})
 
     monkeypatch.setattr(_httpx_utils, 'create_mcp_http_client', lambda headers: httpx.AsyncClient(headers=headers, transport=httpx.MockTransport(wire)))
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), 'enable_ifind_mcp', True)
     deadline = time.monotonic() + 5
     result = asyncio.run(IfindFetcher('https://fixture.invalid/mcp', 'Bearer test-only')._async_query('get_stock_financials', '300260', deadline=deadline))
     assert result['code'] == 1

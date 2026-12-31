@@ -831,7 +831,12 @@ class IfindDailyFetcher(BaseFetcher):
     priority = 0
 
     def __init__(self, fetcher: Optional[IfindFetcher] = None) -> None:
-        self._fetcher = fetcher if fetcher is not None else IfindFetcher.get_instance()
+        self._injected = fetcher
+
+    @property
+    def _fetcher(self) -> IfindFetcher:
+        # manager 跨调度轮次复用，默认账号在实际调用时解析。
+        return self._injected if self._injected is not None else IfindFetcher.get_instance()
 
     @property
     def available(self) -> bool:

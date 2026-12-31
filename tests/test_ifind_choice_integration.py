@@ -258,7 +258,7 @@ def test_future_disclosure_cannot_verify_current_choice_value(ifind_transport, m
     config.financial_primary_source = 'ifind'
     for params in response['data']['indicators_params'].values():
         params.update({'币种':'CNY', '报表类型':'合并报表(调整)', '报告期':'20251231'})
-    response['data']['answer'] += '\n\n| 证券代码 | 定期报告实际披露日期 |\n| --- | --- |\n| 300260.SZ | 20270101 |'
+    response['data']['answer'] += '\n\n| 证券代码 | 定期报告实际披露日期 |\n| --- | --- |\n| 300260.SZ | 29990101 |'
     response['data']['indicators_params']['定期报告实际披露日期'] = {'报告期':'20251231'}
     monkeypatch.setattr(data_tools, '_fetcher_manager_singleton', DataFetcherManager())
     ctx = SharedContext('300260', '新莱应材', '2026-10-15')

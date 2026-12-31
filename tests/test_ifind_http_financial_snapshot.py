@@ -55,7 +55,7 @@ def _payload(values: dict | None = None, *, code: str = IDENTITY, disclosed=DISC
 
 
 @pytest.fixture()
-def finance_env(monkeypatch):
+def finance_env(financial_sample_date, monkeypatch):
     # 默认 MCP 开启：兜底场景（API 失败→MCP）的既有契约语义；MCP 关闭类
     # 反例在用例内显式关闭。
     http_enabled_config(monkeypatch, enabled=True, mcp_enabled=True)

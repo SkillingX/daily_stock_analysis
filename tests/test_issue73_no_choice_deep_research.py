@@ -1302,7 +1302,7 @@ def test_service_vertical_flow_t1_http_fallback_restores_window(choice_transport
     （enddate 断言），供应商多给的 T 行由解析层丢弃，截至 T-1 同源窗口恢复；
     同一环境财务标准 HTTP 返回八项真实形态（d_only 四比率口径待补）→ 旧
     MCP 长批问句空返回、实际选中的单期窄问句返回同财期四项并被采纳——资金
-    与基本面输入同报告恢复，非估值完成贯穿 SSE 唯一 done、保存详情与下载
+    仅展示历史窗口，基本面仍可用，降级状态贯穿 SSE 唯一 done、保存详情与下载
     Markdown 一致，全程零 Choice。"""
     from fastapi.testclient import TestClient
     from src.storage import DatabaseManager
@@ -1324,9 +1324,14 @@ def test_service_vertical_flow_t1_http_fallback_restores_window(choice_transport
             assert flow_bodies, "HTTP 资金后备请求发生"
             assert all(c["body"]["startdate"] == "20261016" and c["body"]["enddate"] == "20261029" for c in flow_bodies), \
                 "每次资金路由的后备请求都明确锚定 T-1 同源窗口"
-            assert done["status"] == "success", (done["status"], done.get("error"))
+            assert done["status"] == "partial", (done["status"], done.get("error"))
             dims = done["dimensions"]
-            assert dims["capital"]["status"] == "ok", dims["capital"].get("degraded_reason")
+            assert dims["capital"]["status"] == "degraded"
+            assert dims["capital"]["flow_score"] is None and dims["capital"]["score"] is None
+            assert "capital" in done["missing_layers"] and done["quality_score"] < 100
+            facts = [x for x in dims["capital"]["retained_facts"] if x["tool"] == "get_capital_flow"]
+            assert len(facts) == 3 and {x["period"] for x in facts} == {"2026-10-29"}
+            assert "2026-10-30" in dims["capital"]["degraded_reason"]
             # 财务 HTTP 八项真实形态（d_only 口径待补）→ 单期窄批 MCP 补缺：
             # 四比率实际被采纳（同财期、ifind 单源、合并口径齐备）。
             snapshot = dims["fundamental"].get("financial_snapshot") or {}
@@ -1340,18 +1345,19 @@ def test_service_vertical_flow_t1_http_fallback_restores_window(choice_transport
                 assert entry.get("rule_eligible") is True, (f, entry.get("rule_eligible"))
                 assert (entry.get("quality") or {}).get("status") != "verified", (f, "单源不伪装核验")
             scenarios = dims["scenarios"]
-            assert scenarios["status"] == "ok", scenarios["degraded_reason"]
+            assert scenarios["status"] == "degraded", scenarios["degraded_reason"]
             assert scenarios["valuation_basis"] == "none"
             assert scenarios["expected_value"] is None
             assert scenarios["target_price"] is None and scenarios["analyst_target"] is None
-            assert dims["conclusion"]["status"] == "ok" and dims["conclusion"]["conclusion"]["action"] == "观察"
+            assert dims["conclusion"]["status"] == "degraded" and dims["conclusion"]["conclusion"]["action"] == "观察"
             assert dims["conclusion"]["conclusion"]["value_range_1y"] is None
-            assert dims["signal"]["status"] == "ok" and dims["signal"]["signal_type"] == "非估值观察"
+            assert dims["signal"]["status"] == "degraded"
             markdown = done["markdown"]
-            assert "非估值分析" in markdown
+            assert "2026-10-29" in markdown and "2026-10-30" in markdown
             rid = done["report_id"]
             saved = client.get(f"/reports/{rid}").json()["data"]
-            assert saved["dimensions"]["capital"]["status"] == "ok"
+            assert saved["dimensions"]["capital"] == dims["capital"]
+            assert saved["quality_score"] == done["quality_score"]
             assert saved["dimensions"]["scenarios"] == scenarios
             download = client.get(f"/reports/{rid}/markdown?download=1")
             assert download.status_code == 200 and download.text == done["markdown"]
@@ -2517,7 +2523,7 @@ def test_nondeep_failure_no_key_business_keeps_original_query(offline_env, monke
     explore_agents.run_business_agent("688183", "生益电子", None, research=raw["research"])
     extra = len(offline_env["ifind"]) - before
     assert extra == 1, f"business 维持既有默认年报查询资格: {extra}"
-    assert any("2025-12-31" in q for _t, q in offline_env["ifind"][before:]), "查询为 latest_annual 目标期"
+    assert any(f"{date.today().year - 1}-12-31" in q for _t, q in offline_env["ifind"][before:]), "查询为 latest_annual 目标期"
 
 
 @pytest.mark.parametrize("headers,cells", [

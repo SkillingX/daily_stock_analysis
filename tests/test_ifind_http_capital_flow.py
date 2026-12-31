@@ -457,9 +457,8 @@ def test_deep_api_today_t_null_mcp_empty_keeps_api_no_fake_success(monkeypatch):
     assert len(env.mcp_calls) == 1, "MCP 恰好一次"
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    # 与既有 T-1 回退语义一致（_select_window_end：T-1 完整窗 + pending_day
-    # + note 即正常形态——空序列非供应商失败，不虚构错误码）。
-    assert result["status"] == "ok"
+    # T-1 完整窗可以展示，缺当前交易日按 partial 处理，不虚构供应商错误码。
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"]), \
         "空序列不伪造供应商失败原因（仅既有窗口披露语义）"
 
@@ -528,7 +527,7 @@ def test_deep_api_today_t_nonnull_mcp_empty_exactly_once_partial(monkeypatch):
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["daily_series"][0]["date"] == expected[1], "T 行被解析层丢弃，未拼入"
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    assert result["status"] == "ok"
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"])
 
 
@@ -624,7 +623,7 @@ def test_deep_api_today_t_mcp_empty_api_supplement_t_null_keeps_t1(monkeypatch):
     assert env.curl_calls[0]["body"]["enddate"] == expected[1].replace("-", "")
     assert result["as_of_date"] == expected[1] and result["main_net_inflow"] == pytest.approx(1.0)
     assert result["coverage"]["pending_day"]["expected_date"] == expected[0]
-    assert result["status"] == "ok"
+    assert result["status"] == "partial" and result["requires_fresh_data"]
     assert not any(e.startswith("ifind:") for e in result["errors"])
 
 
@@ -1124,3 +1123,56 @@ def test_http_only_default_budget_not_restarted_for_choice(monkeypatch):
     with ordinary_financial_scope():
         flow = get_main_inflow_cumulative(CODE, current_time=NOW_INTRADAY)
     assert flow["status"] == "failed" and "ifind:timeout" in flow["errors"]
+
+
+@pytest.mark.parametrize("now", [NOW_JUST_CLOSED, NOW_INTRADAY])
+def test_mcp_export_keeps_only_completed_window(monkeypatch, now):
+    from src.config import get_config, ordinary_financial_scope
+
+    expected = _expected(now)
+    series = [("2026-11-18", 99.0), *zip(expected, _anchor_for(expected)), ("2026-10-01", 99.0)]
+    _Env(monkeypatch, mcp_series=series, fail_curl=TimeoutError())
+    get_config().ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        result = get_main_inflow_cumulative(CODE, current_time=now)
+    assert result["channel"] == "mcp"
+    assert result["latest_date"] == expected[0]
+    assert [row["date"] for row in result["daily_series"]] == expected
+
+
+@pytest.mark.parametrize("source", ["api", "mcp"])
+def test_pending_ifind_window_is_evidence_only(monkeypatch, source):
+    from data_provider.cross_source_validator import SourceReadError
+    from src.agent.deep_research import explore_agents
+    from src.agent.tools.data_tools import _capital_flow_tool_result
+    from src.core.research_run import ResearchRun
+    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+    from src.services.deep_research_service import _day_cache_capital_within_boundary
+
+    expected = _expected(NOW_JUST_CLOSED)
+    values = [None, *_anchor_for(expected)[1:]]
+    if source == "api":
+        _Env(monkeypatch, reply=_flow_payload(expected, values),
+             mcp_error=SourceReadError("ifind", "invalid_response"))
+    else:
+        _Env(monkeypatch, mcp_series=list(zip(expected, values)))
+    with ResearchRun(120).bind():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
+    assert flow["channel"] == source and flow["main_net_inflow"] is not None
+    assert flow["requires_fresh_data"] and not flow["field_meta"]["main_inflow"]["rule_eligible"]
+    block = {"status": "partial", "data": {"stock_flow": flow}}
+    material = _capital_flow_tool_result(CODE, block)
+    assert not material["field_meta"]["main_inflow"]["rule_eligible"]
+    monkeypatch.setattr(explore_agents, "_capital_flow_material", lambda code: material)
+    monkeypatch.setattr(explore_agents, "_run_explore", lambda *a, **kw: pytest.fail("stale input"))
+    assert not explore_agents.run_capital_agent(CODE, "fixture", None)["ok"]
+    for actual in (expected[1], expected[4]):
+        legacy = dict(flow, as_of_date=actual)
+        legacy.pop("requires_fresh_data")
+        assert not capital_block_within_date_boundary(legacy, now=NOW_JUST_CLOSED)
+        dim = {"status": "ok", "as_of_date": actual, "expected_date": expected[0]}
+        assert not _day_cache_capital_within_boundary({"dimensions": {"capital": dim}}, now=NOW_JUST_CLOSED)
+
+
+def test_new_year_uses_last_closed_session():
+    assert _expected(datetime(2027, 1, 1, 9, tzinfo=ZoneInfo("Asia/Shanghai")))[0] == "2026-12-31"

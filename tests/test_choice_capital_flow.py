@@ -170,7 +170,7 @@ def test_research_orchestration_force_refresh_reaches_real_supply_tool_cache(cho
     monkeypatch.setattr(manager, "get_realtime_quote", lambda *a, **k: None)
     monkeypatch.setattr(manager, "get_stock_name", lambda *a, **k: "fixture")
     monkeypatch.setattr(manager, "get_belong_boards", lambda *a, **k: [])
-    for key in ("_STOCK_INFO_CACHE", "_STOCK_INFO_PAYLOAD", "_STOCK_INFO_INFLIGHT"):
+    for key in ("_STOCK_INFO_CACHE", "_STOCK_INFO_INFLIGHT"):
         monkeypatch.setattr(supply_chain_tools, key, {})
     old = supply_chain_tools._fetch_real_stock_info("300260")
     assert old["fundamental_context"]["growth"]["data"]["roe"] == 0

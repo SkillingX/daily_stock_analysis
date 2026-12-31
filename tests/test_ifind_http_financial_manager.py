@@ -221,7 +221,7 @@ class _McpStub:
 
 
 
-def test_manager_q3_full_snapshot_assembles_balance(monkeypatch):
+def test_manager_q3_full_snapshot_assembles_balance(financial_sample_date, monkeypatch):
     _stub_mcp_methods(monkeypatch)
     _stub_capital_chain(monkeypatch)
     """真实 manager 入口（Q3 全齐）：balance_sheet 装配成功且 period=Q3、
@@ -257,7 +257,7 @@ def test_manager_q3_full_snapshot_assembles_balance(monkeypatch):
     assert growth["balance_sheet"]["source"] == "ifind"
 
 
-def test_manager_q3_income_with_q2_pair_gap_disclosed(monkeypatch):
+def test_manager_q3_income_with_q2_pair_gap_disclosed(financial_sample_date, monkeypatch):
     _stub_mcp_methods(monkeypatch)
     _stub_capital_chain(monkeypatch)
     """Q3 损益+Q2 配对：同主期装配拒绝 → balance_sheet 缺口如实披露（不把
@@ -1445,7 +1445,7 @@ def test_ordinary_financial_scope_isolated_and_reversible(monkeypatch):
     assert baseline["data_contract"] == old and calls == ["20260930"]
 
 
-def test_ordinary_http_choice_unavailable_locks_income_period(monkeypatch):
+def test_ordinary_http_choice_unavailable_locks_income_period(financial_sample_date, monkeypatch):
     from src.config import get_config, ordinary_financial_scope
     from data_provider.cross_source_validator import SourceReadError
 
@@ -1472,9 +1472,9 @@ def test_ordinary_http_choice_unavailable_locks_income_period(monkeypatch):
 
 
 @pytest.mark.parametrize("source,scheduled,expected", [
-    ("web", False, True), ("cli", True, False), ("system", False, False),
+    ("web", False, True), ("cli", True, True), ("system", True, True), ("system", False, False),
 ])
-def test_manual_finance_independent_of_daily_and_scheduler(monkeypatch, source, scheduled, expected):
+def test_stock_and_schedule_finance_independent_of_daily(monkeypatch, source, scheduled, expected):
     from src.config import get_config
     from tests.test_pipeline_market_phase_context import _make_pipeline, ReportType
 

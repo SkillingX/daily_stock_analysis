@@ -779,7 +779,8 @@ def _handle_get_stock_info(stock_code: str, *, deadline: Optional[float] = None)
 
     from src.config import get_config
     from src.services.stock_code_utils import normalize_research_code
-    if get_config().http_profile_active and normalize_research_code(stock_code) is None:
+    from data_provider.base import stock_identity_mismatch
+    if stock_identity_mismatch(stock_code) or (get_config().http_profile_active and normalize_research_code(stock_code) is None):
         raise ValueError("证券身份与显式交易所不符或不支持")
 
     manager = _get_fetcher_manager()
@@ -1181,6 +1182,7 @@ def _apply_capital_cross_validation(
     return result
 
 
+@agent_profile_scope()
 def _handle_get_capital_flow(stock_code: str, include_sector_flows: bool = True) -> dict[str, Any]:
     """Get main-force capital flow data for a stock.
 
@@ -1191,6 +1193,9 @@ def _handle_get_capital_flow(stock_code: str, include_sector_flows: bool = True)
     require_stock_market(stock_code)
 
     from src.config import get_config
+    from data_provider.base import stock_identity_mismatch
+    if stock_identity_mismatch(stock_code):
+        return _capital_flow_tool_result(stock_code, {"status": "not_supported"})
     deadline = monotonic() + get_config().fundamental_stage_timeout_seconds
     manager = _get_fetcher_manager()
     try:

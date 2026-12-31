@@ -549,6 +549,8 @@ def test_ifind_query_preserves_research_stop_instead_of_supplier_error(monkeypat
 
 def test_ifind_does_not_dispatch_after_cancellation(monkeypatch):
     """取消后仍进入共享边界记录零分派证据，但不得创建任何真实 MCP 客户端/会话。"""
+    from src.config import get_config
+    monkeypatch.setattr(get_config(), "enable_ifind_mcp", True)
     import mcp
     from mcp.client import streamable_http
     from mcp.shared import _httpx_utils

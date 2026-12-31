@@ -9,12 +9,12 @@ P3: Integrated with SupplyChainAgent and ValueAgent for LLM-driven analysis.
 
 import json
 import logging
-import os
 from typing import cast, Dict, Any, Optional, List
 
 from data_provider.supply_chain import latest_fiscal_year
 from src.llm.attempt import ENTRY_ANALYSIS, attempt_scope_if_unbound
 from src.config import get_config
+from src.services.supply_chain_data_service import extraction_attempt
 from src.llm.native_transport import (
     native_completion_text,
     resolve_opted_in_native_plan,
@@ -823,16 +823,6 @@ class ResearchScoringService:
         if not fundamental_analysis or len(fundamental_analysis) < 50:
             return {}
 
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ]:
-            os.environ.pop(key, None)
-
         prompt = f"""从以下基本面分析文本中提取供应链信息：
 
 股票：{stock_name}（{stock_code}）
@@ -874,7 +864,10 @@ class ResearchScoringService:
                 "temperature": 0.3,
                 "max_tokens": 500,
             }
-            with attempt_scope_if_unbound(ENTRY_ANALYSIS, "research_scoring_enrichment", stock_code=stock_code):
+            with (
+                attempt_scope_if_unbound(ENTRY_ANALYSIS, "research_scoring_enrichment", stock_code=stock_code),
+                extraction_attempt("enrichment", base_kwargs),
+            ):
                 content_raw: Any = native_completion_text(
                     native_plan, base_kwargs, config=config, allow_quota_backup=True
                 )

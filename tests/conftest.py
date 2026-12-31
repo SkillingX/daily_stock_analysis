@@ -333,3 +333,17 @@ def offline_egress_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
     assert not leaks, f"unexpected external network access: {leaks}"
+
+@pytest.fixture
+def financial_sample_date(monkeypatch):
+    """仅固定 2026 财务样本的报告期探测与披露时钟，不改交易日历或超时计时。"""
+    from datetime import date
+    from tests.ifind_daily_testutil import SPECIALIST_ANCHOR
+
+    class SampleDate(date):
+        @classmethod
+        def today(cls):
+            return cls.fromordinal(SPECIALIST_ANCHOR.toordinal())
+
+    monkeypatch.setattr("data_provider.ifind_http_daily_adapter._date", SampleDate)
+    monkeypatch.setattr("data_provider.choice_adapter.date", SampleDate)

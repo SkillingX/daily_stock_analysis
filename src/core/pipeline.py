@@ -519,7 +519,7 @@ class StockAnalysisPipeline:
             fundamental_context = None
             from src.config import ordinary_financial_scope
             try:
-                with ordinary_financial_scope(self._manual_stock_analysis()):
+                with ordinary_financial_scope(self._ordinary_stock_analysis()):
                     fundamental_context = self.fetcher_manager.get_fundamental_context(
                         code,
                         budget_seconds=getattr(
@@ -534,7 +534,7 @@ class StockAnalysisPipeline:
                     self.fetcher_manager.build_failed_fundamental_context(code, str(e))
                 )
 
-            with ordinary_financial_scope(self._manual_stock_analysis()):
+            with ordinary_financial_scope(self._ordinary_stock_analysis()):
                 fundamental_context = self._attach_belong_boards_to_fundamental_context(
                     code, fundamental_context,
                 )
@@ -1333,7 +1333,8 @@ class StockAnalysisPipeline:
             return
         from src.agent.tools.data_tools import _concept_membership
 
-        timeout = getattr(get_config(), "ifind_mcp_timeout_seconds", 30)
+        config = get_config()
+        timeout = config.ifind_http_timeout_seconds if config.http_profile_active else config.ifind_mcp_timeout_seconds
         enriched_context["concept_membership"] = _concept_membership(code, monotonic() + float(timeout))
 
     def _ensure_agent_history(self, code: str, min_days: int = 240) -> None:
@@ -1604,7 +1605,7 @@ class StockAnalysisPipeline:
                     call_type="agent_analysis",
                 )
                 from src.config import agent_profile_scope
-                with agent_profile_scope(self._manual_stock_analysis()):
+                with agent_profile_scope(self._ordinary_stock_analysis()):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -3370,10 +3371,10 @@ class StockAnalysisPipeline:
 
         return context
 
-    def _manual_stock_analysis(self) -> bool:
+    def _ordinary_stock_analysis(self) -> bool:
         return (
             getattr(self, "query_source", None) in ("web", "api", "bot", "cli")
-            and not getattr(self, "scheduled_run", False)
+            or getattr(self, "scheduled_run", False)
         )
 
     def process_single_stock(
@@ -3431,9 +3432,9 @@ class StockAnalysisPipeline:
         from data_provider.ifind_daily_adapter import ifind_daily_read_scope
 
         scope_token = None
-        # 定时入口同样标记为 cli，需要单独排除。未知入口不扩大出站范围。
+        # 自选股调度与手动任务共用目标证券作用域，未知入口不扩大出站范围。
         ordinary_http = (
-            self._manual_stock_analysis()
+            self._ordinary_stock_analysis()
             and bool(getattr(self.config, "ifind_http_daily_first", False))
         )
         if ifind_daily_read_scope(code, opening_http_analysis=ordinary_http):

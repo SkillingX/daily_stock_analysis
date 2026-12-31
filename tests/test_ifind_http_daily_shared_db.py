@@ -518,7 +518,7 @@ def test_fundamentals_dedup_skips_degraded_business(monkeypatch, offline, real_d
 
 @pytest.mark.parametrize("source,scheduled,expected", [
     ("api", False, True), ("web", False, True), ("bot", False, True),
-    ("cli", False, True), ("cli", True, False), ("system", False, False),
+    ("cli", False, True), ("cli", True, True), ("system", True, True), ("system", False, False),
     ("schedule", False, False), ("portfolio", False, False),
 ])
 def test_ordinary_http_first_is_stock_task_local(

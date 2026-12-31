@@ -10,7 +10,7 @@ from data_provider.choice_adapter import ChoiceAdapter
 
 
 @pytest.fixture
-def annual_transport(choice_transport, monkeypatch):
+def annual_transport(financial_sample_date, choice_transport, monkeypatch):
     snapshot_transport = ChoiceAdapter._native_request
     def native_request(method, args, options, deadline):
         if method != "css" or "OPERATEEXPNEW" not in args[1]:

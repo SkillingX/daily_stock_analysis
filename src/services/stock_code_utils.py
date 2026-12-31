@@ -102,17 +102,18 @@ def normalize_code(raw: str) -> Optional[str]:
     return None
 
 
-def normalize_research_code(raw: str) -> Optional[str]:
-    """启用 HTTP 资料时，先核对显式交易所，避免指数或错股命中裸码缓存。"""
+def normalize_research_code(raw: str, *, require_stock_exchange: bool = False) -> Optional[str]:
+    """所有研究入口在去掉交易所之前核对个股身份，与供应商开关无关。"""
     code = normalize_code(raw)
-    if code and raw.strip() != code:
-        from src.config import get_config
-        from data_provider.ifind_daily_adapter import qualified_daily_identity
-        config = get_config()
-        if (config.http_profile_enabled or config.http_details_enabled) and qualified_daily_identity(code):
-            identity = raw.strip().upper().replace(" ", "")
-            if identity.startswith("SS"):
-                identity = "SH" + identity[2:]
-            if qualified_daily_identity(identity) != qualified_daily_identity(code):
-                return None
+    if not code or raw.strip() == code:
+        return code
+    from data_provider.ifind_daily_adapter import qualified_daily_identity
+    identity = raw.strip().upper().replace(" ", "")
+    if identity.startswith("SS"):
+        identity = "SH" + identity[2:]
+    if identity in {f"{code}.BJ", f"BJ{code}"}:
+        return code
+    expected = qualified_daily_identity(code)
+    if (expected or require_stock_exchange) and not (expected and qualified_daily_identity(identity) == expected):
+        return None
     return code

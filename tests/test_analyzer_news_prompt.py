@@ -279,6 +279,15 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         self.assertIn("接近压力且主力流出时不得追买", prompt)
         self.assertIn("洗盘观察", prompt)
 
+        flow = context["fundamental_context"]["capital_flow"]["data"]["stock_flow"]
+        flow.update(requires_fresh_data=True, as_of_date="2026-03-31", expected_date="2026-04-01")
+        stale = analyzer._format_prompt(context, "恩捷股份", news_context=None)
+        self.assertIn("仅截至2026-03-31", stale)
+        self.assertIn("2026-04-01窗口未完整", stale)
+        self.assertIn("电池", stale)
+        for value in ("-1200000", "-3600000", "-5200000", "正值偏支持", "主力流出时不得追买"):
+            self.assertNotIn(value, stale)
+
     def test_prompt_prefers_context_news_window_days(self) -> None:
         analyzer = GeminiAnalyzer()
 

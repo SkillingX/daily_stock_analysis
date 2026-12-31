@@ -1200,27 +1200,12 @@ def generate_report(
     资格谓词确认证券/同日观测/口径/来源身份等价时直接采用（本轮估值不重
     复出站），否则照常走 ``_safe_fundamental``。
     """
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     raw = str(raw_code or "").strip()
-    code = normalize_code(raw) if raw else ""
+    code = normalize_research_code(raw, require_stock_exchange=True) if raw else ""
     if not code or not code.isdigit() or len(code) != 6:
         raise ValueError(f"仅支持 A 股 6 位代码：{raw_code}")
-    # 显式交易所身份在路由/缓存之前按既有资格段校验（issue #109 验收反例）：
-    # 000001.SH 是上证指数，剥后缀后会被误查为平安银行 000001.SZ 甚至复用其
-    # 同日报告；显式后缀/前缀输入若与既有沪深普通股资格段矛盾（指数/ETF/
-    # 交叉后缀），直接拒绝该请求，不剥壳降级。裸码输入不受影响。
-    # 保留 normalize_code 已验证的 BJ 身份及后缀前空格。
-    identity = raw.upper()
-    base, dot, suffix = identity.rpartition(".")
-    if dot:
-        identity = f"{base.rstrip()}.{suffix}"
-    elif identity.startswith("SS"):
-        identity = f"SH{identity[2:]}"
-    if identity not in {code, f"{code}.BJ", f"BJ{code}"}:
-        from data_provider.ifind_daily_adapter import qualified_daily_identity
-        if qualified_daily_identity(identity) is None:
-            raise ValueError(f"证券身份与显式交易所不符或不支持：{raw_code}")
     name = (raw_name or "").strip()
     if name and code in name:
         name = name.replace(code, "").replace(".SZ", "").replace(".SH", "").strip()
@@ -1393,13 +1378,13 @@ def ensure_specialty_for_deep_research(
     """
     from src.core.research_run import ResearchStopped, standalone_specialty_scope, specialty_deadline
 
-    from src.services.stock_code_utils import normalize_code
+    from src.services.stock_code_utils import normalize_research_code
 
     from src.storage import get_db
 
     if run is not None:
         run.check()  # 开始门：停止/预算后不启动专项（冻结路径接管中断报告）
-    normalized = normalize_code(str(code or "").strip())
+    normalized = normalize_research_code(str(code or "").strip(), require_stock_exchange=True)
     if not normalized or not normalized.isdigit() or len(normalized) != 6:
         return {"status": "not_generated", "reason": "股票代码不适用于财务专项"}
     deadline = specialty_deadline(_LINKED_NO_RUN_BUDGET_SECONDS, run)

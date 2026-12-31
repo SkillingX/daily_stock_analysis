@@ -3316,6 +3316,17 @@ _VALUATION_INDICATORS = {
 }
 
 
+def _indicator_echo_error(groups: list[Any], indicator: str, expected: dict[str, str]) -> str | None:
+    """单一指标组且每个请求参数恰有一次相同回显。"""
+    echoes = [g.get("params") for g in groups if isinstance(g, dict) and g.get("function") == indicator]
+    if len(echoes) != 1 or not isinstance(echoes[0], list):
+        return "time_unknown"
+    if any([str(p.get("value")) for p in echoes[0] if isinstance(p, dict) and p.get("name") == key] != [v]
+           for key, v in expected.items()):
+        return "invalid_response"
+    return None
+
+
 def _dated_valuation(identity: str, day: _date, refresh: str, deadline: float) -> Tuple[Dict[str, Any], Dict[str, Tuple[str, ...]]]:
     """不复权日线证明当日确有成交，基础函数逐列核对交易日及口径回显。"""
     from data_provider.cross_source_validator import AnchorReading, SourceReadError
@@ -3349,16 +3360,12 @@ def _dated_valuation(identity: str, day: _date, refresh: str, deadline: float) -
     readings: Dict[str, AnchorReading] = {}
     rejected: Dict[str, Tuple[str, ...]] = {}
     for field, indicator in _VALUATION_INDICATORS.items():
-        echoes = [g.get("params") for g in groups if isinstance(g, dict) and g.get("function") == indicator]
-        if len(echoes) != 1 or not isinstance(echoes[0], list):
-            rejected[field] = ("time_unknown",)
-            continue
         expected = {"FD0" if field == "pb_ratio" else "FTRADEDATE": compact}
         if field == "pe_ratio":
             expected["TTMBD"] = "101"
-        if any([str(p.get("value")) for p in echoes[0] if isinstance(p, dict) and p.get("name") == key] != [v]
-               for key, v in expected.items()):
-            rejected[field] = ("invalid_response",)
+        error = _indicator_echo_error(groups, indicator, expected)
+        if error:
+            rejected[field] = (error,)
             continue
         money = field in ("total_mv", "circ_mv")
         if ((money and _money_unit_conflict(payload, entry)) or

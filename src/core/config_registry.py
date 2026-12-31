@@ -110,7 +110,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "default_value": "false", "options": [], "validation": {}, "display_order": 14,
     },
     "FINANCIAL_PRIMARY_SOURCE": {
-        "title": "当前财务主数据源", "description": "当前财务快照（六字段+同财期资产负债）、当前估值/市值、正式申万行业与个股资金窗口按此主源取数；choice保持原主源，ifind需Choice策略和ENABLE_IFIND_MCP=true，合格iFinD优先、Choice补缺/兜底；四比率按已批准的P1语义以iFinD公布值参与单源财务分析（调整口径未知显式标注、未独立核验、不参与跨源核验/比较）。年报与机构目标价仍走Choice；资金窗口交易日历以本地严格交易日历为准，不以Choice登录兜底。Choice原生10001009后同一报告内不再重复登录。修改后重启进程。",
+        "title": "当前财务主数据源", "description": "当前财务快照（六字段+同财期资产负债）、当前估值/市值、正式申万行业与个股资金窗口按此主源取数；choice保持原主源，ifind需Choice策略，并启用 MCP 或配置标准 HTTP API 且同时开启日线、财务、资料、明细四项 HTTP 优先，合格iFinD优先、Choice补缺/兜底；四比率须有合并报表口径证据才能按已批准的P1语义以iFinD公布值参与单源财务分析（调整口径未知显式标注、未独立核验、不参与跨源核验/比较）。年报与机构目标价仍走Choice；资金窗口交易日历以本地严格交易日历为准，不以Choice登录兜底。Choice原生10001009后同一报告内不再重复登录。修改后重启进程。",
         "category": "data_source", "data_type": "string", "ui_control": "select",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "choice", "options": [{"value": "choice", "label": "Choice 优先"}, {"value": "ifind", "label": "iFinD 优先"}],
@@ -137,21 +137,21 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "IFIND_HTTP_DAILY_FIRST": {
         "title": "个股日线优先使用 iFinD HTTP",
-        "description": "需启用 ENABLE_IFIND_HTTP_API。仅手动普通个股分析与深研日线优先 HTTP，调度和财务不变。修改后重启进程。",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。手动个股、自选股调度和深研日线优先 HTTP。修改后重启进程。",
         "category": "data_source", "data_type": "boolean", "ui_control": "switch",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,
     },
     "IFIND_HTTP_FINANCIAL_FIRST": {
         "title": "普通财务优先使用 iFinD HTTP",
-        "description": "需启用 ENABLE_IFIND_HTTP_API。仅手动个股和财务、基本面专项的 iFinD 财务及历史资金优先 HTTP，收盘当日仍优先 MCP。修改后重启进程。",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。手动个股和财务、基本面专项的 iFinD 财务及历史资金优先 HTTP。自选股调度及 iFinD 主源问股也适用。双开时收盘当日优先 MCP。修改后重启进程。",
         "category": "data_source", "data_type": "boolean", "ui_control": "switch",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,
     },
     "IFIND_HTTP_PROFILE_FIRST": {
         "title": "估值、行业与公司资料优先使用 iFinD HTTP",
-        "description": "需启用 ENABLE_IFIND_HTTP_API。手动个股、专项与深研的 iFinD 公司和估值资料、Agent 与行业报告概念优先 HTTP。修改后重启进程。",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。手动个股、自选股调度、专项与深研的 iFinD 公司和估值资料、Agent 与行业报告概念优先 HTTP。修改后重启进程。",
         "category": "data_source", "data_type": "boolean", "ui_control": "switch",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,

@@ -12,6 +12,7 @@ from src.analyzer import AnalysisResult
 from src.services.score_reanchor import summary_excerpt
 from src.services.supply_chain_data_service import (
     SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS as _SUPPLY_CHAIN_PLACEHOLDER_KEYWORDS,
+    report_extraction_budget,
 )
 from src.services.supply_chain_data_service import (
     meaningful_supply_chain_chokepoint as _meaningful_chokepoint,
@@ -86,6 +87,7 @@ def _sc_base_reusable(sc_data: Optional[Dict[str, Any]]) -> bool:
     return not _has_supply_chain_placeholders(sc_data)
 
 
+@report_extraction_budget()
 def integrate_research_framework(
     result: AnalysisResult,
     context: Dict[str, Any],

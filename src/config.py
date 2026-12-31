@@ -1052,7 +1052,7 @@ class Config:
     ifind_mcp_endpoint: Optional[str] = None  # 同花顺 iFinD MCP endpoint
     ifind_mcp_token: Optional[str] = None  # iFinD MCP Authorization token
     ifind_mcp_timeout_seconds: float = 30.0  # iFinD MCP 调用超时
-    # 默认保留深研 MCP → HTTP 日线顺序。显式选择 HTTP 优先才扩展到手动普通任务。
+    # 默认保留深研 MCP → HTTP 日线顺序。显式选择 HTTP 优先才扩展到个股任务与调度。
     # 凭据与 MCP token 独立，互不混用。唯一凭据
     # IFIND_HTTP_REFRESH_TOKEN（长期有效，网页版超级命令账号详情可获取）：
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
@@ -1604,8 +1604,18 @@ class Config:
             raise ValueError("DATA_SOURCE_PROFILE must be legacy or choice")
         if self.financial_primary_source not in {"choice", "ifind"}:
             raise ValueError("FINANCIAL_PRIMARY_SOURCE must be choice or ifind")
-        if self.financial_primary_source == "ifind" and (self.data_source_profile != "choice" or not self.enable_ifind_mcp):
-            raise ValueError("FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true")
+        if self.financial_primary_source == "ifind" and (
+            self.data_source_profile != "choice" or not (
+                self.enable_ifind_mcp or (
+                    self.ifind_http_eligible and self.ifind_http_daily_first and self.ifind_http_financial_first
+                    and self.ifind_http_profile_first and self.ifind_http_details_first
+                )
+            )
+        ):
+            raise ValueError(
+                "FINANCIAL_PRIMARY_SOURCE=ifind requires DATA_SOURCE_PROFILE=choice and ENABLE_IFIND_MCP=true "
+                "or a configured ENABLE_IFIND_HTTP_API with IFIND_HTTP_{DAILY,FINANCIAL,PROFILE,DETAILS}_FIRST=true"
+            )
         if self.enable_ifind_mcp and self.data_source_profile == "choice":
             if not (self.ifind_mcp_endpoint or '').strip() or not (self.ifind_mcp_token or '').strip():
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
@@ -1683,8 +1693,17 @@ class Config:
     @classmethod
     def reload_for_scheduler(cls) -> "Config":
         """Install scheduled-process config for all consumers of this singleton."""
+        previous = cls._instance
         config = cls._load_from_env(scheduler=True)
         cls._instance = config
+        # 旧 validator 的来源列表在创建时固定。切换策略或账号时与设置页复用同一失效入口。
+        if previous is not None and any(
+            getattr(previous, key, None) != getattr(config, key, None)
+            for key in ("data_source_profile", "enable_ifind_mcp", "ifind_mcp_endpoint",
+                        "ifind_mcp_token", "ifind_mcp_timeout_seconds")
+        ):
+            from src.agent.tools.data_tools import reset_fetcher_manager
+            reset_fetcher_manager()
         return config
 
     @classmethod
@@ -3403,7 +3422,7 @@ class Config:
             # 不变）；与日线口径无关的普通财务缓存身份见
             # ``financial_cache_contract``，不再随 HTTP 开关翻转失效。
             if self.ifind_http_eligible and self.financial_primary_source == "ifind":
-                contract += "-flow-close-v2"
+                contract += "-flow-close-v3" if self.enable_ifind_mcp and self.ifind_http_financial_first else "-flow-close-v2"
             if self.enable_ifind_http_api and self.ifind_http_daily_first:
                 return contract + "-ifind-http-daily-first-v1"
             return contract + ("-ifind-http-daily-v1" if self.enable_ifind_http_api else "")
@@ -3415,7 +3434,7 @@ class Config:
 
     @property
     def http_profile_active(self) -> bool:
-        """共享基本面聚合只授权手动个股、专项和个股深研。"""
+        """共享基本面聚合仅授权个股、调度、问股、专项和深研。"""
         return self.http_profile_enabled and self._research_scope
 
     @property
@@ -3450,7 +3469,10 @@ class Config:
     @property
     def ordinary_http_financial_active(self) -> bool:
         return (
-            self.ifind_http_financial_first and _ordinary_financial.get()
+            self.ifind_http_financial_first and (
+                _ordinary_financial.get()
+                or (self.financial_primary_source == "ifind" and _agent_profile.get() is True)
+            )
             and self.ifind_http_eligible
         )
 
@@ -4197,7 +4219,7 @@ _agent_profile: ContextVar[Optional[bool]] = ContextVar("agent_profile", default
 
 @contextmanager
 def agent_profile_scope(enabled: bool = True) -> Iterator[None]:
-    """独立问股仅获资料权限，调度禁用向嵌套工具传递。"""
+    """问股与调度工具共用资料和财务授权，禁止标记向嵌套调用传递。"""
     token = _agent_profile.set(enabled and _agent_profile.get() is not False)
     try:
         yield
@@ -4207,7 +4229,7 @@ def agent_profile_scope(enabled: bool = True) -> Iterator[None]:
 
 @contextmanager
 def ordinary_financial_scope(enabled: bool = True) -> Iterator[None]:
-    """仅手动个股与独立专项进入，避免授权其他共享 manager 的入口。"""
+    """个股分析、自选股调度与专项入口，避免授权其他共享 manager 的入口。"""
     token = _ordinary_financial.set(enabled)
     try:
         yield

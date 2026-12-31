@@ -159,6 +159,15 @@ def _capital_block_status(flow_status: Any) -> str:
     return "partial"
 
 
+def stock_identity_mismatch(raw: str) -> bool:
+    """在去掉交易所前排除会被误认成沪深个股的指数或冲突代码。"""
+    from .ifind_daily_adapter import qualified_daily_identity
+
+    normalized = normalize_stock_code(raw)
+    return (normalized != raw and qualified_daily_identity(normalized) is not None
+            and qualified_daily_identity(raw) is None)
+
+
 @require(
     lambda stock_code: isinstance(stock_code, str) and len(stock_code.strip()) > 0,
     "stock_code must be a non-empty string",
@@ -1210,18 +1219,10 @@ class DataFetcherManager:
             tushare_token = os.getenv("TUSHARE_TOKEN")
         except Exception:  # noqa: BLE001
             tushare_token = None
-        # The iFinD fallback creates a daemon thread + MCP session on
-        # first use. Only spin it up when both endpoint and token are
-        # configured; tests that do not mock ``_tushare_ifind_adapter``
-        # get a no-op adapter and stay network-free.
+        # 旧 manager 可跨账号重载，仅在实际读取时解析 iFinD 客户端。
         from src.config import get_config
         choice_profile = get_config().data_source_profile == "choice"
-        ifind_source: Optional[Any] = None
-        try:
-            if not choice_profile and get_config().enable_ifind_mcp and os.getenv("IFIND_MCP_TOKEN") and os.getenv("IFIND_MCP_ENDPOINT"):
-                ifind_source = IfindSource(fetcher=IfindFetcher.get_instance())
-        except Exception:  # noqa: BLE001
-            ifind_source = None
+        ifind_source = None if choice_profile else IfindSource(from_config=True)
         self._tushare_ifind_adapter = TushareIfindFundamentalAdapter(
             ifind_source=ifind_source, tushare_token=tushare_token
         )
@@ -4604,11 +4605,8 @@ class DataFetcherManager:
                 reason="fundamental pipeline disabled",
             )
 
-        if getattr(config, "http_profile_active", False) or getattr(config, "http_details_active", False):
-            from data_provider.ifind_http_daily_adapter import http_qualified_identity
-            # 规范化可能把 000001.SH 变为深圳股票。缓存查询之前先检查原始身份。
-            if http_qualified_identity(stock_code) is None and http_qualified_identity(normalize_stock_code(stock_code)):
-                return self._build_market_not_supported("cn", "iFinD security identity mismatch")
+        if stock_identity_mismatch(stock_code):
+            return self._build_market_not_supported("cn", "iFinD security identity mismatch")
         stock_code = normalize_stock_code(stock_code)
         market = _market_tag(stock_code)
         is_etf = _is_etf_code(stock_code)
@@ -5226,9 +5224,11 @@ class DataFetcherManager:
                 if cached is not None:
                     context = cast(Dict[str, Any], cached["context"])
                     flow = ((context.get("capital_flow") or {}).get("data") or {}).get("stock_flow") or {}
-                    if flow.get("channel") != "api":
-                        return self._capital_within_adoption_boundary(context) if not include_sector_flows else context
-                    # 盘中暖缓存不可跨收盘放行昨日 HTTP 窗口。
+                    if not include_sector_flows:
+                        return self._capital_within_adoption_boundary(context)
+                    if flow.get("source") != "ifind" and flow.get("channel") not in ("api", "mcp"):
+                        return context
+                    # 普通入口无深研补查阶段，iFinD 各渠道跨收盘时重新取数。
                     from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
                     if capital_block_within_date_boundary(flow):
                         return context
@@ -5263,7 +5263,10 @@ class DataFetcherManager:
         if not config.ordinary_http_financial_active and http_financial_participation_active():
             key += "-http-fin-v1"
         from data_provider.cross_source_validator import AnchorQuality, AnchorReading, SourceReadError, adopted_field_record, normalize_report_period, p1_single_source_eligible, reading_input_reasons
-        prefer_ifind = config.financial_primary_source == "ifind"
+        # 未授权 HTTP 的入口在 MCP 关闭时保留 Choice 基线。
+        prefer_ifind = config.financial_primary_source == "ifind" and (
+            config.enable_ifind_mcp or http_financial_participation_active()
+        )
         readings: dict[str, AnchorReading] = {}
         source_error = None
         if prefer_ifind:
@@ -5908,6 +5911,8 @@ class DataFetcherManager:
         from src.config import get_config
 
         config = get_config()
+        if stock_identity_mismatch(stock_code):
+            return self._build_fundamental_block("not_supported", {}, [], ["security identity mismatch"])
         stock_code = normalize_stock_code(stock_code)
         timeout = float(
             budget_seconds

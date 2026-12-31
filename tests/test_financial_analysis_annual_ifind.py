@@ -19,7 +19,7 @@ import pytest
 
 from data_provider import ifind_http_daily_adapter as A
 from data_provider.cross_source_validator import SourceReadError
-from tests.ifind_daily_testutil import http_enabled_config
+from tests.ifind_daily_testutil import SPECIALIST_ANCHOR, http_enabled_config
 
 CODE = "300260"
 IDENTITY = "300260.SZ"
@@ -76,10 +76,9 @@ def _annual_curl(values_by_period: dict[str, dict | bytes] | None = None):
 
 
 @pytest.fixture()
-def annual_env(monkeypatch):
+def annual_env(financial_sample_date, monkeypatch):
     """标准 HTTP 启用（MCP 关闭）+ 认证替身。"""
     http_enabled_config(monkeypatch, enabled=True, mcp_enabled=False)
-    _fixed_specialist_clock(monkeypatch)
     monkeypatch.setattr(
         A, "_resolve_access_token",
         lambda refresh, *, force_refresh=False: (
@@ -342,7 +341,7 @@ def _choice_annual_native(values: dict | None = None):
 
 
 @pytest.fixture()
-def specialist_env(monkeypatch, tmp_path):
+def specialist_env(financial_sample_date, monkeypatch, tmp_path):
     """Choice profile + 标准 HTTP 启用 + 隔离 DB/报告目录/缓存 + 估值快照注入。"""
     from src.deep_research_dims import dim_cache
     from src.storage import DatabaseManager
@@ -391,20 +390,6 @@ def _mount_ifind_annual(monkeypatch, *, values_by_period: dict | None = None):
     return calls
 
 
-# 季报组测试锚（issue #110）：候选期与披露门固定 2026-12-02，跨季度稳定。
-SPECIALIST_ANCHOR = date(2026, 12, 2)
-
-
-def _fixed_specialist_clock(monkeypatch):
-    """适配器时间锚定为 SPECIALIST_ANCHOR：年报/季报候选与披露门同锚。"""
-
-    class FakeDate(date):
-        @classmethod
-        def today(cls):
-            return cls(SPECIALIST_ANCHOR.year, SPECIALIST_ANCHOR.month, SPECIALIST_ANCHOR.day)
-    monkeypatch.setattr(A, "_date", FakeDate)
-
-
 def _quarterly_disclosed_for(period: str) -> str:
     """期末后合理披露日（> 报告期、≤ 锚）：1231→次年0428，季报→期末后。"""
     year = int(period[:4])
@@ -418,7 +403,6 @@ def _quarterly_disclosed_for(period: str) -> str:
 def _mount_ifind_specialist(monkeypatch, *, annual_by_period: dict | None = None,
                             quarterly_by_period: dict | None = None):
     """按 C 枚举区分年报与季报，并固定适配器时钟到测试锚。"""
-    _fixed_specialist_clock(monkeypatch)
     calls: list[str] = []
 
     def handler(url, headers, body, *, label):
