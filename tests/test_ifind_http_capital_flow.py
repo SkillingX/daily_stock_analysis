@@ -1016,3 +1016,111 @@ def test_http_off_mcp_path_keeps_none_deadline(monkeypatch):
     assert env.curl_calls == [] and env.mcp_calls
     assert env.mcp_calls[0][2] is None, "HTTP 关闭：MCP 原路径 deadline=None 语义不变"
     assert result["main_net_inflow"] == pytest.approx(-200.0)
+
+
+@pytest.mark.parametrize("now,offset", [
+    (NOW_INTRADAY, 0), (NOW_JUST_CLOSED, 1), (NOW_NEXT_DAY, 0), (NOW_TZ_UTC14, 1),
+    (datetime(2026, 10, 2, 16, tzinfo=SH), 0),
+])
+def test_http_only_window_and_score(monkeypatch, now, offset):
+    from src.config import get_config, ordinary_financial_scope
+    from src.analyzer import _capital_flow_bias_with_status
+    from src.agent.deep_research import explore_agents
+
+    dates = _expected(now)
+    env = _Env(monkeypatch, reply=_api_reply_for(dates))
+    cfg = get_config()
+    cfg.enable_ifind_mcp = False
+    cfg.ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=now, allow_choice_fallback=False)
+    assert env.outbound_order == ["api"]
+    assert flow["as_of_date"] == dates[offset]
+    assert [flow[k] for k in ("main_net_inflow", "inflow_5d", "inflow_10d")] == (
+        [1, 15, 55] if offset else [100, 110, 145]
+    )
+    if offset:
+        assert flow["field_meta"]["main_inflow"]["rule_eligible"] is False
+        assert _capital_flow_bias_with_status({"capital_flow": {"status": "ok", "stock_flow": flow}})[0] == "unavailable"
+        from src.core.research_run import ResearchRun
+        from src.deep_research_dims.context import SharedContext
+        run = ResearchRun(30)
+        run.context = SharedContext(CODE, "test", now.isoformat())
+        run.context.fundamental = {"capital_flow": {"status": "ok", "data": {"stock_flow": flow}}}
+        monkeypatch.setattr(explore_agents, "_run_explore", lambda *a, **kw: pytest.fail("stale score"))
+        with run.bind():
+            projected = explore_agents._capital_flow_material(CODE)
+            assert projected["field_meta"]["main_inflow"]["rule_eligible"] is False
+            out = explore_agents.run_capital_agent(CODE, "test", None)
+        assert not out["ok"] and dates[1] in out["error"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unit", "null", "gap", "expired"])
+def test_http_only_failure_no_unauthorized_fallback(monkeypatch, failure):
+    from src.config import get_config
+    from src.core.research_run import ResearchRun
+
+    dates = _expected(NOW_JUST_CLOSED)
+    values = _anchor_for(dates)
+    if failure == "gap":
+        values[-1] = None
+    payload = json.loads(_api_reply_for(dates, [None] * 11 if failure == "null" else values))
+    if failure == "unit":
+        payload["tables"][0]["unit"] = "万元"
+    env = _Env(monkeypatch, reply=json.dumps(payload).encode(), fail_curl=TimeoutError() if failure == "timeout" else None)
+    get_config().enable_ifind_mcp = False
+    calls = []
+
+    def choice(*args, **kwargs):
+        calls.append(args)
+        return {"status": "ok", "source": "choice"}
+
+    monkeypatch.setattr(CF, "_choice_main_inflow_cumulative", choice)
+    with ResearchRun(120).bind():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED, allow_choice_fallback=False,
+                                          deadline=0 if failure == "expired" else None)
+        assert not calls and not env.mcp_calls
+        assert flow["errors"] and flow["main_net_inflow"] is None and flow["inflow_5d"] is None
+        if failure == "expired":
+            assert not env.curl_calls
+        if failure == "timeout":
+            fallback = get_main_inflow_cumulative(CODE, current_time=NOW_JUST_CLOSED)
+            assert len(calls) == 1 and "ifind:timeout" in fallback["errors"]
+
+
+def test_http_only_cached_intraday_expires_at_close(monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+
+    dates = _expected(NOW_INTRADAY)
+    _Env(monkeypatch, reply=_api_reply_for(dates))
+    get_config().enable_ifind_mcp = False
+    get_config().ifind_http_financial_first = True
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_INTRADAY, allow_choice_fallback=False)
+    assert capital_block_within_date_boundary(flow, now=NOW_INTRADAY)
+    assert not capital_block_within_date_boundary(flow, now=NOW_JUST_CLOSED)
+    dim = {k: flow[k] for k in ("expected_date", "as_of_date")}
+    assert not capital_block_within_date_boundary(dim, now=NOW_JUST_CLOSED)
+    assert not capital_block_within_date_boundary(dim, now=NOW_INTRADAY.date())
+
+
+def test_http_only_default_budget_not_restarted_for_choice(monkeypatch):
+    from src.config import get_config, ordinary_financial_scope
+
+    clock = _FakeClock()
+    _Env(monkeypatch)
+    get_config().enable_ifind_mcp = False
+    get_config().ifind_http_financial_first = True
+    monkeypatch.setattr(CF, "monotonic", clock.monotonic)
+    monkeypatch.setattr(A, "monotonic", clock.monotonic)
+
+    def timeout(*args, **kwargs):
+        clock.advance(get_config().fundamental_fetch_timeout_seconds + 1)
+        raise TimeoutError()
+
+    monkeypatch.setattr(A, "_http_api_curl_post", timeout)
+    monkeypatch.setattr(CF, "_choice_main_inflow_cumulative", lambda *a, **kw: pytest.fail("budget restarted"))
+    with ordinary_financial_scope():
+        flow = get_main_inflow_cumulative(CODE, current_time=NOW_INTRADAY)
+    assert flow["status"] == "failed" and "ifind:timeout" in flow["errors"]

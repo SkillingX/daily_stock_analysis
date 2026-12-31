@@ -18,6 +18,8 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from src.config import ordinary_financial_scope
+
 if TYPE_CHECKING:
     from src.core.research_run import ResearchRun
 
@@ -267,8 +269,8 @@ def ensure_specialty_for_deep_research(
 
     全部走既有独立生成入口：同日复用（其自身同日去重，资格谓词与独立去重
     单处共用，#125 的事实复用点）或真实独立研究存档。执行期**局部清除
-    ``current_research``**——底层 ``ifind_deep_research_scope_active`` /
-    ``http_financial_participation_active`` 等深研身份谓词只认该上下文变量，
+    ``current_research``**——底层 ``ifind_deep_research_scope_active``
+    依赖该上下文，普通财务策略另行判断。
     不清除会把独立生成误判为深研收敛（来源阻断根因）；父 run 只经显式检查
     控制开始（``run.check``）与采纳（``ResearchRun`` 锁内核对），另经仅用于
     取消/模型准入的 ``parent_cancel_check`` 回调在底层准入边界生效（不是来源/
@@ -358,6 +360,7 @@ def report_markdown(record: Dict[str, Any], markdown: Optional[str] = None) -> s
     return markdown
 
 
+@ordinary_financial_scope()
 def generate_fundamentals_report(
     raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False,
     check: Optional[Callable[[], None]] = None,

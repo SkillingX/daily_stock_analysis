@@ -5201,12 +5201,9 @@ class DataFetcherManager:
         deep_scope_key = ifind_deep_research_scope_active(include_sector_flows)
         # 第二十四轮：财务聚合缓存身份不含 HTTP 日线开关段（与日线口径无关，
         # 开关翻转不再触发财务重取）；深研维度/报告缓存身份保持完整契约。
-        # 本轮审查收敛：HTTP 财务快照仅个股深研执行上下文出站——参与形态的
-        # 缓存键附加 HTTP 段（来源随开关变化），非深研键不受开关影响（段用
-        # 统一参与判定 ``http_financial_participation_active``，与阶段 0 持久
-        # 快照/维度持久缓存一致）。
+        # 普通策略已进入财务契约，深研另按参与资格分段。
         key = f"{config.financial_cache_contract}|{self._get_fundamental_cache_key(code, budget_seconds, include_sector_flows=include_sector_flows)}|d{int(deep_scope_key)}"
-        if http_financial_participation_active():
+        if not config.ordinary_http_financial_active and http_financial_participation_active():
             key += "-http-fin-v1"
         refresh = financial_refresh.get()
         self._prune_fundamental_cache(config.fundamental_cache_ttl_seconds, config.fundamental_cache_max_entries)
@@ -5215,9 +5212,13 @@ class DataFetcherManager:
                 cached = self._fundamental_cache.get(key)
                 if cached is not None:
                     context = cast(Dict[str, Any], cached["context"])
-                    # issue #64/B2：资金日期边界只在深研 false-scope 读取点强制；
-                    # 普通消费者（include_sector_flows=True）按既有契约原样返回。
-                    return self._capital_within_adoption_boundary(context) if not include_sector_flows else context
+                    flow = ((context.get("capital_flow") or {}).get("data") or {}).get("stock_flow") or {}
+                    if flow.get("channel") != "api":
+                        return self._capital_within_adoption_boundary(context) if not include_sector_flows else context
+                    # 盘中暖缓存不可跨收盘放行昨日 HTTP 窗口。
+                    from src.deep_research_dims.dim_cache import capital_block_within_date_boundary
+                    if capital_block_within_date_boundary(flow):
+                        return context
         if _is_etf_code(code):
             return self._build_market_not_supported("cn", "Choice financial reports are not applicable to ETFs")
         if run is not None:
@@ -5246,7 +5247,7 @@ class DataFetcherManager:
         # 否则深研/非深研结果互串）。HTTP 段用统一参与判定（与读取键/阶段 0
         # 快照/维度缓存一致），非深研键不受开关影响。
         key = f"{config.financial_cache_contract}|{self._get_fundamental_cache_key(code, budget_seconds, include_sector_flows=include_sector_flows)}|d{int(ifind_deep_research_scope_active(include_sector_flows))}"
-        if http_financial_participation_active():
+        if not config.ordinary_http_financial_active and http_financial_participation_active():
             key += "-http-fin-v1"
         from data_provider.cross_source_validator import AnchorQuality, AnchorReading, SourceReadError, adopted_field_record, normalize_report_period, p1_single_source_eligible, reading_input_reasons
         prefer_ifind = config.financial_primary_source == "ifind"
@@ -5255,9 +5256,6 @@ class DataFetcherManager:
         if prefer_ifind:
             try:
                 if http_financial_participation_active():
-                    # 标准 HTTP 财务快照仅在「开关+个股深研执行上下文」同时
-                    # 成立时参与（与缓存身份段同判定）；普通基本面专项不因
-                    # 该开关改变数据源。
                     from data_provider.ifind_http_daily_adapter import financial_snapshot_with_fallback
 
                     readings = financial_snapshot_with_fallback(
@@ -5353,13 +5351,9 @@ class DataFetcherManager:
         # 超时；HTTP 开启但凭据/资格不满足同样不虚占）。预留自总 deadline
         # 划出，不延长总上限。
         eligible_timeouts: List[float] = []
-        from data_provider.ifind_http_daily_adapter import ifind_http_daily_enabled
-
         if config.enable_ifind_mcp:
             eligible_timeouts.append(float(config.ifind_mcp_timeout_seconds))
-        # HTTP 交叉验证份额仅实际参与形态计入（``http_financial_participation_
-        # active`` 已含资格收敛：开关+深研上下文+profile+凭据+timeout）——
-        # 非深研、HTTP 关闭或凭据不满足时不虚占。
+        # 仅为当前入口实际参与的 HTTP 核验预留预算。
         if http_financial_participation_active():
             eligible_timeouts.append(float(config.ifind_http_timeout_seconds))
         verification_budget = (
@@ -5607,13 +5601,7 @@ class DataFetcherManager:
             except ResearchStopped:
                 pass
         cross_validation = None
-        # 第三十一/四十四轮 + 本轮审查收敛：标准 HTTP API 财务快照仅在个股
-        # 深研执行上下文参与（``http_preset_scope_active``，与概念候选门同
-        # 语义）——深研身份下 MCP 关闭（choice 主源 + ENABLE_IFIND_HTTP_API）
-        # 时 API 仍是合法次源补充候选（经 fallback：API 优先 → MCP 兜底
-        # [未配置即跳过] → 既有同期补充契约）；非深研普通业务保持 MCP 原路径
-        # （HTTP 接入前旧行为：段门仅 enable_ifind_mcp、readings 走 MCP 快照
-        # 直调），不因 HTTP 开关改变数据源。
+        # HTTP 可以独立提供同财期读数，MCP 关闭时不参与补缺或核验。
         _http_scope_active = http_financial_participation_active()
         if config.enable_ifind_mcp or _http_scope_active:
             from data_provider.cross_source_validator import CrossSourceValidator, SnapshotSource, adopted_field_record, reading_from_field_record, reading_input_reasons, select_current_financials
@@ -5636,7 +5624,7 @@ class DataFetcherManager:
                     except ResearchStopped:
                         pass
                 else:
-                    # 非深研：MCP 快照直调（旧行为）；MCP 未配置时
+                    # HTTP 未授权：MCP 快照直调（旧行为）；MCP 未配置时
                     # SourceReadError(invalid_configuration) 走同一 except 隔离。
                     try:
                         readings = fetcher.financial_snapshot(
@@ -5649,8 +5637,23 @@ class DataFetcherManager:
                         pass
             primary = {}
             choice_readings = {}
-            candidate_periods = {reading.period for reading in readings.values() if reading.period}
-            supplement_period = snapshot.get("report_date") or (next(iter(candidate_periods)) if len(candidate_periods) == 1 else None)
+            supplement_period = snapshot.get("report_date")
+            if not prefer_ifind and _http_scope_active:
+                # Choice 缺失时只让合格损益决定主期，不让旧期余额或比率否决本期。
+                if not supplement_period:
+                    income = {k: v for k, v in readings.items() if k in ("revenue", "net_profit")}
+                    supplement_period, selected_income = select_current_financials(income, {})
+                    if supplement_period:
+                        snapshot["report_date"] = snapshot["growth"]["report_date"] = supplement_period
+                        snapshot["growth"]["disclosure_date"] = next(
+                            (r.disclosed_at for r in selected_income.values() if r.disclosed_at), None)
+                if supplement_period and not snapshot["growth"].get("balance_sheet"):
+                    balance = _qualified_ifind_balance(readings, supplement_period)
+                    if balance is not None:
+                        snapshot["growth"]["balance_sheet"] = balance
+            elif not supplement_period:
+                candidate_periods = {reading.period for reading in readings.values() if reading.period}
+                supplement_period = next(iter(candidate_periods)) if len(candidate_periods) == 1 else None
             for field in fetcher.financial_fields:
                 reading = reading_from_field_record(snapshot["growth"].get(field), snapshot["field_meta"].get(field))
                 if reading is not None:

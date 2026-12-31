@@ -518,14 +518,16 @@ class StockAnalysisPipeline:
             # - 关闭开关时仍返回 not_supported 结构
             fundamental_context = None
             try:
-                fundamental_context = self.fetcher_manager.get_fundamental_context(
-                    code,
-                    budget_seconds=getattr(
-                        self.config,
-                        "fundamental_stage_timeout_seconds",
-                        FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
-                    ),
-                )
+                from src.config import ordinary_financial_scope
+                with ordinary_financial_scope(self._manual_stock_analysis()):
+                    fundamental_context = self.fetcher_manager.get_fundamental_context(
+                        code,
+                        budget_seconds=getattr(
+                            self.config,
+                            "fundamental_stage_timeout_seconds",
+                            FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
+                        ),
+                    )
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 基本面聚合失败: {e}")
                 fundamental_context = (
@@ -3366,6 +3368,12 @@ class StockAnalysisPipeline:
 
         return context
 
+    def _manual_stock_analysis(self) -> bool:
+        return (
+            getattr(self, "query_source", None) in ("web", "api", "bot", "cli")
+            and not getattr(self, "scheduled_run", False)
+        )
+
     def process_single_stock(
         self,
         code: str,
@@ -3423,8 +3431,7 @@ class StockAnalysisPipeline:
         scope_token = None
         # 定时入口同样标记为 cli，需要单独排除。未知入口不扩大出站范围。
         ordinary_http = (
-            getattr(self, "query_source", None) in ("web", "api", "bot", "cli")
-            and not getattr(self, "scheduled_run", False)
+            self._manual_stock_analysis()
             and bool(getattr(self.config, "ifind_http_daily_first", False))
         )
         if ifind_daily_read_scope(code, opening_http_analysis=ordinary_http):

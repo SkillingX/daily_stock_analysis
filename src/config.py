@@ -17,6 +17,9 @@ import logging
 import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 from urllib.parse import quote, unquote, urlparse
@@ -1054,6 +1057,7 @@ class Config:
     # IFIND_HTTP_REFRESH_TOKEN（长期有效，网页版超级命令账号详情可获取）：
     # 进程内自动获取/缓存/过期续用 access_token（官方 get_access_token 端点）。
     ifind_http_daily_first: bool = False
+    ifind_http_financial_first: bool = False
     enable_ifind_http_api: bool = False  # ENABLE_IFIND_HTTP_API（标准 HTTP 日线候选总开关）
     ifind_http_refresh_token: Optional[str] = None  # IFIND_HTTP_REFRESH_TOKEN（标准 API refresh_token，长期有效）
     ifind_http_timeout_seconds: float = 30.0  # IFIND_HTTP_TIMEOUT_SECONDS
@@ -1605,6 +1609,8 @@ class Config:
                 raise ValueError("ENABLE_IFIND_MCP requires IFIND_MCP_ENDPOINT and IFIND_MCP_TOKEN")
             if not math.isfinite(self.ifind_mcp_timeout_seconds) or self.ifind_mcp_timeout_seconds <= 0:
                 raise ValueError("IFIND_MCP_TIMEOUT_SECONDS must be finite and positive")
+        if self.ifind_http_financial_first and not self.enable_ifind_http_api:
+            raise ValueError("IFIND_HTTP_FINANCIAL_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.ifind_http_daily_first and not self.enable_ifind_http_api:
             raise ValueError("IFIND_HTTP_DAILY_FIRST requires ENABLE_IFIND_HTTP_API=true")
         if self.enable_ifind_http_api:
@@ -2147,6 +2153,7 @@ class Config:
             ifind_mcp_timeout_seconds=float(
                 os.getenv("IFIND_MCP_TIMEOUT_SECONDS") or "30.0"
             ),
+            ifind_http_financial_first=parse_env_bool(os.getenv("IFIND_HTTP_FINANCIAL_FIRST"), default=False),
             ifind_http_daily_first=parse_env_bool(os.getenv("IFIND_HTTP_DAILY_FIRST"), default=False),
             enable_ifind_http_api=parse_env_bool(os.getenv("ENABLE_IFIND_HTTP_API"), default=False),
             ifind_http_refresh_token=os.getenv("IFIND_HTTP_REFRESH_TOKEN") or None,
@@ -3387,26 +3394,34 @@ class Config:
             # 第二十四轮：该 HTTP 段仅保留在全局契约（深研报告/维度缓存身份
             # 不变）；与日线口径无关的普通财务缓存身份见
             # ``financial_cache_contract``，不再随 HTTP 开关翻转失效。
+            if self.ifind_http_eligible and self.financial_primary_source == "ifind":
+                contract += "-flow-close-v2"
             if self.enable_ifind_http_api and self.ifind_http_daily_first:
                 return contract + "-ifind-http-daily-first-v1"
             return contract + ("-ifind-http-daily-v1" if self.enable_ifind_http_api else "")
         return "legacy"
 
     @property
-    def financial_cache_contract(self) -> str:
-        """财务/基本面缓存身份（本轮审查收敛：不再含 HTTP 开关段）。
+    def ordinary_http_financial_active(self) -> bool:
+        return (
+            self.ifind_http_financial_first and _ordinary_financial.get()
+            and self.ifind_http_eligible
+        )
 
-        标准 HTTP 财务/公司快照仅在个股深研授权上下文出站（非深研普通
-        基本面专项保持 MCP/Choice 原路径）——非深研的财务来源与 HTTP 开关
-        无关，本身份不再随开关翻转（非深研调用、预算、缓存均不被该开关
-        改变）。深研身份的 HTTP 段由消费键的深研段承载（base.py 深研缓存
-        键 ``|d1`` 在开关开启时附加 ``-http-fin-v1``）；深研报告/维度缓存
-        继续使用含 HTTP 段的完整 ``data_source_contract``。写入与读取两侧
-        必须同用本属性。开关翻转/本收敛落地时既有按旧身份写入的财务缓存
-        一次性失效重取（保留可读不命中，既有回滚语义不变）。
-        """
+    @property
+    def ifind_http_eligible(self) -> bool:
+        timeout = float(self.ifind_http_timeout_seconds or 0)
+        return (
+            self.data_source_profile == "choice" and self.enable_ifind_http_api
+            and bool((self.ifind_http_refresh_token or "").strip())
+            and math.isfinite(timeout) and timeout > 0
+        )
+
+    @property
+    def financial_cache_contract(self) -> str:
+        """普通快照和专项按实际策略隔离，深研仍在原消费键中分段。"""
         if self.data_source_profile == "choice":
-            return self._choice_contract_base
+            return self._choice_contract_base + ("-http-fin-v1" if self.ordinary_http_financial_active else "")
         return "legacy"
 
     def get_effective_news_window_days(self) -> int:
@@ -4127,6 +4142,19 @@ class Config:
 
 
 # === 便捷的配置访问函数 ===
+_ordinary_financial = ContextVar("ordinary_financial", default=False)
+
+
+@contextmanager
+def ordinary_financial_scope(enabled: bool = True) -> Iterator[None]:
+    """仅手动个股与独立专项进入，避免授权其他共享 manager 的入口。"""
+    token = _ordinary_financial.set(enabled)
+    try:
+        yield
+    finally:
+        _ordinary_financial.reset(token)
+
+
 def get_config() -> Config:
     """获取全局配置实例的快捷方式"""
     return Config.get_instance()

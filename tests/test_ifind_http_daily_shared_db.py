@@ -473,6 +473,16 @@ def test_fundamentals_report_persists_and_dedup_survives_http_toggle(
     assert not second["dims"]["_data_contract"].endswith("-ifind-http-daily-v1")
     assert research_calls == [f"business:{CODE}"]
 
+    cfg = http_enabled_config(monkeypatch, enabled=True, mcp_enabled=False)
+    cfg.ifind_http_financial_first = True
+    third = fs.generate_fundamentals_report(CODE, "贵州茅台")
+    assert third["report_id"] != first["report_id"]
+    assert third["dims"]["_data_contract"].endswith("-http-fin-v1")
+    assert real_db.get_fundamentals_report(first["report_id"])
+    assert fs.generate_fundamentals_report(CODE, "贵州茅台")["report_id"] == third["report_id"]
+    cfg.ifind_http_financial_first = False
+    assert fs.generate_fundamentals_report(CODE, "贵州茅台")["report_id"] == first["report_id"]
+
 
 def test_fundamentals_dedup_skips_degraded_business(monkeypatch, offline, real_db, tmp_path):
     """同日去重过滤链真实执行：business degraded 的当日记录不作为去重命中。"""

@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from icontract import ensure, require
 
+from src.config import ordinary_financial_scope
+
 if TYPE_CHECKING:  # 跨模块字符串注解（避免循环 import；见三层防御 Layer 1）
     from src.core.research_run import ResearchRun
 
@@ -631,7 +633,7 @@ def _annual_source_expectation(code: str) -> str:
 
     legacy profile 维持 ``legacy``；Choice profile 下仅当标准 API 全资格
     （choice + 开关 + 有效凭据与超时 + 证券资格）时为 ``ifind``，否则
-    ``choice``。深研执行上下文门（``http_financial_participation_active``）
+    ``choice``。快照参与门（``http_financial_participation_active``）
     不参与本判定——专项出站条件按 #108 出站范围定义，深研路径不受影响。
     """
     from src.config import get_config
@@ -1186,6 +1188,7 @@ def _adopted_valuation_fields(fund: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     lambda result: result["status"] in ("success", "partial", "failed", "already_exists"),
     "status must be one of success/partial/failed/already_exists",
 )
+@ordinary_financial_scope()
 def generate_report(
     raw_code: str, raw_name: Optional[str] = None, force_refresh: bool = False,
     adopted_valuation: Optional[Dict[str, Any]] = None,

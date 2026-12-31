@@ -651,6 +651,8 @@ def _stage_zero_capital_flow(stock_code: str, run: Any) -> Optional[Dict[str, An
     # expected=最近收盘日）——已由取数日历保证合格；缓存合法性在缓存读取边界
     # （快照/manager/日缓存）用共享谓词强制，此处不再叠加守卫误拒 fresh 块。
     flow = _capital_flow_tool_result(stock_code, block)
+    if flow.get("requires_fresh_data"):
+        return flow  # 已有展示窗口，不再补查或重建当日评分资格。
     if flow.get("main_net_inflow") is None or not _flow_unit_known(flow):
         return None
     from src.config import get_config
@@ -944,6 +946,8 @@ def run_capital_agent(stock_code: str, stock_name: str, llm_adapter: Any, progre
     # 市值材料是同报告共享上下文的纯读取/留存（零新增出站），必须在门控早退
     # 前执行：资金无效不启动模型时，已知市值仍进 run.facts 供失败/取消留存。
     market_cap = _market_cap_materials()
+    if flow and flow.get("requires_fresh_data"):
+        return {"ok": False, "error": f"{flow.get('note')} 未取得当日定稿，未启动资金评分。"}
     flow_ready = (
         flow is not None
         and flow.get("main_net_inflow") is not None

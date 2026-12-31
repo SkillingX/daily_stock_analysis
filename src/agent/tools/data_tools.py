@@ -235,6 +235,8 @@ def _backfill_capital_flow(
     out = dict(result or {})
     records = dict(out.get("field_meta") or {})
     cumulative = ifind_cumulative if isinstance(ifind_cumulative, dict) else {}
+    if cumulative.get("requires_fresh_data"):
+        cumulative = {}
     anchors = cv_block.get("anchors") if isinstance(cv_block, dict) else None
     backfilled = False
     fallback_source = None
@@ -1093,6 +1095,9 @@ def _capital_flow_tool_result(stock_code: str, ctx: dict[str, Any]) -> dict[str,
         }
     if get_config().data_source_profile == "choice":
         result.update({key: stock_flow.get(key) for key in ("latest_date", "expected_date", "as_of_date", "coverage", "source", "source_unit", "currency")})
+        for key in ("channel", "requires_fresh_data", "http_failure"):
+            if key in stock_flow:
+                result[key] = stock_flow[key]
         as_of = stock_flow.get("as_of_date") or stock_flow.get("expected_date")
         pending = ((stock_flow.get("coverage") or {}).get("pending_day") or {}).get("expected_date")
         date_text = (
@@ -1128,6 +1133,8 @@ def _capital_flow_tool_result(stock_code: str, ctx: dict[str, Any]) -> dict[str,
         records["main_inflow"] = adopted_field_record(
             "main_inflow", main, quality=quality, previous_record=previous,
         )
+        if result.get("requires_fresh_data"):
+            records["main_inflow"]["rule_eligible"] = False
     result["field_meta"] = records
     return result
 
@@ -1146,6 +1153,8 @@ def _apply_capital_cross_validation(
     ``allow_choice_fallback=False``（issue #73 iFinD 主源深研 scope）：回填窗口
     同样不回退 Choice 出站。
     """
+    if result.get("requires_fresh_data"):
+        return result  # 展示窗口不得用另一日期或渠道补成当日评分。
     records = result["field_meta"]
     main = reading_from_field_record(result["main_net_inflow"], records.get("main_inflow"))
     currency = ctx.get("currency") or (ctx.get("data", {}).get("stock_flow") or {}).get("currency") or (records.get("main_inflow") or {}).get("currency")

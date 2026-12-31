@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 新增默认关闭的 `IFIND_HTTP_FINANCIAL_FIRST`，手动个股及专项可优先用 iFinD HTTP 读取财务快照和历史主力资金，仅 HTTP 时未定稿的资金窗口不参与当日评分。
 - [改进] 新增默认关闭的 `IFIND_HTTP_DAILY_FIRST`，手动普通个股分析和个股深研可优先用 iFinD 标准 HTTP 日线，保留同源扩窗和原有降级顺序。
 
 - [修复] 普通个股与 Agent 趋势分析按交易所本地日期对齐历史日线和盘中报价，避免混合日期类型导致均线计算中断。

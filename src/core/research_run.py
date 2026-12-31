@@ -130,7 +130,7 @@ def standalone_specialty_scope(run: "ResearchRun | None", deadline: float) -> It
     """深研联动专项的独立执行身份（issue #124/#125 三专项共用）。
 
     执行期**局部清除 ``current_research``**——底层 ``ifind_deep_research_
-    scope_active`` / ``http_financial_participation_active`` 等深研身份谓词
+    scope_active`` 等深研身份谓词
     只认该上下文变量，不清除会把独立生成误判为深研收敛（来源阻断根因）；
     父 run 只经显式检查控制开始（``run.check``）与采纳（``adopt_specialty``
     锁内核对），另经仅用于取消/模型准入的 ``parent_cancel_check`` 回调在底

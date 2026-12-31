@@ -130,7 +130,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "ENABLE_IFIND_HTTP_API": {
         "title": "启用 iFinD 标准 HTTP API",
-        "description": "需 Choice 策略和 HTTP 刷新令牌。启用既有 HTTP 候选，普通个股日线优先策略另行选择。修改后重启进程。",
+        "description": "需 Choice 策略和 HTTP 刷新令牌。启用既有 HTTP 候选，普通个股日线、财务优先策略分别设置。修改后重启进程。",
         "category": "data_source", "data_type": "boolean", "ui_control": "switch",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,
@@ -138,6 +138,13 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "IFIND_HTTP_DAILY_FIRST": {
         "title": "个股日线优先使用 iFinD HTTP",
         "description": "需启用 ENABLE_IFIND_HTTP_API。仅手动普通个股分析与深研日线优先 HTTP，调度和财务不变。修改后重启进程。",
+        "category": "data_source", "data_type": "boolean", "ui_control": "switch",
+        "is_sensitive": False, "is_required": False, "is_editable": False,
+        "default_value": "false", "options": [], "validation": {}, "display_order": 16,
+    },
+    "IFIND_HTTP_FINANCIAL_FIRST": {
+        "title": "普通财务优先使用 iFinD HTTP",
+        "description": "需启用 ENABLE_IFIND_HTTP_API。仅手动个股和财务、基本面专项的 iFinD 财务及历史资金优先 HTTP，收盘当日仍优先 MCP。修改后重启进程。",
         "category": "data_source", "data_type": "boolean", "ui_control": "switch",
         "is_sensitive": False, "is_required": False, "is_editable": False,
         "default_value": "false", "options": [], "validation": {}, "display_order": 16,

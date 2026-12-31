@@ -104,7 +104,7 @@ def _cache_path(stock_code: str, dim: str) -> str:
     contract = get_config().data_source_contract
     suffix = "" if contract == "legacy" else f"_{contract}"
     # 本轮审查收敛：HTTP 财务参与形态进入持久维度缓存身份——iFinD 主源下
-    # 深研（HTTP 财务）与普通（MCP 财务）的维度投影来源不同，与阶段 0 快照
+    # 深研与普通业务的财务来源可能不同，与阶段 0 快照
     # /manager 进程键用同一参与判定分段（``http_financial_participation_
     # active``，含资格收敛）。**两种形态都带段**（参与 ``_httpfin``/不参与
     # ``_plain``）：第八轮审查——旧版本 HTTP 开启期的无后缀文件可能由深研
@@ -161,7 +161,24 @@ def capital_block_within_date_boundary(block: Any, *, now: Optional[Any] = None)
         expected_day = _date.fromisoformat(expected[:10])
     except (ValueError, TypeError):
         return False
-    today = now if now is not None else _datetime.now().date()
+    # 深研维度和整份报告不保存渠道，iFinD 主源启用 HTTP 时同样按收盘边界复核。
+    from src.config import get_config
+    config = get_config()
+    if flow.get("channel") == "api" or (
+        not flow.get("source") and config.financial_primary_source == "ifind" and config.ifind_http_eligible
+    ):
+        from src.core.trading_calendar import recent_completed_trading_sessions
+        if now is not None and not isinstance(now, _datetime):
+            return False  # 只有日期，无法确定收盘边界。
+        sessions = recent_completed_trading_sessions("cn", 1, current_time=now)
+        if not sessions or expected_day != sessions[0]:
+            return False
+        if as_of_day == expected_day:
+            return True
+        # 双开时保留原有最近完整日资格，仍须通过下方 T−1 时效校验。
+        if not config.enable_ifind_mcp or flow.get("requires_fresh_data"):
+            return False
+    today = now.date() if isinstance(now, _datetime) else now or _datetime.now().date()
     if as_of_day > expected_day or expected_day > today:
         return False
     # 保存时证据仍"新鲜"（T_save ∈ {今天, 昨天}）才可无出站采信：T_now 相对
