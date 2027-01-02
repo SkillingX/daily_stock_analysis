@@ -347,3 +347,19 @@ def financial_sample_date(monkeypatch):
 
     monkeypatch.setattr("data_provider.ifind_http_daily_adapter._date", SampleDate)
     monkeypatch.setattr("data_provider.choice_adapter.date", SampleDate)
+
+
+@pytest.fixture
+def financial_sample_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """固定 2025 年报样本的时效判定基准，不影响交易日历或超时计时。"""
+    from datetime import datetime, timezone
+    from tests.ifind_daily_testutil import SPECIALIST_ANCHOR
+
+    class SampleClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz == timezone.utc:
+                return cls.combine(SPECIALIST_ANCHOR, cls.min.time(), tzinfo=tz)
+            return super().now(tz)
+
+    monkeypatch.setattr("data_provider.base.datetime", SampleClock)

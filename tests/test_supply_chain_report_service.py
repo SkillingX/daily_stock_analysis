@@ -87,27 +87,20 @@ class TestStatusFromResult:
 # ============================================================
 
 
-class TestResolveUniqueReportId:
-    def test_absent_returns_seq_1(self, monkeypatch):
-        mock_db = MagicMock()
-        mock_db.get_supply_chain_report.return_value = None
-        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
-        from src.services.supply_chain_report_service import _resolve_unique_report_id
-
-        ts = datetime(2026, 6, 27, 15, 30)
-        assert _resolve_unique_report_id(ts) == "sc_202606271530_1"
-
-    def test_conflict_appends_sequence(self, monkeypatch):
-        existing = {"sc_202606271530_1": True}
-        mock_db = MagicMock()
-        mock_db.get_supply_chain_report.side_effect = lambda rid: (
-            object() if existing.get(rid) else None
-        )
-        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
-        from src.services.supply_chain_report_service import _resolve_unique_report_id
-
-        ts = datetime(2026, 6, 27, 15, 30)
-        assert _resolve_unique_report_id(ts) == "sc_202606271530_2"
+def test_claim_skips_existing_files_and_database_ids(monkeypatch, tmp_path):
+    ts = datetime(2026, 6, 27, 15, 30)
+    paths = [tmp_path / f"sc_202606271530_{i}.md" for i in range(1, 4)]
+    paths[0].write_text("prior")
+    candidates = iter([1, 2, 3])
+    monkeypatch.setattr("src.services.report_file_claim.uuid4", lambda: SimpleNamespace(int=next(candidates)))
+    monkeypatch.setattr(svc_mod, "get_supply_chain_report_dir", lambda: tmp_path)
+    db = MagicMock()
+    db.get_supply_chain_report.side_effect = [object(), None]
+    monkeypatch.setattr(svc_mod, "get_db", lambda: db)
+    assert svc_mod._claim_report_file(ts) == (paths[2].stem, paths[2])
+    assert paths[0].read_text() == "prior"
+    assert not paths[1].exists()
+    assert paths[2].is_file()
 
 
 # ============================================================
@@ -295,6 +288,8 @@ class TestGenerateReportAsyncLogging:
             assert out["report_id"] is not None
         else:
             assert out["report_id"] is None
+        if case in ("failed_no_content", "write_fail"):
+            assert not list(tmp_path.glob("*.md"))
         assert len(terminal) == 1
         record = terminal[0]
         message = record.getMessage()

@@ -16,6 +16,8 @@ Design goals:
 from __future__ import annotations
 
 import json
+import hmac
+import secrets
 import logging
 import re
 import time
@@ -31,9 +33,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, TypedDict
 from src.agent.llm_adapter import LLMToolAdapter, ToolCall
 from src.agent.tools.registry import ToolRegistry, classify_tool_result
 from src.agent.stock_scope import StockScope
-from src.llm.attempt import ENTRY_AGENT, attempt_scope
+from src.llm.attempt import ENTRY_AGENT, attempt_scope, attempt_stock_code
 
 logger = logging.getLogger(__name__)
+
+# Allow the first step even on short budgets. Later rounds need time for a useful reply.
+MIN_STEP_BUDGET_S = 8.0
 
 
 class _ToolExecutionResult(TypedDict):
@@ -503,80 +508,15 @@ def _build_budget_guard_result(
 # ============================================================
 
 
-def _collect_v3_deep_dive_from_log(
-    tool_calls_log: List[Dict[str, Any]], ticker: str, company: str
-) -> Optional[Dict[str, Any]]:
-    """Extract v3 structured deep dive data from tool_calls_log.
+def matches_report_stock(payload: dict[str, Any], ticker: str) -> bool:
+    """比较标的的工具结果不能作为本股供应链结构化数据。"""
+    from src.services.stock_code_utils import supply_chain_identity
 
-    Scans sequential tool results for the five v3 tool return shapes
-    (product_matrix / market_position / key_partners / industry_outlook /
-    financial_quality / capacity_outlook) and assembles a
-    SupplyChainDeepDiveV3-compatible dict.  Returns None if no v3 data found.
-    """
-    import json as _json
-
-    sections_executed: List[str] = []
-    data: Dict[str, Any] = {"ticker": ticker, "company": company}
-
-    for entry in tool_calls_log:
-        if not entry.get("success"):
-            continue
-        # [v3] Tool result stored under "result_str" key in tool_calls_log
-        raw = entry.get("result_str", "")
-        if not raw:
-            continue
-        try:
-            result_dict: Dict[str, Any] = _json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-
-        # §6 product_matrix
-        if "product_matrix" in result_dict and isinstance(
-            result_dict["product_matrix"], list
-        ):
-            data["product_matrix"] = result_dict["product_matrix"]
-            sections_executed.append("product_matrix")
-
-        # §7 market_position
-        elif "market_position" in result_dict and isinstance(
-            result_dict["market_position"], list
-        ):
-            data["market_position"] = result_dict["market_position"]
-            sections_executed.append("market_position")
-
-        # §8 key_partners (customers + suppliers)
-        elif "key_customers" in result_dict or "key_suppliers" in result_dict:
-            if "key_customers" in result_dict:
-                data["key_customers"] = result_dict["key_customers"]
-            if "key_suppliers" in result_dict:
-                data["key_suppliers"] = result_dict["key_suppliers"]
-            if "key_partners" not in sections_executed:
-                sections_executed.append("key_partners")
-
-        # §9 industry_outlook
-        elif "industry_outlook" in result_dict and isinstance(
-            result_dict["industry_outlook"], list
-        ):
-            data["industry_outlook"] = result_dict["industry_outlook"]
-            sections_executed.append("industry_outlook")
-
-        # §10 financial_quality
-        elif "reports" in result_dict and isinstance(result_dict["reports"], list):
-            data["financial_quality"] = result_dict["reports"]
-            sections_executed.append("financial_quality")
-
-        # §10.b capacity_outlook
-        elif "capacity_outlook" in result_dict:
-            outlook = result_dict.get("capacity_outlook")
-            if isinstance(outlook, dict):
-                data["capacity_outlook"] = outlook
-                sections_executed.append("capacity_outlook")
-
-    if not sections_executed:
-        return None
-
-    data["sections_executed"] = sections_executed
-    return data
+    expected = supply_chain_identity(ticker)
+    return bool(expected and isinstance(payload, dict) and all(
+        not payload.get(key) or supply_chain_identity(str(payload[key])) == expected
+        for key in ("ticker", "stock_code")
+    ))
 
 
 # ============================================================
@@ -596,6 +536,7 @@ def run_agent_loop(
     tool_call_timeout_seconds: Optional[float] = None,
     stock_scope: Optional[StockScope] = None,
     research_deadline: Optional[float] = None,
+    reusable_reads: Optional[dict[str, Callable[[str, dict[str, Any], str], bool]]] = None,
 ) -> RunLoopResult:
     """Execute the ReAct LLM ↔ tool loop.
 
@@ -613,6 +554,7 @@ def run_agent_loop(
         thinking_labels: Override map of tool_name → friendly label.
         max_wall_clock_seconds: Optional overall timeout budget for the loop.
         tool_call_timeout_seconds: Optional timeout for one parallel tool batch.
+        reusable_reads: Explicitly allowed read-only tools. Cached within this loop only.
         research_deadline: Absolute monotonic deadline for planning/tools; the last
             round uses remaining report time without tools. None preserves existing behavior.
 
@@ -628,16 +570,11 @@ def run_agent_loop(
     start_time = time.monotonic()
     tool_calls_log: List[Dict[str, Any]] = []
     non_retriable_tool_results: Dict[str, str] = {}
+    read_cache: dict[str, str] = {}
+    fingerprint_key = secrets.token_bytes(32) if reusable_reads else b""
     total_tokens = 0
     provider_used = ""
     models_used: List[str] = []
-
-    # Minimum seconds needed for a meaningful LLM round-trip.  If the
-    # remaining budget is positive but below this threshold, the step will
-    # almost certainly timeout mid-call, wasting a billed request.  Only
-    # enforced from step 2 onwards so the first step always gets a chance
-    # even when the total budget is small.
-    _MIN_STEP_BUDGET_S = 8.0
 
     for step in range(max_steps):
         if research_run is not None and (research_run.stop_reason or research_run.remaining() <= 0):
@@ -652,7 +589,7 @@ def run_agent_loop(
             not timeout_exhausted
             and remaining_timeout is not None
             and step > 0
-            and remaining_timeout <= _MIN_STEP_BUDGET_S
+            and remaining_timeout <= MIN_STEP_BUDGET_S
         )
         if timeout_exhausted or budget_guard_triggered:
             if budget_guard_triggered:
@@ -660,7 +597,7 @@ def run_agent_loop(
                     "Agent budget too low for step %d (%.1fs remaining, min %.1fs)",
                     step + 1,
                     remaining_timeout,
-                    _MIN_STEP_BUDGET_S,
+                    MIN_STEP_BUDGET_S,
                 )
                 return _build_budget_guard_result(
                     start_time=start_time,
@@ -673,7 +610,7 @@ def run_agent_loop(
                     remaining_timeout_s=(
                         remaining_timeout if remaining_timeout is not None else 0.0
                     ),
-                    min_step_budget_s=_MIN_STEP_BUDGET_S,
+                    min_step_budget_s=MIN_STEP_BUDGET_S,
                 )
 
             if remaining_timeout is not None and remaining_timeout <= 0:
@@ -719,7 +656,9 @@ def run_agent_loop(
 
         # --- LLM call ---
         finalizing = research_deadline is not None and (
-            time.monotonic() >= research_deadline or step == max_steps - 1
+            # Do not spend the remaining writing window on a near-expired tool round.
+            research_deadline - time.monotonic() <= (MIN_STEP_BUDGET_S if step > 0 else 0.0)
+            or step == max_steps - 1
         )
         call_timeout = remaining_timeout
         if finalizing:
@@ -731,7 +670,7 @@ def run_agent_loop(
         logger.info("Agent LLM step %d started, remaining=%.2fs", step + 1, remaining_timeout if remaining_timeout is not None else -1.0)
         # Per-call usage persistence for attributed entries happens inside the
         # adapter now, so runner and text entries cannot double-record.
-        with attempt_scope(ENTRY_AGENT, f"step{step + 1}"):
+        with attempt_scope(ENTRY_AGENT, f"step{step + 1}", stock_code=attempt_stock_code.get()):
             response = llm_adapter.call_with_tools(
                 messages,
                 [] if finalizing else tool_decls,
@@ -767,12 +706,16 @@ def run_agent_loop(
             )
 
         finish_reason = getattr(response, "finish_reason", None)
+        failure = None
         if finish_reason in {"length", "content_filter"}:
-            return RunLoopResult(success=False, error=f"Model response incomplete: {finish_reason}",
-                                 messages=messages, total_steps=step + 1, tool_calls_log=tool_calls_log)
+            failure = f"Model response incomplete: {finish_reason}"
+        elif finalizing and response.tool_calls:
+            failure = "Model requested tools after research closed"
+        if failure:
+            return RunLoopResult(success=False, error=failure, messages=messages,
+                                 total_steps=step + 1, tool_calls_log=tool_calls_log,
+                                 total_tokens=total_tokens, provider=provider_used, models_used=models_used)
         if response.tool_calls:
-            if finalizing:
-                return RunLoopResult(success=False, error="Model requested tools after research closed", messages=messages, total_steps=step + 1)
             # ---- tool execution branch ----
             logger.info(
                 "Agent requesting %d tool call(s): %s",
@@ -839,6 +782,7 @@ def run_agent_loop(
                     tool_calls_log,
                     non_retriable_tool_results,
                     tool_wait_timeout_seconds=effective_tool_timeout,
+                    reusable_reads=reusable_reads, read_cache=read_cache, fingerprint_key=fingerprint_key,
                     stock_scope=stock_scope,
                 )
 
@@ -945,6 +889,9 @@ def _execute_tools(
     non_retriable_tool_results: Optional[Dict[str, str]] = None,
     tool_wait_timeout_seconds: Optional[float] = None,
     stock_scope: Optional[StockScope] = None,
+    reusable_reads: Optional[dict[str, Callable[[str, dict[str, Any], str], bool]]] = None,
+    read_cache: Optional[dict[str, str]] = None,
+    fingerprint_key: bytes = b"",
 ) -> List[_ToolExecutionResult]:
     """Execute one or more tool calls, returning ordered result dicts.
 
@@ -957,6 +904,47 @@ def _execute_tools(
     if tool_wait_timeout_seconds is not None:
         eastmoney_patch(budget_only=True)
     batch_deadline = time.monotonic() + tool_wait_timeout_seconds if tool_wait_timeout_seconds is not None else None
+
+    # ZhuLinsen 14460e7e: one leader per exact key, one reply per call ID.
+    # Never collapse exchange suffixes or combine calls across loop boundaries.
+    keys: dict[int, str] = {}
+    leaders: dict[str, ToolCall] = {}
+    followers: dict[int, list[ToolCall]] = {}
+    if reusable_reads and read_cache is not None and fingerprint_key:
+        for tc in tool_calls:
+            if tc.name not in reusable_reads:
+                continue
+            try:
+                raw = json.dumps([tc.name, tc.arguments], sort_keys=True, allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+            key = hmac.digest(fingerprint_key, raw.encode(), "sha256").hex()
+            keys[id(tc)] = key
+            leader = leaders.setdefault(key, tc)
+            if leader is not tc:
+                followers.setdefault(id(leader), []).append(tc)
+
+    def record_reply(tc: ToolCall, result_str: str) -> None:
+        results.append({"tc": tc, "result_str": result_str})
+        key = keys.get(id(tc))
+        if key is None or read_cache is None:
+            return
+        entry = tool_calls_log[-1]
+        entry["argument_fingerprint"] = key[:24]
+        if (entry["status"] == "success" and not entry["cached"] and reusable_reads
+                and reusable_reads[tc.name](tc.name, tc.arguments, result_str)):
+            read_cache[key] = result_str
+        for follower in followers.get(id(tc), []):
+            tool_calls_log.append({**entry, "arguments": follower.arguments, "duration": 0.0, "cached": True})
+            results.append({"tc": follower, "result_str": result_str})
+            if progress_callback:
+                event = {"type": "tool_done", "step": step, "tool": follower.name,
+                         "call_id": follower.id, "success": entry["success"], "duration": 0.0,
+                         "status": entry["status"], "cached": True}
+                message = _tool_terminal_message(entry["status"], result_str)
+                if message:
+                    event["message"] = message
+                progress_callback(event)
 
     def _exec_single(
         tc_item: ToolCall,
@@ -990,9 +978,7 @@ def _execute_tools(
         ):
             dur = round(time.monotonic() - t0, 2)
             logger.info(
-                "Tool '%s' skipped via non-retriable cache for arguments=%s",
-                tc_item.name,
-                tc_item.arguments,
+                "Tool '%s' skipped via non-retriable cache", tc_item.name,
             )
             # 缓存只存放非重试失败结果，命中即终态失败（issue #174）。
             return (
@@ -1026,6 +1012,9 @@ def _execute_tools(
             try:
                 if batch_deadline is not None and time.monotonic() >= batch_deadline:
                     raise TimeoutError("Tool batch deadline exhausted")
+                key = keys.get(id(tc_item))
+                if key and read_cache is not None and key in read_cache:
+                    return tc_item, read_cache[key], True, 0.0, True, None, "success"
                 res = tool_registry.execute(tc_item.name, **tc_item.arguments)
             finally:
                 request_deadline.reset(token)
@@ -1144,6 +1133,8 @@ def _execute_tools(
                 "call_id": tc.id,
                 "status": status,
             }
+            if cached:
+                done_event["cached"] = True
             message = stop_message or _tool_terminal_message(status, result_str)
             if message:
                 done_event["message"] = message
@@ -1177,7 +1168,7 @@ def _execute_tools(
                 }
             )
         tool_calls_log.append(log_entry)
-        results.append({"tc": tc, "result_str": result_str})
+        record_reply(tc, result_str)
         if stop_exc is not None:
             # 已开始调用已拿到终态后，按既有契约把停止传播给上层（issue #174）。
             raise stop_exc
@@ -1198,6 +1189,7 @@ def _execute_tools(
             futures = {
                 pool.submit(contextvars.copy_context().run, _exec_single, tc): tc
                 for tc in tool_calls
+                if id(tc) not in keys or leaders[keys[id(tc)]] is tc
             }
             if (tracker := completion_tracker()) is not None:  # 在途跟踪（见 completion_tracker）
                 for future in futures:
@@ -1228,6 +1220,8 @@ def _execute_tools(
                         "call_id": tc_item.id,
                         "status": status,
                     }
+                    if cached:
+                        done_event["cached"] = True
                     message = _tool_terminal_message(status, result_str)
                     if message:
                         done_event["message"] = message
@@ -1262,7 +1256,7 @@ def _execute_tools(
                         }
                     )
                 tool_calls_log.append(log_entry)
-                results.append({"tc": tc_item, "result_str": result_str})
+                record_reply(tc_item, result_str)
         except ResearchStopped as stopped:
             # issue #174：取消/预算停止时，每个已开始调用在离开前各得一个
             # 终态；迟到完成不再被等待，也不得成为证据。触发调用（result()
@@ -1315,7 +1309,7 @@ def _execute_tools(
                         **({"cancelled": True} if stop_cancelled else {"timeout": True}),
                     }
                 )
-                results.append({"tc": tc_item, "result_str": stop_result_str})
+                record_reply(tc_item, stop_result_str)
             raise
         except FuturesTimeoutError:
             timeout_triggered = True
@@ -1363,7 +1357,7 @@ def _execute_tools(
                             "timeout": True,
                         }
                     )
-                    results.append({"tc": tc_item, "result_str": result_str})
+                    record_reply(tc_item, result_str)
         finally:
             pool.shutdown(wait=not timeout_triggered, cancel_futures=timeout_triggered)
 

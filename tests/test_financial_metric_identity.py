@@ -129,6 +129,7 @@ def test_currency_annotation_preserves_financial_amount_identity(source: str, fi
     assert reading.caliber == caliber and adopted_field_record(field, reading)["rule_eligible"]
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_manager_to_f1_uses_actual_yoy_instead_of_cagr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from tests.test_financial_missing_fields import manager
     from src.agent.tools import data_tools
@@ -153,6 +154,7 @@ def test_manager_to_f1_uses_actual_yoy_instead_of_cagr(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("label", ["营业收入同比(%)", "营业收入YoY(%)"])
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_mx_explicit_yoy_without_growth_rate_suffix_reaches_f1(label: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from tests.test_financial_missing_fields import manager
     from src.agent.tools import data_tools
@@ -177,6 +179,7 @@ def test_mx_explicit_yoy_without_growth_rate_suffix_reaches_f1(label: str, monke
 
 @pytest.mark.parametrize("label", ["归母净利润YoY(%)", "归母净利润同比(%)", "归属于母公司所有者的净利润YoY(%)"])
 @pytest.mark.parametrize("profit,expected", [(0.0, 57.5), (-20.0, 50.0)])
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_mx_parent_profit_yoy_reaches_f1(label: str, profit: float, expected: float, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from tests.test_financial_missing_fields import manager
     from src.agent.tools import data_tools

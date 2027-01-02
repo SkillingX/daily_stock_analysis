@@ -46,7 +46,7 @@ src/services/policy_minesweeper_service.py (编排: 校验→生成→存盘→�
 | DELETE | `/reports/{report_id}` | 删除报告（元数据 + .md + .pdf）|
 | GET | `/reports/{report_id}/pdf` | PDF 下载（惰性生成，`asyncio.to_thread`）|
 
-**report_id 格式**：`{6位A股代码}_{YYYYMMDDHHmm}`，同分钟同股票冲突时追加 `_序号`；白名单 `^\d{6}_\d{12}(_\d+)?$` + 路径收敛双重防穿越。
+**report_id 格式**：`{6位A股代码}_{YYYYMMDDHHmm}`，新编号追加随机数字后缀，旧编号仍可回读；白名单 `^\d{6}_\d{12}(_\d+)?$` + 路径收敛双重防穿越。
 
 ## 4. 评分模型
 
@@ -111,3 +111,7 @@ src/services/policy_minesweeper_service.py (编排: 校验→生成→存盘→�
 | PDF 下载 404 | 检查后端日志 `[md2pdf]` warning；确认报告正文（.md）非空；Docker 环境确认 pango/cairo 已装 |
 | 综合分为空 | 评分卡 banner 解析失败（best-effort），正文 Markdown 仍含完整评分；可重新生成 |
 | 非 A 股被拒 | MVP 仅支持 A 股（6 位数字代码）；港股/美股待扩展 |
+
+## 同股并发归档
+
+同一分钟的独立生成任务在调用模型前独占创建主报告文件，编号使用随机数字后缀，冲突时重试。多进程部署须共享报告目录和数据库。历史文件、已有记录不会被同编号写入覆盖。正文未写成时释放预占，正文写成但数据库存档失败时不返回可回读的编号。

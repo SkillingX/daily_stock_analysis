@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 from src.config import Config, get_config
 from src.services.stock_code_utils import normalize_research_code
+from src.services.report_file_claim import claim_stock_report
 from src.storage import get_db
 
 logger = logging.getLogger(__name__)
@@ -242,7 +243,7 @@ def _date_key(code: str, dims: Optional[List[str]] = None) -> str:
 _REPORTS_ROOT = Path(__file__).parent.parent.parent / "reports"
 _DEEP_RESEARCH_DIR = _REPORTS_ROOT / "deep_research"
 
-# report_id 格式：{6位A股代码}_{YYYYMMDDHHmm}（与下载白名单 ^\d{6}_\d{12}$ 对齐）
+# report_id 格式：{6位A股代码}_{YYYYMMDDHHmm}_数字后缀
 _REPORT_ID_PATTERN = "{code}_{ts:%Y%m%d%H%M}"
 
 # executor 单例缓存（LLMToolAdapter/ToolRegistry 较重，同一 Config 快照内
@@ -330,20 +331,6 @@ def _lookup_stock_name(code: str) -> str:
     except Exception as exc:
         logger.debug("[DeepResearch] 反查股票名称失败 %s: %s", code, exc)
     return ""
-
-
-def _resolve_unique_report_id(base_id: str) -> str:
-    """确保 report_id 唯一：若 base_id 已存在于 DB，追加 _1/_2/... 序号后缀。
-
-    防同分钟同股票报告 id 冲突（save 用 merge 会覆盖旧记录，导致旧 .md/.pdf
-    文件成孤儿）。白名单 ``^\\d{6}_\\d{12}(_\\d+)?$`` 允许该后缀。
-    """
-    report_id = base_id
-    seq = 1
-    while get_db().get_deep_research_report(report_id) is not None:
-        report_id = f"{base_id}_{seq}"
-        seq += 1
-    return report_id
 
 
 def _get_executor() -> Any:
@@ -495,6 +482,14 @@ class DeepResearchService:
             with _cache_lock:
                 cached = _report_cache.get(cache_key)
             if cached and _cacheable_report(cached[2]) and _day_cache_capital_within_boundary(cached[2]):
+                # 其他进程可独立删除或裁剪报告，本进程缓存不能充当存档凭证。
+                saved = self.get_report(cached[0])
+                if (not saved or saved.get("stock_code") != code or not saved.get("markdown")
+                        or saved["markdown"] != cached[2].get("markdown")):
+                    cached = None
+            else:
+                cached = None
+            if cached:
                 if run is not None:
                     run.check()
                 cached_id, cached_ts, cached_result = cached
@@ -536,108 +531,110 @@ class DeepResearchService:
                 cached_result["available_dim_reports"] = self._available_dim_reports(cached_id)
                 return cached_result
 
-        report_id = _REPORT_ID_PATTERN.format(code=code, ts=datetime.now())
-        # 防同分钟同股票 id 冲突（save 用 merge 会覆盖旧记录导致文件孤儿）
-        report_id = _resolve_unique_report_id(report_id)
         report_dir = get_deep_research_dir()
-        md_path = report_dir / f"{report_id}.md"
-
-        # 引擎分发：dual_track=双轨多维度；legacy=单循环（默认）
-        dims_payload: Optional[Dict[str, Any]] = None
-        guardrail_events: List[Any] = []
-        if engine == "dual_track":
-            _emit = progress_callback or (lambda _e: None)
-            _emit({"type": "thinking", "step": 0, "message": "使用双轨多维度引擎生成..."})
-            from src.agent.deep_research.orchestrator import run_dual_track
-
-            dt_result = run_dual_track(
-                stock_code=code,
-                stock_name=name,
-                llm_adapter=dedicated or _get_dual_track_adapter(),
-                progress_callback=progress_callback,
-                explore_max_steps=int(
-                    getattr(config, "deep_research_dim_max_steps", 8) or 8
-                ),
-                dims_filter=set(dims) if dims else None,
-                force_refresh=force_refresh,
-                report_id=report_id,
-            )
-            result = SimpleNamespace(
-                success=dt_result.success,
-                status=dt_result.status,
-                markdown=dt_result.markdown,
-                quality_score=dt_result.quality_score,
-                missing_layers=dt_result.degraded_dims,
-                total_steps=dt_result.total_steps,
-                total_tokens=dt_result.total_tokens,
-                provider=dt_result.provider,
-                error=dt_result.error,
-                final_conclusion=dt_result.final_conclusion,
-                usage=dt_result.usage,
-            )
-            dims_payload = dt_result.dims_payload
-            guardrail_events = [
-                e.model_dump() for e in dt_result.guardrail_events
-            ]
-        else:
-            executor = _get_executor()
-            result = executor.generate(
-                stock_code=code,
-                stock_name=name,
-                report_type=report_type,
-                progress_callback=progress_callback,
-            )
-
-        # 在途尝试可能在编排返回后才 release；落盘与 done 前用运行账本
-        # 重刷用量（同一批 attempt 对象，迟到 usage 反映在最终快照里）。
-        if run is not None and getattr(result, "usage", None):
-            from src.llm.attempt import known_total_tokens
-
-            refreshed = _report_usage(run, report_id)
-            result.usage = refreshed
-            result.total_tokens = known_total_tokens(refreshed)
-
-        # 仅附加到本地结构化产物。模型调用、正文和网页新闻证据均不接触目录。
-        extras: Dict[str, Any] = {}
-        if catalog_enabled and dims_payload is not None and not (run and (run.stop_reason or run.finalized)):
-            from data_provider.ifind_announcements import report_catalog
-            extras["announcements"] = report_catalog(code, config)
-
-        # 写 Markdown 文件（即使 partial 也写，保证有产物）
-        markdown = result.markdown or ""
-        if markdown and run is not None and run.stop_reason:
-            markdown = f"> 本次研究结束原因：{run.reason_text}。已取得的有效资料保留如下。\n\n" + markdown
-        # 可见拆分（issue #124/#125）：发布主文与维度子报告由同一渲染派生——
-        # 模板只标记待移动的详文（业务/财务）；承载待移内容的子档全部写成
-        # 后才发布去重主文，任一子档未写成（legacy 引擎/写失败）时主文保留
-        # 全部明细（不丢证据）。
-        from src.deep_research_dims.render import split_movable_business_profile
-
-        markdown_main, markdown_dim = split_movable_business_profile(markdown)
+        report_id, md_path = claim_stock_report(
+            report_dir, _REPORT_ID_PATTERN.format(code=code, ts=datetime.now()), get_db().get_deep_research_report,
+        )
         write_ok = False
-        published = ""
-        if markdown_dim:
-            # 先写维度子报告（dim_<id>.md，单维度查看/下载用）；主文写失败时
-            # 清掉刚写的全部子文件（含业务子文件本身未成的情况），保持
-            # 「无报告记录则无子报告文件」的既有边界。写入判定用原带标记文
-            # （issue #125 复审：完整文已剥标记，承载判定读原文）。
-            dim_attempted = dims_payload is not None
-            dim_reports_ok = dim_attempted and self._write_dim_reports(
-                report_id, markdown, name, code
-            )
-            published = markdown_main if dim_reports_ok else markdown_dim
-            try:
-                md_path.write_text(published, encoding="utf-8")
-                write_ok = True
-            except OSError as exc:
-                logger.error("[DeepResearch] 写报告文件失败 %s: %s", md_path, exc)
-                if dim_attempted:
-                    for stale in md_path.parent.glob(f"{report_id}_dim_*.md"):
-                        try:
-                            stale.unlink()
-                        except OSError:
-                            pass
-        markdown = published
+        try:
+            # 引擎分发：dual_track=双轨多维度；legacy=单循环（默认）
+            dims_payload: Optional[Dict[str, Any]] = None
+            guardrail_events: List[Any] = []
+            if engine == "dual_track":
+                _emit = progress_callback or (lambda _e: None)
+                _emit({"type": "thinking", "step": 0, "message": "使用双轨多维度引擎生成..."})
+                from src.agent.deep_research.orchestrator import run_dual_track
+
+                dt_result = run_dual_track(
+                    stock_code=code,
+                    stock_name=name,
+                    llm_adapter=dedicated or _get_dual_track_adapter(),
+                    progress_callback=progress_callback,
+                    explore_max_steps=int(
+                        getattr(config, "deep_research_dim_max_steps", 8) or 8
+                    ),
+                    dims_filter=set(dims) if dims else None,
+                    force_refresh=force_refresh,
+                    report_id=report_id,
+                )
+                result = SimpleNamespace(
+                    success=dt_result.success,
+                    status=dt_result.status,
+                    markdown=dt_result.markdown,
+                    quality_score=dt_result.quality_score,
+                    missing_layers=dt_result.degraded_dims,
+                    total_steps=dt_result.total_steps,
+                    total_tokens=dt_result.total_tokens,
+                    provider=dt_result.provider,
+                    error=dt_result.error,
+                    final_conclusion=dt_result.final_conclusion,
+                    usage=dt_result.usage,
+                )
+                dims_payload = dt_result.dims_payload
+                guardrail_events = [
+                    e.model_dump() for e in dt_result.guardrail_events
+                ]
+            else:
+                executor = _get_executor()
+                result = executor.generate(
+                    stock_code=code,
+                    stock_name=name,
+                    report_type=report_type,
+                    progress_callback=progress_callback,
+                )
+
+            # 在途尝试可能在编排返回后才 release；落盘与 done 前用运行账本
+            # 重刷用量（同一批 attempt 对象，迟到 usage 反映在最终快照里）。
+            if run is not None and getattr(result, "usage", None):
+                from src.llm.attempt import known_total_tokens
+
+                refreshed = _report_usage(run, report_id)
+                result.usage = refreshed
+                result.total_tokens = known_total_tokens(refreshed)
+
+            # 仅附加到本地结构化产物。模型调用、正文和网页新闻证据均不接触目录。
+            extras: Dict[str, Any] = {}
+            if catalog_enabled and dims_payload is not None and not (run and (run.stop_reason or run.finalized)):
+                from data_provider.ifind_announcements import report_catalog
+                extras["announcements"] = report_catalog(code, config)
+
+            # 写 Markdown 文件（即使 partial 也写，保证有产物）
+            markdown = result.markdown or ""
+            if markdown and run is not None and run.stop_reason:
+                markdown = f"> 本次研究结束原因：{run.reason_text}。已取得的有效资料保留如下。\n\n" + markdown
+            # 可见拆分（issue #124/#125）：发布主文与维度子报告由同一渲染派生——
+            # 模板只标记待移动的详文（业务/财务）；承载待移内容的子档全部写成
+            # 后才发布去重主文，任一子档未写成（legacy 引擎/写失败）时主文保留
+            # 全部明细（不丢证据）。
+            from src.deep_research_dims.render import split_movable_business_profile
+
+            markdown_main, markdown_dim = split_movable_business_profile(markdown)
+            published = ""
+            if markdown_dim:
+                # 先写维度子报告（dim_<id>.md，单维度查看/下载用）；主文写失败时
+                # 清掉刚写的全部子文件（含业务子文件本身未成的情况），保持
+                # 「无报告记录则无子报告文件」的既有边界。写入判定用原带标记文
+                # （issue #125 复审：完整文已剥标记，承载判定读原文）。
+                dim_attempted = dims_payload is not None
+                dim_reports_ok = dim_attempted and self._write_dim_reports(
+                    report_id, markdown, name, code
+                )
+                published = markdown_main if dim_reports_ok else markdown_dim
+                try:
+                    md_path.write_text(published, encoding="utf-8")
+                    write_ok = True
+                except OSError as exc:
+                    logger.error("[DeepResearch] 写报告文件失败 %s: %s", md_path, exc)
+                    if dim_attempted:
+                        for stale in md_path.parent.glob(f"{report_id}_dim_*.md"):
+                            try:
+                                stale.unlink()
+                            except OSError:
+                                pass
+            markdown = published
+        finally:
+            if not write_ok:
+                md_path.unlink(missing_ok=True)
 
         # 双轨引擎：维度 JSON 产物落盘（复算/钻取用）
         if write_ok and dims_payload is not None:
@@ -670,7 +667,7 @@ class DeepResearchService:
 
         # 写元数据到 SQLite（md_path 用绝对路径字符串）
         if write_ok:
-            get_db().save_deep_research_report(
+            write_ok = get_db().save_deep_research_report(
                 report_id=report_id,
                 stock_code=code,
                 stock_name=name,
@@ -683,7 +680,8 @@ class DeepResearchService:
                 provider=result.provider,
             )
             # 清理超额（事务内删元数据，事务外删文件）
-            self._prune_and_clean_files(_max_reports())
+            if write_ok:
+                self._prune_and_clean_files(_max_reports())
 
         # Use the same saved-report presentation as detail and download.
         from src.deep_research_dims.render import normalize_saved_markdown
@@ -942,6 +940,8 @@ class DeepResearchService:
         self, report_id: str, dim_id: str
     ) -> Optional[Dict[str, Any]]:
         """维度子报告（含正文），供端点直接返回。"""
+        if get_db().get_deep_research_report(report_id) is None:
+            return None
         path = self._dim_report_path(report_id, dim_id)
         if path is None:
             return None

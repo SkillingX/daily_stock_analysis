@@ -208,7 +208,7 @@ def test_cancel_after_partial_ready_keeps_late_usage_consistent(report_http: tup
     call went out and stays attributed as cancelled in-flight, the run may
     finish with a direct done (the promptly interrupted call leaves nothing
     worth a partial snapshot), usage stays honestly unknown because no
-    stream data ever arrived, no per-call audit row is written, and the
+    stream data ever arrived, Agent rows record unknown usage, and the
     saved artifacts and history reads agree without any extra outbound."""
     base, observed, reports_dir = report_http
     observed["hold_seconds"] = 3.0
@@ -256,9 +256,11 @@ def test_cancel_after_partial_ready_keeps_late_usage_consistent(report_http: tup
             database = service.get_db()
             with database.get_session() as session:  # type: ignore[attr-defined]
                 rows = session.query(LLMUsage).all()
-            # No usage was served for the cancelled stream: no audit row at
-            # all, and never more rows than provider-served requests.
-            assert len(rows) == 0
+            # Only dispatched Agent calls own unknown rows on cancellation.
+            expected = [a for a in records if a["outbound"] and a["entry"] == "agent"]
+            assert sorted(row.id for row in rows) == sorted(a["usage_record_id"] for a in expected)
+            assert all(row.normalized_total_tokens is None and row.cache_observation == "no_usage" for row in rows)
+            assert all(a["usage_record_id"] is None for a in records if not a["outbound"])
             assert len(rows) <= observed["count"]
     finally:
         observed["hold_models"] = False

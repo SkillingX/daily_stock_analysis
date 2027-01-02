@@ -62,6 +62,7 @@ def refresh_inputs(financial_sources: dict[str, Any], monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("initial_error,cross_validate", [(False, False), (True, False), (True, True)])
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_real_source_manager_snapshot_and_same_day_caches_are_bypassed(refresh_inputs: dict[str, Any], initial_error: bool, cross_validate: bool) -> None:
     from src.deep_research_dims import dim_cache
     state = refresh_inputs
@@ -217,6 +218,7 @@ def test_api_refresh_validation_and_version_compatibility(refresh_inputs: dict[s
         assert client.get("/fundamentals/reports", params={"stock_code": "600519"}).json()["data"][0]["id"] == refreshed["report_id"]
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_slow_quote_cannot_starve_configured_mx(refresh_inputs: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     from time import monotonic
     state = refresh_inputs

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -574,15 +573,21 @@ class TestServiceFlagAndExtraction:
 # ============================================================
 
 
+@pytest.fixture
+def report_db(tmp_path):
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    try:
+        yield DatabaseManager(db_url=f"sqlite:///{tmp_path}/reports.db")
+    finally:
+        DatabaseManager.reset_instance()
+
+
 class TestStorageDeepDiveJson:
-    def test_save_with_deep_dive_json(self, tmp_path: Any) -> None:
+    def test_save_with_deep_dive_json(self, report_db: Any) -> None:
         """save_supply_chain_report 接受 deep_dive_json 参数并持久化。"""
-        from src.storage import get_db
-
-        # 切换 DB 到临时 SQLite（不污染主 DB）
-        os.environ["DSA_DB_URL"] = f"sqlite:///{tmp_path}/test.db"
-
-        db = get_db()
+        db = report_db
         deep_dive_json = json.dumps(
             {"_raw_markdown_section": "## 6. ..."}, ensure_ascii=False
         )
@@ -603,13 +608,9 @@ class TestStorageDeepDiveJson:
         d = record.to_dict()
         assert d["deep_dive_json"] == deep_dive_json
 
-    def test_save_without_deep_dive_json(self, tmp_path: Any) -> None:
+    def test_save_without_deep_dive_json(self, report_db: Any) -> None:
         """不传 deep_dive_json 时默认 None，向后兼容。"""
-        from src.storage import get_db
-
-        os.environ["DSA_DB_URL"] = f"sqlite:///{tmp_path}/test_compat.db"
-
-        db = get_db()
+        db = report_db
         ok = db.save_supply_chain_report(
             report_id="sc_202601150000_2",
             topic="兼容测试",
@@ -629,12 +630,9 @@ class TestStorageDeepDiveJson:
 
 
 class TestEndToEndRendering:
-    def test_render_to_markdown_for_storage(self, tmp_path: Any) -> None:
+    def test_render_to_markdown_for_storage(self, report_db: Any, tmp_path: Any) -> None:
         """完整链路：构造 v3 → 渲染 markdown → 落盘 → DB 回读 deep_dive_json。"""
-        from src.storage import get_db
-
-        os.environ["DSA_DB_URL"] = f"sqlite:///{tmp_path}/test_e2e.db"
-        db = get_db()
+        db = report_db
 
         v3 = _sample_deep_dive()
         # v3 frozen，compute_aggregate_confidence 是纯函数返回
@@ -650,7 +648,7 @@ class TestEndToEndRendering:
 
         # DB 落 deep_dive_json
         deep_dive_json = v3.model_dump_json()
-        db.save_supply_chain_report(
+        assert db.save_supply_chain_report(
             report_id="sc_e2e_1",
             topic="e2e",
             research_hint=None,

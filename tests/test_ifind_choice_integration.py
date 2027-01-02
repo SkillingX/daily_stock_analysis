@@ -58,6 +58,7 @@ def test_real_multi_table_response_reaches_snapshot_and_verification(ifind_trans
     assert calls
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_ifind_primary_reaches_report_without_single_source_verification(ifind_transport, monkeypatch):
     from src.agent.tools import data_tools
     from src.deep_research_dims.context import SharedContext, _safe_fundamental
@@ -270,6 +271,7 @@ def test_future_disclosure_cannot_verify_current_choice_value(ifind_transport, m
     assert 'disclosure_in_future' in field.quality.reason_codes
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_ifind_primary_conflict_blocks_rules_without_replacing_main_value(ifind_transport, monkeypatch):
     from src.agent.tools import data_tools
     from src.deep_research_dims.context import SharedContext, _safe_fundamental
@@ -542,6 +544,7 @@ def test_agent_stock_info_reuses_current_snapshot_quality(ifind_transport, monke
     assert info['fundamental_context']['growth']['data']['revenue'] == 2997710000
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_deep_report_retries_failed_verification_instead_of_day_cache(ifind_transport, monkeypatch, tmp_path):
     from data_provider.base import DataFetcherManager
     from data_provider.ifind_fundamental_adapter import IfindFetcher

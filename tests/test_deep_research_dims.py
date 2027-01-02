@@ -518,6 +518,7 @@ class TestReportDayCache:
             "guardrail_events": [],
             "error": None,
         }
+        monkeypatch.setattr(svc.DeepResearchService, "get_report", lambda self, rid: fake_result)
         monkeypatch.setattr(
             svc, "_report_cache", {_date_key_of("600519"): ("600519_202609290900", 0.0, fake_result)}
         )

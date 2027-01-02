@@ -470,16 +470,14 @@ class TestAnalyzeIndustryOutlook:
 
 class TestAnalyzeFinancialQuality:
     def test_no_llm(self) -> None:
-        """[v3 兜底] LLM 不可用时，仍返回 1 条占位报告（不空数组），red_flags 含真实数据兜底。"""
+        """没有模型也没有可信报告期时，不能伪造历史财报。"""
         with patch(
             "src.agent.tools.supply_chain_tools._get_v3_chat_llm",
             return_value=None,
         ):
             out = _handle_analyze_financial_quality(ticker="600519", company="贵州茅台")
-        # 现在不再返回 error，而是直接构造兜底报告
         assert "error" not in out
-        assert len(out["reports"]) >= 1
-        assert out["reports"][0]["period"] == "2024Q3"
+        assert out["reports"] == []
 
     def test_valid_report(self) -> None:
         llm = MagicMock()
@@ -518,9 +516,7 @@ class TestAnalyzeFinancialQuality:
             return_value=llm,
         ):
             out = _handle_analyze_financial_quality(ticker="600519", company="贵州茅台")
-        # [v3 兜底] LLM 无效 → handler 构造兜底报告（不空）
-        assert len(out["reports"]) == 1
-        assert out["reports"][0]["period"] == "2024Q3"
+        assert out["reports"] == []
 
     def test_period_with_chinese_appended_skipped(self) -> None:
         """[v3 修复] period='2024Q3 或 2024' 不符合原模式（handler 现在仍按 strict 校验，
@@ -534,9 +530,7 @@ class TestAnalyzeFinancialQuality:
             return_value=llm,
         ):
             out = _handle_analyze_financial_quality(ticker="600519", company="贵州茅台")
-        # [v3 兜底] 同样走兜底
-        assert len(out["reports"]) == 1
-        assert out["reports"][0]["period"] == "2024Q3"
+        assert out["reports"] == []
 
     def test_segment_sum_too_off_skipped(self) -> None:
         """占比合计偏差 > 5% → 契约违反 → 跳过 → 走兜底。"""
@@ -550,9 +544,27 @@ class TestAnalyzeFinancialQuality:
             return_value=llm,
         ):
             out = _handle_analyze_financial_quality(ticker="600519", company="贵州茅台")
-        # [v3 兜底] 走兜底报告
-        assert len(out["reports"]) == 1
-        assert out["reports"][0]["period"] == "2024Q3"
+        assert out["reports"] == []
+
+
+
+    def test_fallback_respects_period_and_cash_flow_identity(self):
+        from src.agent.tools.supply_chain_tools import _finalize_financial_reports
+
+        growth = {"data": {"net_profit_yoy": -22, "revenue_yoy": 10, "gross_margin": 20},
+                  "field_meta": {"revenue_yoy": {"period": "2025-09-30", "period_basis": "YTD",
+                                                 "rule_eligible": True},
+                                 "gross_margin": {"period": "2025-12-31", "period_basis": "annual",
+                                                  "rule_eligible": True}}}
+        info = {"fundamental_context": {"growth": growth}}
+        rows = _finalize_financial_reports([], "600519", [], info, {})["reports"]
+        assert {r["period"]: (r["revenue_yoy_pct"], r["gross_margin_pct"]) for r in rows} == {
+            "2025Q3": (10, None), "2025": (None, 20)}
+        assert all(r["operating_cash_flow_yoy_pct"] is None for r in rows)
+        old, current = _finalize_financial_reports(
+            [{"period": "2024"}, {"period": "2025Q3", "revenue_yoy_pct": 99}], "600519", [], info, {})["reports"]
+        assert old["revenue_yoy_pct"] is None and current["revenue_yoy_pct"] == 10
+        assert current["operating_cash_flow_yoy_pct"] is None
 
 
 # ============================================================
@@ -715,3 +727,40 @@ class TestV3FactoryWiring:
             import src.agent.tools.supply_chain_tools as tools_mod
 
             assert hasattr(tools_mod, handler_name), f"handler {handler_name} 缺失"
+
+
+@pytest.mark.parametrize("changes", [{"value": 100}, {"rule_eligible": False}, {"period": "2099-09-30"}])
+def test_prompt_rejects_unverified_growth(changes):
+    from src.agent.tools.supply_chain_tools import _append_growth_lines
+    lines = []
+    record = {"rule_eligible": True, "period": "2025-09-30", "period_basis": "YTD", **changes}
+    _append_growth_lines({"data": {"revenue_yoy": 10}, "field_meta": {"revenue_yoy": record}}, lines)
+    assert lines == []
+
+
+
+def test_invalid_unit_hint_keeps_valid_periods_only():
+    from src.agent.tools.supply_chain_tools import _finalize_capacity_outlook
+
+    valid = {"time_window": "near_term_3_6m", "period_label": "2026Q4",
+             "predicted_utilization_pct": 77.25, "inference_basis": "样本"}
+    raw = {"industry_unit_hint": "提示超长" * 10, "trend": "stable",
+           "forecasts": [valid, {**valid, "predicted_output_volume": 12, "predicted_output_unit": None}]}
+    obj = _finalize_capacity_outlook(raw, "300857", "协创数据")["capacity_outlook"]
+    assert obj["industry_unit_hint"] is None
+    assert len(obj["forecasts"]) == 1
+    assert obj["forecasts"][0]["predicted_utilization_pct"] == 77.25
+    raw["trend"] = "invalid"
+    assert _finalize_capacity_outlook(raw, "300857", "协创数据")["capacity_outlook"]["trend"] == "insufficient_data"
+
+
+def test_future_period_never_reaches_financial_report_or_reuse():
+    from src.agent.supply_chain_executor import _can_reuse_v3
+    from src.agent.tools.supply_chain_tools import _finalize_financial_reports
+
+    args = {"ticker": "300209", "company": "行云科技"}
+    future = [{"period": p, "revenue_yoy_pct": 12.5} for p in ("2099", "2099Q2")]
+    result = _finalize_financial_reports([*future, {"period": "2020Q1"}], "300209", [], {}, {})
+    assert [r["period"] for r in result["reports"]] == ["2020Q1"]
+    assert result["reports"][0]["evidence_strength"] == "analysis"
+    assert not _can_reuse_v3("analyze_financial_quality", args, '{"reports":[{"period":"2099Q2"}]}')

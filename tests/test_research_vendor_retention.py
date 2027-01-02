@@ -21,7 +21,7 @@ from tests.test_ifind_choice_integration import ifind_transport
 
 
 @pytest.fixture
-def vendor_runtime(ifind_transport, monkeypatch, tmp_path):
+def vendor_runtime(ifind_transport, monkeypatch, tmp_path, request):
     from api.v1.endpoints import deep_research, fundamentals
     from src.agent.deep_research import explore_agents, orchestrator
     from src.agent.tools import data_tools
@@ -62,6 +62,8 @@ def vendor_runtime(ifind_transport, monkeypatch, tmp_path):
     monkeypatch.setattr(deep_research_service, "_DEEP_RESEARCH_DIR", tmp_path / "deep")
     monkeypatch.setattr(deep_research_service, "_report_cache", {})
     monkeypatch.setattr(fundamentals_service, "_REPORT_DIR", tmp_path / "fundamentals")
+    DatabaseManager.reset_instance()
+    request.addfinalizer(DatabaseManager.reset_instance)
     database = DatabaseManager("sqlite:///" + str(tmp_path / "reports.db"))
     monkeypatch.setattr(src.storage, "get_db", lambda: database)
     monkeypatch.setattr(deep_research_service, "get_db", lambda: database)

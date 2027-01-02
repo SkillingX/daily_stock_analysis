@@ -68,31 +68,6 @@ class TestNormalizeAShare:
 # report_id 唯一化
 # ============================================================
 
-class TestResolveUniqueReportId:
-    def test_absent_unchanged(self, monkeypatch):
-        mock_db = MagicMock()
-        mock_db.get_policy_minesweeper_report.return_value = None
-        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
-        from src.services.policy_minesweeper_service import _resolve_unique_report_id
-
-        assert _resolve_unique_report_id("300750_202606261200") == "300750_202606261200"
-
-    def test_conflict_appends_sequence(self, monkeypatch):
-        existing = {"300750_202606261200": True, "300750_202606261200_1": True}
-        mock_db = MagicMock()
-        mock_db.get_policy_minesweeper_report.side_effect = (
-            lambda rid: object() if existing.get(rid) else None
-        )
-        monkeypatch.setattr(svc_mod, "get_db", lambda: mock_db)
-        from src.services.policy_minesweeper_service import _resolve_unique_report_id
-
-        assert _resolve_unique_report_id("300750_202606261200") == "300750_202606261200_2"
-
-
-# ============================================================
-# 名称反查
-# ============================================================
-
 class TestLookupStockName:
     def test_returns_name(self, monkeypatch):
         mock_mgr = MagicMock()

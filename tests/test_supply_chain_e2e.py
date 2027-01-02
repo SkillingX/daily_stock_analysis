@@ -242,14 +242,12 @@ class TestSupplyChainExecutorPersistence:
         db = _fresh_db(tmp_path)
 
         def fake_run_agent_loop(*, messages, **kwargs):
-            # v3 深挖兜底对任何消息无条件执行：空 tool_calls_log 会触发
-            # _call_v3_tools_directly 直取 6 个真实工具与 LLM socket（CI 实证）。
-            # 给一条可解析的 product_matrix 日志让 _collect 命中 sections，跳过直取。
+            # 未指定股票代码的普通话题不触发单股工具补取。
             return RunLoopResult(
                 success=True,
                 content="# 持久化报告",
                 total_steps=1,
-                tool_calls_log=[{"success": True, "result_str": '{"product_matrix": []}'}],
+                tool_calls_log=[],
             )
 
         with patch("src.agent.runner.run_agent_loop", side_effect=fake_run_agent_loop):

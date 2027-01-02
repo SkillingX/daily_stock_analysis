@@ -3,7 +3,7 @@
 
 职责（编排层，不含 LLM/数据获取细节）：
 1. 校验和规范化 ``topic`` / ``research_hint``（分析主题必填，线索可选、一次性）。
-2. 生成唯一 ``report_id``（``sc_{YYYYMMDDHHmm}_{seq}``，纯 ASCII，安全）。
+2. 生成唯一 ``report_id``（``sc_{YYYYMMDDHHmm}_{数字后缀}``，纯 ASCII，安全）。
 3. 组装本轮 prompt（线索非空时注入线索调查指令）。
 4. 调用 :class:`SupplyChainExecutor.chat`（内部 session ``supply_chain_report:{report_id}``，
    与旧聊天会话 ``supply_chain:`` 隔离），从 ``AgentResult`` 派生 status。
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import agent_profile_scope, get_config
+from src.services.report_file_claim import claim_stock_report
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.services.run_diagnostics import sanitize_diagnostic_text
@@ -54,7 +55,6 @@ from src.md2pdf import strip_emoji_for_pdf  # noqa: E402,F401  (re-export for ba
 _executor_instance: Optional["SupplyChainExecutor"] = None
 _executor_config: Optional["Config"] = None
 _executor_lock = threading.Lock()
-_report_id_lock = threading.Lock()
 
 
 class SupplyChainReportInputError(ValueError):
@@ -124,19 +124,11 @@ def _status_from_result(success: bool, markdown: str) -> str:
     return "partial" if (markdown or "").strip() else "failed"
 
 
-def _resolve_unique_report_id(ts: datetime) -> str:
-    """生成唯一 report_id：``sc_{YYYYMMDDHHmm}_{seq}``（seq 从 1 起，碰撞递增）。
-
-    始终带 ``_{seq}`` 后缀，与下载白名单 ``^sc_\\d{12}(_\\d+)?$`` 对齐；
-    不把 topic slug 拼进 id（中文/空格进路径会增加安全成本）。
-    加锁保证并发后台生成（方案 C 多线程）时 check-then-act 不竞争。
-    """
-    base = f"sc_{ts:%Y%m%d%H%M}"
-    with _report_id_lock:
-        seq = 1
-        while get_db().get_supply_chain_report(f"{base}_{seq}") is not None:
-            seq += 1
-        return f"{base}_{seq}"
+def _claim_report_file(ts: datetime) -> Tuple[str, Path]:
+    """会话启动前独占路径。随机数字后缀避免报告删除后复用旧会话。"""
+    return claim_stock_report(
+        get_supply_chain_report_dir(), f"sc_{ts:%Y%m%d%H%M}", get_db().get_supply_chain_report,
+    )
 
 
 class SupplyChainReportService:
@@ -243,30 +235,9 @@ class SupplyChainReportService:
     @staticmethod
     def _normalize_stock_code(raw_code: Any) -> Optional[str]:
         """[拆分] 单股代码归一化（与 deep_research / policy_minesweeper 一致）。"""
-        try:
-            from data_provider.base import normalize_stock_code
-        except ImportError:
-            normalize_stock_code = None  # type: ignore[assignment]
-        normalized = (
-            normalize_stock_code(str(raw_code).strip())
-            if normalize_stock_code is not None
-            else str(raw_code).strip()
-        )
-        if not normalized:
-            return None
-        if normalized.isdigit() and len(normalized) == 6:
-            return normalized
-        # 港股（HK00700）/ 美股（AAPL）同样支持单股绑定，与项目覆盖范围一致
-        upper = normalized.upper()
-        is_hk = upper.startswith("HK") and upper[2:].isdigit() and len(upper) == 7
-        is_us = upper.isalpha() and 1 <= len(upper) <= 5
-        if is_hk or is_us:
-            return upper
-        logger.warning(
-            "[SupplyChainReport] stock_code %r 归一化后非 A股/港股/美股格式，fallback 主题型",
-            raw_code,
-        )
-        return None
+        from src.services.stock_code_utils import supply_chain_identity
+
+        return supply_chain_identity(str(raw_code)) if raw_code else None
 
     def _collect_deep_dive_json(self, markdown: str, result: Any) -> Optional[str]:
         """[拆分] 合并 deep_dive 备份层 + 结构化层（schema 校验闭环）成 JSON 字符串。
@@ -364,25 +335,56 @@ class SupplyChainReportService:
             raw_topic, raw_hint, raw_code, raw_name
         )
 
-        report_id = _resolve_unique_report_id(datetime.now())
-        report_dir = get_supply_chain_report_dir()
-        md_path = report_dir / f"{report_id}.md"
+        if analysis_trace_id and raw_code and not code:
+            raise SupplyChainReportInputError("调度报告的证券身份无法核验")
+        report_id, md_path = _claim_report_file(datetime.now())
+        write_ok = False
+        try:
+            message = build_supply_chain_user_message(topic, hint)
+            session_id = f"supply_chain_report:{report_id}"
 
-        message = build_supply_chain_user_message(topic, hint)
-        session_id = f"supply_chain_report:{report_id}"
+            executor = _get_executor()
+            from src.llm.attempt import ENTRY_AGENT, ModelAttempt, attempt_collector, attempt_scope
 
-        executor = _get_executor()
-        result = executor.chat(
-            message=message,
-            session_id=session_id,
-            progress_callback=progress_callback,
-        )
+            attempts: list[ModelAttempt] = []
+            token = attempt_collector.set(attempts)
+            try:
+                with attempt_scope(ENTRY_AGENT, "supply_chain", stock_code=code if code and analysis_trace_id else ""):
+                    result = executor.chat(
+                        message=message,
+                        session_id=session_id,
+                        context={"stock_code": code, "stock_name": name} if code and analysis_trace_id else None,
+                        progress_callback=progress_callback,
+                    )
+            finally:
+                attempt_collector.reset(token)
+                parent = attempt_collector.get()
+                if parent is not None:
+                    parent.extend(attempts)
+                for attempt in attempts:
+                    logger.info(
+                        "[SerenityAsync] action=model_attempt report_id=%s trace_id=%s attempt_id=%s stock=%s "
+                        "usage_id=%s outbound=%s status=%s phase=%s queue_s=%s exec_s=%s",
+                        report_id, analysis_trace_id, attempt.attempt_id, attempt.stock_code, attempt.usage_record_id,
+                        attempt.outbound, attempt.status, attempt.timeout_phase,
+                        attempt.queue_seconds, attempt.exec_seconds,
+                    )
 
-        markdown = getattr(result, "content", "") or ""
-        status = _status_from_result(bool(getattr(result, "success", False)), markdown)
-        deep_dive_json = self._collect_deep_dive_json(markdown, result)
+            for call in getattr(result, "tool_calls_log", ()):
+                if call.get("argument_fingerprint"):
+                    logger.info(
+                        "[SerenityAsync] action=tool_read report_id=%s step=%s tool=%s fingerprint=%s cached=%s status=%s",
+                        report_id, call["step"], call["tool"], call["argument_fingerprint"],
+                        call["cached"], call["status"],
+                    )
+            markdown = getattr(result, "content", "") or ""
+            status = _status_from_result(bool(getattr(result, "success", False)), markdown)
+            deep_dive_json = self._collect_deep_dive_json(markdown, result)
 
-        write_ok = self._write_markdown_file(md_path, markdown)
+            write_ok = self._write_markdown_file(md_path, markdown)
+        finally:
+            if not write_ok:
+                md_path.unlink(missing_ok=True)
 
         result_error: Optional[str] = getattr(result, "error", None)
         saved_ok = False
@@ -400,14 +402,15 @@ class SupplyChainReportService:
                 deep_dive_json=deep_dive_json,
                 analysis_trace_id=analysis_trace_id,
             )
-            self._prune_and_clean_files(_MAX_REPORTS)
+            if saved_ok:
+                self._prune_and_clean_files(_MAX_REPORTS)
 
         if progress_callback:
             progress_callback(
                 {
                     "type": "done",
-                    "success": write_ok,
-                    "report_id": report_id if write_ok else None,
+                    "success": saved_ok,
+                    "report_id": report_id if saved_ok else None,
                     "status": status,
                     "markdown": markdown,
                     "total_steps": int(getattr(result, "total_steps", 0) or 0),
@@ -420,7 +423,7 @@ class SupplyChainReportService:
             )
 
         return {
-            "report_id": report_id if write_ok else None,
+            "report_id": report_id if saved_ok else None,
             # 附加轻量标记：元数据落库失败时后台不得把 report ID 当可读产物回填。
             "archived": bool(write_ok and saved_ok),
             "topic": topic,

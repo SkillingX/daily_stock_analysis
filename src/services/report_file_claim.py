@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""报告文件预占共享原语（issue #159）：财务与板块专项存档的原子独占分配。
+"""报告文件预占共享原语（issue #159）：专项存档的原子独占分配。
 
 两处专项存档入口（``financial_analysis_service._claim_report_file`` /
 ``sector_analysis_service._claim_report_file``，issue #125 建立的对齐边界）
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+from uuid import uuid4
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
@@ -47,3 +48,15 @@ def claim_report_file(
             continue
         return candidate, path
     return None
+
+
+def claim_stock_report(
+    directory: Path, base_id: str, lookup: Callable[[str], object | None],
+) -> Tuple[str, Path]:
+    """随机数字后缀避免删除后同分钟复用旧编号，独占与查库负责碰撞保护。"""
+    claim = claim_report_file(
+        directory, lambda: f"{base_id}_{uuid4().int}", lambda rid: lookup(rid) is not None,
+    )
+    if claim is None:
+        raise RuntimeError("无法分配报告编号")
+    return claim
