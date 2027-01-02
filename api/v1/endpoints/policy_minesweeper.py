@@ -12,7 +12,7 @@
 - ``GET  /reports/{id}/pdf`` PDF 下载（惰性生成，``asyncio.to_thread``）
 
 安全：
-- ``report_id`` 白名单 ``^\\d{6}_\\d{12}$`` + ``_resolve_safe_path`` 双重防路径穿越。
+- ``report_id`` 白名单 ``^\\d{6}_\\d{12}(_\\d+)?$`` + ``_resolve_safe_path`` 双重防路径穿越。
 - 入口 A 股代码格式由 Pydantic ``pattern=^\\d{6}$`` 在解析期校验（畸形直接 HTTP 422）；语义校验在 service.generate_report。
 """
 

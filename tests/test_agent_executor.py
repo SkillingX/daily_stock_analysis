@@ -375,21 +375,25 @@ class TestAgentExecutor(unittest.TestCase):
         assert attempt2.usage_record_id == 7
         persist_usage2.assert_called_once()
 
-    def test_audit_does_not_persist_without_presence(self):
+    def test_audit_records_unknown_without_presence(self):
         from src.llm.attempt import ENTRY_AGENT, ModelAttempt
 
         attempt = ModelAttempt(run_id="r", entry=ENTRY_AGENT, target_model="openai/gpt-test",
                                outbound=True, usage_presence="unset")
         persist_usage = self._audit_for(attempt)
-        persist_usage.assert_not_called()
+        persist_usage.assert_called_once()
+        usage = persist_usage.call_args[0][0]
+        assert usage["cache_observation"] == "no_usage" and usage["normalized_total_tokens"] is None
 
-    def test_audit_does_not_persist_absent_usage(self):
+    def test_audit_records_unknown_absent_usage(self):
         from src.llm.attempt import ENTRY_AGENT, ModelAttempt
 
         attempt = ModelAttempt(run_id="r", entry=ENTRY_AGENT, target_model="openai/gpt-test",
                                outbound=True, usage_presence="absent")
         persist_usage = self._audit_for(attempt)
-        persist_usage.assert_not_called()
+        persist_usage.assert_called_once()
+        usage = persist_usage.call_args[0][0]
+        assert usage["cache_observation"] == "no_usage" and usage["normalized_total_tokens"] is None
 
     def test_audit_persists_invalid_provider_usage_diagnostics(self):
         from src.llm.attempt import ENTRY_AGENT, ModelAttempt

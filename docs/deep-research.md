@@ -47,7 +47,7 @@ src/services/deep_research_service.py (编排: 校验→生成→存盘→清理
 | DELETE | `/reports/{report_id}` | 删除报告（元数据 + .md + .pdf）|
 | GET | `/reports/{report_id}/pdf` | PDF 下载（惰性生成，`asyncio.to_thread` + Semaphore 限流）|
 
-**report_id 格式**：`{6位A股代码}_{YYYYMMDDHHmm}`，允许同分钟冲突后缀 `_序号`，白名单 `^\d{6}_\d{12}(_\d+)?$`（防路径穿越）。
+**report_id 格式**：`{6位A股代码}_{YYYYMMDDHHmm}`，新编号追加随机数字后缀，旧编号仍可回读，白名单 `^\d{6}_\d{12}(_\d+)?$`（防路径穿越）。
 
 ## 4. 配置
 
@@ -311,3 +311,9 @@ ENV_FILE=/dev/null python -m pytest tests/test_deep_research_lifecycle.py
 | iFinD 请求分类计数（token / CPS=6 / CPS=1 / 概念） | |
 | 最终来源 / 行情时间 / 口径 / 缺项 | |
 | 与旧基线减量（仅同条件基线存在时） | |
+
+## 同股并发归档
+
+同一分钟的独立生成任务在调用模型前独占创建主报告文件，编号使用随机数字后缀，冲突时重试。多进程部署须共享报告目录和数据库。历史文件、已有记录不会被同编号写入覆盖。正文未写成时释放预占，正文写成但数据库存档失败时不返回可回读的编号。
+
+日缓存命中前核对数据库归属和存档正文，其他进程已删除的报告无法再通过日缓存返回。维度子报告也要求对应的主记录存在。

@@ -39,6 +39,7 @@ def manager(monkeypatch: pytest.MonkeyPatch, growth: dict, earnings: dict | None
     return mgr
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_partial_growth_still_uses_existing_fallback_when_cv_off(monkeypatch: pytest.MonkeyPatch) -> None:
     growth = {"revenue_yoy": 10.0, "field_meta": {"revenue_yoy": record("revenue_yoy", 10)}}
     mgr = manager(monkeypatch, growth)
@@ -52,6 +53,7 @@ def test_partial_growth_still_uses_existing_fallback_when_cv_off(monkeypatch: py
     fallback.assert_called_once()
 
 
+@pytest.mark.usefixtures("financial_sample_clock")
 def test_acquired_primary_earnings_roe_precedes_fallback_and_needs_no_roe_request(monkeypatch: pytest.MonkeyPatch) -> None:
     growth = {key: value for key, value in [("revenue_yoy", 10.0), ("net_profit_yoy", 20.0), ("gross_margin", 40.0)]}
     earnings = {"financial_report": {"roe": 18.0, "field_meta": {"roe": record("roe", 18, "2025年报")}}, "dividend": {"cash": 1}}

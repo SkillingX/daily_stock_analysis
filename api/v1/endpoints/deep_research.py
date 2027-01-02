@@ -16,7 +16,7 @@
 - ``GET  /reports/{id}/dims``     双轨维度 JSON 产物（legacy 报告 404）
 
 安全：
-- ``report_id`` 白名单 ``^\\d{6}_\\d{12}$`` + ``_resolve_asset_path`` 双重防穿越。
+- ``report_id`` 白名单 ``^\\d{6}_\\d{12}(_\\d+)?$`` + ``_resolve_asset_path`` 双重防穿越。
 - 入口 A 股校验（``normalize_a_share``），非 A 股直接 HTTP 400。
 """
 

@@ -26,6 +26,9 @@ MiniMax 搜索仍由搜索服务调用。行情、通知、任务时间不受引
 
 ### Agent 工具历史与流式回答
 
+- 独立 Agent 获得并发名额后，单次响应按剩余调用预算和 `LLM_STREAM_RESPONSE_TIMEOUT` 取较小值。有研究任务时还受报告截止时间约束。首响应和空闲窗口仍独立生效。
+- Agent 已出站但未取得用量的请求保留审计行，包括出站后取消。归一化 Token 为空，旧数值列兼容值为 0。排队超时或发送前终止不计出站，也不改写父请求或上一轮的状态。Agent 仅在当前响应缺少结束原因、聚合或解析失败时标记 `parse_error`。调度产业链按主股票归属，以 `action=model_attempt` 关联报告编号、尝试、审计行、阶段和耗时。
+
 问股、深研、产业链、政策排雷和价值评分通过 `LLMToolAdapter` 使用同一个 `dispatch_analysis`。上下文压缩、Bot 意图解析、深研评分、叙述、经理撰写和最终结论也经由该适配器发送。问股断线会停止后续调用。关闭深研页面仍可回看报告，主动取消才会停止研究并保留已取得的有效资料。
 
 - 选择性移植[上游工具历史配对](https://github.com/ZhuLinsen/daily_stock_analysis/blob/f697714e94d5c9715a06282d2960ef4da29dd4ae/src/agent/llm_adapter.py#L1176-L1309)。本地 `src/agent/llm_adapter.py` 在每次选择部署后按 ID 配对相邻的调用与结果。同轮换模型可转交成对的通用内容，过滤孤立结果和仅适用于旧模型的历史。

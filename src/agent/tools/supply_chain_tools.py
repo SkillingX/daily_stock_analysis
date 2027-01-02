@@ -1059,13 +1059,30 @@ def _append_valuation_lines(valuation: Dict[str, Any], parts: List[str]) -> None
             parts.append(k + "=" + _safe_format_value(v))
 
 
+def _verified_growth(growth: Dict[str, Any]) -> dict[str, tuple[str, float]]:
+    """给提示词和结构化补取提供相同的已核验财务口径。"""
+    from data_provider.cross_source_validator import has_current_financial_period, reading_from_field_record
+
+    values = growth.get("data") or {}
+    records = growth.get("field_meta") or values.get("field_meta") or {}
+    result: dict[str, tuple[str, float]] = {}
+    for field in ("revenue_yoy", "gross_margin", "net_profit_yoy", "roe"):
+        record = records.get(field) or {}
+        if record.get("rule_eligible") is not True:
+            continue
+        reading = reading_from_field_record(values.get(field), record)
+        if not reading or not reading.period or not has_current_financial_period(reading):
+            continue
+        suffix = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": ""}.get(reading.period[5:])
+        if suffix is None or (reading.period_basis == "annual") != (suffix == ""):
+            continue
+        result[field] = (reading.period[:4] + suffix, reading.value)
+    return result
+
+
 def _append_growth_lines(growth: Dict[str, Any], parts: List[str]) -> None:
-    """[拆分] 增长字段格式化（营收 yoy / 净利 yoy / ROE / 毛利率）。"""
-    data = growth.get("data") or {}
-    for k in ("revenue_yoy", "net_profit_yoy", "roe", "gross_margin"):
-        v = data.get(k)
-        if v is not None:
-            parts.append(k + "=" + _safe_format_value(v))
+    for field, (period, value) in _verified_growth(growth).items():
+        parts.append(f"{field}={_safe_format_value(value)}（报告期 {period}）")
 
 
 def _append_earnings_lines(earnings: Dict[str, Any], parts: List[str]) -> None:
@@ -2229,7 +2246,7 @@ _FINANCIAL_QUALITY_PROMPT = """你是"供应链深度小节"助手。
 {{
   "reports": [
     {{
-      "period": "2024Q3",
+      "period": "YYYYQn 或 YYYY",
       "revenue_yoy_pct": 数值或 null,
       "gross_margin_pct": 数值或 null,
       "gross_margin_change_yoy_pct": 数值或 null,
@@ -2248,13 +2265,13 @@ _FINANCIAL_QUALITY_PROMPT = """你是"供应链深度小节"助手。
 }}
 
 强制规则（务必遵守，违反会被工具拒绝）：
-1. **reports 数组至少返回 1 条记录**，period 用最新可得季度（YYYYQ[1-4] 或 YYYY）
-2. **【v3 P0】真实数据字段直接引用**：【真实数据】块已包含 `growth.revenue_yoy / net_profit_yoy / roe / gross_margin` 字段，**必须直接填入对应数字字段**，不要清零也不要编造不存在的数字
+1. period 用可核验的报告期（YYYYQ[1-4] 或 YYYY），没有可靠报告期则 reports 返回空数组
+2. 只引用报告期和指标口径一致的数据，净利润同比不能替代经营现金流同比
 3. **【v3 P4】禁止用散文/字符串代替数字字段**（不要写 "约 X%" 或 "未披露"），找不到就 null
 4. revenue_segments 占比合计必须在 95%-105% 之间；不知道就 `{{}}`
 5. red_flags ≥1 条，结合真实数据（如 PE=-11.45 是亏损 + PB=2.74 高估值）给出针对性警示
 6. evidence_strength：真实数据字段标 "primary"（来自 Tushare/Akshare）；推断字段标 "analysis"
-7. 严禁返回空数组 `[]`
+7. 无法核验的指标保持 null
 8. **【v3 P1】本工具调用前**，KB 检索结果已在下方，**不得再次调用 `search_supply_chain_kb`**
 
 【公司信息】ticker={ticker}  company={company}  market={market}  industry_hint={industry_hint}
@@ -2353,35 +2370,23 @@ def _handle_analyze_financial_quality(
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[SupplyChain v3] financial LLM 失败, fallback: %s", exc)
 
-        # LLM 失败时：直接用兜底数据构造 1 条占位报告（强制不空数组）
-        return _build_fallback_financial_report(
-            ticker, company, real_flags, info, quote
-        )
+        # 仅保留来源明确、可核对报告期的字段。
+        return _finalize_financial_reports([], ticker, real_flags, info, quote)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[SupplyChain v3] financial_quality 失败 (%s): %s", ticker, exc)
         return {"error": str(exc), "reports": [], "ticker": ticker}
 
 
-def _fill_financial_fields(
-    report: Dict[str, Any], growth: Dict[str, Any]
-) -> Dict[str, Any]:
-    """[v3 真实数据兜底] 从 growth 数据强制填充财务字段。
+def closed_financial_period(period: str) -> bool:
+    """历史报告允许往期数据，排除未结束的年度和季度。"""
+    import re
+    from datetime import date
 
-    LLM 输出 null 时，直接注入真实数据源拿到的数字。
-    """
-    field_map = {
-        "revenue_yoy_pct": "revenue_yoy",
-        "gross_margin_pct": "gross_margin",
-        "operating_cash_flow_yoy_pct": "net_profit_yoy",
-    }
-    for target_key, source_key in field_map.items():
-        if report.get(target_key) is None:
-            val = growth.get(source_key)
-            if val is not None:
-                report[target_key] = val
-                if report.get("evidence_strength") in (None, "analysis"):
-                    report["evidence_strength"] = "primary"
-    return report
+    if not re.fullmatch(r"[0-9]{4}(?:Q[1-4])?", period) or period.startswith("0000"):
+        return False
+    quarter = int(period[-1]) if len(period) == 6 else 4
+    end = date(int(period[:4]), quarter * 3, (31, 30, 30, 31)[quarter - 1])
+    return end < date.today()
 
 
 def _finalize_financial_reports(
@@ -2391,10 +2396,14 @@ def _finalize_financial_reports(
     info: Dict[str, Any],
     quote: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """[v3 真实数据] 校验 LLM 输出，注入兜底 red_flags + 强制填充财务字段。"""
-    import re
+    """仅合并已结束期间的财务指标，同期核验值优先。"""
     from src.schemas.supply_chain import FinancialQualityV3
 
+    growth = (info.get("fundamental_context") or {}).get("growth") or {}
+    periods: dict[str, dict[str, float]] = {}
+    for field, (period, value) in _verified_growth(growth).items():
+        if field in ("revenue_yoy", "gross_margin"):
+            periods.setdefault(period, {})[field + "_pct"] = value
     reports: List[Dict[str, Any]] = []
     for r in reports_raw:
         if not isinstance(r, dict) or not r.get("period"):
@@ -2406,24 +2415,13 @@ def _finalize_financial_reports(
                 for k, v in segs_raw.items()
                 if isinstance(v, (int, float))
             }
-            period_str = str(r["period"]).strip()
-            period_clean = None
-            m = re.search(r"^\d{4}Q[1-4]$", period_str)
-            if m:
-                period_clean = m.group(0)
-            else:
-                m2 = re.match(r"^\d{4}$", period_str)
-                if m2:
-                    period_clean = m2.group(0)
-            if not period_clean:
+            period_clean = str(r["period"]).strip()
+            if not closed_financial_period(period_clean):
                 continue
             # 合并真实 red_flags（LLM 写的 + 真实数据兜底）
             llm_flags = [str(x) for x in (r.get("red_flags") or [])][:10]
             combined_flags = llm_flags + [f for f in real_flags if f not in llm_flags]
-            # [v3 真实数据兜底] 从 growth 强制填充 null 字段
-            fc = info.get("fundamental_context") or {}
-            growth_data = (fc.get("growth") or {}).get("data") or {}
-            r = _fill_financial_fields(r, growth_data)
+            r = {**r, **periods.get(period_clean, {})}
             fin = FinancialQualityV3.model_validate(
                 {
                     "period": period_clean,
@@ -2438,7 +2436,7 @@ def _finalize_financial_reports(
                     "capacity_utilization_pct": r.get("capacity_utilization_pct"),
                     "revenue_segments": segs,
                     "red_flags": combined_flags[:10],
-                    "evidence_strength": r.get("evidence_strength", "primary"),
+                    "evidence_strength": r.get("evidence_strength", "analysis") if r.get("source_url") else "analysis",
                     "source_url": r.get("source_url"),
                 }
             )
@@ -2447,49 +2445,17 @@ def _finalize_financial_reports(
             logger.debug("[SupplyChain v3] financial validate 失败: %s", exc)
             continue
     if not reports:
-        # LLM 输出无法校验 → 用兜底
-        return _build_fallback_financial_report(ticker, "", real_flags, info, quote)
+        for period, values in sorted(periods.items(), key=lambda item: (item[0][:4], item[0][4:] or "Q4"), reverse=True):
+            if not closed_financial_period(period):
+                continue
+            try:
+                fin = FinancialQualityV3.model_validate(
+                    {"period": period, **values, "red_flags": real_flags[:10], "evidence_strength": "primary"}
+                )
+                reports.append(fin.model_dump())
+            except ValueError:
+                logger.warning("忽略不符合财务约束的报告期 %s", period)
     return {"ticker": ticker, "reports": reports}
-
-
-def _build_fallback_financial_report(
-    ticker: str,
-    company: str,
-    real_flags: List[str],
-    info: Dict[str, Any],
-    quote: Dict[str, Any],
-) -> Dict[str, Any]:
-    """[v3 兜底] 当 LLM 输出无效时直接构造 1 条占位报告（强制不空）。"""
-    from src.schemas.supply_chain import FinancialQualityV3
-
-    # [v3 真实数据兜底] 从 growth 拿财务数字
-    fc = info.get("fundamental_context") or {}
-    growth_data = (fc.get("growth") or {}).get("data") or {}
-    revenue_yoy = growth_data.get("revenue_yoy")
-    gross_margin = growth_data.get("gross_margin")
-    net_profit_yoy = growth_data.get("net_profit_yoy")
-
-    fin = FinancialQualityV3.model_validate(
-        {
-            "period": "2024Q3",
-            "revenue_yoy_pct": revenue_yoy,  # 从 growth 真实数据源
-            "gross_margin_pct": gross_margin,
-            "gross_margin_change_yoy_pct": None,
-            "operating_cash_flow_yoy_pct": net_profit_yoy,
-            "ar_to_revenue_pct": None,
-            "inventory_days": None,
-            "contract_liability_yoy_pct": None,
-            "capex_intensity_pct": None,
-            "capacity_utilization_pct": None,
-            "revenue_segments": {},
-            "red_flags": real_flags or ["财务数据源不可用（Tushare 配额或网络问题）"],
-            "evidence_strength": "primary"
-            if (revenue_yoy is not None or gross_margin is not None)
-            else "analysis",
-            "source_url": None,
-        }
-    )
-    return {"ticker": ticker, "reports": [fin.model_dump()]}
 
 
 analyze_financial_quality_tool = ToolDefinition(
@@ -2540,7 +2506,7 @@ _CAPACITY_OUTLOOK_PROMPT = """你是"产能展望分析师"助手。
 {{
   "ticker": "{ticker}",
   "company": "{company}",
-  "industry_unit_hint": "行业推荐单位（如'万片/月'、'GWh/年'）",
+  "industry_unit_hint": "仅填计量单位，不超过20字符（如万片/月），无法确定时填 null",
   "historical_summary": "历史产能利用率摘要（如'近3期均值为 85.3%'）",
   "historical_data_quality": "complete|partial|sparse|none",
   "forecasts": [
@@ -2652,13 +2618,9 @@ def _handle_analyze_capacity_outlook(
                     max_tokens=3000,
                 )
                 raw = _parse_v3_json(response.content)
-                import sys as _sys
-                print(f"[DEBUG] capacity_outlook LLM raw len={len(response.content)} first200={response.content[:200]}", file=_sys.stderr, flush=True)
-                if raw and raw.get("ticker"):
-                    print(f"[DEBUG] capacity_outlook finalize OK forecasts={len(raw.get('forecasts',[]))}", file=_sys.stderr, flush=True)
+                from src.agent.runner import matches_report_stock
+                if raw and raw.get("ticker") and matches_report_stock(raw, ticker):
                     return _finalize_capacity_outlook(raw, ticker, company)
-                else:
-                    print(f"[DEBUG] capacity_outlook raw invalid: {raw}", file=_sys.stderr, flush=True)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[SupplyChain v3] capacity_outlook LLM 失败: %s", exc)
 
@@ -2743,7 +2705,9 @@ def _finalize_capacity_outlook(
                 logger.debug("[SupplyChain v3] expansion project validate 失败: %s", exc)
                 continue
 
-        outlook = CapacityOutlookV3(
+        from pydantic import ValidationError
+
+        payload = dict(
             ticker=ticker,
             company=company,
             fetched_at=None,
@@ -2759,6 +2723,15 @@ def _finalize_capacity_outlook(
             data_source_notes=raw.get("data_source_notes", ""),
             confidence=raw.get("confidence", "low"),
         )
+        try:
+            outlook = CapacityOutlookV3.model_validate(payload)
+        except ValidationError as exc:
+            # 可选行业单位提示不决定预测值的量纲。每期产量和单位仍须通过自身契约。
+            if any(error["loc"] != ("industry_unit_hint",) for error in exc.errors()):
+                raise
+            logger.warning("产能展望忽略无效的行业单位提示，保留已校验的各期数据")
+            payload.pop("industry_unit_hint")
+            outlook = CapacityOutlookV3.model_validate(payload)
         # Decimal 无法 JSON 序列化，转换为 float
         raw_outlook = outlook.model_dump()
         return {

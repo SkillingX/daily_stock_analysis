@@ -45,14 +45,14 @@ logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # 进程级 TTL 缓存：避免 96 次/股票 的重复 Baostock API 调用
-# key = (stock_code, start_year), val = (DataFrame, fetched_at)
+# key = (stock_code, start_year, end_year), val = (DataFrame, fetched_at)
 # --------------------------------------------------------------------------- #
-_FINANCIAL_CACHE: dict[tuple[str, str], tuple[pd.DataFrame, datetime]] = {}
+_FINANCIAL_CACHE: dict[tuple[str, str, str], tuple[pd.DataFrame, datetime]] = {}
 _CACHE_TTL_HOURS = 24
 
 
 def _get_cached_financial_data(
-    key: tuple[str, str]
+    key: tuple[str, str, str]
 ) -> Optional[pd.DataFrame]:
     """从进程缓存中获取财务数据，未命中或过期返回 None。"""
     cached = _FINANCIAL_CACHE.get(key)
@@ -65,7 +65,7 @@ def _get_cached_financial_data(
     return df
 
 
-def _set_cached_financial_data(key: tuple[str, str], df: pd.DataFrame) -> None:
+def _set_cached_financial_data(key: tuple[str, str, str], df: pd.DataFrame) -> None:
     """写入进程缓存（带当前时间戳）。"""
     _FINANCIAL_CACHE[key] = (df, datetime.now())
 
@@ -471,7 +471,7 @@ class BaostockFetcher(BaseFetcher):
             end_year = datetime.now().strftime("%Y")
 
         # 进程级缓存查询（24h TTL）
-        cache_key = (stock_code, start_year)
+        cache_key = (stock_code, start_year, end_year)
         cached_df = _get_cached_financial_data(cache_key)
         if cached_df is not None:
             logger.debug("Baostock 财务数据缓存命中: %s", stock_code)
@@ -482,6 +482,25 @@ class BaostockFetcher(BaseFetcher):
         except DataFetchError:
             return None
 
+        # Baostock SDK 使用进程全局 default_socket。并发专项不能共用登录、
+        # 查询和登出会话；复用已有的 spawn 超时回收机制，缓存仍归父进程。
+        from .akshare_fetcher import _akshare_call_with_timeout
+
+        try:
+            frame: Optional[pd.DataFrame] = _akshare_call_with_timeout(
+                BaostockFetcher()._fetch_quarters, bs_code, start_year, end_year,
+                timeout=120.0, call_name="baostock_financial",
+            )
+        except (TimeoutError, RuntimeError, OSError) as exc:
+            logger.warning("Baostock 财务数据不可用 %s: %s", stock_code, type(exc).__name__)
+            return None
+        if frame is not None and not frame.empty:
+            _set_cached_financial_data(cache_key, frame)
+        return frame
+
+    def _fetch_quarters(
+        self, bs_code: str, start_year: str, end_year: str
+    ) -> Optional[pd.DataFrame]:
         # 6 个接口：(方法名)
         # 注意：query_debtpaying_data 不存在，用 query_balance_data 代替
         apis = [
@@ -510,6 +529,8 @@ class BaostockFetcher(BaseFetcher):
             df = pd.DataFrame(rows, columns=rs.fields)
             if df.empty or (len(df) == 1 and df.iloc[0].isna().all()):
                 return None
+            if "code" not in df or not df["code"].eq(code).all():
+                raise DataFetchError(f"Baostock 季度财务响应与请求证券不符: {code}")
             return df
 
         merged: Optional[pd.DataFrame] = None
@@ -531,23 +552,20 @@ class BaostockFetcher(BaseFetcher):
                                 merged = merged.combine_first(df)
 
             if merged is None or merged.empty:
-                logger.warning(f"Baostock 财务数据为空: {stock_code}")
+                logger.warning(f"Baostock 财务数据为空: {bs_code}")
                 return None
 
             merged = self._map_financial_columns(merged)
 
             logger.info(
-                f"Baostock 财务数据获取成功: {stock_code}, "
+                f"Baostock 财务数据获取成功: {bs_code}, "
                 f"期数={len(merged)}, 字段={list(merged.columns)}"
             )
-
-            # 写入进程级缓存（24h TTL）
-            _set_cached_financial_data(cache_key, merged)
 
             return merged
 
         except Exception as e:
-            logger.warning(f"Baostock 财务数据获取失败 {stock_code}: {e}")
+            logger.warning(f"Baostock 财务数据获取失败 {bs_code}: {e}")
             return None
 
 

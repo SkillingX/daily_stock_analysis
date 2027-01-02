@@ -21,6 +21,8 @@ import time as time_module
 from datetime import date, datetime, time, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING, Union
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from src.config import get_config, resolve_news_window_days
 from src.report_language import (
     get_bias_status_emoji,
@@ -107,6 +109,36 @@ _SQLITE_INT64_MAX = 2**63 - 1
 
 
 _HISTORY_TIME_EPOCH = datetime(1970, 1, 1)
+
+
+def project_supply_chain_readback(db: DatabaseManager, code: str, value: Any, raw_result: Any) -> Any:
+    """隔离旧错配附件，保留摘要和原字段类型。仅处理本次读取的副本。"""
+    def checked(original: Any) -> Any:
+        data = parse_json_field(original)
+        if not isinstance(data, dict):
+            return original
+        rid = data.get("report_id")
+        if not (rid or data.get("report_url") or data.get("report_status") == "ready"):
+            return original
+        try:
+            report = db.get_supply_chain_report(rid) if isinstance(rid, str) and rid else None
+        except SQLAlchemyError as exc:
+            logger.warning("产业链附件查询失败，保留主报告：%s", type(exc).__name__)
+            report = None
+        if (report is not None and report.can_attach_to_stock(code)
+                and data.get("report_url", report.md_path) == report.md_path):
+            return original
+        data = data.copy()
+        for key in ("report_url", "report_id", "report_generated_at"):
+            data.pop(key, None)
+        data["report_status"] = "unavailable"
+        if isinstance(data.get("data_sources"), list):
+            data["data_sources"] = [source for source in data["data_sources"] if source != "serenity"]
+        return json.dumps(data, ensure_ascii=False) if isinstance(original, str) else data
+
+    if isinstance(raw_result, dict) and "supply_chain" in raw_result:
+        raw_result["supply_chain"] = checked(raw_result["supply_chain"])
+    return checked(value)
 
 
 def history_cursor_boundary(record: Any) -> int:
@@ -1089,12 +1121,9 @@ class HistoryService:
             except json.JSONDecodeError:
                 bayesian_framework = record.bayesian_framework
 
-        supply_chain = None
-        if getattr(record, "supply_chain", None):
-            try:
-                supply_chain = json.loads(record.supply_chain)
-            except json.JSONDecodeError:
-                supply_chain = record.supply_chain
+        supply_chain = project_supply_chain_readback(
+            self.db, record.code, parse_json_field(getattr(record, "supply_chain", None)), raw_result,
+        )
 
         value_scenarios = None
         if getattr(record, "value_scenarios", None):

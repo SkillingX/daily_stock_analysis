@@ -20,9 +20,8 @@ from src.llm.native_transport import NativeRateLimitError
 from src.llm.attempt import (
     ENTRY_AGENT,
     attempt_scope_if_unbound,
-    STATUS_OK,
-    STATUS_PARSE_ERROR,
     last_attempt,
+    refine_attempt_parse_error,
 )
 from src.config import (
     get_config,
@@ -311,13 +310,6 @@ def resolve_fallback_litellm_wire_models(
 # ============================================================
 
 
-def _refine_parse_error(error: BaseException) -> None:
-    """A response returned fine but did not parse; keep the outbound fact."""
-    attempt = last_attempt.get()
-    if attempt is not None and attempt.status == STATUS_OK:
-        attempt.refine_status(STATUS_PARSE_ERROR)
-
-
 _NON_STREAM_USAGE = object()
 
 
@@ -542,6 +534,8 @@ class LLMToolAdapter:
         文本（远端消息提到 TypeError 不误判）。仅改本地异常边界；该标志不进入
         任何 SDK kwargs。
         """
+        # A copied tool context may still refer to the parent response.
+        last_attempt.set(None)
         config = self._config
         models_to_try = get_effective_agent_models_to_try(config)
         if not models_to_try:
@@ -695,8 +689,12 @@ class LLMToolAdapter:
         }
         if max_tokens is not None:
             call_kwargs["max_tokens"] = max_tokens
+        # Direct text tools may have no outer Agent budget. Bound their dispatch
+        # (including queueing) with the same config snapshot as the stream windows.
+        response_cap = float(self._config.llm_stream_response_timeout)
+        call_kwargs["timeout"] = timeout if timeout is not None else response_cap
+        call_kwargs["_agent_response_cap"] = response_cap
         if timeout is not None:
-            call_kwargs["timeout"] = timeout
             call_kwargs["_agent_call_budget"] = True
 
         if extra:
@@ -721,18 +719,13 @@ class LLMToolAdapter:
             self._stream_stop_check if callable(self._stream_stop_check) else None
         ):
             if native_plan is not None:
-                try:
-                    return self._native_call_round(
-                        native_plan,
-                        call_kwargs,
-                        messages,
-                        model=model,
-                        model_list=recovery_model_list,
-                    )
-                except Exception as e:
-                    # 传输已终结（attempt 由边界收尾）；解析失败是其终态。
-                    _refine_parse_error(e)
-                    raise
+                return self._native_call_round(
+                    native_plan,
+                    call_kwargs,
+                    messages,
+                    model=model,
+                    model_list=recovery_model_list,
+                )
             raise ValueError(f"No supported native deployment for {model}")
 
     def _native_call_round(
@@ -761,27 +754,31 @@ class LLMToolAdapter:
 
         def consume(stream: Any) -> LLMResponse:
             chunks, finish, raw_usage = _collect_native_stream(stream, run)
-            if finish is None:
-                if _meaningful_stream_delivery(stream):
-                    raise NativePartialDeliveryError(
-                        "Model stream ended without finish evidence",
-                        delivered_chars=stream.delivered_chars,
-                        delivered_tool_calls=stream.delivered_tool_calls,
-                        cause="done_without_finish" if stream.terminal_seen else "eof_without_terminal",
-                    )
-                if not stream.terminal_seen:
-                    # Metadata-only EOF may advance to another authorized deployment.
-                    raise NativeStreamIncompleteError(
-                        "native stream ended without terminal frame", failoverable=True
-                    )
-                raise ValueError("model stream ended without finish evidence")
-            response = self._parse_litellm_response(
-                _aggregate_stream(chunks, finish),
-                model,
-                sent_messages,
-                model_list=model_list,
-                stream_raw_usage=raw_usage,
-            )
+            try:
+                if finish is None:
+                    if _meaningful_stream_delivery(stream):
+                        raise NativePartialDeliveryError(
+                            "Model stream ended without finish evidence",
+                            delivered_chars=stream.delivered_chars,
+                            delivered_tool_calls=stream.delivered_tool_calls,
+                            cause="done_without_finish" if stream.terminal_seen else "eof_without_terminal",
+                        )
+                    if not stream.terminal_seen:
+                        # Metadata-only EOF may advance to another authorized deployment.
+                        raise NativeStreamIncompleteError(
+                            "native stream ended without terminal frame", failoverable=True
+                        )
+                    raise ValueError("model stream ended without finish evidence")
+                response = self._parse_litellm_response(
+                    _aggregate_stream(chunks, finish),
+                    model,
+                    sent_messages,
+                    model_list=model_list,
+                    stream_raw_usage=raw_usage,
+                )
+            except Exception:
+                refine_attempt_parse_error()
+                raise
             response.deployment_scope = deployment_scope
             return response
 

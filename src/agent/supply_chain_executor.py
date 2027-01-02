@@ -15,6 +15,7 @@ references 组装。工具集**复用问股的 get_tool_registry()** + 1 个供�
 from __future__ import annotations
 
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from src.agent.tools.registry import ToolRegistry
@@ -312,99 +313,82 @@ def _extract_ticker_company(message: str) -> tuple[str, str]:
     """
     import re
 
-    ticker = ""
-    company = ""
-    # 提取股票代码（6 位数字）
-    m = re.search(r"\b(\d{6})\b", message)
-    if m:
-        ticker = m.group(1)
-    # 提取公司名（第一行第一个 2-6 个中文字）
-    lines = message.split("\n")
-    first_text_line = next((l.strip() for l in lines if l.strip() and not l.strip()[0].isdigit()), "")
-    m2 = re.search(r"[一-鿿]{2,6}", first_text_line)
-    if m2:
-        company = m2.group(0)
-    return ticker, company
+    topic = message.removeprefix("分析主题：\n").partition("\n\n高优先级供应链线索")[0].strip()
+    from data_provider.ifind_daily_adapter import qualified_daily_identity
+
+    codes = set()
+    for token in re.findall(r"(?<![A-Z0-9])(?:[A-Z]{2}\.?)?\d{6}(?:\.[A-Z]{2})?(?![A-Z0-9])", topic.upper()):
+        identity = qualified_daily_identity(token)
+        if identity:
+            codes.add(identity[:6])
+        elif not token.isdigit():
+            return "", ""
+    if len(codes) != 1:
+        return "", ""
+    ticker = codes.pop()
+    from src.data.stock_mapping import STOCK_NAME_MAP
+
+    name = STOCK_NAME_MAP.get(ticker)
+    if not name:
+        match = re.match(r"^[【（(]?([一-鿿]{2,10})[】）)（(\s]*" + ticker, topic)
+        name = match[1] if match else ticker
+    return ticker, name
 
 
-def _call_v3_tools_directly(
-    tool_registry: Any,
-    ticker: str,
-    company: str,
-    tool_calls_log: list[dict[str, Any]],
-) -> Optional[dict[str, Any]]:
-    """[v3 post-processing] 直接调用 v3 工具，确保结构化数据被收集。
+# 工具名称、报告章节及工具返回字段到报告字段的映射。
+_V3_FIELDS = {
+    "analyze_product_matrix": ("product_matrix", {"products": "product_matrix"}),
+    "analyze_market_position": ("market_position", {"positions": "market_position"}),
+    "extract_key_partners": ("key_partners", {"customers": "key_customers", "suppliers": "key_suppliers"}),
+    "analyze_industry_outlook": ("industry_outlook", {"outlooks": "industry_outlook"}),
+    "analyze_financial_quality": ("financial_quality", {"reports": "financial_quality"}),
+    "analyze_capacity_outlook": ("capacity_outlook", {"capacity_outlook": "capacity_outlook"}),
+}
 
-    在 ReAct 循环结束后，如果 LLM 没有调用 v3 工具（LLM 直接生成了报告内容
-    而非调用工具），这里直接调用它们以确保 deep_dive_obj 被填充。
-    """
-    import json as _json
 
-    sections_executed: list[str] = []
-    data: dict[str, Any] = {"ticker": ticker, "company": company}
-
-    # 从 tool_calls_log 中提取历史数据，用于传给 capacity_outlook
+def _capacity_inputs(ticker: str, result_dict: dict[str, Any]) -> dict[str, str]:
+    # 使用已校验的财务和行业结果，包括本次补齐的章节。
     historical_capacity = ""
     financial_context_lines: list[str] = []  # 营收、毛利率、capex 等财务信号
     demand_drivers = ""
     expansion_projects = ""
 
-    for entry in tool_calls_log:
-        if not entry.get("success"):
-            continue
-        raw = entry.get("result_str", "") or entry.get("result", "")
-        if not raw:
-            continue
-        try:
-            result_dict: dict[str, Any] = _json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-
-        if "financial_quality" in result_dict and isinstance(
-            result_dict.get("financial_quality"), list
-        ):
-            # 提取 capacity_utilization / financial metrics / expansion_projects
-            for rep in result_dict.get("financial_quality", []):
-                cap_util = rep.get("capacity_utilization_pct")
-                if cap_util is not None:
-                    historical_capacity += f"产能利用率: {cap_util}%\n"
-                # 收集财务指标用于产能推断
-                period = rep.get("period", "?")
-                rev_yoy = rep.get("revenue_yoy_pct")
-                gm = rep.get("gross_margin_pct")
-                ocf_yoy = rep.get("operating_cash_flow_yoy_pct")
-                capex = rep.get("capex_intensity_pct")
-                inv_days = rep.get("inventory_days")
-                ar_rev = rep.get("ar_to_revenue_pct")
-                segments = rep.get("revenue_segments", {})
-                if any(v is not None for v in [rev_yoy, gm, ocf_yoy, capex]):
-                    seg_str = (
-                        ", ".join(f"{k}={v}%" for k, v in segments.items())
-                        if segments
-                        else ""
-                    )
-                    financial_context_lines.append(
-                        f"{period}: "
-                        + (f"营收同比={rev_yoy}%" if rev_yoy is not None else "")
-                        + (f", 毛利率={gm}%" if gm is not None else "")
-                        + (f", 经营现金流同比={ocf_yoy}%" if ocf_yoy is not None else "")
-                        + (f", capex强度={capex}%" if capex is not None else "")
-                        + (f", 存货天数={inv_days}天" if inv_days is not None else "")
-                        + (f", 应收占比={ar_rev}%" if ar_rev is not None else "")
-                        + (f", 业务构成={seg_str}" if seg_str else "")
-                    )
-                exp = rep.get("expansion_projects")
-                if exp:
-                    expansion_projects += f"{exp}\n"
-
-        if "industry_outlook" in result_dict and isinstance(
-            result_dict.get("industry_outlook"), list
-        ):
-            for ind in result_dict.get("industry_outlook", []):
-                demand = ind.get("demand_drivers", "")
-                if demand:
-                    demand_drivers += f"{demand}\n"
-
+    for rep in result_dict.get("financial_quality", []):
+        cap_util = rep.get("capacity_utilization_pct")
+        if cap_util is not None:
+            historical_capacity += f"产能利用率: {cap_util}%\n"
+        # 收集财务指标用于产能推断
+        period = rep.get("period", "?")
+        rev_yoy = rep.get("revenue_yoy_pct")
+        gm = rep.get("gross_margin_pct")
+        ocf_yoy = rep.get("operating_cash_flow_yoy_pct")
+        capex = rep.get("capex_intensity_pct")
+        inv_days = rep.get("inventory_days")
+        ar_rev = rep.get("ar_to_revenue_pct")
+        segments = rep.get("revenue_segments", {})
+        if any(v is not None for v in [rev_yoy, gm, ocf_yoy, capex]):
+            seg_str = (
+                ", ".join(f"{k}={v}%" for k, v in segments.items())
+                if segments
+                else ""
+            )
+            financial_context_lines.append(
+                f"{period}: "
+                + (f"营收同比={rev_yoy}%" if rev_yoy is not None else "")
+                + (f", 毛利率={gm}%" if gm is not None else "")
+                + (f", 经营现金流同比={ocf_yoy}%" if ocf_yoy is not None else "")
+                + (f", capex强度={capex}%" if capex is not None else "")
+                + (f", 存货天数={inv_days}天" if inv_days is not None else "")
+                + (f", 应收占比={ar_rev}%" if ar_rev is not None else "")
+                + (f", 业务构成={seg_str}" if seg_str else "")
+            )
+        exp = rep.get("expansion_projects")
+        if exp:
+            expansion_projects += f"{exp}\n"
+    for ind in result_dict.get("industry_outlook", []):
+        demand = ind.get("demand_drivers", "")
+        if demand:
+            demand_drivers += f"{demand}\n"
     # 补充 Baostock 真实季频财务数据（作为 financial_context 的底仓）
     try:
         import pandas as _pd
@@ -426,137 +410,116 @@ def _call_v3_tools_directly(
                         parts.append(f"{label}={val:.2f}")
                 if len(parts) > 1:
                     financial_context_lines.append(", ".join(parts))
-    except Exception:
-        pass  # Baostock 失败不影响主流程
+    except Exception as exc:
+        logger.warning("产能补充财务数据不可用: %s", type(exc).__name__)
 
-    # 调用 6 个 v3 工具
-    v3_tool_map: dict[str, dict[str, Any]] = {
-        "analyze_product_matrix": {
-            "ticker": ticker,
-            "company": company,
-            "market": "SZ" if ticker.startswith(("0", "3")) else "SH",
-            "industry_hint": "",
-        },
-        "analyze_market_position": {
-            "ticker": ticker,
-            "company": company,
-            "market": "SZ" if ticker.startswith(("0", "3")) else "SH",
-            "industry_hint": "",
-            "top_k": 5,
-        },
-        "extract_key_partners": {
-            "ticker": ticker,
-            "company": company,
-            "top_k": 5,
-        },
-        "analyze_industry_outlook": {
-            "ticker": ticker,
-            "company": company,
-            "top_k": 3,
-        },
-        "analyze_financial_quality": {
-            "ticker": ticker,
-            "company": company,
-            "market": "SZ" if ticker.startswith(("0", "3")) else "SH",
-            "industry_hint": "",
-            "top_k": 5,
-        },
-        "analyze_capacity_outlook": {
-            "ticker": ticker,
-            "company": company,
-            "industry_hint": "",
-            "historical_capacity": historical_capacity or "",
-            "financial_context": "\n".join(financial_context_lines) or "",
-            "demand_drivers": demand_drivers or "",
-            "expansion_projects": expansion_projects or "",
-        },
+    return {
+        "historical_capacity": historical_capacity,
+        "financial_context": "\n".join(financial_context_lines),
+        "demand_drivers": demand_drivers,
+        "expansion_projects": expansion_projects,
     }
 
-    for tool_name, kwargs in v3_tool_map.items():
-        import sys as _sys
-        try:
-            result = tool_registry.execute(tool_name, **kwargs)
-            result_str = _json.dumps(result) if isinstance(result, dict) else str(result)
-            # Re-using the same \`result_dict\` name from the previous loop so we
-            # don't shadow it; the mypy no-redef is a false positive here.
-            result_dict: dict[str, Any] = _json.loads(result_str) if isinstance(result_str, str) else {}  # type: ignore[no-redef]
-            print(
-                f"[DEBUG] v3 tool {tool_name}: success result_len={len(result_str)} "
-                f"keys={list(result_dict.keys())}",
-                file=_sys.stderr, flush=True,
-            )
-        except Exception as exc:
-            print(
-                f"[DEBUG] v3 tool {tool_name}: EXCEPTION {exc}",
-                file=_sys.stderr, flush=True,
-            )
-            logger.debug(
-                "[SupplyChainExecutor] v3 tool %s 直接调用失败: %s", tool_name, exc
-            )
+
+def _validated_v3_part(tool: str, raw: Any, ticker: str, company: str) -> Optional[dict[str, Any]]:
+    """日志复用与缺项直取必须采用相同的证券身份和结构化校验。"""
+    import json
+    from src.agent.runner import matches_report_stock, serialize_tool_result
+    from src.schemas.supply_chain import SupplyChainDeepDiveV3
+
+    if tool not in _V3_FIELDS:
+        return None
+    section, fields = _V3_FIELDS[tool]
+    try:
+        value = json.loads(serialize_tool_result(raw))
+        if not isinstance(value, dict) or value.get("error") or not matches_report_stock(value, ticker):
+            return None
+        part = {key: value.get(source, value.get(key)) for source, key in fields.items()
+                if source in value or key in value}
+        if not part or part == {"capacity_outlook": None}:
+            return None
+        capacity = part.get("capacity_outlook")
+        if isinstance(capacity, dict) and not matches_report_stock(capacity, ticker):
+            return None
+        # 严格 JSON 模式允许 Decimal 对应的 JSON 数值，保留字段范围和跨字段契约。
+        validated = SupplyChainDeepDiveV3.model_validate_json(json.dumps(
+            {"ticker": ticker, "company": company, **part}, ensure_ascii=False, allow_nan=False
+        ))
+    except (ValueError, TypeError) as exc:
+        logger.warning("产业链章节 %s 校验失败: %s", section, type(exc).__name__)
+        return None
+    if validated.financial_quality:
+        from src.agent.tools.supply_chain_tools import closed_financial_period
+
+        if any(not closed_financial_period(row.period) for row in validated.financial_quality):
+            return None
+    return validated.model_dump(include=set(part))
+
+
+def _has_capacity_data(capacity: dict[str, Any]) -> bool:
+    return bool(capacity.get("forecasts") or capacity.get("historical_summary"))
+
+
+def _can_reuse_v3(tool: str, arguments: dict[str, Any], result: str) -> bool:
+    ticker = arguments.get("ticker")
+    company = arguments.get("company")
+    if not isinstance(ticker, str) or not isinstance(company, str):
+        return False
+    part = _validated_v3_part(tool, result, ticker, company)
+    if not part or not any(part.values()):
+        return False
+    capacity = part.get("capacity_outlook")
+    return not capacity or _has_capacity_data(capacity)
+
+
+def _call_v3_tools_directly(
+    tool_registry: Optional[ToolRegistry], ticker: str, company: str, tool_calls_log: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """优先复用同股工具日志，按章节独立校验和补缺，产能最后执行。"""
+    from src.agent.runner import MIN_STEP_BUDGET_S, matches_report_stock
+    from src.patches.eastmoney_patch import request_deadline
+
+    deadline = request_deadline.get()
+    data: dict[str, Any] = {"ticker": ticker, "company": company}
+    completed: set[str] = set()
+
+    def collect(tool: str, raw: Any) -> None:
+        part = _validated_v3_part(tool, raw, ticker, company)
+        if part is not None:
+            completed.add(_V3_FIELDS[tool][0])
+            capacity = part.get("capacity_outlook")
+            if capacity and "capacity_outlook" in data and not _has_capacity_data(capacity):
+                return
+            data.update({k: v for k, v in part.items() if v})
+
+    for entry in tool_calls_log:
+        if entry.get("success") and matches_report_stock(entry.get("arguments") or {}, ticker):
+            collect(entry.get("tool", ""), entry.get("result") or entry.get("result_str"))
+
+    for tool, (section, _) in _V3_FIELDS.items():
+        if deadline is not None and deadline - monotonic() <= MIN_STEP_BUDGET_S:
+            break
+        if section in completed or tool_registry is None:
             continue
+        kwargs: dict[str, Any] = {"ticker": ticker, "company": company}
+        if section in ("product_matrix", "market_position", "financial_quality"):
+            kwargs["market"] = "SZ" if ticker.startswith(("0", "3")) else "SH"
+        if section == "industry_outlook":
+            kwargs["top_k"] = 3
+        try:
+            if section == "capacity_outlook":
+                kwargs.update(_capacity_inputs(ticker, data))
+                if deadline is not None and deadline - monotonic() <= MIN_STEP_BUDGET_S:
+                    break
+            collect(tool, tool_registry.execute(tool, **kwargs))
+        except Exception as exc:
+            logger.warning("产业链补取 %s 失败: %s", section, type(exc).__name__)
 
-        # 解析结果 - 注意工具返回的 key 可能与 SupplyChainDeepDiveV3 字段名不同
-        if "product_matrix" in result_dict and isinstance(
-            result_dict.get("product_matrix"), list
-        ):
-            data["product_matrix"] = result_dict["product_matrix"]
-            if "product_matrix" not in sections_executed:
-                sections_executed.append("product_matrix")
-        elif "products" in result_dict and isinstance(result_dict.get("products"), list):
-            # analyze_product_matrix 返回 {"products": [...]} 而不是 "product_matrix"
-            data["product_matrix"] = result_dict["products"]
-            if "product_matrix" not in sections_executed:
-                sections_executed.append("product_matrix")
-        elif "market_position" in result_dict and isinstance(
-            result_dict.get("market_position"), list
-        ):
-            data["market_position"] = result_dict["market_position"]
-            if "market_position" not in sections_executed:
-                sections_executed.append("market_position")
-        elif "positions" in result_dict and isinstance(result_dict.get("positions"), list):
-            # analyze_market_position 返回 {"positions": [...]} 而不是 "market_position"
-            data["market_position"] = result_dict["positions"]
-            if "market_position" not in sections_executed:
-                sections_executed.append("market_position")
-        elif "key_customers" in result_dict or "key_suppliers" in result_dict:
-            if "key_customers" in result_dict:
-                data["key_customers"] = result_dict["key_customers"]
-            if "key_suppliers" in result_dict:
-                data["key_suppliers"] = result_dict["key_suppliers"]
-            if "key_partners" not in sections_executed:
-                sections_executed.append("key_partners")
-        elif "customers" in result_dict or "suppliers" in result_dict:
-            # extract_key_partners 返回 {"customers": [...], "suppliers": [...]}
-            if "customers" in result_dict:
-                data["key_customers"] = result_dict["customers"]
-            if "suppliers" in result_dict:
-                data["key_suppliers"] = result_dict["suppliers"]
-            if "key_partners" not in sections_executed:
-                sections_executed.append("key_partners")
-        elif "industry_outlook" in result_dict and isinstance(
-            result_dict.get("industry_outlook"), list
-        ):
-            data["industry_outlook"] = result_dict["industry_outlook"]
-            if "industry_outlook" not in sections_executed:
-                sections_executed.append("industry_outlook")
-        elif "outlooks" in result_dict and isinstance(result_dict.get("outlooks"), list):
-            # analyze_industry_outlook 返回 {"outlooks": [...]} 而不是 "industry_outlook"
-            data["industry_outlook"] = result_dict["outlooks"]
-            if "industry_outlook" not in sections_executed:
-                sections_executed.append("industry_outlook")
-        elif "reports" in result_dict and isinstance(result_dict.get("reports"), list):
-            data["financial_quality"] = result_dict["reports"]
-            if "financial_quality" not in sections_executed:
-                sections_executed.append("financial_quality")
-        elif "capacity_outlook" in result_dict:
-            outlook = result_dict.get("capacity_outlook")
-            if isinstance(outlook, dict):
-                data["capacity_outlook"] = outlook
-                if "capacity_outlook" not in sections_executed:
-                    sections_executed.append("capacity_outlook")
-
-    data["sections_executed"] = sections_executed
-    return data if sections_executed else None
+    data["sections_executed"] = [section for section, fields in _V3_FIELDS.values()
+                                 if any(data.get(key) for key in fields.values())]
+    data["sections_skipped"] = [section for section, _ in _V3_FIELDS.values()
+                                if section not in data["sections_executed"]]
+    return data if data["sections_executed"] else None
 
 
 def build_supply_chain_system_prompt() -> str:
@@ -605,7 +568,7 @@ class SupplyChainExecutor:
         from src.agent.chat_context import build_agent_chat_context_bundle
         from src.agent.conversation import conversation_manager
         from src.agent.executor import AgentResult  # local for type instantiation
-        from src.agent.runner import _collect_v3_deep_dive_from_log, run_agent_loop
+        from src.agent.runner import run_agent_loop
 
         system_prompt = build_supply_chain_system_prompt()
 
@@ -629,6 +592,13 @@ class SupplyChainExecutor:
 
         recorded_progress, progress_events = record_tool_step_events(progress_callback)
 
+        # 与深研探索相同的收尾预算。仅调度单股报告启用，避免在最后一轮
+        # 继续变更参数取数，直到没有足够时间生成正文。
+        research_deadline = None
+        if context and context.get("stock_code") and self.timeout_seconds:
+            reserve = min(180.0, self.timeout_seconds * 0.15)
+            research_deadline = monotonic() + self.timeout_seconds - reserve
+
         loop_result = run_agent_loop(
             messages=messages,
             tool_registry=self.tool_registry,
@@ -636,7 +606,9 @@ class SupplyChainExecutor:
             max_steps=self.max_steps,
             progress_callback=recorded_progress,
             max_wall_clock_seconds=self.timeout_seconds,
+            research_deadline=research_deadline,
             stock_scope=None,
+            reusable_reads=dict.fromkeys(_V3_FIELDS, _can_reuse_v3),
         )
 
         steps_summary = build_tool_steps_summary(progress_events)
@@ -655,31 +627,26 @@ class SupplyChainExecutor:
         # [v3] Extract v3 structured deep dive data from tool call results
         deep_dive_obj = None
         try:
-            ticker, company = _extract_ticker_company(message)
-            deep_dive_obj = _collect_v3_deep_dive_from_log(
-                loop_result.tool_calls_log, ticker, company
-            )
-            import sys
-            print(
-                f"[DEBUG] after _collect: deep_dive_obj={deep_dive_obj is not None} "
-                f"sections={deep_dive_obj.get('sections_executed') if deep_dive_obj else None} "
-                f"tool_calls={len(loop_result.tool_calls_log)}",
-                file=sys.stderr, flush=True,
-            )
-            # [v3 post-processing] If LLM skipped v3 tools, call them directly
-            if not deep_dive_obj or not deep_dive_obj.get("sections_executed"):
-                print(
-                    f"[DEBUG] LLM skipped v3 tools, calling directly for {ticker} {company}",
-                    file=sys.stderr, flush=True,
-                )
-                deep_dive_obj = _call_v3_tools_directly(
-                    self.tool_registry, ticker, company, loop_result.tool_calls_log
-                )
-                print(
-                    f"[DEBUG] after direct call: deep_dive_obj={deep_dive_obj is not None} "
-                    f"sections={deep_dive_obj.get('sections_executed') if deep_dive_obj else None}",
-                    file=sys.stderr, flush=True,
-                )
+            report_calls = loop_result.tool_calls_log
+            # 调度生成的报告使用已归一化的证券身份，不从标题、对比标的或线索猜测。
+            if context and context.get("stock_code"):
+                ticker = str(context["stock_code"])
+                company = str(context.get("stock_name") or ticker)
+            else:
+                ticker, company = _extract_ticker_company(message)
+            if ticker and company:
+                from src.patches.eastmoney_patch import request_deadline
+
+                deadline = request_deadline.get()
+                if research_deadline is not None:
+                    deadline = min(deadline, research_deadline) if deadline is not None else research_deadline
+                token = request_deadline.set(deadline)
+                try:
+                    deep_dive_obj = _call_v3_tools_directly(
+                        self.tool_registry if loop_result.success else None, ticker, company, report_calls
+                    )
+                finally:
+                    request_deadline.reset(token)
             logger.info(
                 "[SupplyChainExecutor] deep_dive_obj: ticker=%r company=%r sections=%s",
                 ticker,

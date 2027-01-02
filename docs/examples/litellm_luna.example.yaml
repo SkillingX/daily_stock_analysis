@@ -11,3 +11,4 @@ model_list:
     api_base: os.environ/LLM_GPT_BASE_URL
     api_key: os.environ/LLM_GPT_API_KEY
     reasoning_effort: none
+    max_completion_tokens: 8192

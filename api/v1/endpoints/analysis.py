@@ -1044,7 +1044,12 @@ def get_analysis_status(task_id: str) -> TaskStatus:
 
         if records:
             record = records[0]
+            from src.services.history_service import project_supply_chain_readback
+
             raw_result = parse_json_field(record.raw_result)
+            supply_chain = project_supply_chain_readback(
+                db, record.code, getattr(record, "supply_chain", None), raw_result
+            )
             # Issue #172: legacy guarded rows read back the canonical score.
             projected_score = (
                 project_guardrail_readback(raw_result)
@@ -1214,7 +1219,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 details=details,
                 research_framework=getattr(record, "research_framework", None),
                 bayesian_framework=getattr(record, "bayesian_framework", None),
-                supply_chain=getattr(record, "supply_chain", None),
+                supply_chain=supply_chain,
                 value_scenarios=getattr(record, "value_scenarios", None),
                 # PR #189: 完成任务恢复的投资结论按同一审计投影 rationale 摘录；
                 # 字符串存储形状保持不变（无变更逐字返回，有变更才重序列化）。
