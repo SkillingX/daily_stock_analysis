@@ -198,6 +198,13 @@ def test_v3_reuses_log_and_preserves_decimal_json(monkeypatch):
     stored = svc.SupplyChainReportService._validate_deep_dive_payload(data)
     assert stored["capacity_outlook"]["forecasts"][0]["predicted_utilization_pct"] == "89.25"
     assert SupplyChainDeepDiveV3.model_validate_json(json.dumps(stored)).ticker == "300209"
+    from src.agent.tools.supply_chain_tools import _build_fallback_capacity_outlook
+
+    empty = {**log[-1], "result": json.dumps(_build_fallback_capacity_outlook("300209", "行云科技", ""))}
+    for sequence in ([*log, empty], [empty, *log]):
+        merged = _call_v3_tools_directly(registry, "300209", "行云科技", sequence)
+        assert merged["capacity_outlook"] == data["capacity_outlook"]
+    assert calls == []
     # 异股和损坏数据只补相应章节，无效补取不影响有效章节。
     log[0]["arguments"] = {"ticker": "600519"}
     log[1]["result_str"] = '{"positions":[{"bad":true}]}'
@@ -366,3 +373,31 @@ def test_v3_direct_checks_deadline_before_each_tool_and_after_capacity(monkeypat
             request_deadline.reset(token)
         assert part["product_matrix"] and len(calls) == min(duration, 5)
         assert "analyze_capacity_outlook" not in calls
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter", "tool_calls"])
+def test_failed_final_answer_preserves_usage_and_prior_tools(finish):
+    from time import monotonic
+
+    from src.agent.llm_adapter import LLMResponse, ToolCall
+    from src.agent.runner import run_agent_loop
+    from src.agent.tools.registry import ToolDefinition, ToolRegistry
+
+    registry = ToolRegistry()
+    executed = []
+    registry.register(ToolDefinition("read", "fixture", [], lambda: executed.append(1) or {"value": 1}))
+
+    def answer(messages, tools, timeout):
+        return LLMResponse(
+            provider="fixture", usage={"total_tokens": 10 if tools else 13},
+            finish_reason="tool_calls" if tools else finish,
+            tool_calls=[ToolCall("read-1" if tools else "read-2", "read", {})]
+            if tools or finish == "tool_calls" else [],
+        )
+
+    result = run_agent_loop(messages=[{"role": "user", "content": "test"}], tool_registry=registry,
+                            llm_adapter=SimpleNamespace(call_with_tools=answer), max_steps=2,
+                            research_deadline=monotonic() + 180)
+    assert not result.success and result.total_tokens == 23 and result.provider == "fixture"
+    assert result.models_used == ["fixture", "fixture"]
+    assert executed == [1] and len(result.tool_calls_log) == 1

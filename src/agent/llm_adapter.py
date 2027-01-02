@@ -754,21 +754,21 @@ class LLMToolAdapter:
 
         def consume(stream: Any) -> LLMResponse:
             chunks, finish, raw_usage = _collect_native_stream(stream, run)
-            if finish is None:
-                if _meaningful_stream_delivery(stream):
-                    raise NativePartialDeliveryError(
-                        "Model stream ended without finish evidence",
-                        delivered_chars=stream.delivered_chars,
-                        delivered_tool_calls=stream.delivered_tool_calls,
-                        cause="done_without_finish" if stream.terminal_seen else "eof_without_terminal",
-                    )
-                if not stream.terminal_seen:
-                    # Metadata-only EOF may advance to another authorized deployment.
-                    raise NativeStreamIncompleteError(
-                        "native stream ended without terminal frame", failoverable=True
-                    )
-                raise ValueError("model stream ended without finish evidence")
             try:
+                if finish is None:
+                    if _meaningful_stream_delivery(stream):
+                        raise NativePartialDeliveryError(
+                            "Model stream ended without finish evidence",
+                            delivered_chars=stream.delivered_chars,
+                            delivered_tool_calls=stream.delivered_tool_calls,
+                            cause="done_without_finish" if stream.terminal_seen else "eof_without_terminal",
+                        )
+                    if not stream.terminal_seen:
+                        # Metadata-only EOF may advance to another authorized deployment.
+                        raise NativeStreamIncompleteError(
+                            "native stream ended without terminal frame", failoverable=True
+                        )
+                    raise ValueError("model stream ended without finish evidence")
                 response = self._parse_litellm_response(
                     _aggregate_stream(chunks, finish),
                     model,

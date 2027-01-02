@@ -562,7 +562,7 @@ class TestAnalyzeFinancialQuality:
             "2025Q3": (10, None), "2025": (None, 20)}
         assert all(r["operating_cash_flow_yoy_pct"] is None for r in rows)
         old, current = _finalize_financial_reports(
-            [{"period": "2024"}, {"period": "2025Q3"}], "600519", [], info, {})["reports"]
+            [{"period": "2024"}, {"period": "2025Q3", "revenue_yoy_pct": 99}], "600519", [], info, {})["reports"]
         assert old["revenue_yoy_pct"] is None and current["revenue_yoy_pct"] == 10
         assert current["operating_cash_flow_yoy_pct"] is None
 
@@ -752,3 +752,15 @@ def test_invalid_unit_hint_keeps_valid_periods_only():
     assert obj["forecasts"][0]["predicted_utilization_pct"] == 77.25
     raw["trend"] = "invalid"
     assert _finalize_capacity_outlook(raw, "300857", "协创数据")["capacity_outlook"]["trend"] == "insufficient_data"
+
+
+def test_future_period_never_reaches_financial_report_or_reuse():
+    from src.agent.supply_chain_executor import _can_reuse_v3
+    from src.agent.tools.supply_chain_tools import _finalize_financial_reports
+
+    args = {"ticker": "300209", "company": "行云科技"}
+    future = [{"period": p, "revenue_yoy_pct": 12.5} for p in ("2099", "2099Q2")]
+    result = _finalize_financial_reports([*future, {"period": "2020Q1"}], "300209", [], {}, {})
+    assert [r["period"] for r in result["reports"]] == ["2020Q1"]
+    assert result["reports"][0]["evidence_strength"] == "analysis"
+    assert not _can_reuse_v3("analyze_financial_quality", args, '{"reports":[{"period":"2099Q2"}]}')

@@ -448,7 +448,16 @@ def _validated_v3_part(tool: str, raw: Any, ticker: str, company: str) -> Option
     except (ValueError, TypeError) as exc:
         logger.warning("产业链章节 %s 校验失败: %s", section, type(exc).__name__)
         return None
+    if validated.financial_quality:
+        from src.agent.tools.supply_chain_tools import closed_financial_period
+
+        if any(not closed_financial_period(row.period) for row in validated.financial_quality):
+            return None
     return validated.model_dump(include=set(part))
+
+
+def _has_capacity_data(capacity: dict[str, Any]) -> bool:
+    return bool(capacity.get("forecasts") or capacity.get("historical_summary"))
 
 
 def _can_reuse_v3(tool: str, arguments: dict[str, Any], result: str) -> bool:
@@ -460,7 +469,7 @@ def _can_reuse_v3(tool: str, arguments: dict[str, Any], result: str) -> bool:
     if not part or not any(part.values()):
         return False
     capacity = part.get("capacity_outlook")
-    return not capacity or bool(capacity.get("forecasts") or capacity.get("historical_summary"))
+    return not capacity or _has_capacity_data(capacity)
 
 
 def _call_v3_tools_directly(
@@ -478,6 +487,9 @@ def _call_v3_tools_directly(
         part = _validated_v3_part(tool, raw, ticker, company)
         if part is not None:
             completed.add(_V3_FIELDS[tool][0])
+            capacity = part.get("capacity_outlook")
+            if capacity and "capacity_outlook" in data and not _has_capacity_data(capacity):
+                return
             data.update({k: v for k, v in part.items() if v})
 
     for entry in tool_calls_log:

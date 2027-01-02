@@ -600,6 +600,11 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         agent_budget = kwargs.pop("_agent_call_budget", False)
         run = current_research.get()
         response_cap = kwargs.pop("_agent_response_cap", None)
+        if response_cap is not None:
+            from src.patches.eastmoney_patch import request_deadline
+
+            # Nested text tools may inherit a shorter deadline without an explicit timeout.
+            agent_budget = agent_budget or deadline == request_deadline.get() or bool(run and deadline == run.deadline)
         if run is not None:
             from src.config import get_config
 

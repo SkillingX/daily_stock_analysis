@@ -2377,6 +2377,18 @@ def _handle_analyze_financial_quality(
         return {"error": str(exc), "reports": [], "ticker": ticker}
 
 
+def closed_financial_period(period: str) -> bool:
+    """历史报告允许往期数据，排除未结束的年度和季度。"""
+    import re
+    from datetime import date
+
+    if not re.fullmatch(r"[0-9]{4}(?:Q[1-4])?", period) or period.startswith("0000"):
+        return False
+    quarter = int(period[-1]) if len(period) == 6 else 4
+    end = date(int(period[:4]), quarter * 3, (31, 30, 30, 31)[quarter - 1])
+    return end < date.today()
+
+
 def _finalize_financial_reports(
     reports_raw: List[Any],
     ticker: str,
@@ -2384,8 +2396,7 @@ def _finalize_financial_reports(
     info: Dict[str, Any],
     quote: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """[v3 真实数据] 校验 LLM 输出，注入兜底 red_flags + 强制填充财务字段。"""
-    import re
+    """仅合并已结束期间的财务指标，同期核验值优先。"""
     from src.schemas.supply_chain import FinancialQualityV3
 
     growth = (info.get("fundamental_context") or {}).get("growth") or {}
@@ -2404,22 +2415,13 @@ def _finalize_financial_reports(
                 for k, v in segs_raw.items()
                 if isinstance(v, (int, float))
             }
-            period_str = str(r["period"]).strip()
-            period_clean = None
-            m = re.search(r"^\d{4}Q[1-4]$", period_str)
-            if m:
-                period_clean = m.group(0)
-            else:
-                m2 = re.match(r"^\d{4}$", period_str)
-                if m2:
-                    period_clean = m2.group(0)
-            if not period_clean:
+            period_clean = str(r["period"]).strip()
+            if not closed_financial_period(period_clean):
                 continue
             # 合并真实 red_flags（LLM 写的 + 真实数据兜底）
             llm_flags = [str(x) for x in (r.get("red_flags") or [])][:10]
             combined_flags = llm_flags + [f for f in real_flags if f not in llm_flags]
-            r = {**r, **{key: val for key, val in periods.get(period_clean, {}).items()
-                        if r.get(key) is None}}
+            r = {**r, **periods.get(period_clean, {})}
             fin = FinancialQualityV3.model_validate(
                 {
                     "period": period_clean,
@@ -2434,7 +2436,7 @@ def _finalize_financial_reports(
                     "capacity_utilization_pct": r.get("capacity_utilization_pct"),
                     "revenue_segments": segs,
                     "red_flags": combined_flags[:10],
-                    "evidence_strength": r.get("evidence_strength", "primary"),
+                    "evidence_strength": r.get("evidence_strength", "analysis") if r.get("source_url") else "analysis",
                     "source_url": r.get("source_url"),
                 }
             )
@@ -2444,6 +2446,8 @@ def _finalize_financial_reports(
             continue
     if not reports:
         for period, values in sorted(periods.items(), key=lambda item: (item[0][:4], item[0][4:] or "Q4"), reverse=True):
+            if not closed_financial_period(period):
+                continue
             try:
                 fin = FinancialQualityV3.model_validate(
                     {"period": period, **values, "red_flags": real_flags[:10], "evidence_strength": "primary"}

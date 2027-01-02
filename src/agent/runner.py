@@ -706,12 +706,16 @@ def run_agent_loop(
             )
 
         finish_reason = getattr(response, "finish_reason", None)
+        failure = None
         if finish_reason in {"length", "content_filter"}:
-            return RunLoopResult(success=False, error=f"Model response incomplete: {finish_reason}",
-                                 messages=messages, total_steps=step + 1, tool_calls_log=tool_calls_log)
+            failure = f"Model response incomplete: {finish_reason}"
+        elif finalizing and response.tool_calls:
+            failure = "Model requested tools after research closed"
+        if failure:
+            return RunLoopResult(success=False, error=failure, messages=messages,
+                                 total_steps=step + 1, tool_calls_log=tool_calls_log,
+                                 total_tokens=total_tokens, provider=provider_used, models_used=models_used)
         if response.tool_calls:
-            if finalizing:
-                return RunLoopResult(success=False, error="Model requested tools after research closed", messages=messages, total_steps=step + 1)
             # ---- tool execution branch ----
             logger.info(
                 "Agent requesting %d tool call(s): %s",

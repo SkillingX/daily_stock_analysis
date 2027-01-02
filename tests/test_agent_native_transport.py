@@ -863,6 +863,9 @@ def test_native_done_without_finish_does_not_replay_meaningful_tool_delta(
     assert state["count"] == 1, (state["count"], response.provider, response.content)
     assert response.provider == "error"
     assert not response.tool_calls
+    from src.llm.attempt import last_attempt
+
+    assert last_attempt.get().status == "parse_error"
 
 
 def test_native_late_503_after_stop_cannot_dispatch_litellm_fallback(
@@ -1608,3 +1611,24 @@ def test_tool_queue_timeout_does_not_reclassify_parent_response(native_env):
         assert len(_audit_rows()) == state["count"] == 1
     finally:
         attempt_collector.reset(token)
+
+
+@pytest.mark.parametrize("outer,cap,phase", [(0.5, 10, "call_budget"), (10, 0.5, "response_total")])
+def test_nested_text_timeout_uses_effective_deadline(native_env, outer, cap, phase):
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import last_attempt
+    from src.patches.eastmoney_patch import request_deadline
+
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_response_timeout = cap
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    state["script_queue"] = [{"frames": [{"choices": [{"index": 0, "delta": {"content": "started"}}]}]}]
+    token = request_deadline.set(time.monotonic() + outer)
+    try:
+        result = LLMToolAdapter(config).call_text([{"role": "user", "content": "test"}])
+    finally:
+        request_deadline.reset(token)
+    assert result.provider == "error" and last_attempt.get().timeout_phase == phase
+    assert len(_audit_rows()) == state["count"] == 1
