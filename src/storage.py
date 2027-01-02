@@ -699,6 +699,23 @@ class SupplyChainReport(Base):
 
     __table_args__ = (Index("ix_supply_chain_time", "created_at"),)
 
+    def can_attach_to_stock(self, code: str) -> bool:
+        """同股已完成的专项可由后续分析复用，回填时另核对原始任务。"""
+        from src.services.stock_code_utils import supply_chain_identity
+
+        from pathlib import Path
+        from src.services.report_body import ReportBodyMissing, read_report_body
+
+        if (self.status != "success" or not self.analysis_trace_id or not self.stock_code or not code
+                or self.stock_code != supply_chain_identity(code)
+                or Path(self.md_path).name != f"{self.id}.md"):
+            return False
+        try:
+            read_report_body({"md_path": self.md_path})
+        except (ReportBodyMissing, OSError, UnicodeDecodeError):
+            return False
+        return True
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
@@ -3169,6 +3186,18 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             rec = session.get(AnalysisHistory, history_id)
             if rec is None:
                 return False
+            payload = json.loads(supply_chain_json)
+            if not isinstance(payload, dict):
+                return False
+            if payload.get("report_status") == "ready" or payload.get("report_id") or payload.get("report_url"):
+                rid = payload.get("report_id")
+                if not isinstance(rid, str) or not rid:
+                    return False
+                report = session.get(SupplyChainReport, rid)
+                if (report is None or not report.can_attach_to_stock(rec.code)
+                        or not rec.query_id or report.analysis_trace_id != rec.query_id
+                        or report.md_path != payload.get("report_url")):
+                    return False
             rec.supply_chain = supply_chain_json
             return True
 
@@ -3518,9 +3547,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         total_tokens: int = 0,
         provider: str = "",
     ) -> bool:
-        """保存/更新一条深度投研报告元数据。
+        """新增深度投研报告元数据。
 
-        ``report_id`` 重复则覆盖（SQLAlchemy merge）。失败返回 False。
+        ``report_id`` 重复或写入失败返回 False。
         """
 
         def _write(session: Session) -> bool:
@@ -3538,7 +3567,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 total_tokens=total_tokens,
                 provider=provider,
             )
-            session.merge(record)
+            session.add(record)
             return True
 
         try:
@@ -4254,7 +4283,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         total_tokens: int = 0,
         provider: str = "",
     ) -> bool:
-        """保存/更新一条政策与公告排雷报告元数据（report_id 重复则 merge 覆盖）。"""
+        """新增政策与公告排雷报告元数据，重复编号返回 False。"""
 
         def _write(session: Session) -> bool:
             record = PolicyMinesweeperReport(
@@ -4276,7 +4305,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 total_tokens=total_tokens,
                 provider=provider,
             )
-            session.merge(record)
+            session.add(record)
             return True
 
         try:
@@ -4476,7 +4505,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         deep_dive_json: Optional[str] = None,
         analysis_trace_id: Optional[str] = None,
     ) -> bool:
-        """保存/更新一条供应链报告元数据（report_id 重复则 merge 覆盖）。失败返回 False。
+        """仅新增供应链报告。重复 ID 或其他写入失败返回 False，保留已存档报告。
 
         ``stock_code`` / ``stock_name`` 为可选单股绑定（按 docs/pdf-download-filename-plan.md
         §供应链报告边界 阶段 1），用于 PDF 文件名走单股型命名。
@@ -4503,7 +4532,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 model=model,
                 error=error,
             )
-            session.merge(record)
+            session.add(record)
             return True
 
         try:
@@ -4576,13 +4605,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         只返回 ``status == "success"`` 的报告，partial/failed 不视为可复用缓存。
         """
+        from src.services.stock_code_utils import supply_chain_identity
+
+        identity = supply_chain_identity(stock_code)
+        if not identity:
+            return None
         with self.get_session() as session:
-            return (
+            record = (
                 session.execute(
                     select(SupplyChainReport)
                     .where(
-                        SupplyChainReport.stock_code == stock_code,
+                        SupplyChainReport.stock_code == identity,
                         SupplyChainReport.status == "success",
+                        SupplyChainReport.analysis_trace_id.isnot(None),
+                        SupplyChainReport.analysis_trace_id != "",
                     )
                     .order_by(SupplyChainReport.created_at.desc())
                     .limit(1)
@@ -4590,6 +4626,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .scalars()
                 .first()
             )
+        return record if record is not None and record.can_attach_to_stock(stock_code) else None
 
     def delete_supply_chain_report(
         self, report_id: str

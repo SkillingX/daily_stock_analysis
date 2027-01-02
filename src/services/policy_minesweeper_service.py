@@ -24,6 +24,7 @@ from src.config import get_config
 from src.services.report_pdf import get_or_render_pdf
 from src.services.report_prune_cleanup import unlink_pruned_report_files
 from src.services.stock_code_utils import normalize_code
+from src.services.report_file_claim import claim_stock_report
 from src.storage import get_db
 
 if TYPE_CHECKING:
@@ -78,16 +79,6 @@ def _lookup_stock_name(code: str) -> str:
     except Exception as exc:
         logger.debug("[PolicyMinesweeper] 反查股票名称失败 %s: %s", code, exc)
     return ""
-
-
-def _resolve_unique_report_id(base_id: str) -> str:
-    """确保 report_id 唯一：若 base_id 已存在，追加 _1/_2/... 后缀（防 merge 覆盖致文件孤儿）。"""
-    report_id = base_id
-    seq = 1
-    while get_db().get_policy_minesweeper_report(report_id) is not None:
-        report_id = f"{base_id}_{seq}"
-        seq += 1
-    return report_id
 
 
 def _get_executor() -> PolicyMinesweeperExecutor:
@@ -151,31 +142,34 @@ class PolicyMinesweeperService:
         if not name:
             name = _lookup_stock_name(code) or code
 
-        report_id = _REPORT_ID_PATTERN.format(code=code, ts=datetime.now())
-        report_id = _resolve_unique_report_id(report_id)
         report_dir = get_policy_minesweeper_dir()
-        md_path = report_dir / f"{report_id}.md"
-
-        executor = _get_executor()
-        result = executor.generate(
-            stock_code=code,
-            stock_name=name,
-            horizon=horizon,
-            progress_callback=progress_callback,
+        report_id, md_path = claim_stock_report(
+            report_dir, _REPORT_ID_PATTERN.format(code=code, ts=datetime.now()), get_db().get_policy_minesweeper_report,
         )
-
-        markdown = result.markdown or ""
-        score = extract_score(markdown)
         write_ok = False
-        if markdown:
-            try:
-                md_path.write_text(markdown, encoding="utf-8")
-                write_ok = True
-            except OSError as exc:
-                logger.error("[PolicyMinesweeper] 写报告文件失败 %s: %s", md_path, exc)
+        try:
+            executor = _get_executor()
+            result = executor.generate(
+                stock_code=code,
+                stock_name=name,
+                horizon=horizon,
+                progress_callback=progress_callback,
+            )
+
+            markdown = result.markdown or ""
+            score = extract_score(markdown)
+            if markdown:
+                try:
+                    md_path.write_text(markdown, encoding="utf-8")
+                    write_ok = True
+                except OSError as exc:
+                    logger.error("[PolicyMinesweeper] 写报告文件失败 %s: %s", md_path, exc)
+        finally:
+            if not write_ok:
+                md_path.unlink(missing_ok=True)
 
         if write_ok:
-            get_db().save_policy_minesweeper_report(
+            write_ok = get_db().save_policy_minesweeper_report(
                 report_id=report_id,
                 stock_code=code,
                 stock_name=name,
@@ -192,7 +186,8 @@ class PolicyMinesweeperService:
                 total_tokens=result.total_tokens,
                 provider=result.provider,
             )
-            self._prune_and_clean_files(_max_reports())
+            if write_ok:
+                self._prune_and_clean_files(_max_reports())
 
         if progress_callback:
             progress_callback(

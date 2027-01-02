@@ -911,7 +911,11 @@ def test_stream_tail_presence_from_raw_sse(ledger_env: tuple[Any, dict[str, Any]
     assert absent.status == STATUS_OK
     assert absent.usage_presence == "absent"
     assert summarize_attempts([absent])["completeness"] == "unknown"
-    assert absent.usage_record_id is None
+    assert absent.usage_record_id is not None
+    from src.storage import LLMUsage, get_db
+    with get_db().get_session() as session:
+        row = session.get(LLMUsage, absent.usage_record_id)
+        assert row is not None and row.normalized_total_tokens is None and row.cache_observation == "no_usage"
 
 
 def test_stream_close_exception_still_releases_permit(ledger_env: tuple[Any, dict[str, Any]]) -> None:
@@ -980,3 +984,21 @@ def test_cancel_stream_after_owning_run_context_exits(ledger_env: tuple[Any, dic
     assert attempt.status == CANCELLED
     assert attempt.entry == ENTRY_AGENT
     assert attempt.outbound is True
+
+
+def test_queue_rejection_clears_previous_response_for_business_parser() -> None:
+    from src.llm.attempt import ModelAttempt, last_attempt, refine_attempt_parse_error
+    from src.llm.concurrency import limited_completion
+    from src.patches.eastmoney_patch import request_deadline
+
+    prior = ModelAttempt(status="ok", outbound=True)
+    previous = last_attempt.set(prior)
+    deadline = request_deadline.set(time.monotonic() - 1)
+    try:
+        with pytest.raises(TimeoutError):
+            limited_completion(lambda: pytest.fail("must not dispatch"))
+        refine_attempt_parse_error()
+        assert last_attempt.get() is None and prior.status == "ok"
+    finally:
+        request_deadline.reset(deadline)
+        last_attempt.reset(previous)

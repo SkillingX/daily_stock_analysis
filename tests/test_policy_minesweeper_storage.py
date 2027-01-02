@@ -66,13 +66,11 @@ class TestSaveGet:
         assert rec.confidence == 78
         assert rec.alpha_ok is True and rec.omega_ok is True
 
-    def test_save_merge_upsert_same_id(self, db):
-        _save_sample(db, verdict="中等利空", composite_score=-35)
-        # 同 id 再存 → 覆盖
-        _save_sample(db, verdict="强利空", composite_score=80, status="success")
+    def test_duplicate_id_rejected_and_original_verdict_preserved(self, db):
+        assert _save_sample(db, verdict="中等利空", composite_score=-35) is True
+        assert _save_sample(db, verdict="强利空", composite_score=80, status="success") is False
         rec = db.get_policy_minesweeper_report("600519_202606261200")
-        assert rec.verdict == "强利空" and rec.composite_score == 80
-        # 仍是 1 条（merge 不新增）
+        assert rec.verdict == "中等利空" and rec.composite_score == -35
         _, total = db.get_policy_minesweeper_reports()
         assert total == 1
 

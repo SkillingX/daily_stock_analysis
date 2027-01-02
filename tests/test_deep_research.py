@@ -180,37 +180,6 @@ class TestReportIdWhitelist:
         assert REPORT_ID_RE.fullmatch(rid) is None
 
 
-class TestResolveUniqueReportId:
-    """report_id 同分钟冲突保护（_resolve_unique_report_id）。"""
-
-    def test_unique_base_id_unchanged(self):
-        """base_id 不存在 → 原样返回。"""
-        from src.services.deep_research_service import _resolve_unique_report_id
-
-        with patch("src.services.deep_research_service.get_db") as mock_db:
-            mock_db.return_value.get_deep_research_report.return_value = None
-            assert (
-                _resolve_unique_report_id("600519_202606241200")
-                == "600519_202606241200"
-            )
-
-    def test_conflict_appends_sequence(self):
-        """base_id 已存在 → 追加 _1；_1 也存在 → 追加 _2。"""
-        from src.services.deep_research_service import _resolve_unique_report_id
-
-        existing = {"600519_202606241200": True, "600519_202606241200_1": True}
-
-        def fake_get(rid):
-            return object() if existing.get(rid) else None
-
-        with patch("src.services.deep_research_service.get_db") as mock_db:
-            mock_db.return_value.get_deep_research_report.side_effect = fake_get
-            assert (
-                _resolve_unique_report_id("600519_202606241200")
-                == "600519_202606241200_2"
-            )
-
-
 class TestLookupStockName:
     """stock_name 缺省反查（_lookup_stock_name）。"""
 

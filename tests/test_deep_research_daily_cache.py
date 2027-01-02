@@ -259,6 +259,7 @@ class TestCachedDoneDimReports:
         monkeypatch.setattr(config, "deep_research_engine", "dual_track")
         monkeypatch.setattr(config, "research_deployments", None)
         key = _date_key("600519") + ":" + chat_research_scope(config)
+        monkeypatch.setattr(DeepResearchService, "get_report", lambda self, rid: cached_data)
         with _cache_lock:
             _report_cache[key] = (report_id, time.time(), cached_data)
 

@@ -4,7 +4,7 @@
 
 独立部署的 API 与 Scheduler 需要分别使用模型时，见 [按进程配置模型](./scheduler-model-routing.md)。Scheduler 可使用 `SCHEDULER_LITELLM_CONFIG` 指定单模型 YAML，API 保留普通配置。
 
-[Luna 共用账号示例](examples/litellm_luna.example.yaml)使用 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。将 `LITELLM_CONFIG` 指向该文件，设置 `LITELLM_MODEL=openai/gpt-6-luna`、`AGENT_LITELLM_MODEL=luna-agent`，不设 `SCHEDULER_LITELLM_CONFIG`，调度继承普通 Chat medium 和工具 Chat none。工具档位为示例选择。
+[Luna 共用账号示例](examples/litellm_luna.example.yaml)使用 `LLM_GPT_BASE_URL` 和 `LLM_GPT_API_KEY`。将 `LITELLM_CONFIG` 指向该文件，设置 `LITELLM_MODEL=openai/gpt-6-luna`、`AGENT_LITELLM_MODEL=luna-agent`，不设 `SCHEDULER_LITELLM_CONFIG`，调度继承普通 Chat medium 和工具 Chat none。工具档位为示例选择。示例中仅 `luna-agent` 使用 `max_completion_tokens: 8192` 作为默认单次输出上限。文本工具显式指定的较小上限仍然有效。旧配置需要手动同步这一项，渠道是否执行需对照出站请求和实报用量。
 
 Web 与定时报告可分别通过 `LLM_QUOTA_FALLBACK_CONFIG` 和 `SCHEDULER_LLM_QUOTA_FALLBACK_CONFIG` 指定独立的[限额备用模型](llm-native-transport.md#限额备用模型)，默认关闭。
 

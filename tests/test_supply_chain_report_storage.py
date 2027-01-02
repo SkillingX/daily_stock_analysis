@@ -61,13 +61,11 @@ class TestSaveGet:
         assert rec.model == "test-model"
         assert isinstance(rec, SupplyChainReport)
 
-    def test_save_merge_upsert_same_id(self, db):
+    def test_duplicate_id_does_not_replace_original(self, db):
         _save_sample(db, status="success", total_steps=10)
-        # 同 id 再存 → 覆盖
-        _save_sample(db, status="partial", total_steps=24)
+        assert not _save_sample(db, status="partial", total_steps=24)
         rec = db.get_supply_chain_report("sc_202606271530_1")
-        assert rec.status == "partial" and rec.total_steps == 24
-        # 仍是 1 条（merge 不新增）
+        assert rec.status == "success" and rec.total_steps == 10
         _, total = db.get_supply_chain_reports()
         assert total == 1
 
@@ -214,8 +212,10 @@ class TestErrorBranches:
 
 
 class TestPlanCAuditFixes:
-    def test_get_latest_by_stock_ignores_partial(self, db):
+    def test_get_latest_by_stock_ignores_partial(self, db, tmp_path):
         """partial/failed 报告不视为可复用缓存（P2：缓存查询须过滤 status）。"""
+        path = tmp_path / "sc_202606271531_1.md"
+        path.write_text("ok")
         _save_sample(
             db,
             report_id="sc_202606271530_1",
@@ -228,7 +228,8 @@ class TestPlanCAuditFixes:
             report_id="sc_202606271531_1",
             stock_code="600519",
             status="success",
-            md_path="/tmp/ok.md",
+            md_path=str(path),
+            analysis_trace_id="trace",
         )
         rec = db.get_latest_supply_chain_report_by_stock("600519")
         assert rec is not None
@@ -315,6 +316,6 @@ class TestPlanCAuditFixes:
     def test_update_supply_chain_roundtrip(self, db):
         self._add_history(db, "600519", "qid_a")
         record = db.search_analysis_history("600519")[0]
-        payload = '{"report_status": "ready"}'
+        payload = '{"company_position": "test"}'
         assert db.update_analysis_history_supply_chain(record.id, payload) is True
         assert db.search_analysis_history("600519")[0].supply_chain == payload

@@ -117,3 +117,21 @@ def normalize_research_code(raw: str, *, require_stock_exchange: bool = False) -
     if (expected or require_stock_exchange) and not (expected and qualified_daily_identity(identity) == expected):
         return None
     return code
+
+
+def supply_chain_identity(raw: str) -> Optional[str]:
+    """保留显式交易所验证，避免上证指数与同号深市个股共用报告。"""
+    from data_provider.base import normalize_stock_code
+    from data_provider.ifind_daily_adapter import qualified_daily_identity
+
+    code = normalize_stock_code(raw.strip()).upper()
+    if len(code) == 6 and code.isdigit():
+        expected = qualified_daily_identity(code)
+        if expected:
+            return code if qualified_daily_identity(raw) == expected else None
+        return normalize_research_code(raw, require_stock_exchange=True)
+    if code.startswith("HK") and len(code) == 7 and code[2:].isdigit():
+        return code
+    if code.isascii() and code.isalpha() and len(code) <= 5:
+        return code
+    return None

@@ -1308,6 +1308,9 @@ def test_bad_tool_identity_is_not_executable_or_replayed(native_env, second_id: 
     assert response.provider == "error"
     assert not response.tool_calls
     assert len(state["requests"]) == 1
+    from src.llm.attempt import last_attempt
+
+    assert last_attempt.get().status == "parse_error"
 
 
 def test_agent_text_uses_deployed_gpt_policy(native_env) -> None:
@@ -1498,3 +1501,110 @@ def test_unbound_summary_and_manual_fallback_do_not_double_bill(
     assert last_attempt.get() is prior
     assert state["count"] == 2
     assert [(r["call_type"], r["total_tokens"]) for r in _audit_rows()] == [("agent", 5)] * 2
+
+
+@pytest.mark.parametrize("response_cap,budget,phase", [(0.35, 4.0, "response_total"), (4.0, 0.35, "call_budget")])
+def test_agent_without_research_run_enforces_smaller_deadline_and_audits_timeout(
+    native_env, response_cap, budget, phase,
+):
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import ENTRY_AGENT, attempt_scope, last_attempt
+    from src.storage import get_db, LLMUsage
+
+    env, state = native_env
+    config = env["config"]
+    config.llm_stream_response_timeout = response_cap
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    state["script_queue"] = [{"frames": [{"choices": [{"index": 0, "delta": {"content": "started"}}]}]}]
+    with attempt_scope(ENTRY_AGENT, "step1", stock_code="300209"):
+        start = time.monotonic()
+        reply = LLMToolAdapter(config).call_with_tools([{"role": "user", "content": "test"}], [], timeout=budget)
+        assert time.monotonic() - start < 2.0
+    assert reply.provider == "error"
+    attempt = last_attempt.get()
+    assert attempt.outbound and attempt.timeout_phase == phase
+    assert len(_audit_rows()) == state["count"] == 1
+    with get_db().get_session() as session:
+        audit = session.get(LLMUsage, attempt.usage_record_id)
+        assert audit.stock_code == "300209" and audit.normalized_total_tokens is None
+        assert audit.cache_observation == "no_usage"
+
+
+def test_luna_template_limits_tools_but_preserves_smaller_explicit_budget(native_env):
+    from pathlib import Path
+    import yaml
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = env["config"]
+    template = Path(__file__).resolve().parents[1] / "docs/examples/litellm_luna.example.yaml"
+    entry = next(e for e in yaml.safe_load(template.read_text())["model_list"] if e["model_name"] == "luna-agent")
+    entry["litellm_params"].update(api_base=env["base"], api_key="fixture-primary-key")
+    config.llm_model_list = [entry]
+    config.agent_litellm_model = config.litellm_model = entry["model_name"]
+    config.litellm_fallback_models = []
+    adapter = LLMToolAdapter(config)
+    messages = [{"role": "user", "content": "test"}]
+    tools = [{"type": "function", "function": {"name": "probe", "parameters": {"type": "object"}}}]
+    state["script_queue"] = [{"frames": _tool_frames()}] * 2
+    adapter.call_with_tools(messages, tools, timeout=5)
+    adapter.call_text(messages, max_tokens=3000, timeout=5)
+    bodies = [r["body"] for r in state["requests"]]
+    assert [b["max_completion_tokens"] for b in bodies] == [8192, 3000]
+    assert all("max_tokens" not in b for b in bodies)
+
+
+@pytest.mark.parametrize("use_tools", [False, True])
+def test_agent_implicit_budget_uses_adapter_snapshot(native_env, use_tools):
+    import copy
+    from src.agent.llm_adapter import LLMToolAdapter
+
+    env, state = native_env
+    config = copy.copy(env["config"])
+    config.llm_stream_response_timeout = 0.35
+    config.litellm_fallback_models = []
+    state["stall_after_first"] = True
+    adapter = LLMToolAdapter(config)
+    started = time.monotonic()
+    messages = [{"role": "user", "content": "test"}]
+    reply = adapter.call_with_tools(messages, []) if use_tools else adapter.call_text(messages)
+    assert time.monotonic() - started < 2 and reply.provider == "error"
+    assert len(_audit_rows()) == state["count"] == 1
+    assert "_agent_response_cap" not in state["requests"][0]["body"]
+
+
+def test_tool_queue_timeout_does_not_reclassify_parent_response(native_env):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.llm.attempt import attempt_collector, last_attempt
+    from src.patches.eastmoney_patch import request_deadline
+
+    env, state = native_env
+    env["config"].litellm_fallback_models = []
+    state["script_queue"] = [{"frames": _tool_frames()}]
+    adapter = LLMToolAdapter(env["config"])
+    messages = [{"role": "user", "content": "test"}]
+
+    def nested_tool():
+        request_deadline.set(time.monotonic() - 1)
+        assert adapter.call_text(messages).provider == "error"
+        return last_attempt.get()
+
+    attempts = []
+    token = attempt_collector.set(attempts)
+    try:
+        assert adapter.call_with_tools(messages, []).tool_calls
+        parent = last_attempt.get()
+        assert parent is not None and parent.usage_record_id is not None
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            child = pool.submit(copy_context().run, nested_tool).result(timeout=5)
+        assert last_attempt.get() is parent and parent.status == "ok"
+        assert child is None
+        assert len(attempts) == 2 and attempts[1].status == "queue_timeout"
+        assert not attempts[1].outbound and attempts[1].usage_record_id is None
+        assert len(_audit_rows()) == state["count"] == 1
+    finally:
+        attempt_collector.reset(token)

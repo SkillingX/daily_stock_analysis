@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -142,7 +143,7 @@ class TestPayloadStaleness(unittest.TestCase):
             "not_supported",
         )
         # Fresh payload keeps status=ok
-        fresh = {"text": "2025-12-31"}
+        fresh = {"text": f"{datetime.now(timezone.utc).year - 1}-12-31"}
         self.assertEqual(DataFetcherManager._downgrade_for_staleness("ok", fresh), "ok")
 
 

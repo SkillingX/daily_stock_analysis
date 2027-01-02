@@ -90,10 +90,10 @@ class TestReportCreatedAtFreshness:
         assert saved["status"] == "success"
 
     def test_two_reports_have_distinct_report_ids(self, monkeypatch, tmp_path) -> None:
-        """两次调用应生成报告：seq 冲突时递增（mock DB 返回 EXISTS）。"""
+        """两次调用独立存档，跳过数据库占用的候选，排序依据 created_at。"""
         _, mock_db = _wire_service(monkeypatch, tmp_path, _fake_result())
-        # 序列语义：A 调用 → get_report(".._1")=None → seq=1
-        # B 调用 → get_report(".._1")="EXISTS" → seq=2 → get_report(".._2")=None → seq=2
+        suffixes = iter((31, 27, 13))
+        monkeypatch.setattr("src.services.report_file_claim.uuid4", lambda: SimpleNamespace(int=next(suffixes)))
         mock_db.get_supply_chain_report.side_effect = [None, "EXISTS", None]
         saved_ids = []
         mock_db.save_supply_chain_report.side_effect = lambda **kw: (
@@ -110,8 +110,9 @@ class TestReportCreatedAtFreshness:
         # ID 格式：sc_YYYYMMDDHHmm_N
         assert saved_ids[0].split("_")[-1].isdigit()
         assert saved_ids[1].split("_")[-1].isdigit()
-        # 第二次 seq 应递增（因 mock 返回 EXISTS 触发循环递增）
-        assert int(saved_ids[1].split("_")[-1]) > int(saved_ids[0].split("_")[-1])
+        assert [rid.rsplit("_", 1)[1] for rid in saved_ids] == ["31", "13"]
+        assert mock_db.get_supply_chain_report.call_count == 3
+        assert not list(tmp_path.glob("*_27.md"))
 
     def test_report_md_file_mtime_close_to_now(self, monkeypatch, tmp_path) -> None:
         """落盘 markdown 文件 mtime 应接近调用时刻。"""

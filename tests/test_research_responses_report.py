@@ -125,7 +125,15 @@ def test_report_usage_boundaries(isolated_report: Route, finish: str, usage: boo
     summary = result["model_usage"]
     record, = summary["attempt_records"]
     assert state["count"] == summary["outbound"] == 1
-    assert bool(record["usage_record_id"]) == usage
+    from src.storage import LLMUsage
+
+    assert record["entry"] == "agent" and record["usage_record_id"] is not None
+    with service.get_db().get_session() as session:
+        row = session.query(LLMUsage).one()
+        assert row.id == record["usage_record_id"]
+        assert row.normalized_total_tokens == (13 if usage else None)
+        if not usage:
+            assert row.cache_observation == "no_usage" and not record["usage_provided"]
     if finish == "incomplete":
         assert result["status"] != "success" and record["status"] == "truncated"
     else:

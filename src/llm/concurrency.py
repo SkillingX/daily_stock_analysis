@@ -37,6 +37,7 @@ from src.llm.attempt import (
     attempt_stock_code,
     classify_call_error,
     current_attempt,
+    last_attempt,
 )
 
 logger = logging.getLogger(__name__)
@@ -221,7 +222,7 @@ class _LimitedStream(Iterator[Any]):
                 self._closed = True
                 self._release()
                 # Per-physical-outbound audit at stream finality (natural
-                # end, early close, read error): an ENTRY_ANALYSIS attempt
+                # end, early close, read error): an eligible outbound attempt
                 # still without a row — the provider never reported usage —
                 # gets its unknown row here, after every raw usage adoption
                 # has run. Already-persisted attempts and other entries are
@@ -372,8 +373,6 @@ def _fail_attempt(attempt: ModelAttempt, error: BaseException, queued_at: float)
     # persistence) need the attempt that just ended. Parse refinement is
     # guarded on status == ok, so this cannot mislabel a transport failure.
     if attempt.outbound:
-        from src.llm.attempt import last_attempt
-
         last_attempt.set(attempt)
 
 
@@ -386,7 +385,6 @@ def _adopt_response(attempt: ModelAttempt, response: Any) -> None:
     transport happened; usage then falls back to the non-zero-signal rule
     because LiteLLM synthesizes all-zero Usage for absent provider payloads.
     """
-    from src.llm.attempt import last_attempt
     from src.llm.usage import extract_usage_payload, has_provider_usage_payload
 
     # A returned response object is itself transport evidence.
@@ -434,14 +432,14 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
 
     Exactly one row per attempt: rows with real provider usage (including
     failures that carried provider usage and each parameter-recovery/
-    fallback retry) keep their normalized fields; for report, market review, rerank
+    fallback retry) keep their normalized fields; for Agent, report, market review, rerank
     image extraction, sector and probe entries an actual outbound whose provider never
     reported usage still owns one unknown row — the numeric compatibility
     columns keep the legacy 0 representation while the normalized columns
     stay NULL and cache_observation stays ``no_usage``, so dashboards can
     distinguish an explicit known zero from an unreported outbound. Pre-
-    outbound terminations (queue timeout, stopped before outbound) and
-    in-flight cancellations write nothing and never fabricate a row id.
+    outbound terminations write nothing. Agent cancellations after dispatch
+    retain an audit row even if the usage tail never arrived.
     A db failure leaves the id None (the row was not written), so a later
     finalize may retry — unchanged failure semantics.
     """
@@ -486,10 +484,10 @@ def _write_attempt_audit_locked(attempt: ModelAttempt) -> None:
     # reported usage still gets its row at final state — never earlier, so
     # late raw usage adoption (stream tail, error body) cannot be masked by
     # the usage_record_id guard. Only the entries below retain unknown rows.
-    if entry not in (ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK,
+    if entry not in (ENTRY_AGENT, ENTRY_ANALYSIS, ENTRY_MARKET_REVIEW, ENTRY_SCREEN_RERANK,
                      ENTRY_VISION, ENTRY_SECTOR, ENTRY_CHANNEL_TEST) or not attempt.outbound:
         return
-    if attempt.status == STATUS_CANCELLED_IN_FLIGHT:
+    if attempt.status == STATUS_CANCELLED_IN_FLIGHT and entry != ENTRY_AGENT:
         return
     _write({})
 
@@ -539,6 +537,8 @@ def limited_completion(call: Callable[..., Any], **kwargs: Any) -> Any:
     """Dispatch one sync request; waiting consumes the supplied request timeout."""
     if _admitted.get():
         return call(**kwargs)
+    # Queue rejection has no response to refine, even in a copied context.
+    last_attempt.set(None)
     started = monotonic()
     attempt = _new_attempt(kwargs)
     collector = attempt_collector.get()
@@ -599,16 +599,18 @@ def _limited_completion(call: Callable[..., Any], kwargs: dict[str, Any], starte
         # uses timeout as its total response window, even with SSE phase caps.
         agent_budget = kwargs.pop("_agent_call_budget", False)
         run = current_research.get()
+        response_cap = kwargs.pop("_agent_response_cap", None)
         if run is not None:
             from src.config import get_config
 
             config = run.report_config if run.model_scope and run.report_config else get_config()
-            response_cap = config.llm_stream_response_timeout
-            if run.model_scope and deadline == run.deadline:
+            response_cap = min(config.llm_stream_response_timeout, response_cap or float("inf"))
+        if response_cap is not None and remaining is not None:
+            if run and run.model_scope and deadline == run.deadline:
                 budget_phase = "report_budget"
-            elif agent_budget and remaining is not None and remaining < response_cap:
-                budget_phase = "report_budget" if deadline == run.deadline else "call_budget"
-            kwargs["timeout"] = min(float(kwargs["timeout"]), response_cap)
+            elif agent_budget and remaining < response_cap:
+                budget_phase = "report_budget" if run and deadline == run.deadline else "call_budget"
+            kwargs["timeout"] = min(remaining, response_cap)
         release = _start_request(slots, kwargs, started, attempt)
         try:
             response = call(**kwargs)
